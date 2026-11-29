@@ -128,9 +128,9 @@ function observeUnknownBagItems(rawBody, reply) {
   }
 }
 
-async function getBag() {
+async function getBag(timeout) {
   const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
-  const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request);
+  const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request, timeout);
   const reply = types.BagReply.decode(body);
   observeUnknownBagItems(body, reply);
   return reply;

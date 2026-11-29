@@ -340,6 +340,9 @@ async function syncKnownFriendGidsFromRecentVisitorsOnce(obs = null) {
     return getEffectiveKnownQqFriendGids();
   }
 
+  // Visitor bootstrap can consume one full RPC timeout and its 500 ms spacing.
+  // A bounded roster request can still use the direct friend endpoints.
+  if (obs?.requestTimeout && obs.requestTimeout(21_000) < 21_000) return getEffectiveKnownQqFriendGids();
   try {
     log('好友', '首次登录，尝试从访客记录获取好友GID...', {
       module: 'friend',
@@ -540,7 +543,7 @@ function handleFriendEnterError(gid, friendName, error) {
 // 异常不得改变业务结果；返回形状、部分成功、内部尝试顺序与错误文案
 // 全部保持。治理拒绝的识别只认 network.js 唯一构造点的结构化标记，
 // 不做文案匹配。
-function createFriendReadObservation() {
+function createFriendReadObservation(requestTimeout) {
   const rebuiltErrors = new WeakSet();
   const state = {
     attempts: 0,              // 内部逻辑读取尝试（分批/兜底/直连各计一次）
@@ -553,6 +556,7 @@ function createFriendReadObservation() {
   };
   return {
     state,
+    requestTimeout,
     noteTry() { state.attempts += 1; },
     markGoverned(err) {
       const info = getGovernedRejectionInfo(err);
@@ -614,6 +618,7 @@ async function fetchQqFriendsByKnownGids(obs = null) {
 
   const allFriends = [];
   for (let i = 0; i < gids.length; i += QQ_FRIEND_LIST_BATCH_SIZE) {
+    const timeout = obs?.requestTimeout?.();
     const batch = gids.slice(i, i + QQ_FRIEND_LIST_BATCH_SIZE);
     const payload = types.GetGameFriendsRequest.encode(
       types.GetGameFriendsRequest.create({ gids: batch.map(g => toLong(g)) })
@@ -624,7 +629,8 @@ async function fetchQqFriendsByKnownGids(obs = null) {
       const { body } = await sendMsgAsync(
         'gamepb.friendpb.FriendService',
         'GetGameFriends',
-        payload
+        payload,
+        timeout
       );
       const reply = types.GetAllFriendsReply.decode(body);
       allFriends.push(...extractReplyFriends(reply));
@@ -657,6 +663,7 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
   const errors = [];
 
   // Try SyncAll
+  const syncTimeout = obs?.requestTimeout?.();
   try {
     const SyncAllReq = types.SyncAllRequest || types.SyncAllFriendsRequest;
     const SyncAllRep = types.SyncAllReply || types.SyncAllFriendsReply;
@@ -667,7 +674,8 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
     const { body } = await sendMsgAsync(
       'gamepb.friendpb.FriendService',
       'SyncAll',
-      payload
+      payload,
+      syncTimeout
     );
     return extractReplyFriends(SyncAllRep.decode(body));
   } catch (err) {
@@ -677,6 +685,7 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
   }
 
   // Fallback: GetAll
+  const getAllTimeout = obs?.requestTimeout?.();
   try {
     if (!types.GetAllFriendsRequest || !types.GetAllFriendsReply) {
       throw new Error('GetAll 接口类型未加载');
@@ -688,7 +697,8 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
     const { body } = await sendMsgAsync(
       'gamepb.friendpb.FriendService',
       'GetAll',
-      payload
+      payload,
+      getAllTimeout
     );
     return extractReplyFriends(types.GetAllFriendsReply.decode(body));
   } catch (err) {
@@ -759,14 +769,15 @@ function getRosterSnapshot() {
 /**
  * Get all friends. For QQ platform, try GetGameFriends first (with known GIDs),
  * then fall back to legacy methods. For WeChat, use GetAll directly.
- * 可选末参 observer：本次复合读取的独立观测回调，恰好报告一次
+ * 可选 observer 提供本次复合读取的独立观测，恰好报告一次
  * { ok, governedRejection, governedReasons, ordinaryFailure, partial, attempts }。
+ * 可选 requestTimeout 在每批及备用请求前检查调用方期限。
  * 回调异常不影响业务。
  * 原参数与返回形状不变，既有调用方零变化。
  */
-async function getAllFriends(_forceRefresh = false, observer = null) {
+async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout) {
   const reqSeq = ++rosterReqSeq; // 本请求序号；仅成功出口可发布快照
-  const obs = createFriendReadObservation();
+  const obs = createFriendReadObservation(requestTimeout);
   let ok = false;
   try {
     const reply = await getAllFriendsObserved(reqSeq, obs);
@@ -800,6 +811,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
     // Try new API first
     const knownFriends = await fetchQqFriendsByKnownGids(obs);
     if (knownFriends.length > 0) {
+      obs.requestTimeout?.();
       syncKnownFriendGidsFromFriends(knownFriends);
       recordRosterReply(knownFriends, reqSeq);
       return buildFriendReply(knownFriends);
@@ -808,6 +820,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
     // Fallback to legacy methods
     try {
       const fallbackFriends = dedupeFriendsByGid(await fetchQqFriendsByLegacyMethod(obs));
+      obs.requestTimeout?.();
       if (fallbackFriends.length > 0) {
         syncKnownFriendGidsFromFriends(fallbackFriends);
       } else if (getEffectiveKnownQqFriendGids().length === 0) {
@@ -823,6 +836,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
       recordRosterReply(fallbackFriends, reqSeq);
       return buildFriendReply(fallbackFriends);
     } catch (err) {
+      obs.requestTimeout?.();
       if (getEffectiveKnownQqFriendGids().length === 0) {
         throw obs.rebuiltError(new Error(
           `QQ 好友列表获取失败，请先在好友页维护已知好友 GID 列表。${err.message}`
@@ -845,8 +859,10 @@ async function getAllFriendsObserved(reqSeq, obs) {
   const { body } = await sendMsgAsync(
     'gamepb.friendpb.FriendService',
     'GetAll',
-    payload
+    payload,
+    obs.requestTimeout?.()
   );
+  obs.requestTimeout?.();
   const reply = types.GetAllFriendsReply.decode(body);
   recordRosterReply(reply, reqSeq);
   return reply;

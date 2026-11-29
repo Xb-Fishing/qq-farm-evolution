@@ -34,7 +34,10 @@ async function fixture() {
   await loadProto();
   const type = suffix => getRoot().lookupType(`gamepb.activitypb.sweetpotato.${suffix}`);
   const calls = [];
-  const state = { available: true, seedsClaimed: false, shared: false, pendingDividend: 19, friends: [43], rosterReads: 0 };
+  const state = {
+    available: true, seedsClaimed: false, shared: false, pendingDividend: 19,
+    friends: [43], rosterReads: 0, bagReads: 0, activityReads: 0, now: 100_000,
+  };
   const responses = {
     91: { seeds: { grant: { item_id: 20307, count: 28 } } },
     92: { quote: { accepts_sales: true, price: { base: 111, bonus: 33, remaining: 8000, shop: { owner: 42 } } } },
@@ -50,16 +53,22 @@ async function fixture() {
   const shareJournal = path.join(fs.mkdtempSync(path.join(testData, 'account-')), 'share.json');
   const overrides = {
     './activity': {
-      getSweetPotatoActivity: async () => ({ available: state.available, personal: state }),
+      getSweetPotatoActivity: async (_current, requestTimeout) => {
+        requestTimeout?.();
+        state.activityReads++;
+        state.onActivityRead?.();
+        return { available: state.available, personal: state };
+      },
       sweetPotatoOutsideWindow: () => !state.available,
     },
     '../utils/network': {
       getUserState: () => ({ gid: 42 }),
-      sendMsgAsync: async (service, method, bytes) => {
+      sendMsgAsync: async (service, method, bytes, timeout) => {
         assert.equal(service, 'gamepb.activitypb.ActivityService');
         assert.equal(method, 'Operate');
         const data = type('TradeRequest').decode(bytes);
         calls.push(data);
+        state.onDispatch?.(timeout);
         const result = state.responseFor?.(data) ?? responses[data.command];
         const body = type('TradeReply').encode({ id: 2026111708, command: data.command, ...result }).finish();
         state.onReply?.(data.command);
@@ -67,18 +76,30 @@ async function fixture() {
       },
     },
     './warehouse': {
-      getBag: async () => [{ id: 1032, count: 2 }, { id: 1033, count: 7000 }],
+      getBag: async () => {
+        state.bagReads++;
+        return [{ id: 1032, count: 2 }, { id: 1033, count: 7000 }];
+      },
       getBagItems: bag => bag,
       invalidatePanelBagCache: () => {},
     },
-    './friend-api': { getAllFriends: async () => { state.rosterReads++; return { game_friends: state.friends.map(gid => ({ gid })) }; } },
+    './friend-api': {
+      getAllFriends: async (_forceRefresh, observe, requestTimeout) => {
+        requestTimeout?.();
+        state.rosterReads++;
+        state.onRosterRead?.();
+        observe?.({ partial: state.partial === true });
+        return { game_friends: state.friends.map(gid => ({ gid })) };
+      },
+    },
     './sweet-potato-automation': {
       guardSweetPotatoShopShare: (...args) => createSweetPotatoAutomation({ file: () => shareJournal }).guardShopShare(...args),
     },
-    '../utils/utils': { log: () => {} },
+    '../utils/utils': { log: () => {}, sleep: async ms => { state.now += ms; } },
   };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
     Buffer,
+    Date: class extends Date { static now() { return state.now; } },
     module: context,
     require: name => Object.hasOwn(overrides, name) ? overrides[name] : realRequire(name),
   }, { filename });
@@ -185,6 +206,98 @@ test('comparison stops on a general service denial, retaining earlier eligible q
   assert.equal(result.interrupted, true);
   assert.deepEqual(Array.from(result.quotes, row => row.shop), [43]);
   assert.deepEqual(f.calls.map(row => Number(row.quote.shop)), [43, 44]);
+});
+
+test('successive comparison batches reuse same-scope evidence and can reach past eight shops', async () => {
+  const f = await fixture();
+  const ref = gid => ({ activityId: 2026111708, gid, shareKey: 'fixture-' + gid });
+  f.state.friends = Array.from({ length: 11 }, (_, index) => 43 + index);
+  f.state.responseFor = ({ quote }) => ({
+    quote: { accepts_sales: true, price: { base: Number(quote.shop), remaining: 10, shop: { owner: quote.shop } } },
+  });
+  const first = await f.run('compare-shops', { references: f.state.friends.slice(0, 8).map(ref), more: true });
+  assert.equal(first.quotes.length, 8);
+  const final = await f.run('compare-shops', { references: f.state.friends.slice(8).map(ref), comparisonId: first.comparisonId });
+  assert.equal(final.quotes[0].shop, 53);
+  assert.equal(final.comparisonId, undefined);
+  assert.equal(final.stock.potatoes, 2);
+  assert.deepEqual(f.calls.map(row => Number(row.quote.shop)), f.state.friends);
+  assert.deepEqual([f.state.activityReads, f.state.rosterReads, f.state.bagReads], [1, 1, 1]);
+  assert.ok(f.state.now >= 102_500, 'successive quote sends are paced across batches');
+});
+
+test('budget pause resumes at the unqueried code and retains distinct codes for one shop', async () => {
+  const f = await fixture();
+  const ref = shareKey => ({ activityId: 2026111708, gid: 43, shareKey });
+  const expired = ref('fixture-expired');
+  const valid = ref('fixture-valid');
+  let denied = true;
+  f.state.responseFor = ({ quote }) => {
+    if (quote.shop_ref.share_key === expired.shareKey)
+      throw Object.assign(new Error('fixture expiry'), { isServerBusinessError: true, serverErrorCode: 1034184 });
+    if (denied)
+      throw Object.assign(new Error('fixture local budget'), { isGovernedRejection: true, governedReason: 'budget_method' });
+    return { quote: { accepts_sales: true, price: { base: 200, remaining: 10, shop: { owner: quote.shop } } } };
+  };
+  const first = await f.run('compare-shops', { references: [expired, expired, valid] });
+  assert.equal(first.requested, 2);
+  assert.equal(first.skipped[0].reason, 'expired');
+  assert.equal(first.interrupted, true);
+  assert.equal(first.retryAfterMs, 60_000);
+  assert.equal(f.state.bagReads, 0);
+  denied = false;
+  f.state.now += first.retryAfterMs;
+  const final = await f.run('compare-shops', { references: [valid], comparisonId: first.comparisonId });
+  assert.deepEqual(Array.from(final.quotes, row => row.reference.shareKey), [valid.shareKey]);
+  assert.deepEqual(f.calls.map(row => row.quote.shop_ref.share_key), [expired.shareKey, valid.shareKey, valid.shareKey]);
+  assert.equal(final.interrupted, false);
+  assert.equal(f.state.rosterReads, 1);
+});
+
+test('partial friend results remain usable and a replaced connection cannot resume a comparison', async () => {
+  const f = await fixture();
+  const ref = gid => ({ activityId: 2026111708, gid, shareKey: 'fixture-' + gid });
+  f.state.partial = true;
+  f.state.responseFor = ({ quote }) => ({
+    quote: { accepts_sales: true, price: { base: 200, remaining: 10, shop: { owner: quote.shop } } },
+  });
+  let original = true;
+  const first = await f.run('compare-shops', { references: [ref(43), ref(44)], more: true }, () => original);
+  assert.deepEqual(Array.from(first.skipped, row => [row.shop, row.reason]), [[44, 'roster_unavailable']]);
+  assert.equal(first.quotes[0].shop, 43);
+  original = false;
+  await assert.rejects(f.run('compare-shops', { references: [ref(43)], comparisonId: first.comparisonId }), /账号连接已变化/);
+  assert.equal(f.calls.length, 1);
+});
+
+test('comparison caps a slow last quote and skips inventory after the shared read deadline', async () => {
+  const f = await fixture();
+  const references = [{ activityId: 2026111708, gid: 43, shareKey: 'fixture-slow' }];
+  f.state.onRosterRead = () => { f.state.now += 59_000; };
+  f.state.onDispatch = (timeout) => {
+    assert.equal(timeout, 1000);
+    f.state.now += timeout;
+  };
+  f.state.responseFor = ({ quote }) => ({
+    quote: { accepts_sales: true, price: { base: 200, remaining: 10, shop: { owner: quote.shop } } },
+  });
+  const late = await f.run('compare-shops', { references });
+  assert.equal(late.quotes[0].shop, 43);
+  assert.equal(late.stock, null);
+  assert.equal(f.state.bagReads, 0);
+
+  f.state.onActivityRead = () => { f.state.now += 60_000; };
+  const exhausted = await f.run('compare-shops', { references });
+  assert.equal(exhausted.interrupted, true);
+  assert.ok(exhausted.comparisonId);
+  assert.equal(f.state.rosterReads, 1);
+  assert.equal(f.calls.length, 1);
+
+  f.state.onActivityRead = null;
+  const inventory = await f.run('stock');
+  assert.equal(inventory.stock.potatoes, 2);
+  assert.equal(f.state.bagReads, 1);
+  assert.equal(f.calls.length, 1, 'inventory refresh does not re-quote or sell');
 });
 
 test('only explicit current-account share generation sends command 98 and returns the scoped reference', async () => {

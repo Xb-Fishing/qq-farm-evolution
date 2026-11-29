@@ -1,14 +1,21 @@
 const Long = require('long');
+const { randomUUID } = require('node:crypto');
 const { getRoot } = require('../utils/proto');
 const { getUserState, sendMsgAsync } = require('../utils/network');
-const { log } = require('../utils/utils');
+const { log, sleep } = require('../utils/utils');
 const { getBag, getBagItems, invalidatePanelBagCache } = require('./warehouse');
-const { strictServerBusinessError } = require('./operation-error-meta');
+const { strictBudgetRejection, strictServerBusinessError } = require('./operation-error-meta');
 const { getSweetPotatoPlots, performSweetPotatoPlotAction } = require('./sweet-potato-plots');
 
 const ACTIVITY_ID = 2026111708;
-const MAX_FRIEND_SHOPS = 8;
+const FRIEND_SHOP_BATCH_SIZE = 8;
 const FRIEND_QUOTE_TIMEOUT_MS = 5000;
+const FRIEND_QUOTE_SPACING_MS = 250;
+const COMPARISON_CONTEXT_MS = 2 * 60_000;
+const COMPARISON_IDLE_MS = 15 * 60_000;
+const COMPARISON_BUDGET_DELAY_MS = 60_000;
+const COMPARISON_BATCH_DEADLINE_MS = 60_000;
+const COMPARISON_DEADLINE_CODE = 'SWEET_POTATO_COMPARISON_DEADLINE';
 const EXPIRED_SHOP_REF = 1034184;
 const SEED_ID = 20307;
 const POTATO_ID = 1032;
@@ -38,6 +45,8 @@ const COMMANDS = Object.freeze({
 });
 
 let pendingOperation = false;
+let shopComparison = null;
+let comparingShops = false;
 
 function quantity(value) {
   if (typeof value !== 'number' && typeof value !== 'string' && !Long.isLong(value)) return null;
@@ -74,9 +83,9 @@ async function operate(action, args, checkConnection, onDispatch = () => {}, tim
   return parsed[action];
 }
 
-async function requireActivity(checkConnection) {
+async function requireActivity(checkConnection, requestTimeout) {
   const { getSweetPotatoActivity } = require('./activity');
-  const activity = await getSweetPotatoActivity(() => { checkConnection(); return true; });
+  const activity = await getSweetPotatoActivity(() => { checkConnection(); return true; }, requestTimeout);
   checkConnection();
   if (activity?.available !== true) throw new Error('当前账号的活动状态不可用');
   return activity.personal;
@@ -99,13 +108,14 @@ function shopParameters({ gid, reference }) {
   return { shop: gid, shop_ref: { activity_id: reference.activityId, gid, share_key: reference.shareKey } };
 }
 
-async function currentFriendGids(checkConnection) {
+async function currentFriendRoster(checkConnection, requestTimeout) {
   checkConnection();
   const { getAllFriends } = require('./friend-api');
-  const roster = await getAllFriends();
+  let partial = false;
+  const roster = await getAllFriends(false, (read) => { partial = read.partial === true; }, requestTimeout);
   checkConnection();
   if (!Array.isArray(roster?.game_friends)) throw new Error('当前好友列表不可用，请稍后重试');
-  return new Set(roster.game_friends.map(row => quantity(row.gid)));
+  return { gids: new Set(roster.game_friends.map(row => quantity(row.gid))), partial };
 }
 
 async function shopTarget(value, supplied, checkConnection) {
@@ -114,16 +124,16 @@ async function shopTarget(value, supplied, checkConnection) {
   const gid = value === undefined || value === null || value === '' ? reference?.gid ?? own : positive(value, '好友编号无效');
   if (reference && reference.gid !== gid) throw new Error('分享码与所选铺主不符');
   if (gid === own) return { gid };
-  if (!(await currentFriendGids(checkConnection)).has(gid)) {
+  if (!(await currentFriendRoster(checkConnection)).gids.has(gid)) {
     throw new Error('请从当前账号的好友列表选择铺子');
   }
   if (!reference) throw new Error('查询好友铺子需要该好友的活动分享码');
   return { gid, reference };
 }
 
-async function quote(shop, checkConnection) {
+async function quote(shop, checkConnection, timeout = shop.reference ? FRIEND_QUOTE_TIMEOUT_MS : undefined) {
   const data = await operate('quote', shopParameters(shop), checkConnection, undefined,
-    shop.reference ? FRIEND_QUOTE_TIMEOUT_MS : undefined);
+    timeout);
   if (!data?.price || quantity(data.price.shop?.owner) !== shop.gid) {
     throw Object.assign(new Error('该铺子暂无可核实的行情'), { code: 'SWEET_POTATO_QUOTE_OWNER' });
   }
@@ -138,41 +148,95 @@ async function quote(shop, checkConnection) {
   };
 }
 
-async function compareShops(values, checkConnection) {
-  if (!Array.isArray(values) || values.length < 1 || values.length > MAX_FRIEND_SHOPS) {
-    throw new Error(`每次可比较 1 到 ${MAX_FRIEND_SHOPS} 个好友铺子`);
+async function compareShops({ references, comparisonId, more }, checkConnection) {
+  if (!Array.isArray(references) || references.length < 1 || references.length > FRIEND_SHOP_BATCH_SIZE) {
+    throw new Error(`每批可比较 1 到 ${FRIEND_SHOP_BATCH_SIZE} 个好友铺子`);
   }
+  checkConnection();
   const own = positive(getUserState()?.gid, '当前账号尚未进入农场');
-  const refs = new Map(values.map(value => { const ref = shopReference(value); return [ref.gid, ref]; }));
-  const friends = await currentFriendGids(checkConnection);
-  const prices = [];
-  const skipped = [];
-  let interrupted = false;
-  for (const reference of refs.values()) {
+  const refs = new Map(references.map((value) => {
+    const ref = shopReference(value);
+    return [JSON.stringify([ref.gid, ref.shareKey]), ref];
+  }));
+  if (comparingShops) throw new Error('当前账号正在比价，请等待这一批结束');
+  const startedAt = Date.now();
+  const context = comparisonId === undefined
+    ? { id: randomUUID(), own, checkConnection, loadedAt: 0, roster: null, stock: null }
+    : shopComparison;
+  if (!context || (comparisonId !== undefined && (context.id !== comparisonId || context.own !== own
+    || startedAt - context.lastBatchAt >= COMPARISON_IDLE_MS))) {
+    throw new Error('比价已过期，请重新开始');
+  }
+  if (comparisonId === undefined) shopComparison = null;
+  const check = () => {
     checkConnection();
-    if (reference.gid === own || !friends.has(reference.gid)) {
-      skipped.push({ shop: reference.gid, reason: 'not_friend' });
-      continue;
-    }
+    context.checkConnection();
+    if (require('./activity').sweetPotatoOutsideWindow()) throw new Error('以薯换福活动已结束或尚未开放');
+  };
+  const remaining = (maximum = 20_000) => {
+    check();
+    const time = startedAt + COMPARISON_BATCH_DEADLINE_MS - Date.now();
+    if (time <= 0) throw Object.assign(new Error('本批比价读取时间已到，请继续比价'), { code: COMPARISON_DEADLINE_CODE });
+    return Math.min(maximum, time);
+  };
+  const result = { quotes: [], skipped: [], interrupted: false, requested: refs.size, stock: null };
+  comparingShops = true;
+  try {
+    check();
     try {
-      const value = await quote({ gid: reference.gid, reference }, checkConnection);
-      if (value.acceptsSales === true && value.remaining > 0) prices.push({ ...value, reference });
-      else skipped.push({ shop: reference.gid, reason: 'not_buying' });
+      if (!context.roster || startedAt - context.loadedAt >= COMPARISON_CONTEXT_MS) {
+        await requireActivity(check, remaining);
+        context.roster = await currentFriendRoster(check, remaining);
+        context.loadedAt = Date.now();
+        context.stock = null;
+      }
+      for (const reference of refs.values()) {
+        check();
+        if (reference.gid === own || !context.roster.gids.has(reference.gid)) {
+          const reason = reference.gid !== own && context.roster.partial ? 'roster_unavailable' : 'not_friend';
+          result.skipped.push({ shop: reference.gid, reason });
+          continue;
+        }
+        const wait = (context.nextQuoteAt || 0) - Date.now();
+        if (wait > 0) await sleep(wait);
+        try {
+          const value = await quote({ gid: reference.gid, reference }, check, remaining(FRIEND_QUOTE_TIMEOUT_MS));
+          if (value.acceptsSales === true && value.remaining > 0) result.quotes.push({ ...value, reference });
+          else result.skipped.push({ shop: reference.gid, reason: 'not_buying' });
+        } catch (error) {
+          check();
+          const server = strictServerBusinessError(error);
+          if (server?.code === EXPIRED_SHOP_REF) result.skipped.push({ shop: reference.gid, reason: 'expired' });
+          else if (error?.code === 'SWEET_POTATO_QUOTE_OWNER') result.skipped.push({ shop: reference.gid, reason: 'unavailable' });
+          else throw error;
+        } finally {
+          context.nextQuoteAt = Date.now() + FRIEND_QUOTE_SPACING_MS;
+        }
+      }
     } catch (error) {
-      checkConnection();
-      const server = strictServerBusinessError(error);
-      if (server?.code === EXPIRED_SHOP_REF) skipped.push({ shop: reference.gid, reason: 'expired' });
-      else if (error?.code === 'SWEET_POTATO_QUOTE_OWNER') skipped.push({ shop: reference.gid, reason: 'unavailable' });
-      else { interrupted = true; break; }
+      check();
+      const budget = strictBudgetRejection(error);
+      if (!context.roster && !budget && error?.code !== COMPARISON_DEADLINE_CODE) throw error;
+      result.interrupted = true;
+      if (budget) result.retryAfterMs = COMPARISON_BUDGET_DELAY_MS;
     }
+    result.quotes.sort((a, b) => b.unitPrice - a.unitPrice || b.remaining - a.remaining || a.shop - b.shop);
+    if (result.quotes.length) context.hasQuote = true;
+    if (!context.stock && context.hasQuote && !result.interrupted) {
+      try { context.stock = await stock(check, undefined, remaining()); }
+      catch { check(); }
+    }
+    check();
+    result.stock = context.stock;
+    if (more === true || result.interrupted) {
+      context.lastBatchAt = Date.now();
+      shopComparison = context;
+      result.comparisonId = context.id;
+    } else shopComparison = null;
+    return result;
+  } finally {
+    comparingShops = false;
   }
-  prices.sort((a, b) => b.unitPrice - a.unitPrice || b.remaining - a.remaining || a.shop - b.shop);
-  let inventory = null;
-  if (prices.length) {
-    try { inventory = await stock(checkConnection); }
-    catch { checkConnection(); }
-  }
-  return { quotes: prices, skipped, interrupted, requested: refs.size, stock: inventory };
 }
 
 async function catalog(checkConnection) {
@@ -195,9 +259,9 @@ async function catalog(checkConnection) {
   });
 }
 
-async function stock(checkConnection, selectedItemId) {
+async function stock(checkConnection, selectedItemId, timeout) {
   checkConnection();
-  const items = getBagItems(await getBag());
+  const items = getBagItems(await getBag(timeout));
   checkConnection();
   const totals = { seeds: 0, potatoes: 0, coins: 0, ...(selectedItemId && { selected: 0 }) };
   for (const row of items) {
@@ -297,10 +361,11 @@ async function runSweetPotatoTrade(action, input = {}, isCurrent = () => true, o
     });
     return result;
   }
+  if (action === 'compare-shops') return compareShops(input, checkConnection);
   await requireActivity(checkConnection);
   if (action === 'plots') return getSweetPotatoPlots(checkConnection);
+  if (action === 'stock') return { stock: await stock(checkConnection) };
   if (action === 'quote') return { quote: await quote(await shopTarget(input.shop, input.reference, checkConnection), checkConnection), stock: await stock(checkConnection) };
-  if (action === 'compare-shops') return compareShops(input.references, checkConnection);
   if (action === 'catalog') return { catalog: await catalog(checkConnection), stock: await stock(checkConnection) };
   if (action === 'records') {
     const data = await operate('records', {}, checkConnection);

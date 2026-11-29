@@ -1,6 +1,6 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 
-const READS = new Set(['quote', 'records', 'catalog', 'plots', 'automation']);
+const READS = new Set(['quote', 'stock', 'records', 'catalog', 'plots', 'automation']);
 const WRITES = new Set(['seeds', 'sale', 'exchange', 'dividend', 'plantCrop', 'harvestCrop', 'automation-settings', 'share-shop']);
 const POSTS = new Set([...WRITES, 'compare-shops']);
 
