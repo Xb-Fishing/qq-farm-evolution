@@ -124,6 +124,16 @@
     }
   ],
   "phaseEntries": [
+    {"id": 20307,"assetPath": "model/v4/Crop_307_2","file": "plant_images/Crop_307/2.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "a972b33dfa1acc44db380775531240912d60aa9ed7f4ff3b8b2b67df437cebb6","nativeHash": "b282b","gitBlob": "6b27a1027cf71255b2bdc2bdb9b4703aadf62da6","sha256": "04c32888f887932b0dd58fcf07dd2fa397d0f8487289a891520c8e83d76a8fa6","width": 150,"height": 150},
+    {"id": 20307,"assetPath": "model/v4/Crop_307_3","file": "plant_images/Crop_307/3.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "6bab8c5318d7cc80675f4c8e005760b59dc6fdec0f3f0b177e7d12ae2df9ea6d","nativeHash": "bd104","gitBlob": "0fcabc53bdbaa02aaeffd3d5a209a59e828dd81e","sha256": "f6691ee31c24067b788083eadd671a1934eea2f3933604ae59cd7593542c6515","width": 150,"height": 150},
+    {"id": 20307,"assetPath": "model/v4/Crop_307_4","file": "plant_images/Crop_307/4.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "30cda3ad586e358e28b7f7d7ca5ff08918d4e54d40d03d8e3610008d5cc15550","nativeHash": "e1e3e","gitBlob": "fade26e30f50de2054415f971df436bc7c231c28","sha256": "3f5669de10eead04e03c6ff7ad66607382132d5377ce82a84cc07f1e53bd7f6a","width": 150,"height": 150},
+    {"id": 20307,"assetPath": "model/v4/Crop_307_5","file": "plant_images/Crop_307/5.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "b290340ed7cf3e257d850822f6a81c301aa73c95be80b2217b197bfe88cbcf7f","nativeHash": "06d8b","gitBlob": "a963449829e411e6a1bc71ab1737c9f36b7de8ff","sha256": "2359341354351d0e7c89eca362e0d55f69d77d39e899978659a4892d5f2c1ff5","width": 150,"height": 150},
+    {"id": 20307,"assetPath": "model/v4/Crop_307_6","file": "plant_images/Crop_307/6.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "3efe8f1029490c6064f907b26fa419fd3f31fbfdfebdd4171296616865b6fb3b","nativeHash": "0a78e","gitBlob": "d17cb82d06dceda56cf4ce5c6993a82ddca43ba9","sha256": "4cb22a9a68d59fe61070705d25eb218f6a7171142c8dbc2054cde05bc663344c","width": 150,"height": 150},
+    {"id": 1040307,"assetPath": "model/v4/gold/Crop_307_2","file": "plant_images/gold/Crop_307/2.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "ad7ad430530087078819101085b07b34e67a4161abc4b9a7fcec2827ba234320","nativeHash": "02b75","gitBlob": "94430a115b733ecebbcc5aed1d54c8a393081b8e","sha256": "ca6702cd3ee6b461d991cb6805f7a100043cce335a0698ff99779607ee3a0ff1","width": 150,"height": 150},
+    {"id": 1040307,"assetPath": "model/v4/gold/Crop_307_3","file": "plant_images/gold/Crop_307/3.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "009942567430f64786c01416f817f7a49b33b72c651ba77296fde6b757e30a43","nativeHash": "ea25d","gitBlob": "32b508c9ff88d230ff3ab53a7817b0b1053dc862","sha256": "065fa2db80eb4fc7bd424311e15a3e7ce25ac7b612cf0f7643915f9d6476f05d","width": 150,"height": 150},
+    {"id": 1040307,"assetPath": "model/v4/gold/Crop_307_4","file": "plant_images/gold/Crop_307/4.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "8496e12a6067b490b419ce5af64c9661a757402dfd97538cd8ff8cfb76b90f65","nativeHash": "063e7","gitBlob": "4f36c98e5b5b47df0cd69a903184cbf4d0b32c12","sha256": "d7af850ea9c9c8318ba13905206a36c04b0a628ccdb2fbd6fe5f0701588958c3","width": 150,"height": 150},
+    {"id": 1040307,"assetPath": "model/v4/gold/Crop_307_5","file": "plant_images/gold/Crop_307/5.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "b3adfe6490a18a0b88c58046eb6d223b8f68dc3f8eb3c9607c94e13334fbc0a9","nativeHash": "0b94a","gitBlob": "0e7328774f7d9bcf31d9781ba337430937740296","sha256": "cbb4434cccdc256765c102f87653100df5ebd9dad080d00709cd9d406e89f40d","width": 150,"height": 150},
+    {"id": 1040307,"assetPath": "model/v4/gold/Crop_307_6","file": "plant_images/gold/Crop_307/6.png","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "38209d1c0355f3f8a418797a6a4d976e3f795d66b5740c5b328045f9d38ad211","nativeHash": "45e8b","gitBlob": "1ccfde2058c9be16cd9d9ccfb2af76fc5c79d25a","sha256": "b875057a9d8e700c3a65fd3de6d149821294617c1fc6f16cfe3b8ce28832f60f","width": 150,"height": 150},
     {
       "id": 20516,
       "assetPath": "model/v4/Crop_516_2",
@@ -406,6 +416,26 @@
     }
   ],
   "reviewedResources": [
+    {"itemId": 1065003,"file": "1065003_official.png","kind": "ranch_item","sourceGrade": "verified_official_client_resource","sourceCommit": "0fd48cc0e64f412d8a9540f5cadfec34b06b92f2","sourcePath": "core/src/gameConfig/seed_images_named/1065003_official.png","resourceBundle": "animal","resourcePath": "texture/1065003/spriteFrame","spriteSha256": "1f635d49f8726a413d66716832ed246624c9293b492198b6c172f5fc179e85e0","gitBlob": "85370264cca23af1975ed49cb8653e09c882aeda","sha256": "d411e437f6257462425c4a18ebf0db15dcd34f152a1e7429fbe3c9b6014083c2","width": 100,"height": 100},
+    {"itemId": 1065006,"file": "1065006_official.png","kind": "ranch_item","sourceGrade": "verified_official_client_resource","sourceCommit": "0fd48cc0e64f412d8a9540f5cadfec34b06b92f2","sourcePath": "core/src/gameConfig/seed_images_named/1065006_official.png","resourceBundle": "animal","resourcePath": "texture/1065006/spriteFrame","spriteSha256": "94798a2337fbe57719f32ba28be6694cc77dac401a63051fced8c338fee459ca","gitBlob": "ed9be5c7e01416996b36325393d991eecad2af51","sha256": "7a94f3fee05468d1aaf37f9308d30f6b276a8765ae1764ac5a5fc82fc511081a","width": 100,"height": 100},
+    {"itemId": 1065010,"file": "1065010_official.png","kind": "ranch_item","sourceGrade": "verified_official_client_resource","sourceCommit": "0fd48cc0e64f412d8a9540f5cadfec34b06b92f2","sourcePath": "core/src/gameConfig/seed_images_named/1065010_official.png","resourceBundle": "animal","resourcePath": "texture/1065010/spriteFrame","spriteSha256": "60dec70c673bf5e8b7a3fccf62e52a5348dd475e82d870bc964178731fdf4f98","gitBlob": "e899ababc63444f31e886c956fbd46ee5a795b65","sha256": "1f6c556f19a5d3274681ad873e7b5e747ba005d2b3f337ee958aae153b2ac3aa","width": 100,"height": 100},
+    {"itemId": 2065003,"file": "2065003_official.png","kind": "ranch_item","sourceGrade": "verified_official_client_resource","sourceCommit": "0fd48cc0e64f412d8a9540f5cadfec34b06b92f2","sourcePath": "core/src/gameConfig/seed_images_named/2065003_official.png","resourceBundle": "animal","resourcePath": "texture/65003_4/spriteFrame","spriteSha256": "e243197042d29c28074180d07c113bce18114be33b4dd98fdb2c3a01ef5cea96","gitBlob": "19323ee40d38506a069ef1195b671e88b23f8077","sha256": "a8f53c2cc5459e9d1307e648daa8d6ed2e540aabbf793409bec5d06dcfe3d3a8","width": 100,"height": 100},
+    {"itemId": 20307,"file": "20307_Crop_307_Seed.png","assetName": "Crop_307","kind": "seed","sourceGrade": "verified_official_client_resource","resourceBundle": "plant","resourcePath": "model/v4/Crop_307_Seed/spriteFrame","manifestSha256": "d8bd9fc797271fa45bdf2495bc473657a4e5e9fc5edb90c0144f1bed89e0d64a","spriteSha256": "ddb5f75406ca13a05864a4dea85b51bebc54a2ed54a5cd958777bafe20ec889f","nativeHash": "b0e68","gitBlob": "07e69f3a6c30d60b2d57bb8ded6e09e0debd309c","sha256": "9580b0380dc1fd3e5b50d98da06e385de98f13516f3991560e7fa159a8ba3c1f","width": 100,"height": 100},
+    {
+      "itemId": 1075006,
+      "file": "1075006_official.png",
+      "assetName": "1075006",
+      "kind": "ranch_product",
+      "sourceGrade": "verified_official_client_resource",
+      "sourceCommit": "0fd48cc0e64f412d8a9540f5cadfec34b06b92f2",
+      "sourcePath": "core/src/gameConfig/seed_images_named/1075006_official.png",
+      "resourceBundle": "animal",
+      "resourcePath": "texture/1075006/spriteFrame",
+      "gitBlob": "713d465c5c68b55f48efc63117272be583aada11",
+      "sha256": "737e46aff0da3e1f27167169ad86df8d59f83526167f7d24db022f4f2d118d95",
+      "width": 100,
+      "height": 100
+    },
     {
       "itemId": 20525,
       "file": "20525_Crop_525_Seed.png",

@@ -155,7 +155,7 @@ function fixture(t, bagError, additionalBagItems = []) {
       assert.equal(method, 'GetGroup', 'the fixture rejects all economic writes and unexpected reads');
       return { body: snapshot };
     },
-    getWs: () => connection, getUserState: () => ({ level: 1, gold: 0 }), networkEvents: new EventEmitter(),
+    getWs: () => connection, isConnected: () => true, getUserState: () => ({ level: 1, gold: 0 }), networkEvents: new EventEmitter(),
   } };
   for (const file of paths.slice(1)) delete require.cache[file];
   t.after(() => {

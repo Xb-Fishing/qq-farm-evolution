@@ -25,7 +25,8 @@ let generation = 0
 let mounted = true
 const CATEGORY_OPTIONS = [
   { label: '全部', value: 'all' },
-  { label: '果实', value: 'fruit' },
+  { label: '普通果实', value: 'fruit' },
+  { label: '黄金果实', value: 'goldenFruit' },
   { label: '种子', value: 'seed' },
   { label: '道具', value: 'tool' },
   { label: '其他', value: 'other' },
@@ -34,7 +35,9 @@ type CategoryValue = typeof CATEGORY_OPTIONS[number]['value']
 const selectedCategory = ref<CategoryValue>('fruit')
 function getItemCategory(item: any): CategoryValue {
   const itemType = Number(item?.itemType || 0)
-  if (itemType === 17 || itemType === 6)
+  if (item?.goldenFruit === true)
+    return 'goldenFruit'
+  if (item?.category === 'fruit' || itemType === 6)
     return 'fruit'
   if (itemType === 5)
     return 'seed'
@@ -48,7 +51,7 @@ const filteredItems = computed(() => {
   return items.value.filter((item: any) => getItemCategory(item) === selectedCategory.value)
 })
 const categoryCounts = computed(() => {
-  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, seed: 0, tool: 0, other: 0 }
+  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, goldenFruit: 0, seed: 0, tool: 0, other: 0 }
   for (const item of items.value) {
     const cat = getItemCategory(item)
     counts[cat]++
@@ -64,6 +67,7 @@ const confirmModal = ref({
   action: '' as 'sell' | 'use' | 'batchSell',
   item: null as any,
   selectedItems: [] as any[],
+  quotes: {} as Record<number, string>,
 })
 function invalidateConfirmations() {
   generation++
@@ -76,13 +80,29 @@ onUnmounted(() => {
 })
 const batchMode = ref(false)
 const selectedForBatch = ref<Set<number>>(new Set())
-const batchSellResult = ref<{
-  gold: number
-  goldBean: number
-} | null>(null)
-const selectedSellableCount = computed(() => {
-  return selectedForBatch.value.size
+const saleStacks = computed(() => {
+  const targets = new Map<string, number>()
+  const stacks = originalItems.value.flatMap((row) => {
+    const uid = exactDecimal(row.uidDec ?? row.uid ?? 0)
+    if (uid === null)
+      return []
+    const key = `${row.id}:${uid}`
+    targets.set(key, (targets.get(key) || 0) + 1)
+    const count = exactDecimal(row.countDec ?? row.count)
+    if (!count || count === '0' || row.locked === true || row.is_locked === true)
+      return []
+    return [{ id: Number(row.id), count, uid, key }]
+  })
+  return stacks.filter(row => targets.get(row.key) === 1)
 })
+const saleStock = computed(() => {
+  const counts = new Map<number, bigint>()
+  for (const row of saleStacks.value)
+    counts.set(row.id, (counts.get(row.id) || 0n) + BigInt(row.count))
+  return counts
+})
+const selectedSellable = computed(() => filteredItems.value.filter(item => selectedForBatch.value.has(Number(item.id)) && canSell(item)))
+const selectedSellableCount = computed(() => selectedSellable.value.length)
 function getPriceClass(item: any) {
   const priceId = Number(item?.priceId || 0)
   if (priceId === 1005)
@@ -92,10 +112,7 @@ function getPriceClass(item: any) {
   return 'text-gray-400'
 }
 function canSell(item: any) {
-  return Boolean(item?.sellable) && Boolean(item?.saleQuoteFingerprint)
-}
-function canBatchSell(item: any) {
-  return canSell(item) && Number(item.count || 0) > 0
+  return Boolean(item?.sellable) && Boolean(item?.saleQuoteFingerprint) && saleStock.value.has(Number(item.id))
 }
 function canUse(item: any) {
   return !item?.catalogOnly && (Boolean(item?.usable) || Number(item?.itemType || 0) === 11)
@@ -113,18 +130,19 @@ function handleSellClick(item: any) {
   }
   if (!canSell(item) || saleBusy.value)
     return
-  const stock = originalItems.value.filter(row => Number(row.id) === Number(item.id) && row.locked !== true)
-    .reduce((sum, row) => sum + BigInt(exactDecimal(row.countDec ?? row.count) || '0'), 0n)
-    .toString()
+  const stock = saleStock.value.get(Number(item.id))!.toString()
   saleSelection.value = { item: { ...item }, account: String(currentAccountId.value), generation, stock, operationId: newOperationId() }
 }
 async function confirmSale(count: string) {
   const saved = saleSelection.value
   if (!saved || saleBusy.value || saved.generation !== generation || saved.account !== String(currentAccountId.value))
     return
+  const quantity = exactDecimal(count)
+  if (!quantity || quantity === '0' || BigInt(quantity) > BigInt(saved.stock))
+    return
   saleBusy.value = true
   try {
-    const payload = allocateSale(originalItems.value, Number(saved.item.id), count)
+    const payload = allocateSale(saleStacks.value, Number(saved.item.id), quantity)
     const result = await bagStore.sellItems(saved.account, payload, { operationId: saved.operationId, quotes: { [saved.item.id]: saved.item.saleQuoteFingerprint }, explicitBatch: payload.length > 1 })
     if (!mounted || saved.generation !== generation || saved.account !== String(currentAccountId.value))
       return
@@ -157,6 +175,7 @@ function handleUseClick(item: any) {
     action: 'use',
     item,
     selectedItems: [],
+    quotes: {},
   }
 }
 async function handleConfirm() {
@@ -169,8 +188,7 @@ async function handleConfirm() {
   try {
     let result
     if (modal.action === 'batchSell') {
-      const quotes = Object.fromEntries(items.value.filter(item => selectedForBatch.value.has(Number(item.id))).map(item => [item.id, item.saleQuoteFingerprint]))
-      result = await bagStore.sellItems(account, modal.selectedItems, { quotes, explicitBatch: true, operationId: newOperationId() })
+      result = await bagStore.sellItems(account, modal.selectedItems, { quotes: modal.quotes, explicitBatch: true, operationId: newOperationId() })
     }
     else if (modal.action === 'use' && modal.item) {
       const source = originalItems.value.find(row => Number(row.id) === Number(modal.item.id))
@@ -208,42 +226,35 @@ function handleCancel() {
   confirmModal.value.show = false
 }
 function toggleBatchMode() {
+  invalidateConfirmations()
   batchMode.value = !batchMode.value
-  if (!batchMode.value) {
+  if (!batchMode.value)
     selectedForBatch.value.clear()
-    batchSellResult.value = null
-  }
 }
 function selectAllSellable() {
   selectedForBatch.value.clear()
   for (const item of filteredItems.value) {
-    if (canBatchSell(item)) {
+    if (canSell(item)) {
       selectedForBatch.value.add(Number(item.id))
     }
   }
 }
 function handleBatchSellClick() {
-  const sellableItems = filteredItems.value.filter((item: any) => canBatchSell(item))
-  if (sellableItems.length === 0) {
-    toastStore.warning('没有可批量出售的物品')
-    return
-  }
-  const selectedList = Array.from(selectedForBatch.value)
-  if (selectedList.length === 0) {
+  const byId = new Map(selectedSellable.value.map(item => [Number(item.id), item]))
+  if (byId.size === 0) {
     toastStore.warning('请先选择要出售的物品')
     return
   }
-  const itemsToSell = originalItems.value
-    .filter((it: any) => selectedList.includes(Number(it.id)))
-    .map((it: any) => ({ id: it.id, count: it.countDec || String(it.count), uid: it.uidDec || String(it.uid || 0) }))
+  const itemsToSell = saleStacks.value.filter(row => byId.has(row.id))
+    .map(({ id, count, uid }) => ({ id, count, uid }))
   const totals = new Map<string, bigint>()
   for (const row of itemsToSell) {
-    const item = items.value.find(item => Number(item.id) === Number(row.id))
+    const item = byId.get(row.id)
     const amount = BigInt(exactDecimal(item?.priceDec ?? item?.price) || '0') * BigInt(row.count)
     const currency = String(item?.priceUnit || '金币')
     totals.set(currency, (totals.get(currency) || 0n) + amount)
   }
-  const messages = [`确定出售所选 ${selectedList.length} 种物品？`, ...Array.from(totals, ([currency, value]) => `预计收入：${value.toLocaleString('zh-CN')} ${currency}`)]
+  const messages = [`确定出售所选 ${byId.size} 种物品？`, ...Array.from(totals, ([currency, value]) => `预计收入：${value.toLocaleString('zh-CN')} ${currency}`)]
   confirmModal.value = {
     show: true,
     title: '批量出售',
@@ -253,6 +264,7 @@ function handleBatchSellClick() {
     action: 'batchSell',
     item: null,
     selectedItems: itemsToSell,
+    quotes: Object.fromEntries(Array.from(byId, ([id, item]) => [id, item.saleQuoteFingerprint])),
   }
 }
 async function loadBag() {
@@ -279,20 +291,26 @@ const showInitialLoading = computed(() => !bagLoaded.value && (bagLoading.value 
 watch(currentAccountId, (newId, oldId) => {
   invalidateConfirmations()
   selectedForBatch.value.clear()
+  batchMode.value = false
   if (oldId !== undefined && newId !== oldId) {
     bagLoaded.value = false
     bagStore.clearBag()
     statusStore.clearAccountScopedData()
   }
   loadBag()
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
+watch(selectedCategory, () => {
+  invalidateConfirmations()
+  selectedForBatch.value.clear()
+  batchMode.value = false
+}, { flush: 'sync' })
 watch(() => currentAccount.value?.running, () => {
   loadBag()
 })
 watch(() => items.value.map(item => item.saleQuoteFingerprint).join('|'), () => {
   if (!saleBusy.value && !confirmModal.value.loading)
     invalidateConfirmations()
-})
+}, { flush: 'sync' })
 useIntervalFn(loadBag, 60000)
 </script>
 
@@ -358,7 +376,7 @@ useIntervalFn(loadBag, 60000)
 
         <div class="flex-1" />
 
-        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'all'">
+        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'goldenFruit' || selectedCategory === 'all'">
           <button
             class="rounded-lg px-3 py-1.5 text-sm font-medium transition"
             :class="batchMode
@@ -390,16 +408,19 @@ useIntervalFn(loadBag, 60000)
         </template>
       </div>
 
-      <div class="grid grid-cols-2 gap-4 lg:grid-cols-5 md:grid-cols-4 sm:grid-cols-3 xl:grid-cols-6">
+      <div v-if="filteredItems.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
+        此类别暂无物品
+      </div>
+      <div v-else class="grid grid-cols-2 gap-4 lg:grid-cols-5 md:grid-cols-4 sm:grid-cols-3 xl:grid-cols-6">
         <div
           v-for="item in filteredItems"
           :key="item.id"
           class="group relative flex flex-col items-center border rounded-lg bg-white p-3 transition dark:border-gray-700 dark:bg-gray-800 hover:shadow-md"
           :class="{
             'ring-2 ring-orange-500 dark:ring-orange-400': batchMode && selectedForBatch.has(Number(item.id)),
-            'opacity-50': batchMode && canBatchSell(item) && !selectedForBatch.has(Number(item.id)),
+            'opacity-50': batchMode && canSell(item) && !selectedForBatch.has(Number(item.id)),
           }"
-          @click="batchMode && canBatchSell(item) && handleSellClick(item)"
+          @click="batchMode && canSell(item) && handleSellClick(item)"
         >
           <div class="absolute left-2 top-2 text-xs text-gray-400 font-mono">
             #{{ item.id }}
@@ -426,7 +447,7 @@ useIntervalFn(loadBag, 60000)
               </button>
             </template>
             <div
-              v-else-if="canBatchSell(item)"
+              v-else-if="canSell(item)"
               class="h-5 w-5 flex items-center justify-center border-2 rounded transition"
               :class="selectedForBatch.has(Number(item.id))
                 ? 'border-orange-500 bg-orange-500 text-white'

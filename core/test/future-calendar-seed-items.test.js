@@ -264,7 +264,7 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
       const network = require(networkPath);
       require.cache[networkPath] = { id: networkPath, filename: networkPath, loaded: true, exports: { ...network,
         getUserState: () => ({ accountId: 'synthetic-calendar-seeds', level: 1, gold: 100 }),
-        getWsErrorState: () => null,
+        getWs: () => 'synthetic-open-connection', isConnected: () => true, getWsErrorState: () => null,
         sendMsgAsync: async (service, method, bytes) => {
           calls.push(method);
           if (method === 'Plant') {

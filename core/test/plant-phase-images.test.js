@@ -15,7 +15,8 @@ const crypto = require('node:crypto');
 test('六种已取证作物的土地阶段图命中真实资源，未补齐的十四种保留缺口', () => {
     const groups = new Map([[20107, 'Crop_107'], [20117, 'Crop_117'], [20119, 'Crop_119'],
         [20173, 'Crop_173'], [20125, 'Crop_125'], [20189, 'Crop_189']]);
-    assert.equal(reviewedStages.resources.length, 30);
+    const reviewedCatalogAssets = new Set(groups.values());
+    assert.equal(reviewedStages.resources.filter(row => reviewedCatalogAssets.has(row.assetName)).length, 30);
     for (const crop of catalog.crops) {
         const asset = groups.get(crop.seedId);
         assert.equal(getPlantImageByPhase(crop.plantId, 1), '/game-config/plant_images/common/seed.png');

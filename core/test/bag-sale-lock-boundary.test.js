@@ -1,0 +1,551 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const { createRequire } = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const root = path.resolve(__dirname, '../..');
+const testDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'bag-sale-lock-test-'));
+process.env.FARM_DATA_DIR = testDir;
+process.env.FARM_LOG_DIR = path.join(testDir, 'logs');
+test.after(() => fs.rmSync(testDir, { recursive: true, force: true }));
+const config = require('../src/config/gameConfig');
+const proto = require('../src/utils/proto');
+const { types } = proto;
+const uidA = '9007199254740993';
+const uidB = '9007199254740995';
+const uidC = '9007199254740997';
+const lockError = () => Object.assign(new Error('fixture business rejection'), { isServerBusinessError: true, serverErrorCode: 1003005 });
+const stock = (id, uid, count = '5', flags = {}) => ({ id, uid, count, ...flags });
+
+function source(file) {
+  return fs.readFileSync(file, 'utf8');
+}
+function evaluate(file, mocks, env, bridge, clock) {
+  const module = { exports: {} };
+  const nativeRequire = createRequire(file);
+  vm.compileFunction(source(file), ['require', 'module', 'exports', 'process', 'globalThis', 'Date'], { filename: file })(
+    name => Object.hasOwn(mocks, name) ? mocks[name] : nativeRequire(name),
+    module, module.exports, { env }, bridge, clock,
+  );
+  return module.exports;
+}
+function fixture(t, bag) {
+  const dir = fs.mkdtempSync(path.join(testDir, 'account-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { ...process.env, FARM_ACCOUNT_ID: 'synthetic-bag', FARM_SESSION_BUSINESS: '', FARM_DATA_DIR: dir };
+  const state = { bag, ws: {}, epoch: 1, loginEpoch: 1, now: 100_000, wallet: { gid: 91, gold: 100 }, calls: [], sells: [], logs: [] };
+  const bridge = { __farmSessionBridge: { readFacts: () => ({ game: { connectionEpoch: state.epoch, loginEpoch: state.loginEpoch } }) } };
+  const clock = class extends Date { static now() { return state.now; } };
+  const bagReply = Object.create(types.BagReply);
+  bagReply.decode = (body) => {
+    const reply = types.BagReply.decode(body);
+    // These flags are injected at the decoded boundary. They say nothing about
+    // the fields present on the legacy Bag wire.
+    if (reply.item_bag) reply.item_bag.items.forEach((row, index) => {
+      for (const field of ['locked', 'is_locked']) {
+        if (Object.hasOwn(state.decodedBag[index], field)) row[field] = state.decodedBag[index][field];
+      }
+    });
+    return reply;
+  };
+  const network = {
+    getWs: () => state.ws, isConnected: () => Boolean(state.ws), getUserState: () => state.wallet,
+    networkEvents: new EventEmitter(),
+    async sendMsgAsync(service, method, request) {
+      assert.equal(service, 'gamepb.itempb.ItemService');
+      state.calls.push(method);
+      if (method === 'Bag') {
+        if (state.readGate) await state.readGate;
+        state.decodedBag = state.bag;
+        return { body: types.BagReply.encode({ item_bag: { items: state.bag } }).finish() };
+      }
+      assert.equal(method, 'Sell');
+      const { items } = types.SellRequest.decode(request);
+      const wallet = state.wallet;
+      state.sells.push(items.map(row => ({ id: Number(row.id), uid: String(row.uid), count: String(row.count) })));
+      if (state.onSell) await state.onSell();
+      if (state.badReply) return { body: Buffer.alloc(0) };
+      wallet.gold += 10;
+      const soldItems = state.sellReplyUid === undefined
+        ? items : items.map(item => ({ ...item, uid: state.sellReplyUid }));
+      if (state.extraSaleRow) soldItems.push(state.extraSaleRow);
+      return { body: types.SellReply.encode({ sell_items: soldItems, get_items: [{ id: 1001, count: 10 }] }).finish() };
+    },
+  };
+  const gameConfig = {
+    ...config,
+    getPlantByFruitId(id) {
+      // Force a golden Plant mapping to exercise the explicit type-17 guard.
+      return Number(id) === 1040530 ? { id: 530 } : config.getPlantByFruitId(id);
+    },
+  };
+  const utils = require('../src/utils/utils');
+  const record = (_tag, message, meta) => state.logs.push({ message, ...meta });
+  const mocks = {
+    '../utils/network': network, '../utils/proto': { types: { ...types, BagReply: bagReply } },
+    '../config/gameConfig': gameConfig, '../config/runtime-paths': { getDataDir: () => dir },
+    '../models/store': { isAutomationOn: flag => flag === 'sell' },
+    '../utils/utils': { ...utils, log: record, logWarn: record, sleep: async ms => { state.now += ms; } },
+    './status': { updateStatusGold() {} }, './stats': { recordOperation() {} },
+    './milk-tea-activity': { withMilkTeaMaterialSale: async (_items, send) => send() },
+  };
+  function reload() {
+    const files = ['warehouse', 'manual-commerce'].map(name => path.join(root, 'core/src/services', `${name}.js`));
+    let manual;
+    const warehouse = evaluate(files[0], { ...mocks, './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }) }, env, bridge, clock);
+    manual = evaluate(files[1], { ...mocks, './warehouse': warehouse }, env, bridge, clock);
+    return { warehouse, manual };
+  }
+  const services = reload();
+  function claims(account = services.manual.commerceAccountKey()) {
+    const file = path.join(dir, 'manual-commerce', `${account}.json`);
+    return JSON.parse(fs.readFileSync(file, 'utf8')).targets;
+  }
+  return { state, reload, claims, ...services };
+}
+
+test.before(() => proto.loadProto());
+
+test('mixed exact lock rejection sends one batch and reuses the latest lock cooldown across fresh triggers', async (t) => {
+  const f = fixture(t, [stock(40001, uidA), stock(40002, uidB)]);
+  f.state.onSell = () => { if (f.state.sells.at(-1).some(row => row.uid === uidA)) throw lockError(); };
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.map(rows => rows.map(row => row.uid)), [[uidA, uidB]], 'a lock reply must never fan out in the same round');
+  assert.equal(f.state.logs.find(row => row.result === 'rejected').serverErrorCode, 1003005);
+  assert.equal(f.claims()[`bag:40001:${uidA}`].autoSaleLock, 'mixed');
+  const { warehouse } = f.reload();
+  await warehouse.sellAllFruits();
+  assert.equal(f.state.sells.length, 1);
+  f.state.now += 60_000;
+  // Use the new snapshot count in the bounded follow-up.
+  f.state.bag[1].count = '9';
+  await warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.at(-1), [stock(40001, uidA)]);
+  assert.equal(f.claims()[`bag:40001:${uidA}`].autoSaleLock, 'single');
+  const sentBeforeCooldown = f.state.sells.length;
+  await warehouse.sellAllFruits();
+  assert.equal(f.state.sells.length, sentBeforeCooldown);
+  f.state.now += 60_000;
+  await warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.at(-1), [stock(40002, uidB, '9')]);
+  f.state.bag = [stock(40001, uidA), stock(40001, uidC)];
+  await warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.at(-1), [stock(40001, uidC)]);
+  f.state.bag = [stock(40001, uidA, '7', { is_locked: false })];
+  f.state.onSell = null;
+  await warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.at(-1), [stock(40001, uidA, '7')]);
+  assert.deepEqual(f.claims(), {});
+  assert.equal(f.state.calls.filter(method => method === 'Bag').length, 7);
+});
+
+test('unknown timeout or lock-shaped text stops the round and only protects exact affected targets after reload', async (t) => {
+  for (const error of [new Error('fixture timeout'), Object.assign(new Error('code=1003005'), { serverErrorCode: 1003005 })]) {
+    const f = fixture(t, [stock(40001, uidA), stock(40002, uidB)]);
+    f.state.onSell = () => { throw error; };
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells.map(rows => rows.map(row => row.uid)), [[uidA, uidB]], 'an unknown result must never replay an in-flight target');
+    assert.equal(f.state.logs.at(-1).result, 'unknown');
+    assert.equal(f.claims()[`bag:40001:${uidA}`].status, 'declared');
+    f.state.onSell = null;
+    f.state.bag[0].count = '6';
+    f.state.bag.push(stock(40001, uidC));
+    const { warehouse, manual } = f.reload();
+    await warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells.at(-1), [stock(40001, uidC)]);
+    assert.equal(f.state.sells.length, 2);
+    const quotes = { 40001: manual.quoteFingerprint(manual.bagItemQuote(40001, f.state.bag)) };
+    await assert.rejects(manual.guardedBagSale({
+      items: [stock(40001, uidA, '2')], quotes, operationId: 'synthetic_unknown_sale',
+    }), { code: 'COMMERCE_PENDING' });
+    assert.equal(f.state.sells.length, 2);
+  }
+});
+
+test('automatic sale skips decoded locks and protected materials and retains exact UID and count', async (t) => {
+  const f = fixture(t, [stock(40001, uidA, '8', { locked: true }), stock(40001, uidB, '9007199254740995'),
+    stock(40002, uidC, '3', { is_locked: true }), stock(40529, '45'), stock(7001, '46'), stock(1040530, '47')]);
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.calls, ['Bag', 'Sell']);
+  assert.deepEqual(f.state.sells, [[stock(40001, uidB, '9007199254740995')]]);
+  assert.equal(f.state.logs.at(-1).event, 'sell_success');
+});
+
+test('the automatic entry coalesces two calls and fences account and connection changes across a Bag read', async (t) => {
+  for (const change of [undefined, 'gid', 'socket', 'epoch']) {
+    const f = fixture(t, [stock(40001, uidA)]);
+    let release;
+    f.state.readGate = new Promise(resolve => { release = resolve; });
+    const first = f.warehouse.sellAllFruits();
+    const second = f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.calls, ['Bag']);
+    await assert.rejects(f.manual.guardedBagSale({
+      items: [stock(40001, uidA)], operationId: 'synthetic_busy_sale',
+      quotes: { 40001: f.manual.quoteFingerprint(f.manual.bagItemQuote(40001, f.state.bag)) },
+    }), { code: 'COMMERCE_BUSY' });
+    if (change === 'gid') f.state.wallet.gid++;
+    if (change === 'socket') f.state.ws = {};
+    if (change === 'epoch') f.state.epoch++;
+    release();
+    await Promise.all([first, second]);
+    assert.deepEqual(f.state.calls, change ? ['Bag'] : ['Bag', 'Sell']);
+  }
+});
+
+test('a late automatic Sell reply cannot clear the new panel cache or settle the old declaration', async (t) => {
+  for (const change of ['account', 'socket', 'connection epoch', 'login epoch']) {
+    const f = fixture(t, [stock(40001, uidA)]);
+    const oldAccount = f.manual.commerceAccountKey();
+    let sent;
+    const requestSent = new Promise(resolve => { sent = resolve; });
+    let release;
+    const replyPending = new Promise(resolve => { release = resolve; });
+    f.state.onSell = () => {
+      sent();
+      return replyPending;
+    };
+    const selling = f.warehouse.sellAllFruits();
+    await requestSent;
+
+    if (change === 'account') f.state.wallet = { gid: 92, gold: 200 };
+    if (change === 'socket') f.state.ws = {};
+    if (change === 'connection epoch') f.state.epoch++;
+    if (change === 'login epoch') f.state.loginEpoch++;
+    f.state.bag = [stock(40002, uidB, '7')];
+    const freshBag = await f.warehouse.getBagForPanel();
+    release();
+    await selling;
+
+    assert.equal(await f.warehouse.getBagForPanel(), freshBag, change);
+    assert.equal(f.claims(oldAccount)[`bag:40001:${uidA}`]?.status, 'declared', change);
+    assert.deepEqual(f.state.calls, ['Bag', 'Sell', 'Bag'], change);
+    assert.equal(f.state.logs.some(row => row.event === 'sell_success'), false, change);
+  }
+});
+
+test('broad business denial, empty reply and a zero-send quiet pause stop the round with distinct outcomes', async (t) => {
+  for (const kind of ['denied', 'empty', 'paused']) {
+    const f = fixture(t, [stock(40001, uidA), stock(40001, uidB)]);
+    if (kind === 'empty') f.state.badReply = true;
+    else if (kind === 'paused') f.state.onSell = () => { throw Object.assign(new Error('fixture pause'), {
+      code: 'LOCAL_BUSINESS_PAUSED', pauseRemainMs: 1000,
+    }); };
+    else f.state.onSell = () => { throw Object.assign(lockError(), { serverErrorCode: 1001001 }); };
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells, [[stock(40001, uidA)]]);
+    assert.equal(f.state.logs.at(-1).result, { denied: 'rejected', empty: 'unknown', paused: 'paused' }[kind]);
+    if (kind === 'empty') assert.equal(f.claims()[`bag:40001:${uidA}`].status, 'declared');
+    else assert.deepEqual(f.claims(), {});
+  }
+});
+
+test('a malformed Sell reply UID keeps its whole stack unconfirmed and does not block another UID', async (t) => {
+  const f = fixture(t, [stock(40001, uidA), stock(40001, uidB)]);
+  f.state.sellReplyUid = '-1';
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(40001, uidA)]]);
+  assert.equal(f.state.logs.at(-1).result, 'unknown');
+  assert.equal(f.claims()[`bag:40001:${uidA}`].status, 'declared');
+
+  f.state.sellReplyUid = '0';
+  await f.reload().warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(40001, uidA)], [stock(40001, uidB)]]);
+  assert.equal(f.state.logs.at(-1).event, 'sell_success');
+  assert.deepEqual(Object.keys(f.claims()), [`bag:40001:${uidA}`]);
+});
+
+test('a proven zero-send follow-up preserves the original mixed-lock recovery boundary', async (t) => {
+  const f = fixture(t, [stock(40001, uidA), stock(40002, uidB)]);
+  f.state.onSell = () => { throw lockError(); };
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(40001, uidA), stock(40002, uidB)]]);
+  f.state.now += 60_000;
+  f.state.onSell = () => {
+    throw Object.assign(new Error('fixture budget'), { isGovernedRejection: true, governedReason: 'budget_total' });
+  };
+  await f.warehouse.sellAllFruits();
+  assert.equal(f.claims()[`bag:40001:${uidA}`].autoSaleLock, 'mixed');
+  f.state.onSell = null;
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.map(rows => rows.map(row => row.uid)), [[uidA, uidB], [uidA], [uidA]]);
+});
+
+test('a pre-send authority refusal permits a later healthy attempt at the same stack', async (t) => {
+  const f = fixture(t, [stock(40001, uidA)]);
+  f.state.onSell = () => {
+    throw Object.assign(new Error('fixture authority check'), { isSessionAuthorityRejection: true });
+  };
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.claims(), {});
+  assert.equal(f.state.logs.at(-1).result, 'paused');
+  f.state.onSell = null;
+  await f.reload().warehouse.sellAllFruits();
+  assert.equal(f.state.sells.length, 2);
+  assert.equal(f.state.logs.at(-1).event, 'sell_success');
+});
+
+test('an extra sale row leaves the matching stack unconfirmed even when its UID was omitted', async (t) => {
+  const f = fixture(t, [stock(40001, uidA)]);
+  f.state.sellReplyUid = '0';
+  f.state.extraSaleRow = stock(40001, uidB);
+  await f.warehouse.sellAllFruits();
+  assert.equal(f.claims()[`bag:40001:${uidA}`].status, 'declared');
+  assert.equal(f.state.logs.at(-1).result, 'unknown');
+});
+
+test('confirmed manual golden sale uses the gold-bean quote and the existing exact Sell request', async (t) => {
+  const f = fixture(t, [stock(1040530, uidA, '4')]);
+  const quote = f.manual.bagItemQuote(1040530, f.state.bag);
+  assert.deepEqual([quote.sellable, quote.priceId, quote.price], [true, 1005, '6']);
+  const request = {
+    items: [stock(1040530, uidA, '2')], operationId: 'synthetic_golden_sale',
+    quotes: { 1040530: f.manual.quoteFingerprint(quote) },
+  };
+  f.state.bag[0].locked = true;
+  await assert.rejects(f.manual.guardedBagSale(request), { code: 'COMMERCE_QUOTE_CHANGED' });
+  assert.equal(f.state.sells.length, 0);
+  f.state.bag[0].locked = false;
+  await f.manual.guardedBagSale(request);
+  assert.deepEqual(f.state.sells, [[stock(1040530, uidA, '2')]]);
+});
+
+test('golden crop variants stay out of automation while an ordinary type-17 fruit remains eligible', async (t) => {
+  const gold = [1040046, 204003, 204005, 204007, 204009];
+  const f = fixture(t, [...gold.map(id => stock(id, uidA, '2')), stock(46109, uidB, '2')]);
+  const detail = await f.warehouse.getBagDetail();
+  for (const id of gold) assert.equal(detail.items.find(row => row.id === id)?.goldenFruit, true, String(id));
+  assert.equal(detail.items.find(row => row.id === 46109)?.goldenFruit, undefined);
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(46109, uidB, '2')]]);
+});
+
+test('late manual Sell replies cannot clear a replacement account panel cache', async (t) => {
+  for (const [outcome, errorCode, claimStatus] of [
+    ['confirmed', null, undefined],
+    ['rejected', 'COMMERCE_REJECTED', 'rejected'],
+    ['unconfirmed', 'COMMERCE_UNKNOWN', 'declared'],
+  ]) {
+    const f = fixture(t, [stock(1040530, uidA, '4')]);
+    const oldAccount = f.manual.commerceAccountKey();
+    let sent;
+    const requestSent = new Promise(resolve => { sent = resolve; });
+    let release;
+    const replyPending = new Promise(resolve => { release = resolve; });
+    f.state.onSell = async () => {
+      sent();
+      await replyPending;
+      if (outcome === 'rejected') throw lockError();
+    };
+    f.state.badReply = outcome === 'unconfirmed';
+    const selling = f.manual.guardedBagSale({
+      items: [stock(1040530, uidA, '2')],
+      operationId: 'synthetic_late_manual_sale',
+      quotes: { 1040530: f.manual.quoteFingerprint(f.manual.bagItemQuote(1040530, f.state.bag)) },
+    });
+    const settled = errorCode ? assert.rejects(selling, { code: errorCode }) : selling;
+    await requestSent;
+
+    f.state.wallet = { gid: 92, gold: 200 };
+    f.state.bag = [stock(40002, uidB, '7')];
+    const freshBag = await f.warehouse.getBagForPanel();
+    release();
+    await settled;
+
+    assert.equal(await f.warehouse.getBagForPanel(), freshBag, outcome);
+    assert.equal(f.claims(oldAccount)[`bag:1040530:${uidA}`]?.status, claimStatus, outcome);
+    assert.deepEqual(f.state.calls, ['Bag', 'Sell', 'Bag'], outcome);
+  }
+});
+
+test('巨大水牛奶 uses the pinned RGBA image in the actual ranch item DTO and has no Bag commerce action', async (t) => {
+  const { itemDto } = require('../src/services/ranch-model');
+  const f = fixture(t, [stock(1075006, '88')]);
+  const dto = itemDto({ id: '1075006', count: 3 });
+  assert.deepEqual(dto, { id: '1075006', count: '3', name: '巨大水牛奶', image: '/game-config/seed_images_named/1075006_official.png' });
+  const pathFromConfig = path.join(root, 'core/src/gameConfig', dto.image.slice('/game-config/'.length));
+  const bytes = fs.readFileSync(pathFromConfig);
+  const { reviewedResources } = require('../src/gameConfig/seed_images_named/event-seed-sources.json');
+  const proof = reviewedResources.find(row => row.itemId === 1075006);
+  assert.equal(proof.sourceCommit, '0fd48cc0e64f412d8a9540f5cadfec34b06b92f2');
+  assert.equal(`${proof.resourceBundle}/${proof.resourcePath}`, 'animal/texture/1075006/spriteFrame');
+  assert.equal(proof.gitBlob, '713d465c5c68b55f48efc63117272be583aada11');
+  assert.equal(crypto.createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), proof.gitBlob);
+  assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), proof.sha256);
+  assert.equal(proof.sha256, '737e46aff0da3e1f27167169ad86df8d59f83526167f7d24db022f4f2d118d95');
+  assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20), bytes[24], bytes[25]], [proof.width, proof.height, 8, 6]);
+  assert.deepEqual([proof.width, proof.height], [100, 100]);
+  const detail = await f.warehouse.getBagDetail();
+  assert.deepEqual(detail.items.map(({ itemType, sellable, usable }) => [itemType, sellable, usable]), [[107, false, false]]);
+  const express = require('express');
+  const app = express();
+  app.use('/game-config', express.static(path.join(root, 'core/src/gameConfig')));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const http = require('node:http');
+  const { response, body } = await new Promise((resolve, reject) => {
+    http.get({ hostname: '127.0.0.1', port: server.address().port, path: dto.image }, (response) => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => resolve({ response, body: Buffer.concat(chunks) }));
+    }).on('error', reject);
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['content-type'], 'image/png');
+  assert.deepEqual(body, bytes);
+});
+
+test('the existing seed mapping and exact dedicated icons and phase sprites resolve in farm and ranch entries', () => {
+  const { itemDto } = require('../src/services/ranch-model');
+  const { reviewedResources, phaseEntries } = require('../src/gameConfig/seed_images_named/event-seed-sources.json');
+  function assertImage(image, proof) {
+    const bytes = fs.readFileSync(path.join(root, 'core/src/gameConfig', image.slice('/game-config/'.length)));
+    assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), proof.sha256);
+    assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], [proof.width, proof.height]);
+  }
+  for (const id of [1065003, 1065006, 1065010, 2065003]) {
+    const dto = itemDto({ id, count: 1 });
+    assertImage(dto.image, reviewedResources.find(row => row.itemId === id));
+  }
+  const seed = config.getPlantBySeedId(20307);
+  assert.deepEqual([seed.id, seed.size, seed.fruit.id], [1020307, 1, 40307]);
+  assertImage(config.getSeedImageBySeedId(20307), reviewedResources.find(row => row.itemId === 20307));
+  for (let phase = 2; phase <= 6; phase++) {
+    const normal = config.getPlantImageByPhase(seed.id, phase);
+    const golden = config.getMutantPlantImageByPhase(seed.id, [5], phase);
+    assertImage(normal, phaseEntries.find(row => row.file === `plant_images/Crop_307/${phase}.png`));
+    assertImage(golden, phaseEntries.find(row => row.file === `plant_images/gold/Crop_307/${phase}.png`));
+  }
+});
+
+function mountBagPanel() {
+  const file = path.join(root, 'web/src/components/BagPanel.vue');
+  const webRequire = createRequire(path.join(root, 'web/package.json'));
+  const vue = webRequire('vue');
+  const ts = webRequire('typescript');
+  const { compileScript, parse } = webRequire('vue/compiler-sfc');
+  const { descriptor, errors } = parse(source(file), { filename: file });
+  assert.deepEqual(errors, []);
+  const { content } = compileScript(descriptor, { id: 'fixture-bag-panel' });
+  const script = ts.transpileModule(content, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const quantityPath = path.join(root, 'web/src/utils/commerce-quantity.ts');
+  const quantity = { exports: {} };
+  vm.compileFunction(ts.transpileModule(source(quantityPath, false), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText,
+    ['exports'])(quantity.exports);
+
+  const p = {
+    items: vue.ref([]), originalItems: vue.ref([]), currentAccountId: vue.ref('first'),
+    currentAccount: vue.ref({ running: true }), calls: [], toasts: [],
+  };
+  const recordToast = message => p.toasts.push(message);
+  const bag = {
+    items: p.items, originalItems: p.originalItems, loading: vue.ref(false),
+    fetchBag: async account => { p.calls.push(['refresh', account]); },
+    clearBag() { p.items.value = []; p.originalItems.value = []; },
+    async sellItems(...args) { p.calls.push(['sell', ...args]); return p.sellGate ?? { ok: true }; },
+  };
+  const dependencies = {
+    vue, pinia: { storeToRefs: store => store }, '@vueuse/core': { useIntervalFn() {} },
+    '@/components/ConfirmModal.vue': {}, '@/components/shop/PurchaseQuantityModal.vue': {},
+    '@/stores/account': { useAccountStore: () => ({ currentAccountId: p.currentAccountId, currentAccount: p.currentAccount }) },
+    '@/stores/bag': { useBagStore: () => bag },
+    '@/stores/status': { useStatusStore: () => ({ realtimeConnected: vue.ref(true), clearAccountScopedData() {} }) },
+    '@/stores/toast': { useToastStore: () => ({ warning: recordToast, success: recordToast, error: recordToast }) },
+    '@/utils/commerce-quantity': quantity.exports,
+  };
+  const module = { exports: {} };
+  vm.compileFunction(script, ['require', 'exports'], { filename: file })(name => {
+    assert.ok(Object.hasOwn(dependencies, name), name);
+    return dependencies[name];
+  }, module.exports);
+  const renderer = vue.createRenderer({ insert() {}, remove() {}, createComment: () => ({}) });
+  const app = renderer.createApp({ ...module.exports.default, render: () => null });
+  app.mount({});
+  return { ...p, panel: app._instance.setupState, gateSale: gate => { p.sellGate = gate; }, unmount: () => app.unmount() };
+}
+
+test('BagPanel makes ordinary and golden confirmations from exact unlocked stacks in the selected category', async () => {
+  const f = mountBagPanel();
+  try {
+    const { panel } = f;
+    f.items.value = [
+      { id: 40001, category: 'fruit', itemType: 4, count: 18, name: '普通', priceDec: '7', priceUnit: '金', sellable: true, saleQuoteFingerprint: 'ordinary' },
+      { id: 40002, itemType: 6, count: 9, name: '兼容果实', sellable: true, saleQuoteFingerprint: 'all-locked' },
+      { id: 1040530, category: 'fruit', itemType: 17, goldenFruit: true, count: 14, name: '黄金', priceDec: '6', priceUnit: '金豆豆', sellable: true, saleQuoteFingerprint: 'gold-price' },
+    ];
+    f.originalItems.value = [
+      { ...stock(40001, uidA, '8'), locked: true }, stock(40001, uidB, '10'),
+      { ...stock(40002, uidA, '9'), is_locked: true }, { ...stock(1040530, uidA, '11'), is_locked: true },
+      stock(1040530, uidC, '9007199254740995'),
+    ];
+    assert.deepEqual(panel.filteredItems.map(row => row.id), [40001, 40002]);
+    panel.toggleBatchMode();
+    panel.selectAllSellable();
+    assert.equal(panel.selectedSellableCount, 1);
+    panel.handleBatchSellClick();
+    assert.match(panel.confirmModal.message, /70 金/);
+    assert.deepEqual(panel.confirmModal.selectedItems, [stock(40001, uidB, '10')]);
+    assert.equal(f.calls.filter(([type]) => type === 'sell').length, 0);
+    panel.handleCancel();
+    await panel.handleConfirm();
+    assert.equal(f.calls.filter(([type]) => type === 'sell').length, 0);
+    panel.handleBatchSellClick();
+
+    panel.selectedCategory = 'goldenFruit';
+    assert.equal(panel.confirmModal.show, false);
+    assert.equal(panel.selectedSellableCount, 0);
+    await panel.handleConfirm();
+    assert.deepEqual(panel.filteredItems.map(row => row.id), [1040530]);
+    panel.handleSellClick(panel.filteredItems[0]);
+    assert.equal(panel.saleSelection.stock, '9007199254740995');
+    assert.equal(panel.saleSelection.item.priceDec, '6');
+    await panel.confirmSale('9007199254740993');
+    const sale = f.calls.find(([type]) => type === 'sell');
+    assert.deepEqual(sale.slice(0, 3), ['sell', 'first', [stock(1040530, uidC, '9007199254740993')]]);
+    assert.deepEqual(sale[3].quotes, { 1040530: 'gold-price' });
+    assert.deepEqual(f.calls.at(-1), ['refresh', 'first']);
+
+    panel.handleSellClick(panel.filteredItems[0]);
+    f.items.value[2].saleQuoteFingerprint = 'new-gold-price';
+    await panel.confirmSale('1');
+    assert.equal(panel.saleSelection, null);
+    assert.equal(f.calls.filter(([type]) => type === 'sell').length, 1);
+
+    panel.handleSellClick(panel.filteredItems[0]);
+    f.currentAccountId.value = 'second';
+    assert.equal(panel.saleSelection, null);
+    assert.deepEqual(panel.filteredItems, []);
+    await panel.confirmSale('1');
+    assert.equal(f.calls.filter(([type]) => type === 'sell').length, 1);
+    assert.deepEqual(f.calls.at(-1), ['refresh', 'second']);
+  } finally {
+    f.unmount();
+  }
+});
+
+test('BagPanel ignores an already-submitted confirmation response after unmount', async () => {
+  const f = mountBagPanel();
+  f.items.value = [{ id: 40001, category: 'fruit', itemType: 4, name: '普通', priceDec: '3', sellable: true, saleQuoteFingerprint: 'ordinary' }];
+  f.originalItems.value = [stock(40001, uidA)];
+  let respond;
+  f.panel.handleSellClick(f.items.value[0]);
+  const gate = new Promise(resolve => { respond = resolve; });
+  f.gateSale(gate);
+  const pending = f.panel.confirmSale('1');
+  assert.equal(f.calls.filter(([type]) => type === 'sell').length, 1);
+  f.unmount();
+  respond({ ok: true });
+  await pending;
+  assert.equal(f.panel.saleSelection, null);
+  assert.deepEqual(f.toasts, []);
+  assert.equal(f.calls.filter(([type]) => type === 'refresh').length, 1);
+});

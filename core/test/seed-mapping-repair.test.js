@@ -22,7 +22,7 @@ function fixture(t, items = [], sale = false) {
         : config.getItemById(id),
       isSeedItem: id => [29981, 29982].includes(Number(id)) || config.isSeedItem(id),
     }],
-    ['../src/utils/network', { getUserState: () => ({ accountId: 'fixture-account', level: 1, gold: 0 }), getWsErrorState: () => null,
+    ['../src/utils/network', { getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'fixture-account', level: 1, gold: 0 }), getWsErrorState: () => null,
       sendMsgAsync: async (service, method) => { calls.push({ service, method }); assert.equal(method, 'Bag', 'no unconfirmed game write'); return { body: types.BagReply.encode({ item_bag: { items } }).finish() }; } }],
     ['../src/utils/utils', { ...utils, log: (_tag, message, meta) => logs.push({ message, meta }), logWarn: () => {} }],
     ['../src/models/store', { ...store, isAutomationOn: () => sale }], ['../src/services/warehouse', null],

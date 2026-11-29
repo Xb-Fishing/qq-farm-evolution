@@ -40,7 +40,7 @@ function fixture(t, items) {
   const paths = ['../src/utils/network', '../src/models/store', '../src/services/warehouse'].map(require.resolve);
   const saved = paths.map(p => [p, require.cache[p]]), calls = [];
   const store = require('../src/models/store');
-  require.cache[paths[0]] = { exports: { networkEvents: new EventEmitter(), getUserState: () => ({ level: 200, gold: 0 }),
+  require.cache[paths[0]] = { exports: { networkEvents: new EventEmitter(), getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ level: 200, gold: 0 }),
     sendMsgAsync: async (_service, method) => { calls.push(method); assert.equal(method, 'Bag', 'metadata must never authorize Sell'); return { body: types.BagReply.encode({ item_bag: { items } }).finish() }; },
   } };
   require.cache[paths[1]] = { exports: { ...store, isAutomationOn: () => true } };

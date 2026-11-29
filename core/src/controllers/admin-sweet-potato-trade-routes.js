@@ -1,7 +1,8 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 
 const READS = new Set(['quote', 'records', 'catalog', 'plots', 'automation']);
-const WRITES = new Set(['seeds', 'sale', 'exchange', 'dividend', 'plantCrop', 'harvestCrop', 'automation-settings']);
+const WRITES = new Set(['seeds', 'sale', 'exchange', 'dividend', 'plantCrop', 'harvestCrop', 'automation-settings', 'share-shop']);
+const POSTS = new Set([...WRITES, 'compare-shops']);
 
 function sweetPotatoCacheKey(id, scope, socket) {
   return `sweet-potato:${JSON.stringify([id, scope, socket])}`;
@@ -9,7 +10,7 @@ function sweetPotatoCacheKey(id, scope, socket) {
 
 function registerAdminSweetPotatoTradeRoutes(context) {
   const { app, provider, activityReader, canAccessAccount, getAccountIdFromRequest, sendProviderError } = context;
-  function handler(actions, writing = false) {
+  function handler(actions, useBody = false) {
     return async (req, res) => {
       const id = getAuthorizedAccountId(req, res, context);
       if (!id) return;
@@ -26,9 +27,9 @@ function registerAdminSweetPotatoTradeRoutes(context) {
           throw new Error('账号或连接已变化，请重新读取活动');
         let result;
         try {
-          result = await provider.runSweetPotatoTrade(id, action, writing ? req.body : req.query, socket);
+          result = await provider.runSweetPotatoTrade(id, action, useBody ? req.body : req.query, socket);
         } finally {
-          if (writing) activityReader.clear(sweetPotatoCacheKey(id, scope, socket));
+          if (WRITES.has(action)) activityReader.clear(sweetPotatoCacheKey(id, scope, socket));
         }
         if (!stillCurrent()) throw new Error('账号或连接已变化，请核对活动状态');
         res.json({ ok: true, accountId: id, result });
@@ -38,7 +39,7 @@ function registerAdminSweetPotatoTradeRoutes(context) {
     };
   }
   app.get('/api/activity/sweet-potato/trade/:action', handler(READS));
-  app.post('/api/activity/sweet-potato/trade/:action', handler(WRITES, true));
+  app.post('/api/activity/sweet-potato/trade/:action', handler(POSTS, true));
 }
 
 module.exports = { registerAdminSweetPotatoTradeRoutes, sweetPotatoCacheKey };

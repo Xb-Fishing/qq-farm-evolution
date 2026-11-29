@@ -126,7 +126,10 @@ test('S3 商城保留全部道具和原始状态码，只补证实的名称，�
   assert.equal(activity.resources.find(item => item.key === 'middle').count, 3);
   assert.equal(activity.resources.find(item => item.key === 'basic').count, 0);
   assert.equal(activity.resources.find(item => item.key === 'advanced').count, 0);
-  assert.ok(activity.resources.filter(item => /挑战书/.test(item.name)).every(item => item.image === '' && item.operationSupported === undefined));
+  const challenges = activity.resources.filter(item => /挑战书/.test(item.name));
+  assert.deepEqual(challenges.map(item => [item.itemId, item.image]), [80101, 80102, 80103]
+    .map(id => [id, `/game-config/seed_images_named/${id}_official.png`]));
+  assert.ok(challenges.every(item => item.operationSupported === undefined));
   assert.equal(activity.exchangeShop.find(item => item.itemId === 80001).inventoryCount, 2);
   assert.equal(activity.exchangeShop.find(item => item.itemId === 20522).status, 50);
   assert.match(activity.exchangeShop.find(item => item.itemId === 80011).statusLabel, /130.*待确认/);
