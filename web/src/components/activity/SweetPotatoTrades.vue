@@ -303,6 +303,10 @@ function waitForComparisonBudget(milliseconds: number, signal: AbortSignal) {
   })
 }
 
+function pauseComparison() {
+  comparisonStop?.abort()
+}
+
 function loadComparison(resume = false) {
   return run('compare-shops', async (account, current) => {
     if (!resume) {
@@ -555,7 +559,7 @@ function write(action: Action) {
           placeholder="每行一个好友铺子分享码" :disabled="controlsDisabled" />
         <div class="flex flex-wrap gap-2">
           <BaseButton type="submit" variant="outline" class="min-h-11" :disabled="controlsDisabled || !friendCodes.trim()">比较好友收购价</BaseButton>
-          <BaseButton v-if="working === 'compare-shops'" type="button" variant="outline" class="min-h-11" @click="comparisonStop?.abort()">暂停后续批次</BaseButton>
+          <BaseButton v-if="working === 'compare-shops'" type="button" variant="outline" class="min-h-11" @click="pauseComparison">暂停后续批次</BaseButton>
           <BaseButton v-else-if="comparison && comparison.checked < comparison.requested" type="button" variant="outline" class="min-h-11"
             :disabled="controlsDisabled" @click="loadComparison(true)">继续比价</BaseButton>
         </div>
