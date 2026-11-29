@@ -26,7 +26,7 @@ function warehouse(t, items, sale = false) {
   const saved = []; const calls = []; const sold = [];
   const inject = (name, value) => { const id = require.resolve(name); saved.push([id, require.cache[id]]); if (value) require.cache[id] = { exports: value }; else delete require.cache[id]; };
   const store = require('../src/models/store'); const utils = require('../src/utils/utils');
-  inject('../src/utils/network', { networkEvents: new EventEmitter(), getUserState: () => ({ accountId: 'synthetic-pasture', level: 200, gold: 0 }), getWsErrorState: () => null,
+  inject('../src/utils/network', { networkEvents: new EventEmitter(), getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'synthetic-pasture', level: 200, gold: 0 }), getWsErrorState: () => null,
     sendMsgAsync: async (_service, method, bytes) => {
       calls.push(method);
       if (method === 'Bag') return { body: types.BagReply.encode({ item_bag: { items } }).finish() };

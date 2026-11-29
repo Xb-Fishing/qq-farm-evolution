@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { strictServerBusinessError } = require('./operation-error-meta');
 
 const CHECK_INTERVAL = 5 * 60 * 1000;
 const AFTER_ACTION_INTERVAL = 30000;
@@ -91,6 +92,43 @@ function createSweetPotatoAutomation({
   function assertManualAllowed(action) {
     if (Object.hasOwn(LABELS, action) && read().pending[action])
       throw new Error('该活动操作的上一次自动结果仍待核对');
+  }
+
+  async function guardShopShare(owner, shared, send) {
+    const day = farmDay(now());
+    let attempt;
+    const declare = () => {
+      const data = read();
+      const previous = data.shopShareAttempt;
+      if (previous?.day === day && previous.owner === owner && !(previous.beforeShared === false && shared === true))
+        throw new Error('上一次铺子分享结果待核对，请先刷新活动状态');
+      const next = { owner, day, id: crypto.randomUUID(), beforeShared: typeof shared === 'boolean' ? shared : null };
+      data.shopShareAttempt = next;
+      save(data);
+      attempt = next.id;
+    };
+    const clear = () => {
+      const data = read();
+      if (data.shopShareAttempt?.id === attempt) {
+        delete data.shopShareAttempt;
+        save(data);
+      }
+    };
+    let receipt;
+    try {
+      receipt = await send(declare);
+    } catch (error) {
+      if (!attempt) throw error;
+      const paused = error?.code === 'LOCAL_BUSINESS_PAUSED' && Number.isFinite(error.pauseRemainMs) && error.pauseRemainMs > 0;
+      const unsent = (error?.isLocalRequestRejection === true || error?.isSessionAuthorityRejection === true || paused) && error.business !== true
+        && error.isServerBusinessError !== true && error.serverErrorCode == null && error.unknown !== true;
+      if (!unsent && !strictServerBusinessError(error))
+        throw new Error('铺子分享结果待核对，请先刷新活动状态', { cause: error });
+      clear();
+      throw error;
+    }
+    clear();
+    return receipt;
   }
 
   function record(action, state, cost = 0) {
@@ -236,7 +274,7 @@ function createSweetPotatoAutomation({
     }
   }
 
-  return { status, update, tick, assertManualAllowed };
+  return { status, update, tick, assertManualAllowed, guardShopShare };
 }
 
 let workerAutomation;
@@ -266,5 +304,6 @@ module.exports = {
   getSweetPotatoAutomation: () => getAutomation().status(),
   updateSweetPotatoAutomation: policy => getAutomation().update(policy),
   assertSweetPotatoManualAllowed: action => getAutomation().assertManualAllowed(action),
+  guardSweetPotatoShopShare: (owner, shared, send) => getAutomation().guardShopShare(owner, shared, send),
   runSweetPotatoAutomation: wrapBusinessFunction('sweet-potato:automation', (allowed, invalidate) => getAutomation().tick(allowed, invalidate)),
 };

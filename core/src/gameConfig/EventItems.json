@@ -642,5 +642,11 @@
     "cond_sells": "1001:1",
     "auto_sell": false,
     "evidence": "固定 ItemInfo 配置、活动公告及活动兑换协议"
+  },
+  {
+    "id": 1075006,
+    "name": "巨大水牛奶",
+    "type": 107,
+    "asset_name": "1075006"
   }
 ]

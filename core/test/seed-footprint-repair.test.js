@@ -24,7 +24,7 @@ function replaceModules(replacements) {
 function warehouseFixture(t, items = [], sale = false) {
   const calls = []; const logs = []; const store = require('../src/models/store'); const utils = require('../src/utils/utils');
   t.after(replaceModules([
-    ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-footprint', level: 1, gold: 0 }), getWsErrorState: () => null,
+    ['../src/utils/network', { getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'synthetic-footprint', level: 1, gold: 0 }), getWsErrorState: () => null,
       sendMsgAsync: async (_service, method) => { calls.push(method); assert.equal(method, 'Bag', 'fixture permits no economic game write'); return { body: types.BagReply.encode({ item_bag: { items } }).finish() }; } }],
     ['../src/utils/utils', { ...utils, log: (_tag, message, meta) => logs.push({ message, meta }), logWarn: () => {} }],
     ['../src/models/store', { ...store, isAutomationOn: () => sale }], ['../src/services/warehouse', null],
@@ -119,7 +119,7 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   // Unknown-seed controls remain covered by bag-seed-safety.test.js.
   // These additional non-seeds have independent real Bag/Sell/icon coverage in
   // ranch-inventory-items.test.js; keep the original historical-row hash intact.
-  const ranchInventoryItems = new Set([1007, 1008, 1102, 3003]);
+  const ranchInventoryItems = new Set([1007, 1008, 1102, 3003, 1075006]);
   assert.equal(items.filter(row => row.id === 1008).length, 1);
   // Exact calendar seed and winter fruit rows and images: future-calendar-seed-items.test.js.
   const futureCalendarSeeds = new Set([26038, 26084]);
@@ -200,7 +200,7 @@ test('actual automatic sale selects ordinary maple fruit and excludes its seed a
   const calls = []; const sold = []; const store = require('../src/models/store');
   const utils = require('../src/utils/utils');
   t.after(replaceModules([
-    ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-maple', level: 100, gold: 0 }), getWsErrorState: () => null,
+    ['../src/utils/network', { getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'synthetic-maple', level: 100, gold: 0 }), getWsErrorState: () => null,
       sendMsgAsync: async (_service, method, body) => {
         calls.push(method);
         if (method === 'Bag') return { body: types.BagReply.encode({ item_bag: { items } }).finish() };

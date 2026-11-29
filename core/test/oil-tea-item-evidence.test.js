@@ -29,10 +29,10 @@ function warehouseFixture(t, items = [], sale = false) {
   const calls = []; const logs = []; let gold = 0;
   const store = require('../src/models/store'); const utils = require('../src/utils/utils');
   t.after(replaceModules([
-    ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-oil-tea', level: 1, gold }), getWsErrorState: () => null,
-      sendMsgAsync: async (_service, method, request) => {
-        calls.push({ method, request });
-        if (method === 'Sell') { gold += 2800; return { body: types.SellReply.encode({}).finish() }; }
+    ['../src/utils/network', { getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ accountId: 'synthetic-oil-tea', level: 1, gold }), getWsErrorState: () => null,
+      sendMsgAsync: async (_service, method, body) => {
+        calls.push({ method, request: body });
+        if (method === 'Sell') { gold += 2800; return { body: types.SellReply.encode({ sell_items: types.SellRequest.decode(body).items, get_items: [{ id: 1001, count: 2800 }] }).finish() }; }
         assert.equal(method, 'Bag', 'fixture permits no economic game write besides Sell');
         return { body: types.BagReply.encode({ item_bag: { items } }).finish() };
       } }],

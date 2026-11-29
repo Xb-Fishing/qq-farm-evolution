@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 
+interface ShopReference {
+  activityId: number
+  gid: number
+  shareKey: string
+}
 interface Quote {
   shop: number
   name: string
   unitPrice: number
   remaining: number | null
   acceptsSales: boolean | null
+  reference?: ShopReference
 }
 interface Goods {
   index: number
@@ -21,6 +27,13 @@ interface Stock {
   potatoes: number
   coins: number
 }
+interface Comparison {
+  quotes: Quote[]
+  skipped: { shop: number, reason: 'not_friend' | 'not_buying' | 'expired' | 'unavailable' }[]
+  interrupted: boolean
+  requested: number
+  stock: Stock | null
+}
 interface Row {
   seller: string
   at: number | null
@@ -32,7 +45,7 @@ interface Plots {
   empty: number[]
   ready: number[]
 }
-type Action = 'seeds' | 'dividend' | 'sale' | 'exchange' | 'plantCrop' | 'harvestCrop'
+type Action = 'seeds' | 'dividend' | 'sale' | 'exchange' | 'plantCrop' | 'harvestCrop' | 'share-shop'
 type ConfirmedAction = Exclude<Action, 'seeds' | 'dividend'>
 type Section = 'grow' | 'market' | 'rewards' | 'automation'
 
@@ -58,7 +71,16 @@ const market = ref<Quote | null>(null)
 const stock = ref<Stock | null>(null)
 const goods = ref<Goods[] | null>(null)
 const records = ref<Row[] | null>(null)
-const selectedShop = ref('')
+const friendCodes = ref('')
+const comparison = ref<Comparison | null>(null)
+const shareCode = ref('')
+const shareCodeInput = ref<HTMLInputElement | null>(null)
+const skippedReasons = {
+  not_friend: '不在当前账号的好友列表',
+  not_buying: '当前没有可确认的收购额度',
+  expired: '分享码已失效，请向好友重新获取',
+  unavailable: '行情暂不可用',
+}
 const sellCount = ref(1)
 const exchangeCount = ref(1)
 const exchangeIndex = ref<number | null>(null)
@@ -107,7 +129,9 @@ watch(() => props.accountId, () => {
   plots.value = null
   landId.value = null
   exchangeIndex.value = null
-  selectedShop.value = ''
+  friendCodes.value = ''
+  comparison.value = null
+  shareCode.value = ''
   sellCount.value = 1
   exchangeCount.value = 1
   working.value = ''
@@ -115,13 +139,34 @@ watch(() => props.accountId, () => {
   message.value = ''
   error.value = ''
 }, { flush: 'sync' })
+onBeforeUnmount(() => { generation++ })
 watch(confirm, (value) => { if (!value) previewTrigger = null }, { flush: 'sync' })
 watch([() => props.section, () => props.suspended], () => { confirm.value = null })
-watch(selectedShop, () => { market.value = null })
-watch([selectedShop, sellCount, exchangeCount, exchangeIndex, landId], () => { confirm.value = null })
+watch(friendCodes, () => {
+  comparison.value = null
+  if (market.value?.reference)
+    market.value = null
+  confirm.value = null
+})
+watch([market, sellCount, exchangeCount, exchangeIndex, landId], () => { confirm.value = null })
 
-async function request<T>(action: string, accountId: string, body?: Record<string, unknown>, params?: Record<string, string>) {
-  const config = { headers: { 'x-account-id': accountId }, params }
+async function request<T>(action: string, accountId: string, body?: Record<string, unknown>) {
+  const requestGeneration = generation
+  const config = {
+    headers: { 'x-account-id': accountId },
+    timeout: 95_000, // The worker allows up to 90 seconds after resolving its connection scope.
+    errorFeedback: 'consumer' as const,
+    transformRequest: [(data: unknown, headers: Record<string, string>) => {
+      if (requestGeneration !== generation || props.accountId !== accountId || props.suspended)
+        throw Object.assign(new Error('账号或活动状态已变化'), { code: 'ERR_CANCELED' })
+      // Bind the confirmed account after the shared Axios interceptor runs.
+      headers['x-account-id'] = accountId
+      if (data === undefined)
+        return data
+      headers['Content-Type'] = 'application/json'
+      return JSON.stringify(data)
+    }],
+  }
   const response = body === undefined
     ? await api.get(`${route}/${action}`, config)
     : await api.post(`${route}/${action}`, body, config)
@@ -160,14 +205,63 @@ async function run(key: string, action: (account: string, current: () => boolean
 function loadQuote() {
   market.value = null
   confirm.value = null
-  const shop = selectedShop.value.trim()
   return run('quote', async (account, current) => {
-    const data = await request<{ quote: Quote, stock: Stock }>('quote', account, undefined, { shop })
-    if (current() && shop === selectedShop.value.trim()) {
+    const data = await request<{ quote: Quote, stock: Stock }>('quote', account)
+    if (current()) {
       market.value = data.quote
       stock.value = data.stock
     }
   })
+}
+
+function chooseQuote(value: Quote) {
+  if (controlsDisabled.value)
+    return
+  market.value = value
+  confirm.value = null
+  sellCount.value = 1
+}
+
+function loadComparison() {
+  const input = friendCodes.value
+  market.value = null
+  comparison.value = null
+  return run('compare-shops', async (account, current) => {
+    let references: ShopReference[]
+    try {
+      references = input.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => JSON.parse(line))
+    }
+    catch {
+      throw new Error('请每行粘贴一个完整的店铺分享码')
+    }
+    const result = await request<Comparison>('compare-shops', account, { references })
+    if (current() && input === friendCodes.value) {
+      comparison.value = result
+      stock.value = result.stock
+      market.value = result.quotes[0] ?? null
+      sellCount.value = 1
+    }
+  })
+}
+
+async function copyShareCode() {
+  const value = shareCode.value
+  const account = props.accountId
+  const activeGeneration = generation
+  const current = () => account === props.accountId && activeGeneration === generation && value === shareCode.value
+  if (!value)
+    return
+  try {
+    await navigator.clipboard.writeText(value)
+    if (current())
+      message.value = '分享码已复制'
+  }
+  catch {
+    if (current()) {
+      shareCodeInput.value?.select()
+      message.value = '分享码已选中，请复制'
+    }
+  }
 }
 
 function loadCatalog() {
@@ -208,7 +302,14 @@ function write(action: Action) {
   if (action === 'sale') {
     if (confirm.value !== 'sale' || !market.value || !stock.value || sellCount.value > maxSale.value)
       return
-    Object.assign(body, { shop: market.value.shop, count: sellCount.value, unitPrice: market.value.unitPrice, potatoes: stock.value.potatoes })
+    Object.assign(body, { shop: market.value.shop, reference: market.value.reference, count: sellCount.value,
+      unitPrice: market.value.unitPrice, potatoes: stock.value.potatoes })
+  }
+  if (action === 'share-shop') {
+    if (confirm.value !== 'share-shop')
+      return
+    body.confirmed = true
+    shareCode.value = ''
   }
   if (action === 'exchange') {
     if (confirm.value !== 'exchange' || !selectedGoods.value || !stock.value || exchangeCount.value > maxExchange.value)
@@ -223,8 +324,16 @@ function write(action: Action) {
   confirm.value = null
   return run(action, async (account, current) => {
     try {
-      const result = await request<{ proceeds?: number, cost?: number, amount?: number, count?: number, landId?: number, potatoes?: number }>(action, account, body)
+      const result = await request<{ proceeds?: number, cost?: number, amount?: number, count?: number, landId?: number, potatoes?: number,
+        reference?: ShopReference, grant?: { itemId: number, count: number } | null }>(action, account, body)
       if (current()) {
+        if (action === 'share-shop') {
+          if (!result.reference)
+            throw new Error('分享回执未确认，请先核对活动状态')
+          shareCode.value = JSON.stringify(result.reference)
+          message.value = result.grant ? `分享码已生成，活动回执发放道具 × ${result.grant.count}` : '店铺分享码已生成'
+          return
+        }
         const feedback = {
           seeds: `已领取红薯种子 × ${result.count}`,
           dividend: `已领取分红 ${result.amount} 福气币`,
@@ -239,6 +348,7 @@ function write(action: Action) {
     finally {
       if (current()) {
         market.value = null
+        comparison.value = null
         stock.value = null
         goods.value = null
         exchangeIndex.value = null
@@ -289,18 +399,31 @@ function write(action: Action) {
     </div>
 
     <section v-else-if="section === 'market'" :class="cardClass">
-      <h3 class="font-semibold">出售蜜薯</h3>
-      <form class="mt-3 space-y-2" @submit.prevent="loadQuote">
-        <label for="sweet-potato-shop" class="block text-sm font-medium">铺子</label>
-        <div class="flex flex-wrap gap-2">
-          <input id="sweet-potato-shop" v-model="selectedShop" inputmode="numeric" placeholder="好友 GID（留空查自家）" :class="fieldClass" class="w-full sm:w-56" :disabled="controlsDisabled">
-          <BaseButton type="submit" variant="outline" class="min-h-11" :loading="working === 'quote'" :disabled="controlsDisabled">查询收购价</BaseButton>
-        </div>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="font-semibold">出售蜜薯</h3>
+        <BaseButton type="button" variant="outline" class="min-h-11" :loading="working === 'quote'" :disabled="controlsDisabled" @click="loadQuote">查询自家铺价</BaseButton>
+      </div>
+      <form class="mt-3 space-y-2" @submit.prevent="loadComparison">
+        <label for="sweet-potato-shop" class="block text-sm font-medium">好友铺价对比</label>
+        <textarea id="sweet-potato-shop" v-model="friendCodes" :class="fieldClass" class="w-full" rows="2"
+          maxlength="12000" placeholder="每行一个好友铺子分享码，最多 8 个" :disabled="controlsDisabled" />
+        <BaseButton type="submit" variant="outline" class="min-h-11" :loading="working === 'compare-shops'" :disabled="controlsDisabled || !friendCodes.trim()">比较好友收购价</BaseButton>
       </form>
+      <div v-if="comparison" class="mt-3 space-y-2 text-sm">
+        <p v-if="!comparison.quotes.length" :class="infoClass">本次未取得可出售的好友报价。</p>
+        <div v-else class="flex flex-wrap gap-2">
+          <BaseButton v-for="(row, index) in comparison.quotes" :key="row.shop" type="button" variant="outline"
+            :disabled="controlsDisabled" :aria-pressed="market?.shop === row.shop" @click="chooseQuote(row)">
+            {{ index === 0 ? '已查最高 · ' : '' }}{{ row.name || row.shop }} · {{ row.unitPrice }} 福气币
+          </BaseButton>
+        </div>
+        <p v-for="row in comparison.skipped" :key="row.shop">{{ row.shop }} · {{ skippedReasons[row.reason] }}</p>
+        <p v-if="comparison.interrupted" :class="infoClass">本次比价提前结束，当前显示已返回的结果。</p>
+      </div>
       <div v-if="market" class="mt-3" :class="infoClass">
         <p class="font-semibold">{{ market.name || '所选铺子' }} · {{ market.unitPrice }} 福气币/个</p>
         <p class="mt-1">
-          {{ stock?.potatoes === 0 ? '背包暂无可售蜜薯。' : market.acceptsSales === false ? '铺子暂不收购。' : market.acceptsSales !== true || market.remaining === null ? '收购额度待确认，请重新查询。' : `当前可售 ${maxSale} 个蜜薯。` }}
+          {{ !stock ? '背包库存待确认，请重新查询。' : stock.potatoes === 0 ? '背包暂无可售蜜薯。' : market.acceptsSales === false ? '铺子暂不收购。' : market.acceptsSales !== true || market.remaining === null ? '收购额度待确认，请重新查询。' : `当前可售 ${maxSale} 个蜜薯。` }}
         </p>
       </div>
       <div v-if="maxSale > 0" class="mt-3 space-y-2">
@@ -345,9 +468,10 @@ function write(action: Action) {
     </section>
 
     <section v-if="confirm" ref="confirmation" class="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950 focus:outline-amber-700 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100" tabindex="-1" aria-label="操作预览" @keydown.esc.stop.prevent="cancelPreview">
-      <p v-if="confirm === 'sale'">出售 {{ sellCount }} 个蜜薯，预计获得 {{ sellCount * (market?.unitPrice ?? 0) }} 福气币。</p>
+      <p v-if="confirm === 'sale'">向 {{ market?.name || (market?.reference ? market.shop : '自家铺子') }} 出售 {{ sellCount }} 个蜜薯，预计获得 {{ sellCount * (market?.unitPrice ?? 0) }} 福气币。</p>
       <p v-else-if="confirm === 'exchange'">兑换 {{ exchangeCount }} 份，预计使用 {{ exchangeCount * (selectedGoods?.unitPrice ?? 0) }} 福气币。</p>
       <p v-else-if="confirm === 'plantCrop'">使用 1 颗红薯种子，在 {{ landId }} 号地种植。</p>
+      <p v-else-if="confirm === 'share-shop'">生成本期活动的店铺分享码。重新生成可能使旧码失效。</p>
       <p v-else>收获 {{ landId }} 号地的成熟红薯。</p>
       <div class="mt-3 flex flex-wrap gap-2">
         <BaseButton type="button" variant="primary" class="min-h-11" :disabled="controlsDisabled" @click="write(confirm)">确认操作</BaseButton>
@@ -356,6 +480,17 @@ function write(action: Action) {
     </section>
 
     <section v-if="section === 'market'" :class="cardClass">
+      <div class="mb-3 border-b border-gray-200 pb-3 dark:border-gray-700">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="font-semibold">分享我的铺子</h3>
+          <BaseButton type="button" variant="outline" class="min-h-11" :loading="working === 'share-shop'"
+            :disabled="controlsDisabled" @click="preview('share-shop', $event)">生成分享码</BaseButton>
+        </div>
+        <div v-if="shareCode" class="mt-2 flex flex-wrap gap-2">
+          <input ref="shareCodeInput" :value="shareCode" :class="fieldClass" class="flex-1" aria-label="店铺分享码" readonly>
+          <BaseButton type="button" variant="outline" @click="copyShareCode">复制分享码</BaseButton>
+        </div>
+      </div>
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 class="font-semibold">铺子分红</h3>

@@ -52,7 +52,7 @@ function fixture(t, items, fail = false) {
   const utils = require('../src/utils/utils');
   const store = require('../src/models/store');
   const replacements = [
-    ['../src/utils/network', { networkEvents: events,
+    ['../src/utils/network', { networkEvents: events, getWs: () => events, isConnected: () => true,
       getUserState: () => ({ accountId: 'fixture-account', gid: 7001, level: 1 }),
       getWsErrorState: () => null,
       sendMsgAsync: async (_service, method) => {

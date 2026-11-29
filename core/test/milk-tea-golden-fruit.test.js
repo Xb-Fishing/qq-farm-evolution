@@ -255,6 +255,7 @@ async function reloadWarehouseWithNetworkStub({ bagBody, bagBodies, sellBodies, 
   const logs = [];
   let stateGold = 0;
   const sellQueue = sellBodies || [];
+  const fixtureSocket = {};
   const utilsMod = require('../src/utils/utils');
   require.cache[utilsPath] = mockModule(utilsPath, {
     ...utilsMod,
@@ -262,6 +263,7 @@ async function reloadWarehouseWithNetworkStub({ bagBody, bagBodies, sellBodies, 
     logWarn: (tag, message, meta) => logs.push({ tag, message, meta }),
   });
   require.cache[networkPath] = mockModule(networkPath, {
+    getWs: () => fixtureSocket, isConnected: () => true,
     sendMsgAsync: async (service, method, request) => {
       const entry = { service, method };
       if (method === 'Sell') {

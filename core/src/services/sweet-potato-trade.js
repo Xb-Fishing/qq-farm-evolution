@@ -3,9 +3,13 @@ const { getRoot } = require('../utils/proto');
 const { getUserState, sendMsgAsync } = require('../utils/network');
 const { log } = require('../utils/utils');
 const { getBag, getBagItems, invalidatePanelBagCache } = require('./warehouse');
+const { strictServerBusinessError } = require('./operation-error-meta');
 const { getSweetPotatoPlots, performSweetPotatoPlotAction } = require('./sweet-potato-plots');
 
 const ACTIVITY_ID = 2026111708;
+const MAX_FRIEND_SHOPS = 8;
+const FRIEND_QUOTE_TIMEOUT_MS = 5000;
+const EXPIRED_SHOP_REF = 1034184;
 const SEED_ID = 20307;
 const POTATO_ID = 1032;
 const COIN_ID = 1033;
@@ -29,6 +33,7 @@ const COMMANDS = Object.freeze({
   records: 95,
   exchange: 96,
   catalog: 97,
+  share: 98,
   dividend: 99,
 });
 
@@ -52,14 +57,14 @@ function tradeType(name) {
   return getRoot().lookupType(`gamepb.activitypb.sweetpotato.${name}`);
 }
 
-async function operate(action, args, checkConnection, onDispatch = () => {}) {
+async function operate(action, args, checkConnection, onDispatch = () => {}, timeout) {
   checkConnection();
   if (require('./activity').sweetPotatoOutsideWindow()) throw new Error('以薯换福活动已结束或尚未开放');
   const command = COMMANDS[action];
   const request = tradeType('TradeRequest');
   const body = request.encode(request.create({ id: ACTIVITY_ID, command, [action]: args })).finish();
   onDispatch();
-  const reply = await sendMsgAsync('gamepb.activitypb.ActivityService', 'Operate', body);
+  const reply = await sendMsgAsync('gamepb.activitypb.ActivityService', 'Operate', body, timeout);
   checkConnection();
   const parsed = tradeType('TradeReply').decode(reply.body);
   if ((Object.hasOwn(parsed, 'id') && quantity(parsed.id) !== ACTIVITY_ID)
@@ -77,31 +82,97 @@ async function requireActivity(checkConnection) {
   return activity.personal;
 }
 
-async function shopTarget(value) {
-  const own = positive(getUserState()?.gid, '当前账号尚未进入农场');
-  if (value === undefined || value === null || value === '') return own;
-  const target = positive(value, '好友编号无效');
-  if (target === own) return target;
+function shopReference(value) {
+  const activityId = quantity(value?.activityId);
+  const gid = quantity(value?.gid);
+  const shareKey = value?.shareKey;
+  // Preserve the server's opaque key. The byte limit bounds panel input.
+  if (activityId !== ACTIVITY_ID || !(gid > 0)
+    || typeof shareKey !== 'string' || !shareKey.trim() || Buffer.byteLength(shareKey) > 256) {
+    throw new Error('铺子分享码无效，请使用本期活动分享码');
+  }
+  return { activityId, gid, shareKey };
+}
+
+function shopParameters({ gid, reference }) {
+  if (!reference) return { shop: gid };
+  return { shop: gid, shop_ref: { activity_id: reference.activityId, gid, share_key: reference.shareKey } };
+}
+
+async function currentFriendGids(checkConnection) {
+  checkConnection();
   const { getAllFriends } = require('./friend-api');
   const roster = await getAllFriends();
-  if (!roster?.game_friends?.some(row => quantity(row.gid) === target)) {
+  checkConnection();
+  if (!Array.isArray(roster?.game_friends)) throw new Error('当前好友列表不可用，请稍后重试');
+  return new Set(roster.game_friends.map(row => quantity(row.gid)));
+}
+
+async function shopTarget(value, supplied, checkConnection) {
+  const own = positive(getUserState()?.gid, '当前账号尚未进入农场');
+  const reference = supplied === undefined || supplied === null ? null : shopReference(supplied);
+  const gid = value === undefined || value === null || value === '' ? reference?.gid ?? own : positive(value, '好友编号无效');
+  if (reference && reference.gid !== gid) throw new Error('分享码与所选铺主不符');
+  if (gid === own) return { gid };
+  if (!(await currentFriendGids(checkConnection)).has(gid)) {
     throw new Error('请从当前账号的好友列表选择铺子');
   }
-  return target;
+  if (!reference) throw new Error('查询好友铺子需要该好友的活动分享码');
+  return { gid, reference };
 }
 
 async function quote(shop, checkConnection) {
-  const data = await operate('quote', { shop }, checkConnection);
-  if (!data?.price || quantity(data.price.shop?.owner) !== shop) throw new Error('该铺子暂无可核实的行情');
+  const data = await operate('quote', shopParameters(shop), checkConnection, undefined,
+    shop.reference ? FRIEND_QUOTE_TIMEOUT_MS : undefined);
+  if (!data?.price || quantity(data.price.shop?.owner) !== shop.gid) {
+    throw Object.assign(new Error('该铺子暂无可核实的行情'), { code: 'SWEET_POTATO_QUOTE_OWNER' });
+  }
   const base = positive(data.price.base, '该铺子未下发有效的基础价格');
   const bonus = Object.hasOwn(data.price, 'bonus') ? quantity(data.price.bonus) : 0;
   if (bonus === null || !Number.isSafeInteger(base + bonus)) throw new Error('该铺子未下发有效的加成价格');
   return {
-    shop, name: data.price.shop.name || '',
+    shop: shop.gid, name: data.price.shop.name || '',
     unitPrice: base + bonus,
     remaining: Object.hasOwn(data.price, 'remaining') ? quantity(data.price.remaining) : null,
     acceptsSales: Object.hasOwn(data, 'accepts_sales') ? data.accepts_sales === true : null,
   };
+}
+
+async function compareShops(values, checkConnection) {
+  if (!Array.isArray(values) || values.length < 1 || values.length > MAX_FRIEND_SHOPS) {
+    throw new Error(`每次可比较 1 到 ${MAX_FRIEND_SHOPS} 个好友铺子`);
+  }
+  const own = positive(getUserState()?.gid, '当前账号尚未进入农场');
+  const refs = new Map(values.map(value => { const ref = shopReference(value); return [ref.gid, ref]; }));
+  const friends = await currentFriendGids(checkConnection);
+  const prices = [];
+  const skipped = [];
+  let interrupted = false;
+  for (const reference of refs.values()) {
+    checkConnection();
+    if (reference.gid === own || !friends.has(reference.gid)) {
+      skipped.push({ shop: reference.gid, reason: 'not_friend' });
+      continue;
+    }
+    try {
+      const value = await quote({ gid: reference.gid, reference }, checkConnection);
+      if (value.acceptsSales === true && value.remaining > 0) prices.push({ ...value, reference });
+      else skipped.push({ shop: reference.gid, reason: 'not_buying' });
+    } catch (error) {
+      checkConnection();
+      const server = strictServerBusinessError(error);
+      if (server?.code === EXPIRED_SHOP_REF) skipped.push({ shop: reference.gid, reason: 'expired' });
+      else if (error?.code === 'SWEET_POTATO_QUOTE_OWNER') skipped.push({ shop: reference.gid, reason: 'unavailable' });
+      else { interrupted = true; break; }
+    }
+  }
+  prices.sort((a, b) => b.unitPrice - a.unitPrice || b.remaining - a.remaining || a.shop - b.shop);
+  let inventory = null;
+  if (prices.length) {
+    try { inventory = await stock(checkConnection); }
+    catch { checkConnection(); }
+  }
+  return { quotes: prices, skipped, interrupted, requested: refs.size, stock: inventory };
 }
 
 async function catalog(checkConnection) {
@@ -149,6 +220,7 @@ function confirmedGrant(reward, expectedId) {
 }
 
 async function mutate(action, input, checkConnection, onDispatch) {
+  if (action === 'share-shop' && input.confirmed !== true) throw new Error('请确认生成本次店铺分享码');
   if (pendingOperation) throw new Error('上一次活动操作正在确认，请稍等');
   pendingOperation = true;
   try {
@@ -166,18 +238,29 @@ async function mutate(action, input, checkConnection, onDispatch) {
       if (quantity(result?.amount) !== amount) throw new Error('分红回执待核对，请刷新活动状态');
       return { amount, balance: quantity(result.balance) };
     }
+    if (action === 'share-shop') {
+      const own = positive(getUserState()?.gid, '当前账号尚未进入农场');
+      const { guardSweetPotatoShopShare } = require('./sweet-potato-automation');
+      return await guardSweetPotatoShopShare(own, activity?.shared, async declare => {
+        const reply = await operate('share', {}, checkConnection, declare);
+        const row = reply?.shop?.shop_ref;
+        const reference = shopReference({ activityId: row?.activity_id, gid: row?.gid, shareKey: row?.share_key });
+        if (quantity(reply.shop.owner) !== own || reference.gid !== own) throw new Error('分享回执与当前账号不符，请核对活动状态');
+        return { reference, grant: reply.grant ? confirmedGrant(reply.grant) : null };
+      });
+    }
     const count = positive(input.count, '请输入有效的操作数量');
     const price = positive(input.unitPrice, '请刷新价格后重新确认');
     const total = count * price;
     if (!Number.isSafeInteger(total)) throw new Error('本次操作金额超出范围');
     const items = await stock(checkConnection);
     if (action === 'sale') {
-      const shop = await shopTarget(input.shop);
+      const shop = await shopTarget(input.shop, input.reference, checkConnection);
       const fresh = await quote(shop, checkConnection);
       if (items.potatoes !== quantity(input.potatoes) || items.potatoes < count) throw new Error('蜜薯库存已变化，请刷新');
       if (fresh.unitPrice !== price || fresh.acceptsSales !== true || fresh.remaining === null || fresh.remaining < count)
         throw new Error('铺子价格或收购额度已变化，请查询后重新确认');
-      const result = await operate('sale', { shop, count }, checkConnection, onDispatch);
+      const result = await operate('sale', { ...shopParameters(shop), count }, checkConnection, onDispatch);
       if (quantity(result?.count) !== count || quantity(result.unit_price) !== price || quantity(result.proceeds) !== total)
         throw new Error('售卖回执待核对，请刷新铺价和背包');
       return { count, proceeds: total, balance: quantity(result.balance) };
@@ -201,10 +284,10 @@ async function runSweetPotatoTrade(action, input = {}, isCurrent = () => true, o
   const checkConnection = () => {
     if (!isCurrent()) throw new Error('账号连接已变化，请核对活动状态');
   };
-  if (['seeds', 'sale', 'exchange', 'dividend', 'plantCrop', 'harvestCrop'].includes(action)) {
+  if (['seeds', 'sale', 'exchange', 'dividend', 'plantCrop', 'harvestCrop', 'share-shop'].includes(action)) {
     const result = await mutate(action, input, checkConnection, onDispatch);
     log('活动', `以薯换福已确认：${{ seeds: '领取红薯种子', sale: '出售蜜薯', exchange: '兑换奖励',
-      dividend: '领取分红', plantCrop: '种植红薯', harvestCrop: '收获红薯' }[action]}`, {
+      dividend: '领取分红', plantCrop: '种植红薯', harvestCrop: '收获红薯', 'share-shop': '生成店铺分享码' }[action]}`, {
       module: 'activity', event: 'sweet_potato_action', action, result: 'ok', automatic: typeof onDispatch === 'function',
       ...(result.count !== undefined && { count: result.count }),
       ...(result.proceeds !== undefined && { proceeds: result.proceeds }),
@@ -216,7 +299,8 @@ async function runSweetPotatoTrade(action, input = {}, isCurrent = () => true, o
   }
   await requireActivity(checkConnection);
   if (action === 'plots') return getSweetPotatoPlots(checkConnection);
-  if (action === 'quote') return { quote: await quote(await shopTarget(input.shop), checkConnection), stock: await stock(checkConnection) };
+  if (action === 'quote') return { quote: await quote(await shopTarget(input.shop, input.reference, checkConnection), checkConnection), stock: await stock(checkConnection) };
+  if (action === 'compare-shops') return compareShops(input.references, checkConnection);
   if (action === 'catalog') return { catalog: await catalog(checkConnection), stock: await stock(checkConnection) };
   if (action === 'records') {
     const data = await operate('records', {}, checkConnection);
@@ -232,7 +316,7 @@ async function runSweetPotatoTrade(action, input = {}, isCurrent = () => true, o
 }
 
 module.exports = {
-  getOwnSweetPotatoQuote: async check => quote(await shopTarget(), check),
+  getOwnSweetPotatoQuote: async check => quote(await shopTarget(undefined, undefined, check), check),
   getSweetPotatoCatalog: catalog,
   getSweetPotatoInventory: stock,
   getSweetPotatoRewardId: index => REWARDS.get(index)?.[1] || null,

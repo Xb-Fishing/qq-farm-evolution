@@ -1745,7 +1745,9 @@ test('automatic harvest names reviewed rewards with exact receipt counts and log
   await setOnlyAutomation(f, { harvest: true });
   const result = await f.service.automate();
   assert.equal(result.data.outcome, 'confirmed');
-  assert.deepEqual(result.data.rewards, rewards);
+  assert.deepEqual(result.data.rewards, rewards.map(row => ({
+    ...row, image: `/game-config/seed_images_named/${row.id}_official.png`,
+  })));
   const actions = () => records.filter(row => row.meta?.event === 'ranch_automation_action');
   assert.equal(actions().length, 1);
   const [entry] = actions();
