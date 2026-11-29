@@ -102,9 +102,9 @@ function makeHarness(t, options = {}) {
   ].map(name => [name, codec]));
   const network = { ...realNetwork, isConnected: () => state.connected,
     getUserState: () => ({ gid: 80001, accountId: 'synthetic-budget-account' }),
-    networkEvents: new EventEmitter(), sendMsgAsync: async (service, method, payload) => {
+    networkEvents: new EventEmitter(), sendMsgAsync: async (service, method, payload, timeout) => {
       const input = JSON.parse(Buffer.from(payload).toString());
-      state.attempts.push({ service, method, input, at: clock.now });
+      state.attempts.push({ service, method, input, at: clock.now, ...(timeout !== undefined && { timeout }) });
       let reply;
       if (['GetGameFriends', 'SyncAll', 'GetAll'].includes(method)) {
         if (state.summaryHandler) reply = await state.summaryHandler(method, input);
@@ -336,6 +336,22 @@ test('QQ partial neutral vs governed partial, multiple swallowed refusals advanc
   assert.equal(h.state.composites.length, 3);
   assert.equal(h.state.attempts.length, 10);
   assert.equal(h.state.sends.length, 3);
+});
+
+test('bounded QQ roster stops before the next batch or legacy fallback after its caller deadline', async t => {
+  const h = makeHarness(t, { platform: 'qq' });
+  h.state.known = Array.from({ length: 70 }, (_, index) => 83001 + index);
+  h.state.summaryHandler = () => {
+    h.clock.now += 1000;
+    return { game_friends: [dueFriend(83001, 100)] };
+  };
+  const deadline = h.clock.now + 750;
+  await assert.rejects(h.api.getAllFriends(false, null, () => {
+    const remaining = deadline - h.clock.now;
+    if (remaining <= 0) throw new Error('fixture deadline');
+    return remaining;
+  }), /fixture deadline/);
+  assert.deepEqual(h.state.attempts.map(row => [row.method, row.timeout]), [['GetGameFriends', 750]]);
 });
 
 for (const platform of ['qq', 'wechat']) test(`${platform  } actual composite observer reports exactly once on success, failure and encoder-before-send failure`, async t => {

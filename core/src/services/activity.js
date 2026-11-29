@@ -277,7 +277,7 @@ async function getActivityGroup(
     'gamepb.activitypb.ActivityService',
     'GetGroup',
     request,
-    20_000,
+    options.timeout ?? 20_000,
     { breakerExemptBusinessError: options.discoveryProbe === true }
   );
   const decoded = types.ActivityGetGroupReply.decode(body);
@@ -291,11 +291,11 @@ async function getActivityGroup(
   return decoded;
 }
 
-async function listActivityGroups() {
+async function listActivityGroups(timeout) {
   const request = types.ActivityListRequest.encode(
     types.ActivityListRequest.create({})
   ).finish();
-  const { body } = await sendMsgAsync('gamepb.activitypb.ActivityService', 'List', request);
+  const { body } = await sendMsgAsync('gamepb.activitypb.ActivityService', 'List', request, timeout);
   return types.ActivityListReply.decode(body);
 }
 
@@ -380,11 +380,11 @@ function hasValidSweetPotatoWire(rawBody, mainIndex) {
   return slots.length === 1 && slots[0].wire === 2 && hasValidSweetPotatoFields(slots[0].value);
 }
 
-async function getSweetPotatoActivity(isCurrent = () => true) {
+async function getSweetPotatoActivity(isCurrent = () => true, requestTimeout) {
   const outside = sweetPotatoOutsideWindow();
   if (outside) return outside;
 
-  const listed = await listActivityGroups();
+  const listed = await listActivityGroups(requestTimeout?.());
   const afterList = sweetPotatoOutsideWindow();
   if (afterList) return afterList;
   if (!isCurrent()) throw new Error('账号连接已变化，请重新读取');
@@ -393,7 +393,7 @@ async function getSweetPotatoActivity(isCurrent = () => true) {
     return sweetPotatoUnavailable('当前活动列表未下发有效的以薯换福');
   }
 
-  const reply = await getActivityGroup(SWEET_POTATO_ROOT_ID, '', { discoveryProbe: true });
+  const reply = await getActivityGroup(SWEET_POTATO_ROOT_ID, '', { discoveryProbe: true, timeout: requestTimeout?.() });
   const { group } = reply;
   const afterGroup = sweetPotatoOutsideWindow();
   if (afterGroup) return afterGroup;

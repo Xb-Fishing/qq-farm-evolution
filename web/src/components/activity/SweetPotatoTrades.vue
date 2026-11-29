@@ -27,12 +27,26 @@ interface Stock {
   potatoes: number
   coins: number
 }
+interface ComparisonBatch {
+  quotes: Quote[]
+  skipped: { shop: number, reason: 'not_friend' | 'not_buying' | 'expired' | 'unavailable' | 'roster_unavailable' }[]
+  interrupted: boolean
+  stock: Stock | null
+  comparisonId?: string
+  retryAfterMs?: number
+}
 interface Comparison {
   quotes: Quote[]
-  skipped: { shop: number, reason: 'not_friend' | 'not_buying' | 'expired' | 'unavailable' }[]
-  interrupted: boolean
+  skipped: ComparisonBatch['skipped']
+  checked: number
   requested: number
-  stock: Stock | null
+  invalidLines: number[]
+}
+interface ComparisonQueue {
+  references: ShopReference[]
+  next: number
+  rosterPending: ShopReference[]
+  id?: string
 }
 interface Row {
   seller: string
@@ -58,6 +72,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ changed: [] }>()
 const route = '/api/activity/sweet-potato/trade'
+const sweetPotatoActivityId = 2026111708
+const friendShopBatchSize = 8
 const busy = ref(false)
 const working = ref('')
 const feedbackSection = ref<Section>(props.section)
@@ -73,6 +89,9 @@ const goods = ref<Goods[] | null>(null)
 const records = ref<Row[] | null>(null)
 const friendCodes = ref('')
 const comparison = ref<Comparison | null>(null)
+const comparisonWaiting = ref(false)
+let queuedComparison: ComparisonQueue | null = null
+let comparisonStop: AbortController | null = null
 const shareCode = ref('')
 const shareCodeInput = ref<HTMLInputElement | null>(null)
 const skippedReasons = {
@@ -80,6 +99,7 @@ const skippedReasons = {
   not_buying: '当前没有可确认的收购额度',
   expired: '分享码已失效，请向好友重新获取',
   unavailable: '行情暂不可用',
+  roster_unavailable: '好友名单本次读取不完整，暂无法核对',
 }
 const sellCount = ref(1)
 const exchangeCount = ref(1)
@@ -121,6 +141,9 @@ function cancelPreview() {
 
 watch(() => props.accountId, () => {
   generation++
+  comparisonStop?.abort()
+  comparisonWaiting.value = false
+  queuedComparison = null
   busy.value = false
   market.value = null
   stock.value = null
@@ -139,10 +162,19 @@ watch(() => props.accountId, () => {
   message.value = ''
   error.value = ''
 }, { flush: 'sync' })
-onBeforeUnmount(() => { generation++ })
+onBeforeUnmount(() => {
+  generation++
+  comparisonStop?.abort()
+})
 watch(confirm, (value) => { if (!value) previewTrigger = null }, { flush: 'sync' })
-watch([() => props.section, () => props.suspended], () => { confirm.value = null })
+watch([() => props.section, () => props.suspended], ([section, suspended]) => {
+  confirm.value = null
+  if (section !== 'market' || suspended)
+    comparisonStop?.abort()
+})
 watch(friendCodes, () => {
+  comparisonStop?.abort()
+  queuedComparison = null
   comparison.value = null
   if (market.value?.reference)
     market.value = null
@@ -214,6 +246,14 @@ function loadQuote() {
   })
 }
 
+function loadSaleStock() {
+  return run('stock', async (account, current) => {
+    const result = await request<{ stock: Stock }>('stock', account)
+    if (current())
+      stock.value = result.stock
+  })
+}
+
 function chooseQuote(value: Quote) {
   if (controlsDisabled.value)
     return
@@ -222,24 +262,129 @@ function chooseQuote(value: Quote) {
   sellCount.value = 1
 }
 
-function loadComparison() {
-  const input = friendCodes.value
-  market.value = null
-  comparison.value = null
-  return run('compare-shops', async (account, current) => {
-    let references: ShopReference[]
+function readFriendCodes() {
+  const references = new Map<string, ShopReference>()
+  const encoder = new TextEncoder()
+  const invalidLines: number[] = []
+  for (const [index, line] of friendCodes.value.split(/\r?\n/).entries()) {
+    if (!line.trim())
+      continue
     try {
-      references = input.split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => JSON.parse(line))
+      const reference = JSON.parse(line)
+      const gid = Number(reference?.gid)
+      const activityId = Number(reference?.activityId)
+      const shareKey = reference?.shareKey
+      if (!/^\d+$/.test(String(reference?.gid)) || !Number.isSafeInteger(gid) || gid <= 0
+        || !/^\d+$/.test(String(reference?.activityId)) || activityId !== sweetPotatoActivityId
+        || typeof shareKey !== 'string' || !shareKey.trim() || encoder.encode(shareKey).length > 256)
+        throw new Error()
+      references.set(JSON.stringify([activityId, gid, shareKey]), { gid, activityId, shareKey })
     }
     catch {
-      throw new Error('请每行粘贴一个完整的店铺分享码')
+      invalidLines.push(index + 1)
     }
-    const result = await request<Comparison>('compare-shops', account, { references })
-    if (current() && input === friendCodes.value) {
-      comparison.value = result
-      stock.value = result.stock
-      market.value = result.quotes[0] ?? null
-      sellCount.value = 1
+  }
+  return { references: Array.from(references.values()), invalidLines }
+}
+
+function waitForComparisonBudget(milliseconds: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve()
+      return
+    }
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, milliseconds)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+function loadComparison(resume = false) {
+  return run('compare-shops', async (account, current) => {
+    if (!resume) {
+      const { references, invalidLines } = readFriendCodes()
+      if (!references.length)
+        throw new Error(`第 ${invalidLines[0] ?? 1} 行分享码无效，请每行粘贴一个本期铺子分享码`)
+      queuedComparison = { references, next: 0, rosterPending: [] }
+      comparison.value = { quotes: [], skipped: [], checked: 0, requested: references.length, invalidLines }
+      market.value = null
+      stock.value = null
+      confirm.value = null
+    }
+    const queue = queuedComparison
+    if (!queue)
+      return
+    if (queue.next >= queue.references.length && queue.rosterPending.length) {
+      queue.references = queue.rosterPending
+      queue.rosterPending = []
+      queue.next = 0
+      queue.id = undefined
+    }
+    const controller = new AbortController()
+    comparisonStop = controller
+    let lastBudgetPosition = -1
+    try {
+      while (current() && queuedComparison === queue && !controller.signal.aborted && comparison.value) {
+        const before = comparison.value
+        const references = queue.references.slice(queue.next, queue.next + friendShopBatchSize)
+        if (!references.length)
+          break
+        const result = await request<ComparisonBatch>('compare-shops', account, {
+          references,
+          ...(queue.id && { comparisonId: queue.id }),
+          more: queue.next + references.length < queue.references.length,
+        })
+        if (!current() || queuedComparison !== queue)
+          return
+        const count = result.quotes.length + result.skipped.length
+        if (count > references.length || (!result.interrupted && count !== references.length))
+          throw new Error('本批铺价回执不完整，请继续比价')
+        queue.id = result.comparisonId
+        const ranked = [...before.quotes, ...result.quotes]
+          .sort((a, b) => b.unitPrice - a.unitPrice || (b.remaining ?? 0) - (a.remaining ?? 0) || a.shop - b.shop)
+        const byShop = new Map<number, Quote>()
+        for (const quote of ranked) {
+          if (!byShop.has(quote.shop))
+            byShop.set(quote.shop, quote)
+        }
+        const quotes = Array.from(byShop.values())
+        const rows = references.slice(0, count)
+        const checkedShops = new Set(rows.map(row => row.gid))
+        const rosterUnavailable = new Set(result.skipped.filter(row => row.reason === 'roster_unavailable').map(row => row.shop))
+        const rosterPending = rows.filter(row => rosterUnavailable.has(row.gid))
+        queue.rosterPending.push(...rosterPending)
+        queue.next += count
+        const skipped = new Map([...before.skipped, ...result.skipped]
+          .filter(row => !byShop.has(row.shop)).map(row => [`${row.shop}:${row.reason}`, row]))
+        for (const shop of checkedShops) {
+          if (!rosterUnavailable.has(shop))
+            skipped.delete(`${shop}:roster_unavailable`)
+        }
+        const checked = before.checked + count - rosterPending.length
+        comparison.value = { ...before, checked, quotes, skipped: Array.from(skipped.values()) }
+        stock.value = result.stock
+        market.value = quotes[0] ?? null
+        sellCount.value = 1
+        if (!result.interrupted)
+          continue
+        if (!result.retryAfterMs || lastBudgetPosition === queue.next)
+          break
+        lastBudgetPosition = queue.next
+        comparisonWaiting.value = true
+        await waitForComparisonBudget(result.retryAfterMs, controller.signal)
+        if (current())
+          comparisonWaiting.value = false
+      }
+    }
+    finally {
+      if (comparisonStop === controller) {
+        comparisonStop = null
+        comparisonWaiting.value = false
+      }
     }
   })
 }
@@ -349,6 +494,7 @@ function write(action: Action) {
       if (current()) {
         market.value = null
         comparison.value = null
+        queuedComparison = null
         stock.value = null
         goods.value = null
         exchangeIndex.value = null
@@ -403,28 +549,41 @@ function write(action: Action) {
         <h3 class="font-semibold">出售蜜薯</h3>
         <BaseButton type="button" variant="outline" class="min-h-11" :loading="working === 'quote'" :disabled="controlsDisabled" @click="loadQuote">查询自家铺价</BaseButton>
       </div>
-      <form class="mt-3 space-y-2" @submit.prevent="loadComparison">
+      <form class="mt-3 space-y-2" @submit.prevent="loadComparison()">
         <label for="sweet-potato-shop" class="block text-sm font-medium">好友铺价对比</label>
         <textarea id="sweet-potato-shop" v-model="friendCodes" :class="fieldClass" class="w-full" rows="2"
-          maxlength="12000" placeholder="每行一个好友铺子分享码，最多 8 个" :disabled="controlsDisabled" />
-        <BaseButton type="submit" variant="outline" class="min-h-11" :loading="working === 'compare-shops'" :disabled="controlsDisabled || !friendCodes.trim()">比较好友收购价</BaseButton>
+          placeholder="每行一个好友铺子分享码" :disabled="controlsDisabled" />
+        <div class="flex flex-wrap gap-2">
+          <BaseButton type="submit" variant="outline" class="min-h-11" :disabled="controlsDisabled || !friendCodes.trim()">比较好友收购价</BaseButton>
+          <BaseButton v-if="working === 'compare-shops'" type="button" variant="outline" class="min-h-11" @click="comparisonStop?.abort()">暂停后续批次</BaseButton>
+          <BaseButton v-else-if="comparison && comparison.checked < comparison.requested" type="button" variant="outline" class="min-h-11"
+            :disabled="controlsDisabled" @click="loadComparison(true)">继续比价</BaseButton>
+        </div>
       </form>
       <div v-if="comparison" class="mt-3 space-y-2 text-sm">
-        <p v-if="!comparison.quotes.length" :class="infoClass">本次未取得可出售的好友报价。</p>
-        <div v-else class="flex flex-wrap gap-2">
+        <p role="status" :class="infoClass">
+          已查 {{ comparison.checked }} / {{ comparison.requested }} 份好友铺子分享码。
+          {{ comparisonWaiting ? '正在等待请求额度恢复。' : comparison.checked < comparison.requested && working !== 'compare-shops' ? '当前显示已返回的结果，可继续查询。' : '' }}
+        </p>
+        <p v-if="comparison.invalidLines.length" :class="infoClass">
+          {{ comparison.invalidLines.length }} 行分享码无效，首个在第 {{ comparison.invalidLines[0] }} 行。
+        </p>
+        <p v-if="!comparison.quotes.length && comparison.checked === comparison.requested" :class="infoClass">本次未取得可出售的好友报价。</p>
+        <div v-if="comparison.quotes.length" class="flex flex-wrap gap-2">
           <BaseButton v-for="(row, index) in comparison.quotes" :key="row.shop" type="button" variant="outline"
             :disabled="controlsDisabled" :aria-pressed="market?.shop === row.shop" @click="chooseQuote(row)">
             {{ index === 0 ? '已查最高 · ' : '' }}{{ row.name || row.shop }} · {{ row.unitPrice }} 福气币
           </BaseButton>
         </div>
-        <p v-for="row in comparison.skipped" :key="row.shop">{{ row.shop }} · {{ skippedReasons[row.reason] }}</p>
-        <p v-if="comparison.interrupted" :class="infoClass">本次比价提前结束，当前显示已返回的结果。</p>
+        <p v-for="row in comparison.skipped" :key="`${row.shop}:${row.reason}`">{{ row.shop }} · {{ skippedReasons[row.reason] }}</p>
       </div>
       <div v-if="market" class="mt-3" :class="infoClass">
         <p class="font-semibold">{{ market.name || '所选铺子' }} · {{ market.unitPrice }} 福气币/个</p>
         <p class="mt-1">
-          {{ !stock ? '背包库存待确认，请重新查询。' : stock.potatoes === 0 ? '背包暂无可售蜜薯。' : market.acceptsSales === false ? '铺子暂不收购。' : market.acceptsSales !== true || market.remaining === null ? '收购额度待确认，请重新查询。' : `当前可售 ${maxSale} 个蜜薯。` }}
+          {{ !stock ? '背包库存待确认。' : stock.potatoes === 0 ? '背包暂无可售蜜薯。' : market.acceptsSales === false ? '铺子暂不收购。' : market.acceptsSales !== true || market.remaining === null ? '收购额度待确认，请重新查询。' : `当前可售 ${maxSale} 个蜜薯。` }}
         </p>
+        <BaseButton v-if="!stock" type="button" variant="outline" class="mt-2 min-h-11"
+          :loading="working === 'stock'" :disabled="controlsDisabled" @click="loadSaleStock">查询背包库存</BaseButton>
       </div>
       <div v-if="maxSale > 0" class="mt-3 space-y-2">
         <label for="sweet-potato-sale-count" class="block text-sm font-medium">出售数量</label>
