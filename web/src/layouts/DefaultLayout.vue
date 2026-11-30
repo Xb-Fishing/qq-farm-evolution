@@ -24,7 +24,7 @@ watch(() => loginPageConfig.value.logoUrl, () => {
 </script>
 
 <template>
-  <div class="app-shell w-screen flex overflow-hidden" style="height: 100dvh;">
+  <div class="app-shell fixed inset-0 flex overflow-clip">
     <!-- Mobile Sidebar Overlay -->
     <div
       v-if="sidebarOpen"
@@ -34,7 +34,7 @@ watch(() => loginPageConfig.value.logoUrl, () => {
 
     <Sidebar />
 
-    <main class="relative h-full min-h-0 min-w-0 flex flex-1 flex-col overflow-hidden">
+    <main class="relative h-full min-h-0 min-w-0 flex flex-1 flex-col overflow-clip">
       <header class="glass-panel relative z-30 mx-2 mt-2 h-16 flex shrink-0 items-center justify-between rounded-xl px-4 md:mx-4 md:mt-4 md:px-5">
         <div class="min-w-0 flex items-center gap-3">
           <button
@@ -63,7 +63,7 @@ watch(() => loginPageConfig.value.logoUrl, () => {
       </header>
 
       <!-- Main Content Area -->
-      <div class="min-h-0 flex flex-1 flex-col overflow-hidden">
+      <div class="min-h-0 flex flex-1 flex-col overflow-clip">
         <MysteryMerchantBanner />
         <div class="custom-scrollbar min-h-0 flex flex-1 flex-col overflow-y-auto p-3 pb-[calc(1rem+env(safe-area-inset-bottom))] md:p-6 sm:p-4 md:pb-6 sm:pb-[calc(1rem+env(safe-area-inset-bottom))]">
           <RouterView v-slot="{ Component, route }">
@@ -81,6 +81,7 @@ watch(() => loginPageConfig.value.logoUrl, () => {
 
 <style scoped>
 .app-shell {
+  height: 100dvh; /* 跟随移动端地址栏变化，让顶栏独立于文档滚动。 */
   background: var(--app-bg);
 }
 
