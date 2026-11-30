@@ -112,7 +112,8 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
     const args = { service, method, body: Buffer.from(body || []), timeout, options,
       configRevision, connectionEpoch: operation.connectionEpoch };
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, method: `${service}.${method}` });
+      pending.set(id, { resolve, reject, method: `${service}.${method}`,
+        automaticSale: service === 'gamepb.itempb.ItemService' && method === 'Sell' && options?.automaticFruitSaleScope !== undefined });
       try { port.postMessage({ kind: 'business_request', id, sequence: id, body: encode(args) }); }
       catch (error) { pending.delete(id); reject(error); }
     });
@@ -188,8 +189,17 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
     pending.delete(message.id);
     try {
       const reply = decode(message.body, { lookupType });
-      if (reply.error) callback.reject(fatalControlError(reply.error)
-        ? failControl(reply.error.code, 'request', callback.method, reply.error) : reply.error);
+      if (reply.error) {
+        let error = reply.error;
+        if (fatalControlError(error)) {
+          const controlError = failControl(error.code, 'request', callback.method, error);
+          // The proof belongs to this request. The shared control failure must
+          // not authorize clearing another request's declaration.
+          if (!callback.automaticSale || (error.isSessionAuthorityRejection !== true && error.isLocalRequestRejection !== true))
+            error = controlError;
+        }
+        callback.reject(error);
+      }
       else { applyFacts(reply.value.facts); callback.resolve(reply.value.value); }
     } catch (error) { callback.reject(failControl('SESSION_BAD_GAME_REPLY', 'request', callback.method, error)); }
   });

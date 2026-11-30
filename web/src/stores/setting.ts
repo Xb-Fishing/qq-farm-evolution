@@ -19,6 +19,12 @@ export interface MilkTeaHirePolicy {
   ticketReserve: string
 }
 
+export type SellFruitScope = 'normal' | 'golden' | 'both'
+
+export function normalizeSellFruitScope(value: unknown): SellFruitScope {
+  return value === 'golden' || value === 'both' ? value : 'normal'
+}
+
 export interface AutomationConfig {
   farm?: boolean
   harvest?: boolean
@@ -40,6 +46,7 @@ export interface AutomationConfig {
   milk_tea_work_interaction_type?: number
   milk_tea_seed_policy?: MilkTeaSeedPolicy
   sell?: boolean
+  sell_fruit_scope?: SellFruitScope
   fertilizer_gift?: boolean
   fertilizer_buy_organic?: boolean
   fertilizer_buy_normal?: boolean
@@ -379,6 +386,15 @@ export const useSettingStore = defineStore('setting', () => {
         const automationPayload = Object.fromEntries(
           Object.entries(automationSnapshot).filter(([key]) => !key.startsWith('milk_tea_')),
         )
+        if (automationPayload.sell !== undefined && automationPayload.sell_fruit_scope !== undefined) {
+          const { sell, sell_fruit_scope: scope } = automationPayload
+          delete automationPayload.sell
+          delete automationPayload.sell_fruit_scope
+          automationPayload.sell_fruit_control = {
+            sell: sell === true,
+            sell_fruit_scope: normalizeSellFruitScope(scope),
+          }
+        }
         const automationResult = await api.post('/api/automation', automationPayload, accountRequest)
         if (automationResult.data?.ok !== true)
           return { ok: false, error: automationResult.data?.error || '自动控制保存失败' }

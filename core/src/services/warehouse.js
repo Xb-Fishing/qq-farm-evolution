@@ -47,7 +47,7 @@ const {
   getPlantImageByPhase,
   isSeedItem,
 } = require('../config/gameConfig');
-const { isAutomationOn } = require('../models/store');
+const { isAutomationOn, getPauseRemainMs, getSellFruitScope } = require('../models/store');
 const { sendMsgAsync: nativeSendMsgAsync, networkEvents, getUserState } = require('../utils/network');
 const ownQuietPriority = require('./own-quiet-priority');
 const sendMsgAsync = ownQuietPriority.wrapSend(nativeSendMsgAsync);
@@ -217,13 +217,13 @@ function assertBagItemActionable(itemId) {
   }
 }
 
-async function sellItems(items, guard) {
+async function sellItems(items, guard, automaticScope) {
   for (const item of items) assertBagItemActionable(item?.id);
   const materials = require('../gameConfig/MilkTeaActivity.json').recipes;
   const includesMaterials = items.some(item => materials.some(row => row.fruitItemId > 0 && row.fruitItemId === toNum(item?.id)));
   // Guarded sales invalidate the cache only while their connection still owns the operation.
   const send = guard
-    ? () => guard(() => sendSellItems(items, includesMaterials, false))
+    ? () => guard(() => sendSellItems(items, includesMaterials, false, automaticScope))
     : () => sendSellItems(items, includesMaterials);
   if (includesMaterials) {
     return require('./milk-tea-activity').withMilkTeaMaterialSale(items, send);
@@ -231,12 +231,14 @@ async function sellItems(items, guard) {
   return send();
 }
 
-async function sendSellItems(items, exactMaterials = false, invalidateCache = true) {
+async function sendSellItems(items, exactMaterials = false, invalidateCache = true, automaticScope) {
   const materialIds = exactMaterials ? new Set(require('../gameConfig/MilkTeaActivity.json').recipes.map(row => row.fruitItemId).filter(id => id > 0)) : null;
   const request = types.SellRequest.encode(
     types.SellRequest.create({ items: items.map(item => toSellItem(item, materialIds?.has(toNum(item?.id)) === true)) })
   ).finish();
-  const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request);
+  const { body } = automaticScope === undefined
+    ? await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request)
+    : await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request, undefined, { automaticFruitSaleScope: automaticScope });
   if (invalidateCache) invalidatePanelBagCache();
   return types.SellReply.decode(body);
 }
@@ -590,7 +592,7 @@ async function getBagDetail() {
     } else if (Number(info && info.type) === 4 || Number(info && info.type) === 17) {
       // 活动产出物可能尚未进入 Plant.json，但活动回包已确认它是果实/产出物。
       // type 17 = 已登记黄金果实（官方提取 type 语义，如无本地 Plant 映射的
-      // 1040525）；仅影响展示分类，不构成 isFruitItemId 的自动出售资格。
+      // 1040525）；展示分类本身不代表物品可自动出售。
       category = 'fruit';
     } else if (seedPlant || isSeedItem(id) || isActivitySeedInfo(info) || serverShowName.endsWith('种子')) {
       if (!name) name = `${seedPlant?.name || serverShowName.replace(/种子$/, '') || '未知'}种子`;
@@ -682,15 +684,18 @@ async function getBagDetail() {
 
 // ---- 出售果实 ----
 
-/**
- * 出售所有果实
- */
+function getActiveFruitSaleScope() {
+  if (!isAutomationOn('sell') || getPauseRemainMs?.() > 0 || ownQuietPriority.inScope?.() || ownQuietPriority.isActive()) return null;
+  return getSellFruitScope?.() ?? 'normal';
+}
+
 let automaticSaleInFlight;
 async function sellAllFruits() {
   if (automaticSaleInFlight) return automaticSaleInFlight;
-  if (!isAutomationOn('sell') || ownQuietPriority.inScope?.()) return;
+  const scope = getActiveFruitSaleScope();
+  if (!scope) return;
   const { withAutomaticBagSale } = require('./manual-commerce');
-  automaticSaleInFlight = withAutomaticBagSale(runAutomaticFruitSale)
+  automaticSaleInFlight = withAutomaticBagSale(sale => runAutomaticFruitSale(sale, scope))
     .catch(err => {
       if (err.code !== 'COMMERCE_BUSY' && err.code !== 'COMMERCE_OWNER') logWarn('仓库', `出售失败: ${err.message}`);
     })
@@ -698,10 +703,18 @@ async function sellAllFruits() {
   return automaticSaleInFlight;
 }
 
-async function runAutomaticFruitSale(sale) {
-  const { decimalOf } = require('./manual-commerce');
+async function runAutomaticFruitSale(sale, scope) {
+  const { decimalOf, getSaleQualification } = require('./manual-commerce');
+  const canSell = () => sale.valid() && getActiveFruitSaleScope() === scope;
+  const assertCanSell = () => {
+    if (canSell()) return;
+    throw Object.assign(new Error('自动出售设置、限时保护或账号连接已变化'), {
+      code: 'COMMERCE_PAUSED', isLocalRequestRejection: true,
+    });
+  };
+  if (!canSell()) return;
   const bag = await getBag();
-  if (!sale.valid()) return;
+  if (!canSell()) return;
   const fruits = [];
   const targetCounts = new Map();
   const lockedTargets = new Set();
@@ -718,10 +731,15 @@ async function runAutomaticFruitSale(sale) {
       continue;
     }
     const info = getItemById(Number(id));
-    if (!count || count === '0' || !isFruitItemId(id) || info?.catalogOnly || isGoldenFruitItem(id, info) || info?.auto_sell === false
-      || (info?.sell_cond && !info.sells)) continue;
+    if (!count || count === '0' || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
+    const golden = isGoldenFruitItem(id, info);
+    if (golden) {
+      if (scope === 'normal' || !info || info.sell_cond) continue;
+      const { sellable, priceId, price } = getSaleQualification(id);
+      if (!sellable || priceId !== 1005 || !price || BigInt(price) <= 0n) continue;
+    } else if (scope === 'golden' || !isFruitItemId(id)) continue;
     const explicitlyOpen = ['locked', 'is_locked'].some(field => Object.hasOwn(item, field) && item[field] === false);
-    fruits.push({ id, uid, count, key, explicitlyOpen });
+    fruits.push({ id, uid, count, key, explicitlyOpen, golden });
   }
 
   const observedTargets = Array.isArray(bag?.item_bag?.items)
@@ -735,25 +753,45 @@ async function runAutomaticFruitSale(sale) {
   const totalsBefore = getCurrentTotals();
   const prevGold = totalsBefore.gold;
   let totalGoldFromReply = 0;
+  let totalGoldBeans = 0n;
+  let soldOrdinaryFruit = false;
+  let soldGoldenFruit = false;
   let derivedGold = prevGold;
   const soldLabels = [];
-  let soldTotalCount = 0;
+  let soldTotalCount = 0n;
   let interrupted = false;
 
   for (const [index, batch] of batches.entries()) {
     if (!sale.valid()) return;
-    if (!isAutomationOn('sell') || ownQuietPriority.isActive()) {
+    if (!canSell()) {
       interrupted = true;
       break;
     }
     try {
-      const reply = await sellItems(batch, send => sale.sell(batch, send, invalidatePanelBagCache));
-      const { gain, nextKnownGold } = deriveGoldGainFromSellReply(reply, derivedGold);
-      derivedGold = nextKnownGold;
-      totalGoldFromReply += Math.max(0, toNum(gain));
+      const reply = await sellItems(batch, send => {
+        assertCanSell();
+        return sale.sell(batch, () => {
+          assertCanSell();
+          return send();
+        }, invalidatePanelBagCache);
+      }, scope);
+      if (batch.some(fruit => !fruit.golden)) {
+        soldOrdinaryFruit = true;
+        const { gain, nextKnownGold } = deriveGoldGainFromSellReply(reply, derivedGold);
+        derivedGold = nextKnownGold;
+        totalGoldFromReply += Math.max(0, toNum(gain));
+      }
+      if (batch.some(fruit => fruit.golden)) {
+        soldGoldenFruit = true;
+        for (const item of reply?.get_items || []) {
+          const count = decimalOf(item.count);
+          if (toNum(item.id) === 1005 && count) totalGoldBeans += BigInt(count);
+        }
+      }
       for (const fruit of batch) {
-        soldLabels.push(`${getFruitName(Number(fruit.id))}x${fruit.count}`);
-        soldTotalCount += Number(fruit.count);
+        const name = fruit.golden ? getItemById(Number(fruit.id))?.name : getFruitName(Number(fruit.id));
+        soldLabels.push(`${name || getFruitName(Number(fruit.id))}x${fruit.count}`);
+        soldTotalCount += BigInt(fruit.count);
       }
     } catch (err) {
       if (!sale.valid()) return;
@@ -772,8 +810,7 @@ async function runAutomaticFruitSale(sale) {
   // 等待金币更新
   let finalGold = prevGold;
   const startWait = Date.now();
-  while (!interrupted && Date.now() - startWait < 3000) {
-    if (!sale.valid()) return;
+  while (soldOrdinaryFruit && !interrupted && canSell() && Date.now() - startWait < 3000) {
     const state = getUserState();
     const stateGold = state && state.gold ? state.gold : finalGold;
     if (stateGold !== prevGold) { finalGold = stateGold; break; }
@@ -788,11 +825,11 @@ async function runAutomaticFruitSale(sale) {
 
   // 金币结算：优先用状态差值，回退到出售响应
   let bagGoldGain = 0;
-  if (!interrupted && goldByState <= 0 && totalGoldFromReply <= 0) {
+  if (soldOrdinaryFruit && !interrupted && canSell() && goldByState <= 0 && totalGoldFromReply <= 0) {
     try {
       const bagAfter = await getBag();
       const bagGold = getGoldFromItems(getBagItems(bagAfter));
-      if (bagGold > prevGold) bagGoldGain = bagGold - prevGold;
+      if (canSell() && bagGold > prevGold) bagGoldGain = bagGold - prevGold;
     } catch {}
   }
 
@@ -800,7 +837,7 @@ async function runAutomaticFruitSale(sale) {
   const totalGoldGain = Math.max(totalGoldFromReply, goldByState, bagGoldGain);
 
   // 若状态未更新但出售有响应，手动修正状态
-  if (!interrupted && goldByState <= 0 && totalGoldGain > 0) {
+  if (!interrupted && canSell() && goldByState <= 0 && totalGoldGain > 0) {
     const state = getUserState();
     if (state) {
       if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
@@ -812,21 +849,29 @@ async function runAutomaticFruitSale(sale) {
     }
   }
 
-  log('仓库', `出售 ${soldLabels.join(', ')}${totalGoldGain > 0 ? `，获得 ${totalGoldGain} 金币` : ''}`, {
+  const goldBean = String(totalGoldBeans);
+  const reportSale = totalGoldGain > 0 || soldGoldenFruit;
+  const goldMessage = totalGoldGain > 0 ? `，获得 ${totalGoldGain} 金币` : '';
+  const goldBeanMessage = totalGoldBeans > 0n ? `，获得 ${goldBean} 金豆豆` : '，金豆豆收益待确认';
+  const message = soldGoldenFruit
+    ? `出售 ${soldTotalCount} 个果实${goldBeanMessage}${goldMessage}（${soldLabels.join(', ')}）`
+    : `出售 ${soldLabels.join(', ')}${goldMessage}`;
+  log('仓库', message, {
     module: 'warehouse',
-    event: totalGoldGain > 0 ? 'sell_success' : 'sell_done',
-    result: totalGoldGain > 0 ? 'ok' : 'unknown_gain',
+    event: reportSale ? 'sell_success' : 'sell_done',
+    result: reportSale ? 'ok' : 'unknown_gain',
     count: soldLabels.length,
-    soldCount: soldTotalCount,
+    soldCount: Number(soldTotalCount),
     gold: totalGoldGain,
+    goldBean,
     totalsBefore,
     totalsAfter,
     totalsDeltaGold: goldDelta,
     totalsDeltaExp: expDelta,
   });
 
-  if (totalGoldGain > 0) {
-    networkEvents.emit('sell', { gold: totalGoldGain, count: soldTotalCount });
+  if (reportSale) {
+    networkEvents.emit('sell', { gold: totalGoldGain, goldBean, soldGoldenFruit, count: Number(soldTotalCount) });
   }
 }
 

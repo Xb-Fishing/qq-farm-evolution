@@ -62,6 +62,24 @@ test('same request identity returns its first outcome and refuses different payl
   assert.equal(f.sent.length, 1);
 });
 
+test('only the pre-dispatch lease check proves a rejected automatic sale was unsent', async () => {
+  const f = fixture();
+  await f.core.attach(target('v1'), {});
+  const request = f.runtimes[0].context.request;
+  const args = { service: 'gamepb.itempb.ItemService', method: 'Sell', body: Buffer.from([1]), connectionEpoch: 1,
+    options: { automaticFruitSaleScope: 'both' } };
+  const unsent = request(1, args);
+  f.reconnect();
+  await assert.rejects(unsent, { code: 'SESSION_CONNECTION_CHANGED', isSessionAuthorityRejection: true });
+  assert.deepEqual(f.sent, []);
+
+  const sent = request(2, { ...args, connectionEpoch: 2 });
+  await Promise.resolve();
+  assert.equal(f.sent.length, 1);
+  f.reconnect();
+  await assert.rejects(sent, error => error.code === 'SESSION_CONNECTION_CHANGED' && error.isSessionAuthorityRejection === undefined);
+});
+
 test('failed preparation resumes previous business and replays held events without resetting state', async () => {
   const f = fixture({ failPrepare: 'bad', onQuiesce: emit => emit('friendLandsChanged') });
   await f.core.attach(target('v1'), { revision: 1 });

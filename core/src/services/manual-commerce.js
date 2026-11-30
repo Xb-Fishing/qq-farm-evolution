@@ -495,4 +495,5 @@ if (process.env.FARM_SESSION_BUSINESS === '1') {
   guardedBagSale = wrapBusinessFunction('commerce:sale', guardedBagSale); // eslint-disable-line no-func-assign
 }
 module.exports = { runDogAutoFeeding, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
-  quoteFingerprint, shopGoodsQuote, shopPanelFields, bagItemQuote, bagSaleQuote, walletBalance, commerceAccountKey, ownership, MAX_COUNT_PER_ORDER };
+  quoteFingerprint, shopGoodsQuote, shopPanelFields, getSaleQualification, bagItemQuote, bagSaleQuote,
+  walletBalance, commerceAccountKey, ownership, MAX_COUNT_PER_ORDER };

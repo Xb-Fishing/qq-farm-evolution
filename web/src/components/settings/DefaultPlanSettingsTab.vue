@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { SellFruitScope } from '@/stores/setting'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import api from '@/api'
 import ConfirmModal from '@/components/ConfirmModal.vue'
@@ -96,6 +97,7 @@ function createAutomationSettings() {
         ticketDailyLimit: '0',
       },
       sell: false,
+      sell_fruit_scope: 'normal' as SellFruitScope,
       friend: false,
       farm_push: false,
       land_upgrade: false,
@@ -145,10 +147,15 @@ function applyPlan(data: any) {
     bagSeedPriority: Array.isArray(config.bagSeedPriority) ? [...config.bagSeedPriority] : [],
   }
   const automationDefaults = createAutomationSettings()
+  const sellFruitScope = config.automation?.sell_fruit_scope
   automationSettings.value = {
     ...automationDefaults,
     ...config,
-    automation: { ...automationDefaults.automation, ...(config.automation || {}) },
+    automation: {
+      ...automationDefaults.automation,
+      ...(config.automation || {}),
+      sell_fruit_scope: sellFruitScope === 'golden' || sellFruitScope === 'both' ? sellFruitScope : 'normal',
+    },
     kickoutRelogin: { ...automationDefaults.kickoutRelogin, ...kickoutRelogin },
   }
   autoCodeRefresh.value = {

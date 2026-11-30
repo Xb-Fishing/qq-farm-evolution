@@ -99,11 +99,17 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
     return { ...config, __revision: configRevision };
   }
   async function request(args, assertSend) {
-    assertBinding();
-    if (!loginReady) throw sessionError('SESSION_GAME_NOT_READY');
-    if (!args || typeof args.service !== 'string' || typeof args.method !== 'string'
-      || !(args.body instanceof Uint8Array)) throw sessionError('SESSION_REQUEST_INVALID');
-    if (args.configRevision !== configRevision) throw sessionError('SESSION_CONFIG_CHANGED');
+    try {
+      assertBinding();
+      if (!loginReady) throw sessionError('SESSION_GAME_NOT_READY');
+      if (!args || typeof args.service !== 'string' || typeof args.method !== 'string'
+        || !(args.body instanceof Uint8Array)) throw sessionError('SESSION_REQUEST_INVALID');
+      if (args.configRevision !== configRevision) throw sessionError('SESSION_CONFIG_CHANGED');
+    } catch (error) {
+      if (args?.service === 'gamepb.itempb.ItemService' && args.method === 'Sell'
+        && args.options?.automaticFruitSaleScope !== undefined) error.isSessionAuthorityRejection = true;
+      throw error;
+    }
     return authority.run({ assertSend: () => {
       assertSend(); if (args.configRevision !== configRevision) throw sessionError('SESSION_CONFIG_CHANGED');
     } }, () => network.sendMsgAsync(args.service, args.method, Buffer.from(args.body), args.timeout, args.options || {}));

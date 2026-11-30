@@ -71,7 +71,12 @@ function createSessionHostCore({ identity, game, createBusiness, validateTarget 
     const lease = { epoch: owner.id, connectionEpoch: args.connectionEpoch ?? game.snapshot().connectionEpoch, closed: false };
     owner.requestCount++;
     const promise = Promise.resolve().then(() => {
-      assertLease(lease);
+      try { assertLease(lease); }
+      catch (error) {
+        if (args.service === 'gamepb.itempb.ItemService' && args.method === 'Sell'
+          && args.options?.automaticFruitSaleScope !== undefined) error.isSessionAuthorityRejection = true;
+        throw error;
+      }
       return game.request(args, () => assertLease(lease));
     }).then(value => { assertLease(lease); return { value, facts: facts() }; });
     activeRequests.add(promise); owner.replies.set(sequence, { promise, signature });

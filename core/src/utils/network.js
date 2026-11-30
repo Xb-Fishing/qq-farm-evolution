@@ -330,7 +330,7 @@ function createSendContext(methodName, callback, timeout = undefined) {
     return request;
 }
 
-async function sendWithContext(serviceName, methodName, bodyBytes, request) {
+async function sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope) {
     try {
         if (!request.check()) return false;
         const beforeEncoding = sessionAuthorityError(serviceName, methodName)
@@ -342,6 +342,16 @@ async function sendWithContext(serviceName, methodName, bodyBytes, request) {
         const beforeSend = sessionAuthorityError(serviceName, methodName)
             || businessPauseError(serviceName, methodName);
         if (beforeSend) { request.finish(beforeSend); return false; }
+        if (automaticFruitSaleScope !== undefined) {
+            const store = getStoreModule();
+            const accountId = process.env.FARM_ACCOUNT_ID || '';
+            if (!store.isAutomationOn('sell', accountId) || store.getSellFruitScope(accountId) !== automaticFruitSaleScope
+                || store.getPauseRemainMs(accountId) > 0 || require('../services/own-quiet-priority').isActive()
+                || requestGovernor.urgentModeActive()) {
+                request.finish(Object.assign(new Error('自动出售设置或当前保护状态已变化'), { code: 'COMMERCE_PAUSED' }));
+                return false;
+            }
+        }
         // Recheck after all synchronous guards; their IO may consume the budget.
         if (!request.check()) return false;
         if (pendingCallbacks.size >= 10) {
@@ -397,9 +407,13 @@ function sendSceneAwareRpc(service, method, body, timeout, options) {
 /** Promise 版发送 */
 function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, options = {}) {
     return new Promise((resolve, reject) => {
+        const automaticFruitSaleScope = serviceName === 'gamepb.itempb.ItemService' && methodName === 'Sell'
+            ? options.automaticFruitSaleScope : undefined;
         const friend = requestGovernor.isFriendRequest(serviceName, methodName, bodyBytes, userState.gid);
         const request = createSendContext(methodName, (err, body, meta) => {
             if (err) {
+                // A socket.send attempt can have written bytes even if it throws.
+                if (automaticFruitSaleScope !== undefined && !request.sent) err.isLocalRequestRejection = true;
                 if (request.current() && (request.sent || err.code === 'LOCAL_REQUEST_TIMEOUT')
                     && err.code !== 'LOCAL_BUSINESS_PAUSED'
                     && err.isSessionAuthorityRejection !== true && err.isLocalRequestRejection !== true) {
@@ -441,7 +455,7 @@ function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, optio
                 request.finish(error);
                 return;
             }
-            sendWithContext(serviceName, methodName, bodyBytes, request).catch(error => request.finish(error));
+            sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope).catch(error => request.finish(error));
         } catch (error) { request.finish(error); }
     });
 }
