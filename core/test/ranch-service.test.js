@@ -537,6 +537,39 @@ test('fresh ranch roster evidence prioritizes a steal target without visiting un
   }
 });
 
+test('fresh ranch hints cannot repeatedly skip the next friend in the normal rotation', async () => {
+  const f = fixture();
+  f.realScene = true;
+  f.friendHosts.push('101', '102', '103');
+  const steal = { gid: '101' };
+  const clean = { gid: '103' };
+  f.friendRoster.push(steal, { gid: '102' }, clean);
+  await setOnlyAutomation(f, { friendSteal: true, friendClean: true, intervalMinutes: 2 });
+
+  for (const gid of ['101', '103', '102']) {
+    const observedAt = Date.now();
+    steal.ranchSummary = { canSteal: true, observedAt };
+    clean.ranchSummary = { canHelp: true, observedAt };
+    const before = f.calls.length;
+    if (gid === '102') {
+      f.service = f.make();
+      f.farmPriority = true;
+      assert.equal((await f.service.automate()).code, 'RANCH_FARM_PRIORITY');
+      assert.equal(f.calls.length, before);
+      f.farmPriority = false;
+      f.advance(30_001);
+    }
+    assert.equal((await f.service.automate()).data.skipped, true);
+    assert.equal(f.friendVisits.at(-1), gid);
+    assert.deepEqual(f.calls.slice(before), ['PlayerSceneLogin', 'EnterHomestead', 'GetRanchDetail', 'LeaveHomestead', 'PlayerSceneLogin']);
+    assert.equal(f.leases.at(-1), 8);
+    assert.equal(f.scene.snapshot().scene, 1);
+    f.advance(120_001);
+  }
+  assert.deepEqual(f.friendVisits, ['101', '103', '102']);
+  assert.equal(f.writes, 0);
+});
+
 test('an empty steal shelf still lets the same visit clean and a failed roster is reported separately', async t => {
   const records = ranchLogs(t);
   const f = fixture();

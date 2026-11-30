@@ -520,3 +520,112 @@ test('account switch removes the risk dialog and an old confirmation cannot disa
   click(oldConfirm); await flush();
   assert.equal(draft.value.requestPolicy.enabled, true); assert.equal(draft.value.requestPolicy.total60s, 70);
 });
+
+test('the real sale controls show the three choices only when enabled and recover from rejected saves', async t => {
+  const config = completeConfig();
+  config.automation.sell_fruit_scope = ['both'];
+  const page = await mountPage(t, config);
+  await section(page, '自动控制');
+  const scope = () => findAll(page.root, node => node.tag === 'select' && node.props['aria-describedby'] === 'fruit-sale-scope-help')[0];
+  assert.equal(scope(), undefined);
+  await setSwitch(page, '自动卖果实', true);
+  assert.match(textOf(page.root), /黄金果实会自动卖出换取金豆豆/);
+  assert.deepEqual(scope().options.map(option => [option.props.value, textOf(option)]), [
+    ['normal', '仅普通果实'], ['golden', '仅黄金果实'], ['both', '普通和黄金果实'],
+  ]);
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'normal');
+  scope().props['onUpdate:modelValue']('golden');
+  page.api.failure = 'response';
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'golden');
+  assert.deepEqual(page.notifications.at(-1), ['synthetic rejected save', 'danger']);
+  page.api.failure = null;
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'golden');
+  await page.reload();
+  await section(page, '自动控制');
+  assert.equal((await save(page)).automation.sell_fruit_scope, 'golden');
+  scope().props['onUpdate:modelValue']('both');
+  await setSwitch(page, '自动卖果实', false);
+  assert.equal(scope(), undefined);
+  const { sell, sell_fruit_scope: savedScope } = (await save(page)).automation;
+  assert.deepEqual([sell, savedScope], [false, 'both']);
+});
+
+test('the account sale controls publish the switch and scope together and retry a failed disk save', async t => {
+  const backend = require('../src/models/store');
+  const id = 'synthetic-sale-settings';
+  backend.applyConfigSnapshot({ automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
+  const broadcasts = [];
+  let revision = 0;
+  const provider = require('../src/runtime/data-provider').createDataProvider({
+    store: backend, getAccounts: () => ({ accounts: [{ id }] }), nextConfigRevision: () => ++revision,
+    broadcastConfigToWorkers: accountId => {
+      const { sell, sell_fruit_scope: scope } = backend.getAutomation(accountId);
+      broadcasts.push([sell, scope]);
+    },
+    callWorkerApi: () => assert.fail('configuration must not call the game'),
+  });
+  const routes = new Map();
+  const app = Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method,
+    (url, ...handlers) => routes.set(`${method} ${url}`, handlers.at(-1))]));
+  require('../src/controllers/admin-farm-resource-routes').registerAdminFarmResourceRoutes({
+    app, provider, getAccountIdFromRequest: () => id, canAccessAccount: (_req, accountId) => accountId === id,
+  });
+  const api = {
+    get: async () => ({ data: { ok: true, data: backend.getConfigSnapshot(id) } }),
+    async post(url, body) {
+      if (url === '/api/settings/save')
+        return { data: { ok: true, data: await provider.saveSettings(id, body) } };
+      assert.equal(url, '/api/automation');
+      const res = { status() { return this; }, json(value) { this.data = value; } };
+      await routes.get('post /api/automation')({ body }, res);
+      return res;
+    },
+  };
+  const { pinia, evaluateModule } = h;
+  const accountId = vue.ref(id);
+  pinia.setActivePinia(pinia.createPinia());
+  const useAccountStore = pinia.defineStore('account', () => ({ currentAccountId: accountId }));
+  const notifications = [];
+  let settingModule;
+  const resolve = spec => spec === 'vue' ? vue : spec === 'pinia' ? pinia
+    : spec === '@/api' ? { __esModule: true, default: api }
+      : spec === '@/stores/account' ? { useAccountStore } : spec === '@/stores/setting' ? settingModule
+        : spec === '@/utils/request-policy' ? evaluateModule(fs.readFileSync(path.join(WEB, 'src/utils/request-policy.ts'), 'utf8'), () => undefined) : undefined;
+  settingModule = evaluateModule(fs.readFileSync(path.join(WEB, 'src/stores/setting.ts'), 'utf8'), resolve);
+  const { useAutomationSettings } = evaluateModule(fs.readFileSync(path.join(WEB, 'src/composables/settings/useAutomationSettings.ts'), 'utf8'), resolve);
+  const Tab = compileSfcModule(path.join(WEB, 'src/components/settings/AutomationSettingsTab.vue'), resolve);
+  await settingModule.useSettingStore().fetchSettings(id);
+  const page = { root: makeNode('root') };
+  t.after(() => render(null, page.root));
+  render(vue.h({ setup() {
+    const form = useAutomationSettings({ currentAccountId: accountId, showAlert: (...args) => notifications.push(args) });
+    form.syncLocalAutomationSettings();
+    return () => vue.h(Tab, { currentAccountId: id, loading: false, saving: form.automationSaving.value,
+      settings: form.localAutomationSettings.value, autoCodeRefresh: form.localAutoCodeRefresh.value,
+      fertilizerOptions: [], fertilizerLandTypeOptions: [], onSave: form.saveAutomationSettings });
+  } }), page.root);
+  await setSwitch(page, '自动卖果实', true);
+  const control = findAll(page.root, node => node.tag === 'select' && node.props['aria-describedby'] === 'fruit-sale-scope-help')[0];
+  control.props['onUpdate:modelValue']('normal');
+
+  const rename = fs.renameSync;
+  const storeFile = h.assertWriteInsidePrivateDir(path.join(h.privateDir, 'store.json'));
+  fs.renameSync = (from, to) => {
+    if (h.assertWriteInsidePrivateDir(to) === storeFile
+      && JSON.parse(fs.readFileSync(from, 'utf8')).accountConfigs[id].automation.sell)
+      throw new Error('synthetic sale config write failed');
+    return rename(from, to);
+  };
+  try {
+    click(button(page.root, '保存自动控制')); await flush();
+    assert.match(notifications.at(-1)[0], /synthetic sale config write failed/);
+    assert.equal(backend.isAutomationOn('sell', id), false);
+    assert.equal(backend.getSellFruitScope(id), 'both');
+    assert.ok(broadcasts.every(([sell]) => sell === false));
+  } finally { fs.renameSync = rename; }
+
+  click(button(page.root, '保存自动控制')); await flush();
+  assert.deepEqual(notifications.at(-1), ['自动控制设置已保存', 'primary']);
+  assert.deepEqual(broadcasts.filter(([sell]) => sell), [[true, 'normal']]);
+  assert.equal(backend.getSellFruitScope(id), 'normal');
+});

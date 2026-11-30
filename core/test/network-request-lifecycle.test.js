@@ -14,6 +14,7 @@ const baseNow = Date.parse('2026-10-28T00:00:00Z');
 const later = () => new Promise(resolve => setImmediate(resolve));
 function createHarness(name) {
   let now = baseNow; let wallOffset = 0; let pauseMs = 0; let blockedEncoding = null; let runtimeInit = null; let replyPolicy = null;
+  let saleEnabled = true; let saleScope = 'both'; let dispatchPause = 0; let ownHarvestActive = false;
   const timers = new Map(); const transmissions = []; const attempts = []; const events = []; const logs = []; const sockets = [];
   const metrics = { successfulRpcReplies: 0, errorRpcReplies: 0, closeCalls: 0, terminateCalls: 0, websocketConstructions: 0 };
   class Clock extends Date { static now() { return now + wallOffset; } }
@@ -56,7 +57,22 @@ function createHarness(name) {
     if (blockedEncoding) await blockedEncoding.promise;
     return bytes;
   } };
-  const store = { getWirePauseRemainMs: () => pauseMs, getDeviceProtocolForAccount: () => null };
+  const store = {
+    getWirePauseRemainMs: () => pauseMs, getDeviceProtocolForAccount: () => null,
+    isAutomationOn(key, accountId) {
+      assert.equal(key, 'sell');
+      assert.equal(accountId, localProcess.env.FARM_ACCOUNT_ID);
+      return saleEnabled;
+    },
+    getSellFruitScope(accountId) {
+      assert.equal(accountId, localProcess.env.FARM_ACCOUNT_ID);
+      return saleScope;
+    },
+    getPauseRemainMs(accountId) {
+      assert.equal(accountId, localProcess.env.FARM_ACCOUNT_ID);
+      return dispatchPause;
+    },
+  };
   const replacements = {
     'node:crypto': require('node:crypto'),
     '../runtime/ranch-scene-binding': require('../src/runtime/ranch-scene-binding'),
@@ -69,6 +85,7 @@ function createHarness(name) {
     './crypto-wasm': cryptoWasm, './gateway-token': { createGatewayToken: () => 'SYNTHETIC_ONLY' },
     './tsdk-runtime': { TsdkRuntime: class { async init() { if (runtimeInit) await runtimeInit.promise; } destroy() {} } },
     '../services/request-governor': governor, '../models/store': store, '../runtime/own-quiet-wire': { install: () => ({ active: false }) },
+    '../services/own-quiet-priority': { isActive: () => ownHarvestActive },
   };
   const module = { exports: {} };
   const context = vm.createContext({ module, exports: module.exports, Buffer, Date: Clock, Math, Map, Set,
@@ -110,6 +127,9 @@ function createHarness(name) {
     advanceOnly(ms) { assert.ok(baseNow + ms >= now); now = baseNow + ms; }, jumpWall(ms) { wallOffset += ms; }, setEncrypt(fn) { cryptoWasm.encryptBuffer = fn; }, setPauseReader(fn) { store.getWirePauseRemainMs = fn; }, blockRuntimeInit() { let release; const promise = new Promise(resolve => { release = resolve; }); runtimeInit = { promise, release }; }, releaseRuntimeInit() { runtimeInit.release(); }, run(expression) { return vm.runInContext(expression, context); }, getSockets: () => sockets, setReplies(fn) { replyPolicy = fn; }, setPause(ms) { pauseMs = ms; },
     blockEncoding() { let release; const promise = new Promise(resolve => { release = resolve; }); blockedEncoding = { promise, release }; },
     async releaseEncoding() { const block = blockedEncoding; blockedEncoding = null; block.release(); await later(); },
+    setSale(enabled, scope) { saleEnabled = enabled; saleScope = scope; },
+    setDispatchPause(ms) { dispatchPause = ms; },
+    setOwnHarvestActive(active) { ownHarvestActive = active; },
   };
 }
 
@@ -127,6 +147,50 @@ test('preparation within the original deadline sends once and receives success',
   await h.at(10000); assert.equal(h.transmissions.length, 0);
   await h.releaseEncoding(); await pending;
   assert.equal(h.transmissions.length, 1); assert.equal(h.state().pending, 0);
+}));
+
+test('automatic fruit sale rechecks the account policy after encryption without affecting manual sales', () => fixture(async h => {
+  const itemService = 'gamepb.itempb.ItemService';
+  h.setReplies(value => h.respond(value));
+  for (const change of [
+    () => h.setSale(true, 'golden'),
+    () => h.setSale(false, 'both'),
+    () => h.setDispatchPause(5000),
+    () => h.setOwnHarvestActive(true),
+    () => h.governor.setUrgentMode(true, baseNow + 5000),
+  ]) {
+    h.setSale(true, 'both');
+    h.setDispatchPause(0);
+    h.setOwnHarvestActive(false);
+    h.governor.setUrgentMode(false);
+    h.blockEncoding();
+    const pending = h.network.sendMsgAsync(itemService, 'Sell', body, 2000, { automaticFruitSaleScope: 'both' });
+    const rejected = assert.rejects(pending, { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true });
+    change();
+    await h.releaseEncoding();
+    await rejected;
+    assert.equal(h.attempts.length, 0);
+  }
+  h.governor.setUrgentMode(false);
+  await h.network.sendMsgAsync(itemService, 'Sell', body);
+  h.setSale(true, 'golden');
+  await h.network.sendMsgAsync(itemService, 'Sell', body, 2000, { automaticFruitSaleScope: 'golden' });
+  assert.deepEqual(h.transmissions.map(row => row.method), ['Sell', 'Sell']);
+}));
+
+test('automatic fruit sale marks a deadline before wire as unsent and retains a socket send failure as uncertain', () => fixture(async h => {
+  const sendSale = () => h.network.sendMsgAsync('gamepb.itempb.ItemService', 'Sell', body, 100, { automaticFruitSaleScope: 'both' });
+  h.blockEncoding();
+  const unsent = assert.rejects(sendSale(), { code: 'LOCAL_REQUEST_TIMEOUT', isLocalRequestRejection: true });
+  await h.at(100);
+  await h.releaseEncoding();
+  await unsent;
+  assert.equal(h.attempts.length, 0);
+
+  let attempted = false;
+  h.socket.send = () => { attempted = true; throw new Error('synthetic write failure'); };
+  await assert.rejects(sendSale(), error => error.message === 'synthetic write failure' && error.isLocalRequestRejection === undefined);
+  assert.equal(attempted, true);
 }));
 
 test('expired preparation never sends late and the next heartbeat can recover', () => fixture(async h => {

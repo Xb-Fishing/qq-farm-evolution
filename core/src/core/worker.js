@@ -2222,9 +2222,9 @@ function bindWorkerReadyEvents() {
     // 出售收益监听
     if (onSellGain) networkEvents.off('sell', onSellGain);
     onSellGain = (sellInfo) => {
-        const gold = Number(sellInfo && sellInfo.gold || sellInfo || 0);
+        const gold = Number(sellInfo?.gold ?? sellInfo ?? 0);
         const count = Number(sellInfo && sellInfo.count || 0);
-        if (!Number.isFinite(gold) || gold <= 0) return;
+        if (sellInfo?.soldGoldenFruit !== true && !(Number.isFinite(gold) && gold > 0)) return;
         if (count > 0) recordOperation('sell', count);
     };
     networkEvents.on('sell', onSellGain);

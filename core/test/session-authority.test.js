@@ -20,6 +20,7 @@ async function control(method,args){
  if(method==='send'&&args.phase==='continue'){continueBatch();return true;}
  if(method!=='send')throw new Error('unsupported fixture control');
  return gate.run('root-batch',async()=>{
+  if(args.phase==='automatic_sale')return bridge.network.sendMsgAsync('gamepb.itempb.ItemService','Sell',Buffer.from([4]),2000,{automaticFruitSaleScope:'both'});
   if(args.phase==='before_rpc'){parentPort.postMessage({type:'phase',phase:'before_rpc'});await waiting;
    return gate.run('nested-batch',()=>bridge.network.sendMsgAsync('synthetic.Service','Write',Buffer.from([1])));}
   const result=await bridge.network.sendMsgAsync('synthetic.Service','Write',Buffer.from([2]));
@@ -71,6 +72,33 @@ for (const phase of ['before_rpc', 'settle_sent']) {
   });
 }
 
+test('a fatal automatic sale reply preserves its unsent proof without marking later shared errors', async () => {
+  let sequence = 0;
+  let requests = 0;
+  const facts = () => ({ sequence: ++sequence, host: { accountId: 'synthetic-sale' }, game: {
+    connectionEpoch: 1, configRevision: 1, connected: true, readyState: 1, socketPresent: true,
+    userState: { gid: 80 }, status: {}, clock: { serverTimeMs: 0, localTimeAtSync: 0 },
+  } });
+  const runtime = await createSessionBusinessRuntime({ target: { runtimeRoot: actorRoot }, epoch: 'synthetic-fatal-sale',
+    config: {}, facts: facts(), read: facts, query: () => ({ value: 0, facts: facts() }),
+    request: async (_id, args) => {
+      requests++;
+      assert.equal(args.options.automaticFruitSaleScope, 'both');
+      throw Object.assign(new Error('synthetic session retired before wire'),
+        { code: 'SESSION_EPOCH_RETIRED', isSessionAuthorityRejection: true });
+    } });
+  try {
+    await runtime.prepare();
+    await runtime.activate([]);
+    await assert.rejects(runtime.send({ phase: 'automatic_sale' }), {
+      code: 'SESSION_EPOCH_RETIRED', isSessionAuthorityRejection: true,
+    });
+    await assert.rejects(runtime.send({ phase: 'automatic_sale' }), error =>
+      error.code === 'SESSION_EPOCH_RETIRED' && error.isSessionAuthorityRejection === undefined);
+    assert.equal(requests, 1);
+  } finally { await runtime.terminate(); }
+});
+
 test('the real adapter refuses business before login and rechecks login/policy after asynchronous encoding', async () => {
   const filename = path.resolve(__dirname, '../src/runtime/session-game-adapter.js'); const native = createRequire(filename); const module = { exports: {} };
   const account = { id: 'synthetic-adapter', platform: 'wx', credentialGeneration: 'synthetic-grant' };
@@ -104,6 +132,9 @@ test('the real adapter refuses business before login and rechecks login/policy a
     await assert.rejects(pending, { code: 'SESSION_GAME_NOT_READY' }); assert.equal(sent, 0);
     ready(); encoding = deferred(); const stale = adapter.request(args, () => {}); adapter.syncConfig({ policy: 'second' }); encoding.resolve();
     await assert.rejects(stale, { code: 'SESSION_CONFIG_CHANGED' }); assert.equal(sent, 0);
+    const scopedSale = { ...args, service: 'gamepb.itempb.ItemService', method: 'Sell', options: { automaticFruitSaleScope: 'both' } };
+    await assert.rejects(adapter.request(scopedSale, () => {}), { code: 'SESSION_CONFIG_CHANGED', isSessionAuthorityRejection: true });
+    assert.equal(sent, 0);
     encoding = null; const fresh = { ...args, configRevision: adapter.snapshot().configRevision };
     assert.deepEqual((await adapter.request(fresh, () => {})).body, Buffer.from('ok')); assert.equal(sent, 1);
     const changed = { enabled: false, total60s: 140, friend60s: 60, method60s: 45, rosterBonusPer100: 60 };

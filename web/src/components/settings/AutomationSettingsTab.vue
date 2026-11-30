@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { SellFruitScope } from '@/stores/setting'
 import { computed, ref } from 'vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -13,6 +14,7 @@ interface AutomationSettings {
     dog_auto_feed?: boolean
     task: boolean
     sell: boolean
+    sell_fruit_scope: SellFruitScope
     friend: boolean
     farm_push: boolean
     land_upgrade: boolean
@@ -142,7 +144,24 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
         <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
         <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（不足 6 小时补 1 份现有狗粮）" />
-        <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+        <div class="min-w-0">
+          <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+          <label v-if="settings.automation.sell" class="mt-2 block text-sm text-gray-700 dark:text-gray-200">
+            自动出售范围
+            <select
+              v-model="settings.automation.sell_fruit_scope"
+              aria-describedby="fruit-sale-scope-help"
+              class="mt-1 min-h-11 w-full rounded-md border border-gray-300 bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
+            >
+              <option value="normal">仅普通果实</option>
+              <option value="golden">仅黄金果实</option>
+              <option value="both">普通和黄金果实</option>
+            </select>
+            <span id="fruit-sale-scope-help" class="mt-1 block text-xs text-gray-600 dark:text-gray-300">
+              选择包含黄金果实的范围后，符合出售条件的黄金果实会自动卖出换取金豆豆。
+            </span>
+          </label>
+        </div>
         <BaseSwitch v-model="settings.automation.friend" label="自动好友互动" />
         <BaseSwitch v-model="settings.automation.farm_push" label="推送触发巡田" />
         <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />

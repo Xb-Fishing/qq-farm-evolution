@@ -1,8 +1,9 @@
+import type { SellFruitScope } from '@/stores/setting'
 import type { Ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
-import { useSettingStore } from '@/stores/setting'
+import { normalizeSellFruitScope, useSettingStore } from '@/stores/setting'
 
 type AlertType = 'primary' | 'danger'
 
@@ -34,6 +35,7 @@ const defaultAutomation = {
     ticketDailyLimit: '0',
   },
   sell: false,
+  sell_fruit_scope: 'normal' as SellFruitScope,
   friend: false,
   farm_push: false,
   land_upgrade: false,
@@ -146,6 +148,7 @@ export function useAutomationSettings({
           }
         : { ...defaultAutomation }
 
+      localAutomationSettings.value.automation.sell_fruit_scope = normalizeSellFruitScope(settings.value.automation?.sell_fruit_scope)
       localAutomationSettings.value.automation.fertilizer_land_types = normalizeFertilizerLandTypes(localAutomationSettings.value.automation.fertilizer_land_types)
       // 奶茶自主动作策略深拷贝兜底：旧配置无该对象时补推荐默认值
       const policyDefaults = defaultAutomation.milk_tea_seed_policy

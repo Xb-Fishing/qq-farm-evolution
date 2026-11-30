@@ -79,19 +79,22 @@ function sumItems(items = []) {
 const sameItems = (a, b) => JSON.stringify(sumItems(a).map(({ id, count }) => ({ id, count })))
   === JSON.stringify(sumItems(b).map(({ id, count }) => ({ id, count })));
 
-function selectRanchFriend(candidates, cursor, actions, now = Date.now()) {
+function selectRanchFriend(candidates, cursor, actions, prioritize = true) {
   const start = cursor % candidates.length;
-  for (let offset = 0; offset < candidates.length; offset++) {
-    const index = (start + offset) % candidates.length;
-    const target = candidates[index];
-    const age = now - target.ranchSummary?.observedAt;
-    const summary = age >= 0 && age <= FRIEND_SUMMARY_MAX_AGE_MS ? target.ranchSummary : null;
-    if (actions.some(action => (action === 'stealFriend' && summary?.canSteal === true)
-      || (action === 'cleanFriend' && summary?.canHelp === true))) {
-      return { target, nextCursor: (index + 1) % candidates.length };
+  if (prioritize) {
+    const now = Date.now();
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const index = (start + offset) % candidates.length;
+      const target = candidates[index];
+      const age = now - target.ranchSummary?.observedAt;
+      const summary = age >= 0 && age <= FRIEND_SUMMARY_MAX_AGE_MS ? target.ranchSummary : null;
+      if (actions.some(action => (action === 'stealFriend' && summary?.canSteal === true)
+        || (action === 'cleanFriend' && summary?.canHelp === true))) {
+        return { target, nextCursor: (index + 1) % candidates.length, skippedRotation: offset > 0 };
+      }
     }
   }
-  return { target: candidates[start], nextCursor: (start + 1) % candidates.length };
+  return { target: candidates[start], nextCursor: (start + 1) % candidates.length, skippedRotation: false };
 }
 
 function automationLog(message, meta, warn = false) {
@@ -1222,6 +1225,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const handled = new Set();
     let target;
     let nextCursor = state.friendCursor;
+    const rotationPending = state.friendRotationPending === true;
+    let nextRotationPending = rotationPending;
     let interval = state.policy.intervalMinutes * 60000;
     try {
       const candidates = await friendCandidates();
@@ -1232,7 +1237,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         for (const slot of slots) noteAutoStatus(SLOTS[slot], 'no_ranch_friends', state.revision);
         return { skipped: true };
       }
-      ({ target, nextCursor } = selectRanchFriend(candidates, state.friendCursor, slots.map(slot => SLOTS[slot].action)));
+      const selection = selectRanchFriend(candidates, state.friendCursor, slots.map(slot => SLOTS[slot].action), !rotationPending);
+      target = selection.target;
+      // A priority visit can jump ahead once. The skipped rotation turn remains due.
+      nextRotationPending = selection.skippedRotation;
+      if (!nextRotationPending) nextCursor = selection.nextCursor;
       const scan = await visitFriend(target.gid, async scene => {
         const results = [];
         const friendName = target.name || String(scene.friend.name || '').slice(0, 42);
@@ -1268,7 +1277,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         || (failure.isGovernedRejection ? 'request_budget' : 'read_failed');
       if (['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason)) {
         // An interrupted visit can be retried on the next worker tick without losing its place.
-        nextCursor = handled.size ? nextCursor : state.friendCursor;
+        if (!handled.size) {
+          nextCursor = state.friendCursor;
+          nextRotationPending = rotationPending;
+        }
         interval = AUTOMATION_TICK_MS;
       }
       for (const slot of slots) {
@@ -1280,6 +1292,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const latest = read();
       if (latest.automation?.revision === state.revision) {
         latest.automation.friendCursor = nextCursor;
+        latest.automation.friendRotationPending = nextRotationPending;
         latest.automation.friendNextAt = now() + interval;
         save(latest);
       }
