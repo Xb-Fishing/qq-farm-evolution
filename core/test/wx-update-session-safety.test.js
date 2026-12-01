@@ -15,7 +15,7 @@ const { createWxRestartCoordinator, consumeWxRestartHandoff } = require('../src/
 test.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
 
 function adapterFixture({ failSave = false, Service = WxLoginService } = {}) {
-  let stored = { id: 'fixture-account', username: 'fixture-owner', wxid: 'fixture-openid',
+  let stored = { id: 'fixture-account', username: 'fixture-owner', platform: 'wx', wxid: 'fixture-openid',
     autoLogin: true, loginBuffer: 'old-buffer', refreshtoken: 'old-refresh', accesstoken: 'old-access', wxCredentialLastSuccessAt: 100 };
   const logs = [];
   const modules = {
@@ -35,7 +35,8 @@ function adapterFixture({ failSave = false, Service = WxLoginService } = {}) {
   }, { filename });
   return { read: () => stored, run: () => module.exports.keepWxCredentialAlive(stored), logs,
     patch: fields => { stored = { ...stored, ...fields }; },
-    runCode: options => module.exports.getFarmCode(stored.wxid, { accountId: stored.id, ...options }) };
+    runCode: options => module.exports.getFarmCode(stored.wxid, { accountId: stored.id, ...options }),
+    withLock: operation => module.exports.withAccountCredentialLock(stored.wxid, stored.id, operation) };
 }
 
 test('rotated tokens are durable before a pending buffer HTTP request; buffer refusal does not renew successful-login time', async () => {
@@ -73,6 +74,46 @@ test('rotated tokens are durable before a pending buffer HTTP request; buffer re
     assert.equal(scrubbed.refreshStageCompleted, true);
     assert.equal(scrubbed.accesstoken, '[REDACTED]');
     assert.equal(scrubbed.code, '[REDACTED]');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('pending WeChat keepalive rechecks the platform after getting the account lock', async () => {
+  const originalFetch = globalThis.fetch;
+  const fixture = adapterFixture();
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests += 1;
+    throw new Error('unexpected network request');
+  };
+  try {
+    const switchPlatform = fixture.withLock(() => fixture.patch({ platform: 'qq', credentialGeneration: 'qq-fixture' }));
+    const keepalive = fixture.run();
+    await switchPlatform;
+    const result = await keepalive;
+    assert.equal(result.superseded, true);
+    assert.equal(requests, 0);
+    assert.equal(fixture.read().refreshtoken, 'old-refresh');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('late WeChat rotation for a rebound account cannot write credentials or request the login buffer', async () => {
+  const originalFetch = globalThis.fetch;
+  const fixture = adapterFixture();
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests += 1;
+    fixture.patch({ platform: 'qq', credentialGeneration: 'qq-fixture' });
+    return new Response(JSON.stringify({ code: 0, user_info: {
+      access_token: 'late', refresh_token: 'stale', expires_in: 7200,
+    } }));
+  };
+  try {
+    const result = await fixture.run();
+    assert.equal(result.superseded, true);
+    assert.equal(requests, 1);
+    assert.equal(fixture.read().refreshtoken, 'old-refresh');
+    assert.equal(fixture.read().accesstoken, 'old-access');
+    assert.equal(fixture.read().loginBuffer, 'old-buffer');
   } finally { globalThis.fetch = originalFetch; }
 });
 

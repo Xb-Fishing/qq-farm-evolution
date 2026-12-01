@@ -75,6 +75,7 @@ test('被踢等待接管期间继续滚动长凭据但不提前申请 Code 或�
     const account = {
         id: 'offline-credential-test',
         name: 'Offline credential fixture',
+        platform: 'wx',
         wxid: 'wx-fixture',
         loginBuffer: 'login-buffer-fixture',
         refreshtoken: 'refresh-token-fixture',
@@ -124,6 +125,7 @@ test('保活临时失败使用受控短重试，不等下一个常规到期窗�
     const account = {
         id: 'credential-retry-test',
         name: 'Credential retry fixture',
+        platform: 'wx',
         wxid: 'wx-retry-fixture',
         loginBuffer: 'login-buffer-fixture',
         refreshtoken: 'refresh-token-fixture',
@@ -173,6 +175,7 @@ test('明确授权失效且 refresh token 已滚动时不重复排程接管', as
     const account = {
         id: 'definitive-kickout-test',
         name: 'Definitive credential fixture',
+        platform: 'wx',
         wxid: 'wx-definitive-test',
         loginBuffer: 'login-buffer-fixture',
         refreshtoken: 'r-old-fixture',

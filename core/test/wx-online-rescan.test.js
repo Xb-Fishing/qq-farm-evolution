@@ -380,7 +380,7 @@ test('旧进程迟到 message/exit 不得改新 Worker 状态、清其请求或�
 // ─────────────────────────────────────────────────────────────
 
 test('新扫码保存后旧续期迟到：不回写旧 Code、不挂旧重启', async () => {
-  const account = { id: 'fixture-refresh', name: 'Refresh', wxid: 'wx-fixture',
+  const account = { id: 'fixture-refresh', name: 'Refresh', platform: 'wx', wxid: 'wx-fixture',
     loginBuffer: 'scan-buffer', refreshtoken: 'scan-refresh',
     wxCredentialExpiresAt: Date.now() - 1000, code: 'scan-session-code' };
   const writes = [];

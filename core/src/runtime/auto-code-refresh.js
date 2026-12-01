@@ -124,6 +124,18 @@ function createAutoCodeRefreshService(deps) {
     return accounts.find(acc => String(acc.id) === String(accountId));
   }
 
+  function findWxAuthorization(accountId) {
+    const account = findAccount(accountId);
+    if (account?.platform !== 'wx') return null;
+    return account.credentialGeneration ? account : (store.ensureAccountSessionMetadata?.(account.id) || account);
+  }
+
+  function isCurrentWxAuthorization(original, current = findAccount(original.id)) {
+    return original.platform === 'wx' && current?.platform === 'wx'
+      && current.username === original.username && current.wxid === original.wxid
+      && current.credentialGeneration === original.credentialGeneration;
+  }
+
   function isDefinitiveCredentialFailure(error) {
     return typeof wxLoginAdapter.isDefinitiveWxCredentialError === 'function'
       && wxLoginAdapter.isDefinitiveWxCredentialError(error && error.message ? error.message : error);
@@ -232,15 +244,11 @@ function createAutoCodeRefreshService(deps) {
     const key = String(accountId);
     const generation = keepaliveGeneration.get(key) || 0;
     const authorizationGeneration = credentialGeneration.get(key) || 0;
-    const original = findAccount(key);
-    if (!original || isCredentialBlocked(key)
+    const original = findWxAuthorization(key);
+    if (original?.platform !== 'wx' || isCredentialBlocked(key)
       || (store.isAccountAutoLogin && !store.isAccountAutoLogin(original))) return null;
-    const binding = JSON.stringify([original.id, original.username || '', original.wxid || '']);
-    const credentialGuard = () => {
-      const current = findAccount(key);
-      return (credentialGeneration.get(key) || 0) === authorizationGeneration && current
-        && JSON.stringify([current.id, current.username || '', current.wxid || '']) === binding;
-    };
+    const credentialGuard = () => (credentialGeneration.get(key) || 0) === authorizationGeneration
+      && isCurrentWxAuthorization(original);
     const guard = () => credentialGuard() && (keepaliveGeneration.get(key) || 0) === generation
       && (!store.isAccountAutoLogin || store.isAccountAutoLogin(findAccount(key)))
       && !isCredentialBlocked(key) && (!options.guard || options.guard());
@@ -258,17 +266,23 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function isRestartGenerationCurrent(accountId, generation) {
-    return (keepaliveGeneration.get(String(accountId)) || 0) === generation
+    return findAccount(accountId)?.platform === 'wx'
+      && (keepaliveGeneration.get(String(accountId)) || 0) === generation
       && !isCredentialBlocked(accountId);
   }
 
   async function refreshAccountCode(accountId, reason = 'timer') {
     const key = String(accountId);
+    const account = findWxAuthorization(key);
+    if (account?.platform !== 'wx') return false;
+    // 收到登录失效时的首次换码也受断线自动恢复开关控制。
+    if (reason === 'ws_400' && (!normalizeConfig(key).enabled || !String(account.wxid || '').trim())) return false;
     const generation = keepaliveGeneration.get(key) || 0;
     const existing = codeRefreshes.get(key);
-    if (existing && existing.generation === generation) return existing.task;
-    const task = performCodeRefresh(accountId, reason);
-    const entry = { generation, task };
+    if (existing && existing.generation === generation
+      && isCurrentWxAuthorization(existing.account, account)) return existing.task;
+    const task = performCodeRefresh(account, reason);
+    const entry = { generation, account, task };
     codeRefreshes.set(key, entry);
     try {
       return await task;
@@ -277,15 +291,16 @@ function createAutoCodeRefreshService(deps) {
     }
   }
 
-  async function performCodeRefresh(accountId, reason) {
+  async function performCodeRefresh(original, reason) {
+    let account = original;
+    const accountId = original.id;
     const key = String(accountId);
     const generation = keepaliveGeneration.get(key) || 0;
-    const stillCurrent = () => (keepaliveGeneration.get(key) || 0) === generation;
-    let account = findAccount(accountId);
-    if (!account) return false;
+    const credentialGuard = () => isCurrentWxAuthorization(original);
+    const stillCurrent = () => (keepaliveGeneration.get(key) || 0) === generation && credentialGuard();
     const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
     if (typeof controls.tryAdoptAccountSession === 'function') {
-      const adoption = await controls.tryAdoptAccountSession(account);
+      const adoption = await controls.tryAdoptAccountSession(account, { isCurrent: stillCurrent });
       if (!stillCurrent()) return false;
       if (adoption.state === 'adopted'
         && (!account.credentialGeneration || adoption.facts?.game?.loginCredentialGeneration === account.credentialGeneration)) return true;
@@ -321,7 +336,7 @@ function createAutoCodeRefreshService(deps) {
       const expiresAt = Number(account.wxCredentialExpiresAt) || 0;
       const credentialNearExpiry = expiresAt <= 0 || expiresAt <= Date.now() + WX_KEEPALIVE_AHEAD_MAX_MS;
       if (credentialNearExpiry && account.loginBuffer && account.refreshtoken) {
-        const keptAlive = await keepCredentialAlive(account);
+        const keptAlive = await keepCredentialAlive(account, { shouldStart: stillCurrent });
         if (!stillCurrent()) return false;
         if (keptAlive && !keptAlive.Success
           && (keptAlive.definitive === true || isDefinitiveCredentialFailure(keptAlive.Message))) {
@@ -329,16 +344,18 @@ function createAutoCodeRefreshService(deps) {
           error.definitive = true;
           throw error;
         }
-        if (keptAlive && keptAlive.Success) account = findAccount(accountId) || account;
+        if (keptAlive?.Success) account = findAccount(accountId);
       }
-      const code = await requestFarmCode(account, wxConfig);
+      const code = await requestFarmCode(account, wxConfig, stillCurrent, {
+        credentialGuard, intentKey: `refresh:${generation}:${original.credentialGeneration || ''}`,
+      });
       if (!stillCurrent()) return false;
       // 只写本轮生成的 Code；断线保活可能刚刚滚动过 loginBuffer/token，
       // 不能用函数开头读取的旧 account 快照把新长凭据覆盖回去。
       const previousCode = String(account.code || '');
       addOrUpdateAccount({ id: account.id, code });
       const persistedAccount = findAccount(accountId);
-      const nextAccount = persistedAccount || { ...account, code };
+      if (persistedAccount?.code !== code || !isCurrentWxAuthorization(original, persistedAccount)) return false;
       if (persistedAccount && persistedAccount.code === code && previousCode !== String(code)) {
         try {
           require('../services/daily-events').recordAutomationEvent(account.id, 'login',
@@ -348,7 +365,8 @@ function createAutoCodeRefreshService(deps) {
 
       const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
       if (typeof controls.restartWorker === 'function') {
-        const started = await controls.restartWorker(nextAccount);
+        const started = await controls.restartWorker(persistedAccount, { isCurrent: credentialGuard });
+        if (!credentialGuard()) return false;
         if (started === false) throw new Error('账号启动被拒绝');
       }
 
@@ -389,29 +407,35 @@ function createAutoCodeRefreshService(deps) {
     const taskName = getKeepaliveTaskName(accountId);
     scheduler.clear(taskName);
 
-    const account = findAccount(accountId);
-    if (!account || !account.loginBuffer || !account.refreshtoken) return false;
+    const account = findWxAuthorization(accountId);
+    if (account?.platform !== 'wx' || !account.wxid || !account.loginBuffer || !account.refreshtoken) return false;
     if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
     if (isCredentialBlocked(accountId)) return false;
 
+    const currentKeepaliveAccount = () => {
+      if (keepaliveGeneration.get(accountKey) !== generation) return null;
+      const current = findAccount(accountId);
+      if (!current || !isCurrentWxAuthorization(account, current) || !current.loginBuffer || !current.refreshtoken
+        || (store.isAccountAutoLogin && !store.isAccountAutoLogin(current)) || isCredentialBlocked(accountId)) return null;
+      return current;
+    };
+
     let consecutiveFailures = 0;
     const scheduleNextKeepalive = (reason = 'normal') => {
-      if (keepaliveGeneration.get(accountKey) !== generation) return;
-      const scheduledAccount = findAccount(accountId);
-      if (!scheduledAccount || !scheduledAccount.loginBuffer || !scheduledAccount.refreshtoken) return;
+      const scheduledAccount = currentKeepaliveAccount();
+      if (!scheduledAccount) return;
       const delayMs = getCredentialKeepaliveDelayMs(scheduledAccount, {
         reason,
         failureCount: consecutiveFailures,
         now: Date.now(),
       });
       scheduler.setTimeoutTask(taskName, delayMs, async () => {
-        if (keepaliveGeneration.get(accountKey) !== generation) return;
-        const latest = findAccount(accountId);
-        if (!latest || !latest.loginBuffer || !latest.refreshtoken) return;
+        const latest = currentKeepaliveAccount();
+        if (!latest) return;
         let nextReason = 'normal';
         try {
-          const result = await keepCredentialAlive(latest);
-          if (keepaliveGeneration.get(accountKey) !== generation) return;
+          const result = await keepCredentialAlive(latest, { shouldStart: () => !!currentKeepaliveAccount() });
+          if (result?.superseded || !currentKeepaliveAccount()) return;
           if (!result.Success) {
             consecutiveFailures += 1;
             nextReason = result.definitive === true || isDefinitiveCredentialFailure(result.Message)
@@ -426,7 +450,7 @@ function createAutoCodeRefreshService(deps) {
             consecutiveFailures = 0;
           }
         } catch (error) {
-          if (keepaliveGeneration.get(accountKey) !== generation) return;
+          if (!currentKeepaliveAccount()) return;
           consecutiveFailures += 1;
           nextReason = isDefinitiveCredentialFailure(error) ? 'definitive' : 'retry';
           if (nextReason === 'definitive') blockCredential(accountId);
@@ -471,20 +495,20 @@ function createAutoCodeRefreshService(deps) {
     scheduler.clear(`relogin_${String(accountId || '')}`);
 
     const account = findAccount(accountId);
-    if (account && store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) {
+    if (account?.platform !== 'wx' || (store.isAccountAutoLogin && !store.isAccountAutoLogin(account))) {
       clearEnableNotices(accountId);
       return;
     }
-    if (account && isCredentialBlocked(accountId)) {
+    if (isCredentialBlocked(accountId)) {
       log('系统', `微信授权已失效，等待重新扫码后再登录: ${account.name}`, {
         accountId: String(accountId), accountName: account.name,
       });
       return;
     }
-    if (!account || !String(account.wxid || '').trim()) {
+    if (!String(account.wxid || '').trim()) {
       log('系统', '自动刷新 Code 未启动: 账号缺少 wxid', {
         accountId: String(accountId),
-        accountName: account && account.name || '',
+        accountName: account.name,
       });
       return;
     }
@@ -577,8 +601,8 @@ function createAutoCodeRefreshService(deps) {
    * @returns {boolean} 是否已排程
    */
   function scheduleKickoutRelogin(accountId, reason = 'kickout', sessionMs = 0) {
-    const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
+    const account = findWxAuthorization(accountId);
+    if (account?.platform !== 'wx' || !account.loginBuffer || !String(account.wxid || '').trim()) return false;
     if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
     if (isCredentialBlocked(accountId)) return false;
     const recovery = getRecoveryState(accountId);
@@ -598,8 +622,10 @@ function createAutoCodeRefreshService(deps) {
     const taskName = `relogin_${key}`;
     scheduler.clear(taskName);
     scheduler.setTimeoutTask(taskName, delayMs, () => {
+      if (!isCurrentWxAuthorization(account)) return;
       const generation = keepaliveGeneration.get(String(accountId)) || 0;
-      const stillCurrent = () => (keepaliveGeneration.get(String(accountId)) || 0) === generation;
+      const stillCurrent = () => (keepaliveGeneration.get(String(accountId)) || 0) === generation
+        && isCurrentWxAuthorization(account);
       Promise.resolve(refreshAccountCode(accountId, reason)).then((ok) => {
         // 换 Code 失败时不能把这次定时任务消费掉，否则账号会永久停在离线状态。
         // 由统一熔断规则决定是否继续排程，成功后 startWorker 会清理旧任务。
@@ -624,8 +650,8 @@ function createAutoCodeRefreshService(deps) {
   function scheduleRelogin(accountId, reason = 'offline') {
     const cfg = normalizeConfig(accountId);
     if (!cfg.enabled) return false;
-    const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
+    const account = findWxAuthorization(accountId);
+    if (account?.platform !== 'wx' || !account.loginBuffer || !String(account.wxid || '').trim()) return false;
     if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
     if (isCredentialBlocked(accountId)) return false;
     const recovery = getRecoveryState(accountId);
@@ -638,8 +664,10 @@ function createAutoCodeRefreshService(deps) {
     const taskName = `relogin_${String(accountId || '')}`;
     scheduler.clear(taskName);
     scheduler.setTimeoutTask(taskName, cfg.intervalMinutes * 60000, () => {
+      if (!isCurrentWxAuthorization(account)) return;
       const generation = keepaliveGeneration.get(String(accountId)) || 0;
-      const stillCurrent = () => (keepaliveGeneration.get(String(accountId)) || 0) === generation;
+      const stillCurrent = () => (keepaliveGeneration.get(String(accountId)) || 0) === generation
+        && isCurrentWxAuthorization(account);
       Promise.resolve(refreshAccountCode(accountId, reason)).then((ok) => {
         // 失败后继续按原间隔排程，直到每日/连续失败熔断；成功后由
         // scheduleAccount 清掉该任务并重新挂载在线保活。

@@ -22,7 +22,7 @@ const service_1 = require("./wx-login/service");
  * 微信登录适配层（vxcode 风格接口）
  * 内部实现：纯 Node 进程内应用宝协议（wx-login service，MMTLS）
  */
-const { getAccounts, addOrUpdateAccount } = require('../models/store');
+const { getAccounts, addOrUpdateAccount, ensureAccountSessionMetadata } = require('../models/store');
 const logger = (0, logger_1.createModuleLogger)('wx-login-adapter');
 // 农场小游戏 appid（与 ACE 反作弊 tsdk MINI_PROGRAM_APP_ID 一致）
 const TARGET_APP_ID = 'wx5306c5978fdb76e4';
@@ -623,13 +623,29 @@ async function getAccountAvatar(openid) {
  * 微信凭证主动保活：用账号 refreshtoken 刷新 loginBuffer + token。
  * 调度层按服务端 expires_in 只在即将过期时调用；这里只负责一次原子滚动与持久化。
  */
-async function keepWxCredentialAlive(acc) {
-    const account = asRecord(acc);
+async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
+    let account = asRecord(acc);
     if (!account.wxid || !account.refreshtoken || !account.loginBuffer) {
         return { Success: false, Message: '缺少微信凭证（refreshtoken/loginBuffer），请重新扫码登录', definitive: true };
     }
     return withAccountCredentialLock(account.wxid, account.id, async () => {
-        const latestAccount = findAccountByWxid(account.wxid, account.id) || account;
+        const cancelled = { Success: false, superseded: true, Message: '微信账号绑定已变更或任务已取消' };
+        const currentAccount = () => {
+            const current = findAccountByWxid(account.wxid, account.id);
+            return current?.platform === 'wx' && account.platform === 'wx'
+                && current.username === account.username
+                && current.credentialGeneration === account.credentialGeneration ? current : null;
+        };
+        let latestAccount = currentAccount();
+        if (!latestAccount || (shouldStart && !shouldStart())) return cancelled;
+        if (!latestAccount.loginBuffer || !latestAccount.refreshtoken) return cancelled;
+        if (!latestAccount.credentialGeneration && typeof ensureAccountSessionMetadata === 'function') {
+            const initialized = ensureAccountSessionMetadata(latestAccount.id);
+            if (!initialized) return cancelled;
+            account = initialized;
+            latestAccount = initialized;
+        }
+
         try {
             const refreshed = await wxLogin.refreshLoginBuffer({
                 openid: String(latestAccount.wxid),
@@ -637,16 +653,16 @@ async function keepWxCredentialAlive(acc) {
                 accesstoken: String(latestAccount.accesstoken || ''),
                 cookies: new Map(),
             }, {
+                shouldContinue: () => !!currentAccount(),
                 onCredentialsRefreshed: async (checkpoint) => {
-                    const current = findAccountByWxid(account.wxid, account.id);
-                    if (!current || String(current.username || '') !== String(latestAccount.username || ''))
-                        throw new Error('微信账号绑定已变更');
+                    if (!currentAccount()) throw new Error(cancelled.Message);
                     persistCredentialFields(account.id, {
                         refreshtoken: checkpoint.refreshtoken, accesstoken: checkpoint.accesstoken,
                         ...buildCredentialMetadata(checkpoint, latestAccount, false),
                     });
                 },
             });
+            if (!currentAccount()) return cancelled;
             if (typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({
                     id: account.id,
@@ -668,6 +684,7 @@ async function keepWxCredentialAlive(acc) {
             };
         }
         catch (error) {
+            if (!currentAccount()) return cancelled;
             const rotatedError = asRotatedCredentialError(error);
             if ((rotatedError.refreshtoken || rotatedError.accesstoken) && typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({

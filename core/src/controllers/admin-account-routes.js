@@ -18,7 +18,7 @@ function isAdminUser(user) {
 }
 
 function hasWxRefreshIdentity(account) {
-  return !!String((account && account.wxid) || "").trim();
+  return account?.platform === "wx" && !!String(account.wxid || "").trim();
 }
 
 const PROTECTED_WX_CREDENTIAL_FIELDS = [
@@ -357,11 +357,13 @@ function registerAdminAccountRoutes({
           error.statusCode = 403;
           throw error;
         }
+        const before = isUpdate ? lookup(nextAccount.id) : null;
         const saved = addOrUpdateAccount(nextAccount, { newAuthorization: wxScan });
         if (wxScan) wxLoginAdapter.consumePendingWxInfo(body.wxSessionId, body.wxid, currentUser.username);
-        if (existingWxScan && typeof provider.invalidateAccountCredentialTasks === "function") {
-          // Fence old async completions before the credential lock is released.
-          provider.invalidateAccountCredentialTasks(nextAccount.id);
+        if (before?.platform === "wx" && typeof provider.invalidateAccountCredentialTasks === "function") {
+          const after = saved.accounts.find(account => String(account.id) === String(nextAccount.id));
+          const rebound = after && (after.platform !== "wx" || after.wxid !== before.wxid || after.username !== before.username);
+          if (existingWxScan || rebound) provider.invalidateAccountCredentialTasks(nextAccount.id);
         }
         return saved;
       };
