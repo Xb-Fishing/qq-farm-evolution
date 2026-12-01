@@ -17,18 +17,19 @@ function deferred() {
   return { promise, resolve };
 }
 function fixture(t, keepAlive = async () => ({ Success: true })) {
-  const account = { id: 'runtime-fixture', name: 'Fixture', wxid: 'fixture',
+  const account = { id: 'runtime-fixture', name: 'Fixture', platform: 'wx', wxid: 'fixture',
     loginBuffer: 'fixture-buffer', refreshtoken: 'fixture-refresh',
     wxCredentialExpiresAt: Date.now() + 2 * 3600000 };
   const counters = { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 };
   const notices = [];
+  const config = { enabled: true };
   const original = adapter.getFarmCode;
   adapter.getFarmCode = async () => {
     counters.codeCalls += 1;
     return { Success: true, Data: { code: 'fixture-code' } };
   };
   const svc = createAutoCodeRefreshService({
-    store: { isAccountAutoLogin: () => true, getAutoCodeRefresh: () => ({ enabled: true }),
+    store: { isAccountAutoLogin: () => true, getAutoCodeRefresh: () => config,
       getKickoutRelogin: () => ({ delayMinutes: 0.00001 }) },
     getAccounts: () => ({ accounts: [account] }),
     addOrUpdateAccount: patch => { Object.assign(account, patch); counters.writes += 1; },
@@ -38,7 +39,7 @@ function fixture(t, keepAlive = async () => ({ Success: true })) {
     log: (_tag, message) => notices.push(message), addAccountLog: () => {},
   });
   t.after(() => { svc.stopAccount(account.id); adapter.getFarmCode = original; });
-  return { account, counters, svc, notices };
+  return { account, config, counters, svc, notices };
 }
 const tasksFor = id => getSchedulerRegistrySnapshot('auto_code_refresh').schedulers
   .flatMap(s => s.tasks.map(task => task.name)).filter(name => name.endsWith(`_${id}`));
@@ -63,7 +64,7 @@ test('保存后账号消失或保存未生效时不借业务fallback伪造今日
   adapter.getFarmCode = async () => ({ Success: true, Data: { code: 'unpersisted-result' } });
   try {
     for (const variant of ['missing', 'unchanged']) {
-      const account = { id: `persist-observe-${variant}`, code: 'old-value', name: 'Fixture', wxid: 'fixture',
+      const account = { id: `persist-observe-${variant}`, code: 'old-value', name: 'Fixture', platform: 'wx', wxid: 'fixture',
         loginBuffer: 'fixture-buffer', wxCredentialExpiresAt: Date.now() + 2 * 3600000 };
       let attemptedSave = false;
       const svc = createAutoCodeRefreshService({
@@ -129,6 +130,40 @@ test('并发恢复只换一次 Code 并重启一次 Worker', async (t) => {
   assert.deepEqual(await Promise.all([first, second]), [true, true]);
   assert.equal(counters.codeCalls, 1);
   assert.equal(counters.writes, 1);
+  assert.equal(counters.restarts, 1);
+});
+
+test('QQ 登录失效时跳过微信换码、保活和重登排程', async (t) => {
+  const { account, config, counters, svc, notices } = fixture(t);
+  account.platform = 'qq';
+  account.wxid = '';
+  config.enabled = false;
+  assert.equal(await svc.refreshAccountCode(account.id, 'ws_400'), false);
+  svc.scheduleAccount(account.id);
+  assert.deepEqual(notices, []);
+
+  // 默认方案打开开关或账号残留微信字段时，仍以登录平台为准。
+  config.enabled = true;
+  account.wxid = 'stale-wxid';
+  assert.equal(await svc.refreshAccountCode(account.id, 'ws_400'), false);
+  assert.equal(svc.scheduleRelogin(account.id, 'ws_400_refresh_failed'), false);
+  assert.equal(svc.scheduleKickoutRelogin(account.id, 'kickout:test'), false);
+  svc.scheduleAccount(account.id);
+  assert.deepEqual(tasksFor(account.id), []);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(counters, { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 });
+});
+
+test('关闭微信断线自动恢复时跳过 400 换码，仍可手动重连', async (t) => {
+  const { account, config, counters, svc, notices } = fixture(t);
+  config.enabled = false;
+  assert.equal(await svc.refreshAccountCode(account.id, 'ws_400'), false);
+  assert.equal(svc.scheduleRelogin(account.id, 'ws_400_refresh_failed'), false);
+  assert.deepEqual(tasksFor(account.id), []);
+  assert.deepEqual(notices, []);
+  assert.deepEqual(counters, { writes: 0, restarts: 0, codeCalls: 0, keepCalls: 0 });
+  assert.equal(await svc.refreshAccountCode(account.id, 'manual_relogin'), true);
+  assert.equal(counters.codeCalls, 1);
   assert.equal(counters.restarts, 1);
 });
 

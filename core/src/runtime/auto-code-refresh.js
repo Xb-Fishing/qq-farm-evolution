@@ -264,10 +264,14 @@ function createAutoCodeRefreshService(deps) {
 
   async function refreshAccountCode(accountId, reason = 'timer') {
     const key = String(accountId);
+    const account = findAccount(key);
+    if (account?.platform !== 'wx') return false;
+    // 收到登录失效时的首次换码也受断线自动恢复开关控制。
+    if (reason === 'ws_400' && (!normalizeConfig(key).enabled || !String(account.wxid || '').trim())) return false;
     const generation = keepaliveGeneration.get(key) || 0;
     const existing = codeRefreshes.get(key);
     if (existing && existing.generation === generation) return existing.task;
-    const task = performCodeRefresh(accountId, reason);
+    const task = performCodeRefresh(account, reason);
     const entry = { generation, task };
     codeRefreshes.set(key, entry);
     try {
@@ -277,12 +281,11 @@ function createAutoCodeRefreshService(deps) {
     }
   }
 
-  async function performCodeRefresh(accountId, reason) {
+  async function performCodeRefresh(account, reason) {
+    const accountId = account.id;
     const key = String(accountId);
     const generation = keepaliveGeneration.get(key) || 0;
     const stillCurrent = () => (keepaliveGeneration.get(key) || 0) === generation;
-    let account = findAccount(accountId);
-    if (!account) return false;
     const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
     if (typeof controls.tryAdoptAccountSession === 'function') {
       const adoption = await controls.tryAdoptAccountSession(account);
@@ -471,20 +474,20 @@ function createAutoCodeRefreshService(deps) {
     scheduler.clear(`relogin_${String(accountId || '')}`);
 
     const account = findAccount(accountId);
-    if (account && store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) {
+    if (account?.platform !== 'wx' || (store.isAccountAutoLogin && !store.isAccountAutoLogin(account))) {
       clearEnableNotices(accountId);
       return;
     }
-    if (account && isCredentialBlocked(accountId)) {
+    if (isCredentialBlocked(accountId)) {
       log('系统', `微信授权已失效，等待重新扫码后再登录: ${account.name}`, {
         accountId: String(accountId), accountName: account.name,
       });
       return;
     }
-    if (!account || !String(account.wxid || '').trim()) {
+    if (!String(account.wxid || '').trim()) {
       log('系统', '自动刷新 Code 未启动: 账号缺少 wxid', {
         accountId: String(accountId),
-        accountName: account && account.name || '',
+        accountName: account.name,
       });
       return;
     }
@@ -578,7 +581,7 @@ function createAutoCodeRefreshService(deps) {
    */
   function scheduleKickoutRelogin(accountId, reason = 'kickout', sessionMs = 0) {
     const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
+    if (account?.platform !== 'wx' || !account.loginBuffer || !String(account.wxid || '').trim()) return false;
     if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
     if (isCredentialBlocked(accountId)) return false;
     const recovery = getRecoveryState(accountId);
@@ -625,7 +628,7 @@ function createAutoCodeRefreshService(deps) {
     const cfg = normalizeConfig(accountId);
     if (!cfg.enabled) return false;
     const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
+    if (account?.platform !== 'wx' || !account.loginBuffer || !String(account.wxid || '').trim()) return false;
     if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
     if (isCredentialBlocked(accountId)) return false;
     const recovery = getRecoveryState(accountId);
