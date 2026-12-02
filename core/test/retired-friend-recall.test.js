@@ -145,3 +145,54 @@ test('real Activity registry leaves retired requests unmatched and retains live 
   assert.equal(relistScan.online.groups.find(group => group.id === relisted.id)?.reviewKind, 'candidate');
   assert.deepEqual(calls, ['List', relisted.id, root.id, 'Bag', 'Calendar']);
 });
+
+test('shared scanner recognizes deployed sweet potato nodes and checks each active root once', async t => {
+  const { registerAdminActivityRoutes } = require('../src/controllers/admin-activity-routes');
+  const monitor = require('../src/services/activity-update-monitor');
+  const app = require('express')();
+  t.after(() => monitor.stopActivityUpdateMonitor());
+  const endTime = Math.floor(Date.now() / 1000) + 600;
+  const potato = { id: 2026111707, parentId: 0, visible: true, endTime };
+  const main = { ...potato, id: 2026111708, parentId: potato.id };
+  const unknown = { ...potato, id: 9099123101, parentId: potato.id };
+  let list = [potato, main];
+  const calls = [];
+  const provider = {
+    getStatus: () => ({ connection: { connected: true } }),
+    isAccountRunning: () => true,
+    getAccounts: () => ({ accounts: [{ id: 'synthetic-account', running: true }] }),
+    getActivityDiscoveryList: async () => { calls.push('List'); return list; },
+    getActivityGroupSnapshot: async (_account, activityId) => {
+      calls.push(activityId);
+      const root = list.find(node => node.id === activityId);
+      return root ? { ...root, children: list.filter(node => node.parentId === activityId) } : root;
+    },
+    getBag: async () => { calls.push('Bag'); return {}; },
+  };
+  registerAdminActivityRoutes({ app, provider, store: {}, getAccountIdFromRequest: () => 'synthetic-account',
+    canAccessAccount: () => true, requireAdminToken: (_req, _res, next) => next() });
+  const registered = await monitor.runActivityUpdateScan();
+  assert.deepEqual(registered.unknownActivityIds, []);
+  assert.deepEqual(registered.online.checkedActivityIds, [potato.id]);
+  assert.deepEqual(registered.online.groups, [{ ...potato, children: [main], reviewKind: 'known-active' }]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
+
+  list.push(unknown);
+  const mixed = await monitor.runActivityUpdateScan();
+  assert.deepEqual(mixed.unknownActivityIds, [unknown.id]);
+  assert.deepEqual(mixed.online.checkedActivityIds, [potato.id]);
+  assert.deepEqual(mixed.online.groups, [{ ...potato, children: [main, unknown], reviewKind: 'candidate' }]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
+
+  list = list.map(node => ({ ...node, endTime: endTime - 601 }));
+  const expired = await monitor.runActivityUpdateScan();
+  assert.deepEqual(expired.online.checkedActivityIds, []);
+  assert.ok(expired.endedActivityIds.includes(potato.id));
+  assert.deepEqual(calls.splice(0), ['List', 'Bag']);
+
+  list = [main, unknown];
+  const orphaned = await monitor.runActivityUpdateScan();
+  assert.deepEqual(orphaned.online.checkedActivityIds, []);
+  assert.deepEqual(orphaned.online.groups, []);
+  assert.deepEqual(calls, ['List', 'Bag']);
+});

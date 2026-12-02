@@ -5,10 +5,11 @@ const { readFileSync } = require('node:fs');
 const { createRequire } = require('node:module');
 const { compileFunction } = require('node:vm');
 
-const { stripProtectedWxCredentials } = require('../src/controllers/admin-account-routes');
+const { registerAdminAccountRoutes, stripProtectedWxCredentials } = require('../src/controllers/admin-account-routes');
 const { createAdminAccountAccess } = require('../src/controllers/admin-account-access');
 const { getDefaultSystemConfig } = require('../src/config/config');
 const { findAccountByRef } = require('../src/services/account-resolver');
+const { createDataProvider } = require('../src/runtime/data-provider');
 
 test('账号请求体不能直接注入微信滚动凭据', () => {
   const sanitized = stripProtectedWxCredentials({
@@ -46,7 +47,7 @@ const protectedFields = {
   wxCredentialLastSuccessAt: 999,
 };
 
-function accountRoutes({ beforeLockedSave = () => {} } = {}) {
+function accountRoutes({ beforeLockedSave = () => {}, logFixture, userIsolation = false } = {}) {
   const filename = require.resolve('../src/controllers/admin-account-routes');
   const routeModule = { exports: {} };
   const routeRequire = createRequire(filename);
@@ -78,14 +79,16 @@ function accountRoutes({ beforeLockedSave = () => {} } = {}) {
   let systemConfig = { clientVersion: '1.0.0_20260101' };
   const snapshot = () => ({ accounts: accounts.map(account => ({ ...account })), nextId });
   const store = {
-    getGlobalWxConfig: () => ({ userIsolation: false }),
+    getGlobalWxConfig: () => ({ userIsolation }),
     getSystemConfig: () => systemConfig,
     setSystemConfig: value => { systemConfig = value; return value; },
-    addOrUpdateAccount(patch) {
+    addOrUpdateAccount(patch, options = {}) {
       events.push(['save', { ...patch }]);
       const existing = accounts.find(account => account.id === patch.id);
-      if (existing) Object.assign(existing, patch);
-      else accounts.push({ ...patch, id: String(nextId++) });
+      const saved = existing || { id: String(nextId++) };
+      Object.assign(saved, patch);
+      if (options.newAuthorization) saved.credentialGeneration = randomUUID();
+      if (!existing) accounts.push(saved);
       return snapshot();
     },
     deleteAccount(id) {
@@ -109,11 +112,20 @@ function accountRoutes({ beforeLockedSave = () => {} } = {}) {
     }),
     isAccountRunning: id => running.has(id),
     startAccount: id => { events.push(['start', id]); running.add(id); },
+    startAccountFromSavedWxCode: (id, code, generation) => {
+      const account = accounts.find(entry => entry.id === id);
+      assert.equal(code, account.code);
+      assert.equal(generation, account.credentialGeneration);
+      events.push(['start saved scan', id]);
+      running.add(id);
+      return true;
+    },
     restartAccount: async id => { events.push(['restart', id]); },
     stopAccount: async id => { events.push(['stop', id]); running.delete(id); },
     setRuntimeAccountName: (id, name) => events.push(['remark', id, name]),
     addAccountLog: (action, _message, id) => events.push(['log', action, id]),
     saveAutoCodeRefresh: async (id, settings) => events.push(['refresh', id, settings]),
+    ...logFixture?.createProvider(snapshot),
   };
   const routes = new Map();
   const app = {
@@ -121,12 +133,16 @@ function accountRoutes({ beforeLockedSave = () => {} } = {}) {
     post: (path, handler) => routes.set(`POST ${path}`, handler),
     delete: (path, handler) => routes.set(`DELETE ${path}`, handler),
   };
-  routeModule.exports.registerAdminAccountRoutes({
+  const register = logFixture ? registerAdminAccountRoutes : routeModule.exports.registerAdminAccountRoutes;
+  const initialSnapshot = register({
     app, provider, store, findAccountByRef,
     addOrUpdateAccount: store.addOrUpdateAccount,
     deleteAccount: store.deleteAccount,
     userStore: { DEFAULT_ACCOUNT_LIMIT: 3 },
     updateRuntimeConfig: config => events.push(['version', config.clientVersion]),
+    getIo: () => logFixture?.io,
+    getSocketSession: socket => logFixture?.sessions.get(socket.data.adminToken),
+    sendProviderError: (res, error) => res.status(500).json({ ok: false, error: error.code }),
     ...createAdminAccountAccess({ store, getProvider: () => provider }),
   });
   async function invoke(route, currentUser, req = {}) {
@@ -135,11 +151,197 @@ function accountRoutes({ beforeLockedSave = () => {} } = {}) {
       status(code) { this.statusCode = code; return this; },
       json(value) { this.body = value; return this; },
     };
-    await routes.get(route)({ currentUser, headers: {}, ...req }, res);
+    await routes.get(route)({ currentUser, headers: {}, query: {}, ...req }, res);
     return { status: res.statusCode, body: res.body };
   }
-  return { invoke, accounts, events };
+  return { invoke, accounts, events, initialSnapshot };
 }
+
+const secondOwner = { username: otherOwner, role: 'user' };
+const administrator = { username: 'fixture-admin', role: 'admin' };
+const superAdministrator = { username: 'fixture-super-admin', role: 'super_admin' };
+
+function fixtureLogs() {
+  const globalLogs = [
+    { accountId: '1', time: 3, msg: 'first runtime' },
+    { accountId: '2', time: 2, msg: 'second runtime' },
+    { time: 1, msg: 'system runtime' },
+  ];
+  const accountLogs = [
+    { msg: 'unattributed history' },
+    { id: '2', msg: 'second history' },
+    { accountId: '1', msg: 'first history' },
+  ];
+  const sockets = new Map();
+  const sessions = new Map();
+  const reads = [];
+  const io = {
+    sockets: { sockets },
+    // Handle legacy room emissions so regressions appear as leaked payloads.
+    to(room) {
+      return {
+        emit(event, payload) {
+          for (const socket of sockets.values()) {
+            if (room === `account:${socket.data.accountId || 'all'}`) socket.emit(event, payload);
+          }
+        },
+      };
+    },
+  };
+  const fixture = {
+    io, sessions, reads,
+    connect(user, accountId = '') {
+      const token = randomUUID();
+      if (user) sessions.set(token, user);
+      const received = [];
+      const socket = {
+        data: { accountId, adminToken: user ? token : undefined, user },
+        emit: (event, payload) => received.push([event, payload.accountId, payload.logs.map(log => log.msg)]),
+        received,
+      };
+      sockets.set(token, socket);
+      return socket;
+    },
+    createProvider(getAccounts) {
+      const provider = createDataProvider({
+        getAccounts, globalLogs, accountLogs,
+        filterLogs: logs => logs,
+        persistLogHistory: () => !fixture.failSave,
+      });
+      return {
+        clearLogs: provider.clearLogs,
+        getLogs(accountId, query) {
+          reads.push(['runtime', accountId, query.limit]);
+          return provider.getLogs(accountId, query);
+        },
+        getAccountLogs(limit) {
+          reads.push(['history', limit]);
+          return provider.getAccountLogs(limit);
+        },
+      };
+    },
+  };
+  return fixture;
+}
+
+test('聚合运行日志按当前属主过滤，保留管理员范围和每账号查询上限', async () => {
+  const logs = fixtureLogs();
+  const f = accountRoutes({ logFixture: logs });
+  const query = { accountId: 'all', limit: '4' };
+  for (const [user, expected] of [
+    [owner, ['first runtime']], [secondOwner, ['second runtime']],
+    [administrator, ['first runtime', 'second runtime']],
+    [superAdministrator, ['first runtime', 'second runtime']],
+  ]) {
+    const result = await f.invoke('GET /api/logs', user, { query });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.data.map(log => log.msg), expected);
+  }
+  assert.deepEqual(logs.reads, ['1', '2', '1', '2', '1', '2'].map(id => ['runtime', id, 4]));
+  for (const user of [undefined, { role: 'user' }, { role: 'admin' }]) {
+    assert.equal((await f.invoke('GET /api/logs', user, { query })).status, 401);
+  }
+  assert.equal((await f.invoke('GET /api/logs', owner, { query: { accountId: '2' } })).status, 403);
+  assert.equal((await f.invoke('GET /api/logs', administrator, { query: { accountId: '2' } })).status, 200);
+});
+
+test('账号历史按当前属主过滤且无有效主体时拒绝读取', async () => {
+  const f = accountRoutes({ logFixture: fixtureLogs() });
+  for (const [user, expected] of [
+    [owner, ['first history']], [secondOwner, ['second history']],
+    [administrator, ['first history', 'second history']],
+    [superAdministrator, ['first history', 'second history']],
+  ]) {
+    const result = await f.invoke('GET /api/account-logs', user);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.map(log => log.msg), expected);
+  }
+  for (const user of [undefined, { role: 'user' }, { role: 'super_admin' }]) {
+    assert.equal((await f.invoke('GET /api/account-logs', user)).status, 401);
+  }
+  const target = { headers: { 'x-account-id': '2' } };
+  assert.equal((await f.invoke('GET /api/account-logs', owner, target)).status, 403);
+  assert.deepEqual((await f.invoke('GET /api/account-logs', administrator, target)).body.map(log => log.msg), ['second history']);
+});
+
+test('首次订阅与清除后的快照核对当前授权，保存失败时不广播', async () => {
+  const logs = fixtureLogs();
+  const f = accountRoutes({ logFixture: logs, userIsolation: true });
+  const ownerAll = logs.connect(owner);
+  const secondAll = logs.connect(secondOwner);
+  const adminAll = logs.connect(administrator);
+  const superAll = logs.connect(superAdministrator);
+  f.accounts[0].username = otherOwner;
+  const oldTarget = logs.connect(secondOwner, '1');
+  f.accounts[0].username = owner.username;
+  const ownTarget = logs.connect(owner, '1');
+  const adminTarget = logs.connect(administrator, '1');
+  const unaffected = logs.connect(secondOwner, '2');
+  const unsigned = logs.connect();
+  const expired = logs.connect(administrator);
+  logs.sessions.delete(expired.data.adminToken);
+  const req = { headers: { 'x-account-id': '1' } };
+
+  logs.failSave = true;
+  assert.equal((await f.invoke('DELETE /api/logs', owner, req)).status, 500);
+  for (const socket of logs.io.sockets.sockets.values()) assert.deepEqual(socket.received, []);
+  assert.deepEqual(logs.reads, []);
+  assert.deepEqual((await f.invoke('GET /api/logs', owner)).body.data.map(log => log.msg), ['first runtime']);
+  assert.deepEqual((await f.invoke('GET /api/account-logs', owner)).body.map(log => log.msg), ['first history']);
+  logs.reads.length = 0;
+
+  logs.failSave = false;
+  assert.equal((await f.invoke('DELETE /api/logs', owner, req)).status, 200);
+  assert.deepEqual(ownerAll.received, [
+    ['logs:snapshot', 'all', ['system runtime']],
+    ['account-logs:snapshot', 'all', []],
+  ]);
+  for (const socket of [secondAll, adminAll, superAll]) {
+    assert.deepEqual(socket.received, [
+      ['logs:snapshot', 'all', ['second runtime', 'system runtime']],
+      ['account-logs:snapshot', 'all', ['second history']],
+    ]);
+  }
+  for (const socket of [ownTarget, adminTarget]) {
+    assert.deepEqual(socket.received, [
+      ['logs:snapshot', '1', []],
+      ['account-logs:snapshot', '1', []],
+    ]);
+  }
+  for (const socket of [oldTarget, unaffected, unsigned, expired]) assert.deepEqual(socket.received, []);
+  assert.deepEqual(logs.reads, [['runtime', '', 100], ['history', 300], ['runtime', '1', 100]]);
+
+  {
+    // Build a fresh subscription view with the same authorization rules.
+    const logs = fixtureLogs();
+    const f = accountRoutes({ logFixture: logs });
+    const aggregate = logs.connect(owner);
+    const targeted = logs.connect(secondOwner, '2');
+    const unsigned = logs.connect();
+    const expired = logs.connect(administrator);
+    logs.sessions.delete(expired.data.adminToken);
+    const revoked = logs.connect(owner, '1');
+    f.accounts[0].username = otherOwner;
+    for (const socket of [aggregate, targeted, unsigned, expired, revoked]) f.initialSnapshot(socket);
+    assert.deepEqual(aggregate.received, [
+      ['logs:snapshot', 'all', ['system runtime']],
+      ['account-logs:snapshot', undefined, []],
+    ]);
+    assert.deepEqual(targeted.received, [
+      ['logs:snapshot', '2', ['second runtime']],
+      ['account-logs:snapshot', undefined, ['second history']],
+    ]);
+    for (const socket of [unsigned, expired, revoked]) assert.deepEqual(socket.received, []);
+
+    const departed = logs.connect(administrator, '2');
+    f.accounts.pop();
+    f.initialSnapshot(departed);
+    assert.deepEqual(departed.received, [
+      ['logs:snapshot', '2', []],
+      ['account-logs:snapshot', undefined, []],
+    ]);
+  }
+});
 
 function assertAccountView(data, ids, nextId) {
   assert.equal(data.nextId, nextId);
@@ -300,12 +502,12 @@ test('微信扫码新建保留启动和自动刷新状态，响应隐藏滚动�
   assert.deepEqual(f.events, []);
   const created = await f.invoke('POST /api/accounts', owner, { body: { ...body, wxSessionId: 'fixture-scan' } });
   assert.equal(created.status, 200);
-  assert.deepEqual(created.body.startup, { queued: true, autoRefreshEnabled: true });
+  assert.deepEqual(created.body.startup, { queued: true, autoRefreshEnabled: true, state: 'submitted', accountId: '3' });
   assertAccountView(created.body.data, ['1', '3'], 4);
   assert.equal(created.body.data.accounts[1].code, body.code);
   assert.equal(created.body.data.accounts[1].hasWxCredential, true);
   assert.equal(f.accounts[2].loginBuffer, protectedFields.loginBuffer);
-  assert.deepEqual(f.events.slice(-2), [['refresh', '3', { enabled: true, intervalMinutes: 60 }], ['start', '3']]);
+  assert.deepEqual(f.events.slice(-2), [['refresh', '3', { enabled: true, intervalMinutes: 60 }], ['start saved scan', '3']]);
 });
 
 test('既有微信账号重新扫码保留属主、自动登录和启动状态，返回新 Code', async () => {

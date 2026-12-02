@@ -404,7 +404,7 @@ function createWorkerManager(deps) {
         }
 
         // 注册 Worker 记录
-        workers[latest.id] = {
+        const worker = workers[latest.id] = {
             process: proc,
             status: null,
             logs: [],
@@ -429,18 +429,6 @@ function createWorkerManager(deps) {
             sessionFacts: null,
             lastPongAt: Date.now()
         };
-
-        // 发送启动配置（同上：用 latest 的 Code/平台，不用旧快照）
-        proc.send({
-            type: 'start',
-            config: { code: latest.code, platform: latest.platform }
-        });
-
-        // 发送配置快照
-        proc.send({
-            type: 'config_sync',
-            config: buildConfigSnapshotForAccount(latest.id)
-        });
 
         // 监听 Worker 消息：旧进程迟到消息不得作用于已换代的 Worker 记录
         proc.on('message', (msg) => {
@@ -512,6 +500,31 @@ function createWorkerManager(deps) {
                 delete workers[latest.id];
             }
         });
+
+        startOptions.onWorkerRegistered?.(worker);
+        try {
+            proc.send({ type: 'start', config: { code: latest.code, platform: latest.platform } });
+            proc.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(latest.id) });
+        } catch (error) {
+            if (!startOptions.onWorkerRegistered) throw error;
+            if (proc.persistentSession || workers[latest.id] !== worker || worker.stopping) return false;
+            // The scan owns this child. Wait for its actual exit before recovery can start another.
+            worker.stopping = true;
+            return new Promise(resolve => {
+                const finish = () => {
+                    clearTimeout(timer);
+                    proc.removeListener('exit', finish);
+                    resolve(false);
+                };
+                const timer = setTimeout(finish, 1000);
+                proc.once('exit', finish);
+                try {
+                    const terminated = proc.kill();
+                    if (terminated === false) finish();
+                    else if (terminated?.then) Promise.resolve(terminated).catch(finish);
+                } catch { finish(); }
+            });
+        }
 
         // 每次启动/重启后重新武装微信凭据保活。stopWorker 会清理旧任务，
         // 因此必须由新 Worker 生命周期重新建立，避免重启一次后保活永久消失。

@@ -1,3 +1,5 @@
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
+
 function toBooleanFlag(value) {
   return value === true || value === 'true' || value === 1 || value === '1';
 }
@@ -104,6 +106,10 @@ function createAdminRouteHelpers({ store, userStore, logger, getProvider }) {
     if (res.headersSent || res.writableEnded || res.destroyed || res.locals?.requestTimedOut)
       return;
 
+    const deferral = getGameRequestDeferral(err);
+    if (deferral) {
+      return res.status(409).json({ ok: false, code: deferral.code, error: deferral.message });
+    }
     if (isExpectedProviderError(err)) {
       return res.json({
         ok: false,

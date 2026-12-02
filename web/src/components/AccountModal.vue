@@ -458,28 +458,46 @@ async function addAccount(
       return
     }
     if (res.data.ok) {
-      if (wxContext?.target) {
+      if (wxContext) {
         const startup = res.data.startup
+        const target = wxContext.target
+        if (startup?.state === 'superseded') {
+          resetWxSession()
+          errorMessage.value = '本次扫码已被新的账号操作取代，请查看当前账号状态。'
+          return
+        }
         if (startup?.state === 'held_offline') {
           toast.info('微信授权已更新，账号继续保持不登录。')
         }
-        else if (startup?.state === 'submitted' || startup?.queued === true) {
+        else if (startup?.state === 'submitted' || (target && !startup?.state && startup?.queued === true)) {
           toast.info('微信授权已保存，已提交登录，请等待账号上线。', 5000)
         }
-        else {
-          resetWxSession()
-          errorMessage.value = startup?.state === 'superseded'
-            ? '本次扫码已被新的账号操作取代，请查看当前账号状态。'
-            : startup?.recoveryQueued
-              ? '微信授权已保存，登录尚未提交，系统已安排重试。'
-              : startup?.retryAvailable
-                ? '微信授权已保存，登录尚未提交。请打开「微信重新扫码」，选择该账号并重试登录农场。'
-                : '微信授权已保存，但登录尚未提交。请返回概览查看账号状态。'
-          return
+        else if (!target && startup?.statusCheckRequired === true) {
+          toast.info('微信授权已保存，启动结果暂未确认。请返回概览查看账号状态。', 5000)
         }
+        else if (target || startup?.state === 'not_started') {
+          const message = startup?.recoveryQueued
+            ? '微信授权已保存，登录尚未提交，系统已安排重试。'
+            : startup?.retryAvailable
+              ? '微信授权已保存，登录尚未提交。请打开「微信重新扫码」，选择该账号并重试登录农场。'
+              : '微信授权已保存，但登录尚未提交。请返回概览查看账号状态。'
+          if (target) {
+            resetWxSession()
+            errorMessage.value = message
+            return
+          }
+          toast.info(message, 5000)
+        }
+        else {
+          toast.info('微信账号已保存，请返回概览查看登录状态。', 5000)
+        }
+        const createdId = typeof startup?.accountId === 'string' && startup.accountId
+          ? startup.accountId
+          : undefined
+        emit('saved', target?.id ?? createdId)
+        close()
+        return
       }
-      // 携带本次保存的账号 id：既有账号重扫 = target id；新增账号取回包
-      // 末位新账号。无 id（旧调用方/异常形态）保持 undefined 兼容。
       const savedList = res.data.data && Array.isArray(res.data.data.accounts)
         ? res.data.data.accounts
         : []

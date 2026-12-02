@@ -3,6 +3,10 @@ const {
   resolveAccountId,
 } = require('../services/account-resolver');
 
+function hasAccountSubject(user) {
+  return typeof user?.username === 'string' && user.username.trim().length > 0;
+}
+
 function createAdminAccountAccess({ store, getProvider }) {
   function getAccountsForUser(username = null) {
     try {
@@ -40,7 +44,7 @@ function createAdminAccountAccess({ store, getProvider }) {
 
   function canAccessAccount(req, accountId) {
     const currentUser = req.currentUser;
-    if (!currentUser) return false;
+    if (!hasAccountSubject(currentUser)) return false;
     if (currentUser.role === 'admin' || currentUser.role === 'super_admin')
       return true;
     const accountList = getAccountsForUser();
@@ -50,24 +54,14 @@ function createAdminAccountAccess({ store, getProvider }) {
   }
 
   function getAccessibleAccountIdsFromRequest(req) {
-    const currentUser = req.currentUser;
-    if (!currentUser) return [];
-    if (currentUser.role === 'admin' || currentUser.role === 'super_admin') {
-      const accountList = getAccountsForUser();
-      return accountList.map(account => account.id);
-    }
-    const accountList = getAccountsForUser(currentUser.username);
-    return accountList.map(account => account.id);
+    return getAccessibleAccountIdsForUser(req.currentUser);
   }
 
   function getAccessibleAccountIdsForUser(user) {
-    if (!user) return [];
-    if (user.role === 'admin' || user.role === 'super_admin') {
-      const accountList = getAccountsForUser();
-      return accountList.map(account => account.id);
-    }
-    const accountList = getAccountsForUser(user.username);
-    return accountList.map(account => account.id);
+    if (!hasAccountSubject(user)) return [];
+    const accounts = getAccountsForUser();
+    const elevated = user.role === 'admin' || user.role === 'super_admin';
+    return accounts.filter(account => elevated || account.username === user.username).map(account => account.id);
   }
 
   function resolveAccountReference(ref) {
@@ -100,4 +94,5 @@ function createAdminAccountAccess({ store, getProvider }) {
 
 module.exports = {
   createAdminAccountAccess,
+  hasAccountSubject,
 };

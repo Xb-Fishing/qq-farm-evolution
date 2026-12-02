@@ -45,7 +45,8 @@ function deferred() {
 
 async function setupOnlineRoute() {
   const account = { id: 'fixture-online', username: 'fixture-owner', platform: 'wx',
-    loginType: 'wx_qr', wxid: 'fixture-openid', loginBuffer: 'old-buffer', refreshtoken: 'old-refresh' };
+    loginType: 'wx_qr', wxid: 'fixture-openid', loginBuffer: 'old-buffer', refreshtoken: 'old-refresh',
+    credentialGeneration: 'initial-scan-generation' };
   const calls = { starts: 0, restarts: 0, invalidations: [], refreshSettings: 0, writes: [] };
   class FixtureService {
     async createQrSession() { return { session: { uuid: 'fixture-qr' }, qr: Buffer.from('fixture') }; }
@@ -56,8 +57,9 @@ async function setupOnlineRoute() {
     }
     async fetchUserInfo() { return {}; }
   }
-  const save = patch => {
+  const save = (patch, options) => {
     Object.assign(account, patch);
+    if (options?.newAuthorization) account.credentialGeneration = 'updated-scan-generation';
     calls.writes.push(account.loginBuffer);
     return { accounts: [account] };
   };
@@ -99,7 +101,8 @@ test('在线扫码保存：新 Code 经真实 restartAccount→manager 重建连
   const NEW_EXPIRY = Date.now() + 7200000;
   const account = { id: 'fixture-chain', username: 'fixture-owner', name: 'Chain', platform: 'wx',
     loginType: 'wx_qr', wxid: 'fixture-openid', loginBuffer: 'old-buffer', refreshtoken: 'old-refresh',
-    code: 'code-1', autoLogin: true, wxCredentialExpiresAt: Date.now() + 3600000 };
+    code: 'code-1', autoLogin: true, wxCredentialExpiresAt: Date.now() + 3600000,
+    credentialGeneration: 'initial-chain-generation' };
   const children = [];
   const workers = {};
   const keepaliveDelayAccounts = [];
@@ -152,7 +155,11 @@ test('在线扫码保存：新 Code 经真实 restartAccount→manager 重建连
     }
     async fetchUserInfo() { return {}; }
   }
-  const save = patch => { Object.assign(account, patch); return { accounts: [account] }; };
+  const save = (patch, options) => {
+    Object.assign(account, patch);
+    if (options?.newAuthorization) account.credentialGeneration = 'updated-chain-generation';
+    return { accounts: [account] };
+  };
   const adapter = load('services/wx-login-adapter.js', {
     './wx-login/service': { WxLoginService: ChainScanService },
     './logger': { createModuleLogger: () => ({ info() {}, warn() {}, error() {} }) },
@@ -190,6 +197,7 @@ test('在线扫码保存：新 Code 经真实 restartAccount→manager 重建连
   // 新扫码凭据与二维码 Code 已落盘，旧任务已失效（换代）
   assert.equal(account.loginBuffer, 'scan-buffer');
   assert.equal(account.code, 'rescan-code');
+  assert.equal(account.credentialGeneration, 'updated-chain-generation');
   assert.equal(account.wxCredentialExpiresAt, NEW_EXPIRY);
   // 旧 Worker 收到 stop 且尚未被替换
   assert.ok(children[0].sent.some(msg => msg.type === 'stop'));
@@ -201,6 +209,7 @@ test('在线扫码保存：新 Code 经真实 restartAccount→manager 重建连
   assert.equal(children.length, 2);
   assert.equal(startConfigOf(children[1]).config.code, 'rescan-code');
   assert.equal(workers[account.id].process, children[1]);
+  assert.equal(workers[account.id].credentialGeneration, account.credentialGeneration);
   // startWorker 重挂保活走真实 scheduleAccount 回调，读到的是新授权（新 expiry）
   const lastKeepalive = keepaliveDelayAccounts.at(-1);
   assert.equal(lastKeepalive.loginBuffer, 'scan-buffer');

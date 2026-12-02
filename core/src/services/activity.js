@@ -299,8 +299,8 @@ async function listActivityGroups(timeout) {
   return types.ActivityListReply.decode(body);
 }
 
-const SWEET_POTATO_ROOT_ID = 2026111707;
-const SWEET_POTATO_MAIN_ID = 2026111708;
+const SWEET_POTATO_ROOT_ACTIVITY_ID = 2026111707;
+const SWEET_POTATO_MAIN_ACTIVITY_ID = 2026111708;
 const SWEET_POTATO_START = 1795572000;
 const SWEET_POTATO_END = 1796831999;
 const SWEET_POTATO_STATE_FIELD = 130;
@@ -388,20 +388,20 @@ async function getSweetPotatoActivity(isCurrent = () => true, requestTimeout) {
   const afterList = sweetPotatoOutsideWindow();
   if (afterList) return afterList;
   if (!isCurrent()) throw new Error('账号连接已变化，请重新读取');
-  const roots = (listed?.groups || []).filter(node => sweetPotatoNumber(node?.activity?.id) === SWEET_POTATO_ROOT_ID);
-  if (roots.length !== 1 || !isSweetPotatoNode(roots[0], SWEET_POTATO_ROOT_ID, 0)) {
+  const roots = (listed?.groups || []).filter(node => sweetPotatoNumber(node?.activity?.id) === SWEET_POTATO_ROOT_ACTIVITY_ID);
+  if (roots.length !== 1 || !isSweetPotatoNode(roots[0], SWEET_POTATO_ROOT_ACTIVITY_ID, 0)) {
     return sweetPotatoUnavailable('当前活动列表未下发有效的以薯换福');
   }
 
-  const reply = await getActivityGroup(SWEET_POTATO_ROOT_ID, '', { discoveryProbe: true, timeout: requestTimeout?.() });
+  const reply = await getActivityGroup(SWEET_POTATO_ROOT_ACTIVITY_ID, '', { discoveryProbe: true, timeout: requestTimeout?.() });
   const { group } = reply;
   const afterGroup = sweetPotatoOutsideWindow();
   if (afterGroup) return afterGroup;
   if (!isCurrent()) throw new Error('账号连接已变化，请重新读取');
-  const children = (group?.children || []).filter(node => sweetPotatoNumber(node?.activity?.id) === SWEET_POTATO_MAIN_ID);
+  const children = (group?.children || []).filter(node => sweetPotatoNumber(node?.activity?.id) === SWEET_POTATO_MAIN_ACTIVITY_ID);
   const main = children[0];
-  if (!isSweetPotatoNode(group, SWEET_POTATO_ROOT_ID, 0) || children.length !== 1
-      || !isSweetPotatoNode(main, SWEET_POTATO_MAIN_ID, SWEET_POTATO_ROOT_ID)
+  if (!isSweetPotatoNode(group, SWEET_POTATO_ROOT_ACTIVITY_ID, 0) || children.length !== 1
+      || !isSweetPotatoNode(main, SWEET_POTATO_MAIN_ACTIVITY_ID, SWEET_POTATO_ROOT_ACTIVITY_ID)
       || parseActivityPayload(main.activity.payload)?.uid !== 'YiShuHuanFuMainUI') {
     return sweetPotatoUnavailable('活动详情未下发当前玩法');
   }
@@ -3605,6 +3605,8 @@ module.exports = {
   CHARITY_PLANT_ID,
   CHARITY_SEED_ITEM_ID,
   CHARITY_FRUIT_ITEM_ID,
+  SWEET_POTATO_ROOT_ACTIVITY_ID,
+  SWEET_POTATO_MAIN_ACTIVITY_ID,
   HELU_SUB_ACTIVITY_KEYS,
   NANGUA_SHOP_BUY_CMD,
   NANGUA_SHOP_REFRESH_CMD,

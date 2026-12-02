@@ -490,7 +490,7 @@ function createDataProvider(deps) {
         // 自助扫码已换发并落盘新 Code，直接沿现有 Worker 路径恢复，避免再次换码。
         // startWorker 是纯取值器（true=已拉起 / false=拒绝），必须如实透传：
         // 不能把「新授权已保存」冒充成「账号已启动」（2026-10-04 授权后未登录事故）。
-        startAccountFromSavedWxCode: (ref, expectedCode, expectedGeneration) => {
+        startAccountFromSavedWxCode: (ref, expectedCode, expectedGeneration, observeAttempt) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account || account.platform !== 'wx' || !account.loginBuffer
@@ -498,7 +498,25 @@ function createDataProvider(deps) {
                 || (expectedGeneration !== undefined && (account.credentialGeneration !== expectedGeneration || account.autoLogin === false))) return false;
             store.addOrUpdateAccount({ id: account.id, autoLogin: true });
             if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
-            return startWorker(findAccount(id || ref) || account);
+            const latest = findAccount(id || ref) || account;
+            if (typeof observeAttempt !== 'function') return startWorker(latest);
+            return startWorker(latest, {
+                onWorkerRegistered: worker => {
+                    const ownsWorker = () => workers[id] === worker;
+                    observeAttempt({
+                        ownsWorker,
+                        confirmRecovery: async isCurrent => {
+                            if (!ownsWorker() || !isCurrent() || worker.stopping || worker.process?.recoverableAttach === true
+                                || worker.process?.attachFailed !== true || typeof deps.tryAdoptAccountSession !== 'function') return;
+                            // This only verifies/adopts a host. A held lock or unknown host must remain in place.
+                            await deps.tryAdoptAccountSession(latest, {
+                                connectedOnly: true,
+                                isCurrent: () => ownsWorker() && isCurrent(),
+                            });
+                        },
+                    });
+                },
+            });
         },
 
         startAccount: async (ref) => {

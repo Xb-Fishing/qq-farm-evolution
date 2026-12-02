@@ -18,6 +18,7 @@ const { getFruitName, getPlantByFruitId, getPlantByIdOrSeedId, getKnownPlantName
 const { sendMsgAsync } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { logWarn, toNum, toTimeSec, sleep } = require('../utils/utils');
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
 // ---- RPC 路由 ----
 
@@ -172,6 +173,11 @@ async function fetchInteractReply() {
     const { body } = await sendMsgAsync(service, method, request);
     return types.InteractRecordsReply.decode(body);
   } catch (err) {
+    const deferral = getGameRequestDeferral(err);
+    if (deferral) {
+      // Older Workers forward only the message to the management route.
+      throw Object.assign(new Error(deferral.message), { code: deferral.code });
+    }
     logWarn('好友', `访客记录读取失败，已停止且不尝试其他 RPC: ${err.message}`, {
       module: 'friend',
       event: 'interact_records',
@@ -214,7 +220,9 @@ async function getInteractRecords() {
       interactRecordsRetryAfter = 0;
       return normalized;
     } catch (err) {
-      interactRecordsRetryAfter = Date.now() + INTERACT_RECORDS_CACHE_MS;
+      if (!getGameRequestDeferral(err)) {
+        interactRecordsRetryAfter = Date.now() + INTERACT_RECORDS_CACHE_MS;
+      }
       throw err;
     }
   })();

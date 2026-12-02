@@ -653,3 +653,101 @@ test('late startup feedback after switching account is discarded', async () => {
         assert.deepEqual(h.notices, []);
     } finally { h.app.unmount(); }
 });
+
+for (const [state, recovery, notice, savedId] of [
+    ['submitted', {}, /已保存.*已提交登录.*等待账号上线/, 'created-account'],
+    ['not_started', { retryAvailable: true, recoveryQueued: true }, /已保存.*尚未提交.*已安排重试/, 'created-account'],
+    ['not_started', { retryAvailable: true, recoveryQueued: false }, /已保存.*尚未提交.*重试登录农场/, 'created-account'],
+    ['not_started', {}, /已保存.*尚未提交.*查看账号状态/, 'created-account'],
+    ['not_started', { statusCheckRequired: true }, /已保存.*暂未确认.*查看账号状态/, 'created-account'],
+    [undefined, {}, /已保存.*查看登录状态/, undefined],
+]) {
+    test(`new scan shows saved state and safely refreshes the account (${state}, ${JSON.stringify(recovery)})`, async () => {
+        const h = modalHarness(true, null);
+        try {
+            h.setSaveResponder(async () => ({ data: {
+                ok: true,
+                startup: state
+                    ? { state, queued: state === 'submitted', accountId: 'created-account', ...recovery }
+                    : { queued: true },
+                data: { accounts: [{ id: 'created-account' }, { id: 'other-account' }] },
+            } }));
+            await vue.nextTick();
+            const poll = h.intervals[0].callback();
+            await vue.nextTick();
+            h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+            await poll;
+            assert.equal(h.saves.length, 1);
+            assert.equal(h.saves[0].id, undefined);
+            assert.equal(h.notices.length, 1);
+            assert.match(h.notices[0], notice);
+            if (state !== 'submitted') assert.doesNotMatch(h.notices[0], /已提交登录|上线/);
+            assert.deepEqual(h.emitted, [savedId, 'close']);
+            assert.equal(h.wx.uuid, '');
+        } finally { h.app.unmount(); }
+    });
+}
+
+test('superseded new scan displays the current-state message without emitting a different account', async () => {
+    const h = modalHarness(true, null);
+    try {
+        h.setSaveResponder(async () => ({ data: {
+            ok: true,
+            startup: { state: 'superseded', queued: false },
+            data: { accounts: [{ id: 'other-account' }] },
+        } }));
+        await vue.nextTick();
+        const poll = h.intervals[0].callback();
+        await vue.nextTick();
+        h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+        await poll;
+        assert.match(h.instance().errorMessage, /扫码已被.*取代/);
+        assert.deepEqual(h.emitted, []);
+        assert.deepEqual(h.notices, []);
+        assert.equal(h.wx.uuid, '');
+    } finally { h.app.unmount(); }
+});
+
+for (const change of ['target', 'reopen', 'unmount']) {
+    test(`late new scan save response is discarded after ${change}`, async () => {
+        const h = modalHarness(true, null);
+        const saving = deferred();
+        const saveEntered = deferred();
+        h.setSaveResponder(() => {
+            saveEntered.resolve();
+            return saving.promise;
+        });
+        let mounted = true;
+        try {
+            await vue.nextTick();
+            const poll = h.intervals[0].callback();
+            await vue.nextTick();
+            h.pendingCode.resolve({ success: true, code: 'fixture-code' });
+            await saveEntered.promise;
+            assert.equal(h.saves.length, 1);
+            if (change === 'target') {
+                h.props.editData = { id: 'other-account', name: 'other' };
+                await vue.nextTick();
+            } else if (change === 'reopen') {
+                h.props.show = false;
+                await vue.nextTick();
+                h.props.show = true;
+                await vue.nextTick();
+            } else {
+                h.app.unmount();
+                mounted = false;
+            }
+            saving.resolve({ data: { ok: true, startup: {
+                state: 'submitted', queued: true, accountId: 'created-account',
+            } } });
+            await poll;
+            assert.deepEqual(h.emitted, change === 'target' ? ['close'] : []);
+            assert.deepEqual(h.notices, []);
+            if (change === 'reopen') {
+                assert.equal(h.wx.uuid, 'session-2');
+                assert.equal(h.intervals[0].active, true);
+                assert.equal(h.instance().loading, false);
+            }
+        } finally { if (mounted) h.app.unmount(); }
+    });
+}
