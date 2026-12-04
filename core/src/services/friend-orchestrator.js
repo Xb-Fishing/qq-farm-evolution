@@ -293,6 +293,7 @@ async function dispatchDueCacheStealTargets(targets, { myGid, preEnter = null, s
     require('./request-governor').setContentionMode(true, Date.now() + 60_000);
     for (const target of targets) {
       if (seq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+      if (getPauseRemainMs(accountId) > 0) break;
       const targetPreEnter = preEnter && Number(preEnter.gid) === Number(target.gid)
         ? preEnter
         : null;
@@ -868,7 +869,8 @@ function trackBadVisitResult(result, target, context = {}) {
  * Called by the loop or triggered externally.
  */
 async function checkFriends(options = {}) {
-  if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return false;
+  const accountId = process.env.FARM_ACCOUNT_ID || '';
+  if (getPauseRemainMs(accountId) > 0) return false;
   const roundSeq = friendReadLifecycleSeq;
   const userState = getUserState();
   if (!isAutomationOn('friend') || !isConnected()) return false;
@@ -892,8 +894,8 @@ async function checkFriends(options = {}) {
   if (ownHarvestIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return false;
   await bootstrapFriendDogInfoCacheIfNeeded();
   if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return false;
+  if (getPauseRemainMs(accountId) > 0) return false;
 
-  const accountId = process.env.FARM_ACCOUNT_ID || '';
   const helpEnabled = !!isAutomationOn('friend_help');
   const stealEnabled = !!isAutomationOn('friend_steal');
   const badEnabled = !!isAutomationOn('friend_bad');
@@ -930,13 +932,16 @@ async function checkFriends(options = {}) {
       if (dueWatches.length > 0) {
         placeholderOwner.phase = 'visit';
         const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
+        let visited = 0;
         for (const target of dueWatches) {
           if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+          if (getPauseRemainMs(accountId) > 0) break;
           const targetPreEnter = preEnter && Number(preEnter.gid) === Number(target.gid)
             ? preEnter
             : null;
           let result = null;
           try {
+            visited++;
             result = await visitFriendForSteal(target, tally, userState.gid, accountId, { preEnter: targetPreEnter });
           } catch { }
           applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: roundSeq });
@@ -950,7 +955,7 @@ async function checkFriends(options = {}) {
             module: 'friend',
             event: '好友巡查循环',
             result: 'ok',
-            visited: dueWatches.length,
+            visited,
             summary: [`偷${tally.steal}`],
           });
         }
@@ -989,7 +994,7 @@ async function checkFriends(options = {}) {
     if (checkingPlaceholder === placeholderOwner) placeholderOwner.phase = 'summary';
 
     // ---- 摘要读取（两个入口共享读取门；跳过不延期、不刷新成功时间）----
-    if (isSummaryReadBlocked()) {
+    if (getPauseRemainMs(accountId) > 0 || isSummaryReadBlocked()) {
       return dispatchedGids.size > 0;
     }
     summaryReadPending = true;
@@ -1128,6 +1133,7 @@ async function checkFriends(options = {}) {
     // （在途访问互斥保持，由本占位的 finally 按所有者令牌释放）。
     if (checkingPlaceholder === placeholderOwner) placeholderOwner.phase = 'visit';
     const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
+    let visited = 0;
 
     // Steal — 好友之间只留极短间隔，不走种植那种长延迟
     if (stealTargets.length > 0 && doSteal) {
@@ -1137,9 +1143,11 @@ async function checkFriends(options = {}) {
       require('./request-governor').setContentionMode(true, Date.now() + 60_000);
       for (const target of stealTargets) {
         if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+        if (getPauseRemainMs(accountId) > 0) break;
         const targetPreEnter = preEnter && Number(preEnter.gid) === Number(target.gid) ? preEnter : null;
         let result = null;
         try {
+          visited++;
           result = await visitFriendForSteal(target, tally, userState.gid, userState.accountId, { preEnter: targetPreEnter });
         } catch {
           // Skip individual failures
@@ -1165,7 +1173,9 @@ async function checkFriends(options = {}) {
     if (helpTargets.length > 0 && doHelp) {
       for (const target of helpTargets) {
         if (roundSeq !== friendReadLifecycleSeq || stealIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+        if (getPauseRemainMs(accountId) > 0) break;
         try {
+          visited++;
           const result = await visitFriendForHelp(
             target, tally, userState.gid, userState.accountId,
             ignoreExpLimit, helpExpReached
@@ -1185,7 +1195,7 @@ async function checkFriends(options = {}) {
 
     // Bad (put weeds/insects)
     if (roundSeq !== friendReadLifecycleSeq) return false;
-    if (doBad && !isFriendBadPaused()) {
+    if (doBad && getPauseRemainMs(accountId) <= 0 && !isFriendBadPaused()) {
       log('好友', '开始自动放虫放草', {
         module: 'friend',
         event: '开始自动放虫放草',
@@ -1233,6 +1243,7 @@ async function checkFriends(options = {}) {
 
         for (let i = 0; i < topTargets.length; i++) {
           if (roundSeq !== friendReadLifecycleSeq) return false;
+          if (getPauseRemainMs(accountId) > 0) break;
           const target = topTargets[i];
           if (!canOperateBad()) {
             log('好友', '放虫放草次数已用完，停止执行', {
@@ -1243,6 +1254,7 @@ async function checkFriends(options = {}) {
           }
 
           try {
+            visited++;
             const result = await visitFriend(target, tally, userState.gid, userState.accountId);
             applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: roundSeq });
             if (roundSeq !== friendReadLifecycleSeq) return false;
@@ -1274,7 +1286,6 @@ async function checkFriends(options = {}) {
     if (tally.putBug > 0) summary.push(`放虫${tally.putBug}`);
     if (tally.putWeed > 0) summary.push(`放草${tally.putWeed}`);
 
-    const visited = stealTargets.length + helpTargets.length;
     if (summary.length > 0) {
       log('好友', `巡查完成 → ${summary.join('/')}`, {
         module: 'friend',
@@ -2060,6 +2071,8 @@ async function watchlistPollTick() {
     const now = Date.now();
     const blacklist = new Set(getFriendBlacklist(accountId));
     for (const gid of gids) {
+      // 只约束下一个目标，已发起的访问仍可完成。
+      if (!watchlistPollLoopArmed || getPauseRemainMs(accountId) > 0) break;
       if (ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
       if (gid === userState.gid || blacklist.has(gid)) continue;
       if ((watchlistPollNextAt.get(gid) || 0) > now) continue;
@@ -2099,6 +2112,7 @@ async function watchlistPollTick() {
       if (tally.steal > 0) {
         try { await sellAllFruits(); } catch { }
       }
+      if (!watchlistPollLoopArmed) break;
       const visitedAt = Date.now();
       // 失败时仍可信的 knownRipeAt 继续决定档位：观察窗内保持 45-75s，
       // 未知/窗口外退慢档。
