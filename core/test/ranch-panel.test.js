@@ -846,9 +846,32 @@ test('uncertain grass operations show expected versus observed amounts without a
   } } } }));
   assert.equal(await f.store.refresh(), true); await h.flush();
   assert.match(h.textOf(f.root), /程序正在自动核账/);
-  assert.match(h.textOf(f.root), /实测 4/);
+  assert.match(h.textOf(f.root), /牧草扣除回执\s*未确认/);
+  assert.match(h.textOf(f.root), /背包牧草前后净变化\s*-5/);
+  assert.match(h.textOf(f.root), /牧草机前后净变化\s*4/);
   assert.equal(button(f.root, '已核对，允许继续'), undefined);
   assert.ok(button(f.root, '查看最新数量'));
+});
+
+test('feed confirmation shows the debit receipt separately from signed net changes and preserves purchase details', async () => {
+  const f = fixture(); await h.flush();
+  let operation = {
+    id: 'feed-confirmed', action: 'addGrass', outcome: 'confirmed', label: '补充牧草',
+    reconciliation: { expectedGrass: '15', observedGrass: '-5', grassNetChange: '5', observedMachine: '-5', confirmedDebit: '15' },
+  };
+  f.read(async () => ({ data: { ok: true, data: { ...state(), lastOperation: operation } } }));
+  assert.equal(await f.store.refresh(), true); await h.flush();
+  assert.match(h.textOf(f.root), /牧草扣除回执\s*15/);
+  assert.match(h.textOf(f.root), /背包牧草前后净变化\s*5/);
+  assert.match(h.textOf(f.root), /牧草机前后净变化\s*-5/);
+  operation = {
+    id: 'grass-bought', action: 'buy', outcome: 'confirmed', label: '购买牧场商品',
+    reconciliation: { expectedGrass: '15', observedGrass: '15', expectedTickets: '900', observedTickets: '900' },
+  };
+  assert.equal(await f.store.refresh(), true); await h.flush();
+  assert.match(h.textOf(f.root), /背包入账\s*预计 15 · 实测 15/);
+  assert.match(h.textOf(f.root), /金券支出\s*预计 900 · 实测 900/);
+  assert.doesNotMatch(h.textOf(f.root), /牧草扣除回执/);
 });
 
 test('the next refresh settles a lost feed HTTP response without a user acknowledgement', async () => {

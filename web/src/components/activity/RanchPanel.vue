@@ -149,6 +149,15 @@ onBeforeUnmount(() => {
   ranch.cancel()
 })
 const feedReview = computed(() => ranch.result?.action === 'addGrass' || !!ranch.result?.reconciliation || ranch.result?.feedOperation === true)
+const grassNetChange = computed(() => {
+  const audit = ranch.result?.reconciliation
+  if (audit?.grassNetChange != null) return audit.grassNetChange
+  // Older reports stored the change with a debit-positive sign.
+  if (audit?.observedGrass == null) return '未能确定'
+  const debit = String(audit.observedGrass)
+  if (debit === '0') return debit
+  return debit.startsWith('-') ? debit.slice(1) : `-${debit}`
+})
 const cleanReview = computed(() => ranch.result?.action === 'cleanFriend')
 const cleanDeferred = computed(() => cleanReview.value && ranch.result?.cleanReview === 'deferred')
 const cleanNotAdmitted = computed(() => cleanReview.value && ranch.result?.cleanReview === 'not_admitted')
@@ -390,13 +399,16 @@ defineExpose({ refresh })
         {{ ranch.cleanOperationError }}
       </p>
       <dl v-if="ranch.result.reconciliation" class="ranch-audit" aria-label="牧草核账明细">
-        <div><dt>{{ ranch.result.action === 'buy' ? '背包入账' : '背包扣草' }}</dt><dd>预计 {{ ranch.result.reconciliation.expectedGrass }} · 实测 {{ ranch.result.reconciliation.observedGrass ?? '未能确定' }}</dd></div>
-        <div v-if="ranch.result.action === 'buy'">
-          <dt>金券支出</dt><dd>预计 {{ ranch.result.reconciliation.expectedTickets }} · 实测 {{ ranch.result.reconciliation.observedTickets ?? '未能确定' }}</dd>
-        </div>
-        <div v-else>
-          <dt>牧草机净增</dt><dd>预计 {{ ranch.result.reconciliation.expectedMachine }} · 实测 {{ ranch.result.reconciliation.observedMachine ?? '未读到' }}</dd>
-        </div>
+        <template v-if="ranch.result.action === 'buy'">
+          <div><dt>背包入账</dt><dd>预计 {{ ranch.result.reconciliation.expectedGrass }} · 实测 {{ ranch.result.reconciliation.observedGrass ?? '未能确定' }}</dd></div>
+          <div><dt>金券支出</dt><dd>预计 {{ ranch.result.reconciliation.expectedTickets }} · 实测 {{ ranch.result.reconciliation.observedTickets ?? '未能确定' }}</dd></div>
+        </template>
+        <template v-else>
+          <div><dt>本次预计投喂</dt><dd>{{ ranch.result.reconciliation.expectedGrass }}</dd></div>
+          <div><dt>牧草扣除回执</dt><dd>{{ ranch.result.reconciliation.confirmedDebit ?? '未确认' }}</dd></div>
+          <div><dt>背包牧草前后净变化</dt><dd>{{ grassNetChange }}</dd></div>
+          <div><dt>牧草机前后净变化</dt><dd>{{ ranch.result.reconciliation.observedMachine ?? '未读到' }}</dd></div>
+        </template>
       </dl>
       <p v-if="ranch.result.completed">
         已确认 {{ ranch.result.completed }} 项

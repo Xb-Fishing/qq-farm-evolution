@@ -1007,17 +1007,8 @@ function connect(code, onLoginSuccess) {
         });
     }
 
-    // 输出自定义设备信息日志
     if (deviceProtocol && deviceProtocol.enabled) {
-        const deviceInfo = [
-            `品牌: ${deviceProtocol.deviceBrand || '未设置'}`,
-            `型号: ${deviceProtocol.deviceModel || '未设置'}`,
-            `MAC: ${deviceProtocol.deviceMac || '未设置'}`,
-            `设备ID: ${deviceProtocol.deviceId || '未设置'}`,
-            `IMEI: ${deviceProtocol.imei || '未设置'}`,
-        ].join(' | ');
-        const userAgent = String(deviceProtocol.userAgent || '').trim();
-        log('系统', `使用自定义设备协议登录\n${deviceInfo}\nUA: ${userAgent ? `${userAgent.substring(0, 100)}...` : '不发送'}`, {
+        log('系统', '已启用自定义设备配置', {
             module: 'network',
             event: '设备协议',
         });

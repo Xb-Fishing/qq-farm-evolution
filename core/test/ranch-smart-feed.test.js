@@ -82,7 +82,7 @@ test('prefers verified urgent machines and buys a single shared shortfall within
 });
 
 let fileSequence = 0;
-function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode = 'complete' } = {}) {
+function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode = 'complete', afterFeed } = {}) {
   const file = path.join(root, `ledger-${++fileSequence}.json`);
   const writes = [];
   const reads = [];
@@ -95,15 +95,19 @@ function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode 
   let produce = false;
   let uncertain = false;
   let allow = true;
+  let gid = 42;
+  let facilityId = 7001001;
+  let capacity = 100;
+  let failRefresh = false;
   const feed = () => ({ feed_count: count, consume_rate: 0, remaining_secs: '-1', is_owner: true, status: 3 });
   const cells = () => ({ grid_width: 10, grid_height: 10, facilities: [
     { instance_id: '11', facility_id: 6001002, module_type: 6, state: 1, level: 2, capacity: 4,
       ranch: { ranch_inst_id: '11', husbandry_type: 1, animal_count: 1, capacity: 4,
         animals: [{ ranch_inst_id: '11', animal_inst_id: 1, animal_id: '60001', can_deliver: produce }] } },
-    { instance_id: '22', facility_id: 7001001, module_type: 8, state: 1, level: 1, capacity: 100, feed_machine: feed() },
+    { instance_id: '22', facility_id: facilityId, module_type: 8, state: 1, level: 1, capacity, feed_machine: feed() },
   ] });
   const network = {
-    getWs: () => ws, isConnected: () => true, getUserState: () => ({ gid: 42 }),
+    getWs: () => ws, isConnected: () => true, getUserState: () => ({ gid }),
     withRanchScene: (callback, { maxCalls }) => {
       leases.push(maxCalls);
       return callback({ initial: null, assertCurrent() {} });
@@ -113,6 +117,10 @@ function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode 
       const request = codec.decode(route.request, body);
       let reply;
       if (method === 'AllCells') {
+        if (failRefresh) {
+          failRefresh = false;
+          throw new Error('synthetic refresh failure');
+        }
         if (beforePrepareDelta && reads.filter(read => read === 'AllCells').length === 1) count += beforePrepareDelta;
         reply = cells();
       } else if (method === 'GetBag') reply = { global_scene_id: 2, physical_items: grass ? [{ id: '7001', count: String(grass) }] : [],
@@ -146,6 +154,15 @@ function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode 
         if (receiptMode === 'lost') throw new Error('synthetic missing feeding reply');
         reply = receiptMode === 'incomplete' ? {} : { detail: feed(), consumed: [{ id: '7001', count: String(request.add_count) }] };
         if (receiptMode === 'consumed-in-between') { reply.consumed = []; count--; }
+        if (afterFeed) {
+          const changes = afterFeed(reply);
+          grass += changes?.grassDelta ?? 0;
+          count += changes?.machineDelta ?? 0;
+          now += changes?.elapsed ?? 0;
+          facilityId = changes?.facilityId ?? facilityId;
+          capacity = changes?.capacity ?? capacity;
+          failRefresh = changes?.failRefresh ?? false;
+        }
       } else if (method === 'TriggerProduce') {
         writes.push([method]);
         produce = false;
@@ -157,6 +174,7 @@ function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode 
   };
   const make = () => createRanchService({ file: () => file, network, now: () => now, canAutomate: () => allow });
   return { file, make, service: make(), writes, reads, leases, advance: ms => { now += ms; },
+    switchPlayer: value => { gid = value; },
     options: ({ feedCount = count, produces = produce, loseReply = uncertain, enabled = allow }) => {
       count = feedCount; produce = produces; uncertain = loseReply; allow = enabled;
     } };
@@ -260,6 +278,7 @@ test('fresh before/after records settle missing feed debits and lost replies wit
     assert.equal(result.reconciliation.expectedGrass, '15');
     assert.equal(result.reconciliation.observedGrass, '15');
     assert.equal(result.reconciliation.observedMachine, mode === 'consumed-in-between' ? '14' : '15');
+    assert.equal(result.reconciliation.confirmedDebit, undefined);
     assert.match(result.message, /自动核账已确认/);
     const replay = await f.make().execute(quote.data.id);
     assert.equal(replay.data.replayed, true);
@@ -273,6 +292,119 @@ test('fresh before/after records settle missing feed debits and lost replies wit
   f.advance(30000);
   assert.equal((await f.service.automate()).data.action, 'addGrass');
   assert.equal(f.writes.filter(([action]) => action === 'BuyGoods').length, 1);
+});
+
+const concurrentFeedChanges = { grassDelta: 20, machineDelta: -20 };
+
+test('a complete AddFeed receipt confirms once while the bag rises and the machine falls', async () => {
+  const f = fixture({ grass: 15, afterFeed: reply => {
+    reply.consumed = [{ id: '7001', count: '6' }, { id: '7001', count: '9' }];
+    return concurrentFeedChanges;
+  } });
+  await f.service.setAutomation(policy);
+  f.advance(30000);
+  const result = (await f.service.automate()).data;
+  assert.equal(result.outcome, 'confirmed');
+  assert.equal(result.completed, 15);
+  assert.deepEqual(result.costs.map(({ id, count }) => [id, count]), [['7001', '15']]);
+  assert.equal(result.reconciliation.confirmedDebit, '15');
+  assert.equal(result.reconciliation.grassNetChange, '5');
+  assert.equal(result.reconciliation.observedGrass, '-5');
+  assert.equal(result.reconciliation.observedMachine, '-5');
+  assert.match(result.message, /牧草扣除回执 15.*前后刷新净变化：背包牧草 5，牧草机 -5/);
+  assert.equal((await f.service.getAutomation()).data.usage['smartFeed:addGrass:7001'], '15');
+  assert.equal((await f.make().execute(result.id)).data.replayed, true);
+  assert.deepEqual(f.writes, [['AddFeed', 15]]);
+});
+
+test('incomplete feed replies require matching net changes and hold a mismatched operation without replay', async t => {
+  for (const [name, changeReply] of [
+    ['no reply fields', reply => { delete reply.detail; delete reply.consumed; }],
+    ['machine only', reply => { delete reply.consumed; }],
+    ['debit only', reply => { delete reply.detail; }],
+    ['missing feed_count', reply => { delete reply.detail.feed_count; }],
+    ['zero debit', reply => { reply.consumed[0].count = '0'; }],
+    ['empty item beside a matching debit', reply => { reply.consumed.push({}); }],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture({ grass: 15, afterFeed: reply => {
+        changeReply(reply);
+        return concurrentFeedChanges;
+      } });
+      const q = (await f.service.prepare('addGrass', { facilityId: '22', count: 15 })).data;
+      const result = (await f.service.execute(q.id)).data;
+      assert.equal(result.outcome, 'unknown');
+      assert.equal(result.reconciliation.confirmedDebit, undefined);
+      assert.equal((await f.make().getState()).data.lastOperation.outcome, 'unknown');
+      assert.equal((await f.make().execute(q.id)).data.replayed, true);
+      assert.deepEqual(f.writes, [['AddFeed', 15]]);
+    });
+  }
+});
+
+test('explicitly conflicting feed replies fail confirmation even with matching net changes', async t => {
+  for (const [name, changeReply] of [
+    ['wrong debit', reply => { reply.consumed[0].count = '14'; }],
+    ['negative debit masked by a larger positive row', reply => {
+      reply.consumed[0].count = '16';
+      reply.consumed.push({ id: '7001', count: '-1' });
+    }],
+    ['another item', reply => { reply.consumed.push({ id: '1007', count: '1' }); }],
+    ['wrong machine count', reply => { reply.detail.feed_count = 24; }],
+    ['machine above capacity', reply => { reply.detail.feed_count = 101; }],
+    ['negative machine count', reply => { reply.detail.feed_count = -1; }],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture({ grass: 15, afterFeed: changeReply });
+      const q = (await f.service.prepare('addGrass', { facilityId: '22', count: 15 })).data;
+      const result = (await f.service.execute(q.id)).data;
+      assert.equal(result.outcome, 'unknown');
+      assert.equal(result.reconciliation.confirmedDebit, undefined);
+      assert.equal((await f.make().getState()).data.lastOperation.outcome, 'unknown');
+      assert.equal((await f.make().execute(q.id)).data.replayed, true);
+      assert.deepEqual(f.writes, [['AddFeed', 15]]);
+    });
+  }
+});
+
+test('the full receipt still needs the same refreshed facility, capacity and observation window', async t => {
+  for (const [name, changes] of [
+    ['facility changed', { facilityId: 7001002 }],
+    ['capacity changed', { capacity: 90 }],
+    ['expired reading', { elapsed: 120001 }],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture({ grass: 15, afterFeed: () => ({ ...concurrentFeedChanges, ...changes }) });
+      const q = (await f.service.prepare('addGrass', { facilityId: '22', count: 15 })).data;
+      const result = (await f.service.execute(q.id)).data;
+      assert.equal(result.outcome, 'unknown');
+      assert.equal(result.reconciliation.confirmedDebit, undefined);
+      assert.deepEqual(f.writes, [['AddFeed', 15]]);
+    });
+  }
+});
+
+test('a stored full receipt can settle after a failed refresh only for the original player and with new proof', async () => {
+  for (const legacy of [false, true]) {
+    const f = fixture({ grass: 15, afterFeed: () => ({ ...concurrentFeedChanges, failRefresh: true }) });
+    const q = (await f.service.prepare('addGrass', { facilityId: '22', count: 15 })).data;
+    assert.equal((await f.service.execute(q.id)).data.outcome, 'unknown');
+    if (legacy) {
+      const ledger = JSON.parse(fs.readFileSync(f.file));
+      delete ledger.quotes.find(row => row.id === q.id).feedReceipt.explicitDebit;
+      fs.writeFileSync(f.file, JSON.stringify(ledger));
+    }
+    const restored = f.make();
+    f.switchPlayer(43);
+    await restored.getState();
+    assert.equal(JSON.parse(fs.readFileSync(f.file)).lastOperation.outcome, 'unknown');
+    f.switchPlayer(42);
+    const result = (await restored.getState()).data.lastOperation;
+    assert.equal(result.outcome, legacy ? 'unknown' : 'confirmed');
+    assert.equal(result.reconciliation.confirmedDebit, legacy ? undefined : '15');
+    assert.equal((await restored.execute(q.id)).data.replayed, true);
+    assert.deepEqual(f.writes, [['AddFeed', 15]]);
+  }
 });
 
 test('unmatched delivery is rechecked read-only after restart; the refreshed ledger releases the hold', async () => {

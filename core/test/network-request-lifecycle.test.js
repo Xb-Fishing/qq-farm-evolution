@@ -33,7 +33,7 @@ function createHarness(name) {
   };
   class Socket extends EventEmitter {
     static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
-    constructor() { super(); this.readyState = Socket.OPEN; sockets.push(this); metrics.websocketConstructions++; }
+    constructor(_url, options) { super(); this.options = options; this.readyState = Socket.OPEN; sockets.push(this); metrics.websocketConstructions++; }
     send(bytes) {
       const frame = JSON.parse(Buffer.from(bytes).toString('utf8'));
       const row = { atMs: now - baseNow, method: frame.meta.method_name, sequence: frame.meta.client_seq, readyState: this.readyState };
@@ -128,6 +128,7 @@ function createHarness(name) {
     blockEncoding() { let release; const promise = new Promise(resolve => { release = resolve; }); blockedEncoding = { promise, release }; },
     async releaseEncoding() { const block = blockedEncoding; blockedEncoding = null; block.release(); await later(); },
     setSale(enabled, scope) { saleEnabled = enabled; saleScope = scope; },
+    setDeviceProtocol(protocol) { store.getDeviceProtocolForAccount = () => protocol; },
     setDispatchPause(ms) { dispatchPause = ms; },
     setOwnHarvestActive(active) { ownHarvestActive = active; },
   };
@@ -298,6 +299,21 @@ test('cleanup after resolve prevents a queued old heartbeat continuation updatin
   await h.at(25000); assert.equal(h.transmissions.length, 1);
   h.respond(frame(h.transmissions[0])); h.network.cleanup('before success continuation'); await later();
   assert.equal(h.state().lastHeartbeatResponse, baseNow);
+}));
+
+test('connecting with a custom device keeps configured headers but logs no device values', () => fixture(async h => {
+  const values = { deviceBrand: 'FixtureBrand', deviceModel: 'FixtureModel', deviceMac: 'FixtureAddress',
+    deviceId: 'FixtureDevice', imei: 'FixtureSerial', userAgent: 'FixtureAgent' };
+  h.setDeviceProtocol({ enabled: true, ...values });
+  h.network.connect('SYNTHETIC_ONLY', () => {});
+  assert.equal(h.network.getWs().options.headers['User-Agent'], values.userAgent);
+  assert.ok(h.logs.some(row => row.message === '已启用自定义设备配置'));
+  for (const value of Object.values(values)) assert.ok(h.logs.every(row => !row.message.includes(value)));
+  const logCount = h.logs.length;
+  h.setDeviceProtocol({ enabled: false, ...values });
+  h.network.connect('SYNTHETIC_ONLY', () => {});
+  assert.equal(h.network.getWs().options.headers['User-Agent'], undefined);
+  assert.ok(h.logs.slice(logCount).every(row => row.message !== '已启用自定义设备配置'));
 }));
 
 test('late events from an old socket cannot close or mutate the current connection', () => fixture(async h => {

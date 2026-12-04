@@ -32,13 +32,30 @@ function capture(plan, raw, at) {
   return feeder ? { ...proof, machine: feeder } : null;
 }
 
+function conflictsWithFeedCount(count, occupied, quantity) {
+  // The decoder also returns zero for an omitted feed_count.
+  return count != null && count !== 0 && count !== occupied + quantity;
+}
+
 function receiptEvidence(plan, reply) {
   if (!reply) return { response: false };
   if (plan.action === 'addGrass') {
     const rows = reply.consumed || [];
-    return { response: true, conflicting: rows.some(row => String(row.id) !== GRASS && String(row.count) !== '0'),
-      consumed: rows.filter(row => String(row.id) === GRASS).reduce((sum, row) => sum + BigInt(row.count), 0n).toString(),
-      machine: Number.isInteger(reply.detail?.feed_count) ? reply.detail.feed_count : null };
+    let total = 0n;
+    let complete = rows.length > 0;
+    let conflicting = false;
+    for (const row of rows) {
+      const id = String(row.id);
+      const count = BigInt(row.count);
+      if (id === GRASS) total += count;
+      if (id !== GRASS || count <= 0n) complete = false;
+      if (count < 0n || (id !== GRASS && (id !== '0' || count !== 0n))) conflicting = true;
+    }
+    const machine = Number.isInteger(reply.detail?.feed_count) ? reply.detail.feed_count : null;
+    const matchingDebit = total === BigInt(plan.count);
+    conflicting ||= (total !== 0n && !matchingDebit) || conflictsWithFeedCount(machine, plan.marker.occupied, plan.count);
+    return { response: true, conflicting, consumed: total.toString(), machine,
+      ...(complete && !conflicting && matchingDebit && { explicitDebit: true }) };
   }
   function contradicts(rows, expectedId, expectedCount) {
     const positive = (rows || []).filter(row => BigInt(row.count) !== 0n);
@@ -57,9 +74,10 @@ function compare(plan, proof, receipt, after, at) {
   const expected = purchase ? plan.expectedRewards[0].count : String(plan.count);
   const report = { action: plan.action, expectedGrass: expected, observedGrass: null,
     ...(purchase ? { expectedTickets: plan.costItems[0].count, observedTickets: null }
-      : { expectedMachine: expected, observedMachine: null, receiptMachine: receipt?.machine ?? null,
+      : { expectedMachine: expected, observedMachine: null, grassNetChange: null, receiptMachine: receipt?.machine ?? null,
         receiptConsumed: receipt?.response ? receipt.consumed : null }) };
   let matches = false;
+  let receiptMatches = false;
   if (after?.bag) {
     try {
       report.bagNow = model.balance(after.bag, GRASS).total;
@@ -72,24 +90,31 @@ function compare(plan, proof, receipt, after, at) {
     if (purchase) {
       matches = report.observedTickets === report.expectedTickets;
     } else {
+      report.grassNetChange = change.toString();
       const fresh = machine(after, plan.payload.instance_id);
       if (fresh && fresh.facilityId === proof.machine.facilityId && fresh.capacity === proof.machine.capacity) {
         report.machineNow = fresh.count;
         report.observedMachine = String(fresh.count - proof.machine.count);
         const expectedAfter = proof.machine.count + plan.count;
         const machineReceipt = receipt?.machine;
-        // An immediate machine receipt can prove the deposit even when animals consume grass before the refresh.
-        matches = report.observedMachine === expected || (machineReceipt === expectedAfter && fresh.count <= expectedAfter)
-          || (receipt?.consumed === expected && machineReceipt == null && fresh.consuming && fresh.count > proof.machine.count && fresh.count <= expectedAfter);
+        const consumed = receipt?.consumed;
+        const admissible = expectedAfter <= fresh.capacity
+          && !conflictsWithFeedCount(machineReceipt, proof.machine.count, plan.count)
+          && (consumed == null || consumed === '0' || consumed === expected);
+        receiptMatches = admissible && receipt?.explicitDebit === true && consumed === expected
+          && machineReceipt === expectedAfter;
+        matches = admissible && (report.observedMachine === expected || (machineReceipt === expectedAfter && fresh.count <= expectedAfter)
+          || (consumed === expected && machineReceipt == null && fresh.consuming && fresh.count > proof.machine.count && fresh.count <= expectedAfter));
       }
     }
-    matches = matches && report.observedGrass === expected && !receipt?.conflicting
+    matches = (receiptMatches || (matches && report.observedGrass === expected)) && !receipt?.conflicting
       && at >= proof.at && at - proof.at <= OBSERVATION_WINDOW_MS;
+    if (matches && receiptMatches) report.confirmedDebit = receipt.consumed;
   }
   const value = n => n == null ? '未读到' : n;
   const message = purchase
     ? `牧草预计入包 ${expected}，实际 ${value(report.observedGrass)}；金券预计扣除 ${report.expectedTickets}，实际 ${value(report.observedTickets)}`
-    : `背包牧草预计扣除 ${expected}，实际 ${value(report.observedGrass)}；牧草机预计增加 ${expected}，实际净增 ${value(report.observedMachine)}`;
+    : `本次预计投喂 ${expected}；牧草扣除回执 ${report.confirmedDebit ?? '未确认'}；前后刷新净变化：背包牧草 ${value(report.grassNetChange)}，牧草机 ${value(report.observedMachine)}`;
   return { matches, report, message };
 }
 
