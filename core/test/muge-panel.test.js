@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const h = require('./activity-availability.test');
-const { normalizeMuge } = require('../src/services/muge-activity');
+const { normalizeMuge } = require('./fixtures/retired-muge-activity');
 // Synthetic fixture only; no production reports or identities copied.
 const dto = endTime => ({ available: true, title: '牧歌初启', endTime, personal: null, phase: 'open', notes: ['未领活动奖励邮件补发'], sections: ['兴牧庆典', '牧友同行', '成长手册', '牧场人格'].map((title, key) => ({ key: String(key), title, lines: ['<img onerror=attack>长文本'.repeat(100)] })) });
 const reward = { id: '1', count: '3', name: '测试奖励', image: '/game/assets/item/1.png' };
@@ -28,11 +28,12 @@ const completeDto = (endTime = null) => ({
   ],
   automation: { enabled: false },
 });
-const files = ['stores/muge.ts', 'components/activity/MugeActivityPanel.vue', 'views/Activity.vue'].map(p => path.join(h.WEB, 'src', p));
+const files = ['retired-muge-store.ts', 'RetiredMugeActivityPanel.vue', 'RetiredMugeActivityPage.vue'].map(p => path.join(__dirname, 'fixtures', p));
 const fingerprint = file => [fs.statSync(file).mode, crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')];
-const before = files.map(fingerprint);
+const protectedFiles = [...files, path.join(h.WEB, 'src/views/Activity.vue')];
+const before = protectedFiles.map(fingerprint);
 const stores = [];
-test.after(() => { try { for (const s of stores) s.cancel(); assert.deepEqual(files.map(fingerprint), before); } finally { /* shared helper removes its bounded private fixture */ } });
+test.after(() => { try { for (const s of stores) s.cancel(); assert.deepEqual(protectedFiles.map(fingerprint), before); } finally { /* shared helper removes its bounded private fixture */ } });
 function setup(timing = {}) {
   const api = h.apiMock(); const pinia = h.pinia.createPinia(); h.pinia.setActivePinia(pinia);
   const resolve = spec => spec === 'vue' ? h.vue : spec === 'pinia' ? h.pinia : spec === '@/api' ? { default: api.instance, __esModule: true } : undefined;
@@ -89,10 +90,10 @@ test('actual panel renders four sections, text-only long input, loading/error an
     h.render(h.vue.h(Panel, { activity: { available: false }, loading: false, error: '' }), root); assert.doesNotMatch(h.textOf(root), /牧歌初启/);
   } finally { h.render(null, root); }
 });
-test('production Activity view reads and renders current Muge on mount, refreshes and cancels across account/unmount', async () => {
+test('historical Activity view reads and renders Muge on mount, refreshes and cancels across account/unmount', async () => {
   const api = h.apiMock();
   api.setGet(async url => ({ data: { ok: true, activity: url.includes('/muge') ? dto(null) : { available: false, endTime: null, personal: null } } }));
-  const page = h.mountActivityPage(api);
+  const page = h.mountRetiredMugePage(api);
   try {
     await h.flush();
     assert.equal(api.calls.get.filter(c => c.url === '/api/activity/muge').length, 1);
@@ -179,7 +180,7 @@ test('activity routes fresh qualified batches, automation preference, survey ans
     activity = next;
     return { data: { ok: true, activity: next, ...(action.startsWith('claim') ? { rewards: [reward] } : {}) } };
   });
-  const page = h.mountActivityPage(api);
+  const page = h.mountRetiredMugePage(api);
   try {
     await h.flush();
     for (const label of ['累计饲养 7 只', '好友 4 人', '累计积分 30', '5 天解锁', '可领取', '已领取', '未达标', '未解锁', '测试奖励 × 3']) {

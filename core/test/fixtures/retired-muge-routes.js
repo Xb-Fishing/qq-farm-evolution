@@ -1,5 +1,5 @@
-const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
-const { timestamp, unavailable } = require('../services/muge-activity');
+const { getAuthorizedAccountId, requireConnectedAccount } = require('../../src/controllers/admin-activity-route-helpers');
+const { MUGE_ROOT_ACTIVITY_ID, MUGE_SECTION_ACTIVITY_IDS, timestamp, unavailable } = require('./retired-muge-activity');
 
 function registerAdminMugeActivityRoutes(context) {
   const { app, provider, activityReader, sendProviderError } = context;
@@ -72,4 +72,13 @@ function registerAdminMugeActivityRoutes(context) {
   });
 }
 
-module.exports = { registerAdminMugeActivityRoutes };
+function withHistoricalMugeRegistration(register) {
+  const activity = require('../../src/services/activity');
+  const ids = [MUGE_ROOT_ACTIVITY_ID, ...Object.values(MUGE_SECTION_ACTIVITY_IDS).map(Number)];
+  const entries = ids.map((id, index) => [`FIXTURE_MUGE_${index}_ACTIVITY_ID`, id]);
+  for (const [key, id] of entries) activity[key] = id;
+  try { return register(); }
+  finally { for (const [key] of entries) delete activity[key]; }
+}
+
+module.exports = { registerAdminMugeActivityRoutes, withHistoricalMugeRegistration };

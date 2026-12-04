@@ -11,15 +11,17 @@ assert.ok(!tempRoot.startsWith(path.resolve(__dirname, '../..') + path.sep));
 const privateDir = fs.mkdtempSync(fixturePrefix);
 assert.ok(fs.realpathSync(privateDir).startsWith(fs.realpathSync(os.tmpdir()) + path.sep));
 process.env.FARM_DATA_DIR = privateDir;
-const sources = ['services/muge-activity.js', 'controllers/admin-muge-activity-routes.js', 'controllers/admin-activity-routes.js', 'services/activity.js', '../test/muge-activity.test.js', '../test/muge-panel.test.js'].map(p => path.resolve(__dirname, '../src', p));
+const sources = ['../test/fixtures/retired-muge-activity.js', '../test/fixtures/retired-muge-routes.js',
+  '../test/fixtures/retired-muge-codec.js', '../test/fixtures/retired-muge-gameplay.js', '../test/fixtures/retired-muge-questions.json',
+  'controllers/admin-activity-routes.js', 'services/activity.js', '../test/muge-activity.test.js', '../test/muge-panel.test.js'].map(p => path.resolve(__dirname, '../src', p));
 const fingerprint = p => [fs.statSync(p).mode, crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')];
 const before = sources.map(fingerprint);
 test.after(() => {
   try { assert.deepEqual(sources.map(fingerprint), before); }
   finally { fs.rmSync(privateDir, { recursive: true, force: true }); }
 });
-const service = require('../src/services/muge-activity');
-const { registerAdminMugeActivityRoutes } = require('../src/controllers/admin-muge-activity-routes');
+const service = require('./fixtures/retired-muge-activity');
+const { registerAdminMugeActivityRoutes } = require('./fixtures/retired-muge-routes');
 const { createActivityReadCache } = require('../src/controllers/activity-read-cache');
 const express = require('express');
 function fixture(endTime = null) {
@@ -109,8 +111,8 @@ test('a confirmed cutoff survives later failures and prevents writes after expir
   assert.equal((await h.request({ body: { action: 'claimFriends' } })).code, 'MUGE_UNAVAILABLE');
 });
 
-const codec = require('../src/services/muge-codec');
-const { createMugeGameplay } = require('../src/services/muge-gameplay');
+const codec = require('./fixtures/retired-muge-codec');
+const { createMugeGameplay } = require('./fixtures/retired-muge-gameplay');
 function gameFixture(rewards = [{ id: '80021', count: '1' }]) {
   const at = 1800000000;
   const head = (id, parent_id) => ({ id, parent_id, title: '牧歌初启', start_time: at - 60, end_time: at + 3600, status: 1 });

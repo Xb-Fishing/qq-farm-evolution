@@ -95,6 +95,7 @@ function workerApiFixture() {
         const call = async () => { oldCalls++; return { legacy: true }; };
         return { getMilkTeaActivity: call, queryMilkTeaActivity: call, runManualMilkTeaAction: call };
       }
+      if (name === '../services/muge-gameplay') { oldCalls++; throw new Error('retired gameplay'); }
       throw new Error('unconfigured isolated dependency');
     },
   };
@@ -119,7 +120,8 @@ test('current parent registry removes all four expired milk-tea routes; current 
     for (const entry of ['get /api/activity/milk-tea', 'post /api/activity/milk-tea/query',
       'post /api/activity/milk-tea/operate', 'get /api/activity/milk-tea/seed-catalog'])
       assert.equal(routes.has(entry), false, entry);
-    assert.equal(routes.has('get /api/activity/muge'), true);
+    assert.equal(routes.has('get /api/activity/muge'), false);
+    assert.equal(routes.has('post /api/activity/muge/operate'), false);
     assert.equal(routes.has('get /api/activity/official-announcements'), true);
     assert.ok([...routes.keys()].some(key => /festival|solar-calendar/.test(key)));
     assert.equal(calls, 0);
@@ -133,7 +135,7 @@ test('current parent registry removes all four expired milk-tea routes; current 
 test('current provider has no expired forwarding members, preserving current common/calendar methods', () => {
   const { createDataProvider } = require('../src/runtime/data-provider'); let calls = 0;
   const provider = createDataProvider({ getAccounts: () => ({ accounts: [] }), callWorkerApi: () => { calls++; } });
-  for (const method of ['getMilkTeaActivity', 'queryMilkTeaActivity', 'operateMilkTea'])
+  for (const method of ['getMilkTeaActivity', 'queryMilkTeaActivity', 'operateMilkTea', 'getMugeActivity', 'operateMuge'])
     assert.equal(provider[method], undefined, method);
   assert.equal(typeof provider.getActivityDiscoveryList, 'function');
   assert.equal(typeof provider.getSolarCalendar, 'function');
@@ -142,7 +144,7 @@ test('current provider has no expired forwarding members, preserving current com
 
 test('current real Worker API rejects all expired methods before old service, preserving calendar dispatch', async () => {
   const fixture = workerApiFixture();
-  for (const method of ['getMilkTeaActivity', 'queryMilkTeaActivity', 'operateMilkTea']) {
+  for (const method of ['getMilkTeaActivity', 'queryMilkTeaActivity', 'operateMilkTea', 'getMugeActivity', 'operateMuge']) {
     await fixture.sandbox.handleApiCall({ id: method, method, args: [] });
     assert.equal(fixture.replies.at(-1).error, 'Unknown method');
     assert.equal(fixture.oldCalls(), 0);
@@ -170,19 +172,24 @@ test('current store and page have zero expired runtime requests through refresh,
   assert.equal(current.api.calls.post.length, 0);
   const api = h.apiMock();
   api.setGet(async url => {
-    if (url.includes('milk-tea')) throw new Error('expired endpoint must never be requested');
-    return { data: { ok: true, activity: { available: true, title: '牧歌初启', endTime: null, personal: null, phase: 'open', sections: [], notes: [] } } };
+    if (/milk-tea|muge/.test(url)) throw new Error('expired endpoint must never be requested');
+    return { data: { ok: true, activity: { available: false } } };
   });
   let page = h.mountActivityPage(api);
   try {
-    await h.flush(); assert.match(h.textOf(page.root), /牧歌初启/);
-    assert.doesNotMatch(h.textOf(page.root), /奶茶|一键领取|重新检查/);
-    h.click(h.buttonsOf(page.root).find(button => h.textOf(button).trim() === '刷新')); await h.flush();
-    page.accountRef.value = 'synthetic-b'; page.accountRef.value = 'acc-1'; await h.flush();
-    const shared = page.pinia; h.render(null, page.root); page = h.mountActivityPage(api, shared); await h.flush();
-    assert.equal(api.calls.get.filter(call => call.url.includes('milk-tea')).length, 0);
+    const check = () => {
+      assert.match(h.textOf(page.root), /牧场经营/);
+      assert.doesNotMatch(h.textOf(page.root), /牧歌初启|奶茶|一键领取|重新检查/);
+      assert.deepEqual(h.findAll(page.root, node => node.props.href === '#muge' || node.props.id === 'muge'), []);
+      assert.equal(page.pinia._s.has('muge'), false);
+      assert.deepEqual([...api.calls.get, ...api.calls.post].filter(call => /milk-tea|muge/.test(call.url)), []);
+    };
+    await h.flush(); check();
+    h.click(h.buttonsOf(page.root).find(button => h.textOf(button).trim() === '刷新')); await h.flush(); check();
+    page.accountRef.value = 'synthetic-b'; await h.flush(); check();
+    page.accountRef.value = 'acc-1'; await h.flush(); check();
+    const shared = page.pinia; h.render(null, page.root); page = h.mountActivityPage(api, shared); await h.flush(); check();
     assert.equal(api.calls.post.length, 0);
-    assert.ok(api.calls.get.some(call => call.url === '/api/activity/muge'));
   } finally { h.render(null, page.root); }
 });
 
@@ -214,4 +221,32 @@ test('current common catalog rejects missing source metadata and preserves the l
   assert.equal((await fixture.store.loadUpdate('catalog', 'acc-1')).ok, false);
   assert.equal(fixture.store.updateReads.catalog.data, prior);
   assert.match(fixture.store.updateReads.catalog.error, /目录状态不完整/);
+});
+
+test('current ranch timer preserves standing automation and starts no retired Muge agent', async () => {
+  const code = source();
+  const start = code.indexOf('function canRunRanchAutomation()');
+  const end = code.indexOf('\n}', code.indexOf('function startRanchAutomationTimer()', start));
+  assert.ok(start >= 0 && end > start);
+  const timers = new Map();
+  const calls = [];
+  let admit;
+  const sandbox = {
+    isRunning: true, loginReady: true, friendSyncPaused: false,
+    pauseRemainMsNow: () => 0,
+    workerScheduler: { has: name => timers.has(name), setIntervalTask: (name, _interval, callback) => timers.set(name, callback) },
+    require: spec => {
+      assert.equal(spec, '../services/ranch-service');
+      return { bindRanchAutomation: allowed => { admit = allowed; }, runRanchAutomation: async () => { calls.push('ranch'); } };
+    },
+  };
+  vm.runInNewContext(code.slice(start, end + 2), sandbox);
+  sandbox.startRanchAutomationTimer();
+  assert.deepEqual([...timers.keys()], ['ranch_automation', 'sweet_potato_automation']);
+  assert.equal(admit(), true);
+  await timers.get('ranch_automation')();
+  sandbox.friendSyncPaused = true;
+  assert.equal(admit(), false);
+  await timers.get('ranch_automation')();
+  assert.deepEqual(calls, ['ranch']);
 });

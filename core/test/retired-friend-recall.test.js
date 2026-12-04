@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const h = require('./activity-availability.test');
 
-test('current Activity page keeps Muge, ranch, festival and game updates usable throughout the account lifecycle', async () => {
+test('historical Activity page keeps Muge, ranch, festival and game updates usable throughout the account lifecycle', async () => {
   const api = h.apiMock();
   const pending = [];
   api.setGet((url, config) => {
@@ -16,7 +16,7 @@ test('current Activity page keeps Muge, ranch, festival and game updates usable 
   const muge = title => ({ data: { ok: true, activity: {
     available: true, title, endTime: null, personal: null, phase: 'open', sections: [], notes: [],
   } } });
-  let page = h.mountActivityPage(api);
+  let page = h.mountRetiredMugePage(api);
   const click = label => h.click(h.buttonsOf(page.root).find(button => h.textOf(button).trim() === label));
   const checkRetired = () => {
     assert.doesNotMatch(h.textOf(page.root), /故友重逢|正在读取规则|召回失败/);
@@ -62,7 +62,7 @@ test('current Activity page keeps Muge, ranch, festival and game updates usable 
     assert.equal(pending[3].signal.aborted, true);
     pending[3].reject(new Error('卸载后到达的旧异常'));
     await h.flush();
-    page = h.mountActivityPage(api, pinia);
+    page = h.mountRetiredMugePage(api, pinia);
     await h.flush();
     assert.equal(pending.length, 5);
     pending[4].resolve(muge('牧歌测试 B'));
@@ -78,7 +78,7 @@ test('current Activity page keeps Muge, ranch, festival and game updates usable 
   }
 });
 
-test('real Activity registry leaves retired requests unmatched and retains live routes and the shared scanner', async t => {
+test('historical Muge registration leaves retired friend-recall requests unmatched and retains live routes and the shared scanner', async t => {
   const { registerAdminActivityRoutes } = require('../src/controllers/admin-activity-routes');
   const monitor = require('../src/services/activity-update-monitor');
   t.after(() => monitor.stopActivityUpdateMonitor());
@@ -104,11 +104,16 @@ test('real Activity registry leaves retired requests unmatched and retains live 
     },
     getBag: async () => { calls.push('Bag'); return {}; },
   };
-  registerAdminActivityRoutes({
+  const { registerAdminMugeActivityRoutes, withHistoricalMugeRegistration } = require('./fixtures/retired-muge-routes');
+  const { createActivityReadCache } = require('../src/controllers/activity-read-cache');
+  const routeContext = {
     app, provider, store: {}, getAccountIdFromRequest: req => req.headers['x-account-id'], canAccessAccount: () => true,
     sendProviderError: (res, error) => res.status(502).json({ ok: false, error: error.message }),
     requireAdminToken: (_req, _res, next) => next(),
-  });
+    activityReader: createActivityReadCache(),
+  };
+  withHistoricalMugeRegistration(() => registerAdminActivityRoutes(routeContext));
+  registerAdminMugeActivityRoutes(routeContext);
   app.use((_req, res) => res.status(404).json({ ok: false }));
   const request = (url, method = 'GET') => new Promise((resolve, reject) => {
     const req = { url, method, headers: { 'x-account-id': id } };
@@ -146,53 +151,95 @@ test('real Activity registry leaves retired requests unmatched and retains live 
   assert.deepEqual(calls, ['List', relisted.id, root.id, 'Bag', 'Calendar']);
 });
 
-test('shared scanner recognizes deployed sweet potato nodes and checks each active root once', async t => {
-  const { registerAdminActivityRoutes } = require('../src/controllers/admin-activity-routes');
+test('current Express registry recognizes sweet potato and rediscovers Muge only through List', async t => {
+  const express = require('express');
+  const http = require('node:http');
   const monitor = require('../src/services/activity-update-monitor');
-  const app = require('express')();
-  t.after(() => monitor.stopActivityUpdateMonitor());
-  const endTime = Math.floor(Date.now() / 1000) + 600;
-  const potato = { id: 2026111707, parentId: 0, visible: true, endTime };
-  const main = { ...potato, id: 2026111708, parentId: potato.id };
-  const unknown = { ...potato, id: 9099123101, parentId: potato.id };
-  let list = [potato, main];
+  const { registerAdminActivityRoutes } = require('../src/controllers/admin-activity-routes');
+  const { MUGE_ROOT_ACTIVITY_ID, MUGE_SECTION_ACTIVITY_IDS } = require('./fixtures/retired-muge-activity');
+  const end = Math.floor(Date.now() / 1000) + 600;
+  const listRow = (id, parentId = 0) => ({ id, parentId, visible: true, endTime: end });
+  const potato = listRow(2026111707);
+  const main = listRow(2026111708, potato.id);
+  const current = [potato, main];
+  const unknownChild = listRow(9099123101, potato.id);
+  const mixed = [...current, unknownChild];
+  const muge = listRow(MUGE_ROOT_ACTIVITY_ID);
+  const mugeChildren = Object.values(MUGE_SECTION_ACTIVITY_IDS).map(id => listRow(Number(id), muge.id));
+  let list = current;
   const calls = [];
+  const app = express();
   const provider = {
-    getStatus: () => ({ connection: { connected: true } }),
+    getAccounts: () => ({ accounts: [{ id: 'fixture', running: true }] }),
     isAccountRunning: () => true,
-    getAccounts: () => ({ accounts: [{ id: 'synthetic-account', running: true }] }),
+    getStatus: () => ({ connection: { connected: true } }),
     getActivityDiscoveryList: async () => { calls.push('List'); return list; },
-    getActivityGroupSnapshot: async (_account, activityId) => {
-      calls.push(activityId);
-      const root = list.find(node => node.id === activityId);
-      return root ? { ...root, children: list.filter(node => node.parentId === activityId) } : root;
+    getActivityGroupSnapshot: async (_account, id) => {
+      calls.push(id);
+      const root = list.find(row => row.id === id);
+      return id === potato.id && root
+        ? { ...root, children: list.filter(row => row.parentId === id) }
+        : root;
     },
     getBag: async () => { calls.push('Bag'); return {}; },
+    getMugeActivity: () => assert.fail('retired Muge read'),
+    operateMuge: () => assert.fail('retired Muge write'),
   };
-  registerAdminActivityRoutes({ app, provider, store: {}, getAccountIdFromRequest: () => 'synthetic-account',
+  registerAdminActivityRoutes({ app, provider, store: {}, getAccountIdFromRequest: () => 'fixture',
     canAccessAccount: () => true, requireAdminToken: (_req, _res, next) => next() });
+  t.after(() => monitor.stopActivityUpdateMonitor());
+  const server = await new Promise(resolve => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const requestStatus = (path, method) => new Promise((resolve, reject) => {
+    const { address: host, port } = server.address();
+    const request = http.request({ host, port, path, method }, response => {
+      response.on('error', reject);
+      response.on('end', () => resolve(response.statusCode));
+      response.resume();
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.equal(await requestStatus('/api/activity/muge', 'GET'), 404);
+  assert.equal(await requestStatus('/api/activity/muge/operate', 'POST'), 404);
+  assert.deepEqual(calls, []);
+
   const registered = await monitor.runActivityUpdateScan();
   assert.deepEqual(registered.unknownActivityIds, []);
   assert.deepEqual(registered.online.checkedActivityIds, [potato.id]);
   assert.deepEqual(registered.online.groups, [{ ...potato, children: [main], reviewKind: 'known-active' }]);
   assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
 
-  list.push(unknown);
-  const mixed = await monitor.runActivityUpdateScan();
-  assert.deepEqual(mixed.unknownActivityIds, [unknown.id]);
-  assert.deepEqual(mixed.online.checkedActivityIds, [potato.id]);
-  assert.deepEqual(mixed.online.groups, [{ ...potato, children: [main, unknown], reviewKind: 'candidate' }]);
+  list = mixed;
+  const candidate = await monitor.runActivityUpdateScan();
+  assert.deepEqual(candidate.unknownActivityIds, [unknownChild.id]);
+  assert.deepEqual(candidate.online.checkedActivityIds, [potato.id]);
+  assert.deepEqual(candidate.online.groups, [{ ...potato, children: [main, unknownChild], reviewKind: 'candidate' }]);
   assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
 
-  list = list.map(node => ({ ...node, endTime: endTime - 601 }));
+  list = [...mixed, ...mugeChildren];
+  const orphaned = await monitor.runActivityUpdateScan();
+  assert.deepEqual(orphaned.online.groups.map(({ id }) => id), [potato.id]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
+
+  list = [...mixed, muge, ...mugeChildren];
+  const relisted = await monitor.runActivityUpdateScan();
+  assert.deepEqual(relisted.online.checkedActivityIds, [potato.id]);
+  assert.deepEqual(relisted.online.groups.filter(({ id }) => id === muge.id), [{ ...muge, reviewKind: 'candidate' }]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, muge.id, 'Bag']);
+
+  list = list.map(row => ({ ...row, endTime: end - 600 }));
   const expired = await monitor.runActivityUpdateScan();
   assert.deepEqual(expired.online.checkedActivityIds, []);
+  assert.deepEqual(expired.online.groups, []);
   assert.ok(expired.endedActivityIds.includes(potato.id));
   assert.deepEqual(calls.splice(0), ['List', 'Bag']);
 
-  list = [main, unknown];
-  const orphaned = await monitor.runActivityUpdateScan();
-  assert.deepEqual(orphaned.online.checkedActivityIds, []);
-  assert.deepEqual(orphaned.online.groups, []);
+  list = [main, unknownChild, ...mugeChildren];
+  const missingRoots = await monitor.runActivityUpdateScan();
+  assert.deepEqual(missingRoots.online.checkedActivityIds, []);
+  assert.deepEqual(missingRoots.online.groups, []);
   assert.deepEqual(calls, ['List', 'Bag']);
 });

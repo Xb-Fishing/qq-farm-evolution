@@ -98,6 +98,23 @@ function persistUpdateDigest(scanned) {
   }
 }
 
+function hasIndependentUpdateFacts(evidence) {
+  const hash = /^[a-f0-9]{64}$/;
+  const isObserved = source => source?.status === 'ok' && hash.test(source.factsHash);
+  const { announcements, emails, solarCalendar, tasks, illustrated, mall, clientVersion } = evidence?.sources || {};
+  // Match the digest's source rules, including incomplete announcement lists and per-box mail facts.
+  const hasAnnouncements = Array.isArray(announcements?.entries)
+    ? ['ok', 'partial'].includes(announcements.status)
+      && (announcements.entries.length > 0 || announcements.listComplete === true)
+    : isObserved(announcements);
+  const hasEmails = emails?.boxes
+    ? [1, 2].some(box => isObserved(emails.boxes[box]))
+    : isObserved(emails);
+  return hasAnnouncements || hasEmails
+    || [solarCalendar, tasks, illustrated, mall, clientVersion].some(isObserved)
+    || (evidence?.factsComplete === true && hash.test(evidence.semanticHash));
+}
+
 // ---- 已知活动 endTime 单次计时唤醒复核 ----
 
 function nextKnownEndTimeMs(value, nowMs = Date.now()) {
@@ -142,7 +159,7 @@ function armEndTimeReview(value, nowMs = Date.now()) {
     let result;
     try { result = await runActivityUpdateScan({ maxAgeMs: 0 }); }
     catch { /* 原低频扫描继续恢复，不增加到期重试风暴。 */ }
-    if (monitorActive && monitorOwner === monitorGeneration) scheduleNextScan(result?.status === 'unavailable' ? nextUnavailableRetryDelayMs() : nextScanDelayMs());
+    if (monitorActive && monitorOwner === monitorGeneration) scheduleNextScan(nextReportScanDelay(result));
   }, Math.min(MAX_TIMER_DELAY_MS, Math.max(1, targetMs - nowMs)));
   endTimeTimer.unref?.();
   return true;
@@ -155,16 +172,21 @@ function isActivityReportFresh(value, maxAgeMs, now = Date.now()) {
   return scannedAt > 0 && ageLimit > 0 && now - scannedAt >= 0 && now - scannedAt < ageLimit;
 }
 
+function lastAvailableActivities(value) {
+  const activities = value?.online?.available === true ? value.online.activities : value?.lastAvailableActivityTimes;
+  return Array.isArray(activities) ? activities : [];
+}
+
 /**
  * 识别已结束的活动：在线列表中 end_time 已过期，或已知活动从列表中消失
- * （上次扫描还在、这次不在，才判定消失，避免列表抖动误报）。
+ * （上次可用列表还在、这次不在，才判定消失）。
  */
 function detectEndedActivities(online, previous, knownIds) {
   if (!online?.available || !Array.isArray(online.activities)) return [];
   const nowSec = Math.floor(Date.now() / 1000);
   const known = new Set((knownIds || []).map(Number));
   const listed = new Map((online.activities).map(item => [Number(item.id), item]));
-  const prevListed = new Set(((previous?.online?.activities) || []).map(item => Number(item.id)));
+  const prevListed = new Set(lastAvailableActivities(previous).map(item => Number(item?.id)));
   const ended = [];
   for (const [id, item] of listed) {
     let end = Number(item.endTime) || 0;
@@ -190,9 +212,12 @@ function analyzeReport(scanned, previous, online = null) {
     groups.set(date, items);
   }
   const previousVersion = previous?.source?.version || '';
+  const lastAvailableActivityTimes = online?.available ? [] : lastAvailableActivities(previous)
+    .map(item => ({ id: Number(item?.id), endTime: Math.max(0, Number(item?.endTime) || 0) }))
+    .filter(item => Number.isSafeInteger(item.id) && item.id > 0 && Number.isFinite(item.endTime));
   return {
     ...scanned,
-    status: !scanned.source && !online?.available
+    status: online?.available === false || (!scanned.source && !online?.available)
       ? 'unavailable'
       : candidateIds.length ? 'update-found' : 'up-to-date',
     unknownActivityIds: candidateIds,
@@ -200,6 +225,7 @@ function analyzeReport(scanned, previous, online = null) {
     endedActivities,
     hasChanges: candidateIds.length > 0 || endedActivities.length > 0,
     online,
+    ...(lastAvailableActivityTimes.length ? { lastAvailableActivityTimes } : {}),
     localEvidence: {
       enabled: scanned.localScanEnabled === true,
       unknownActivityIds: scanned.unknownActivityIds || [],
@@ -218,7 +244,9 @@ function analyzeReport(scanned, previous, online = null) {
         ? `发现 ${candidateIds.length} 个候选活动 ID，已自动读取在线活动列表和只读活动分组`
         : online?.available
           ? '在线活动列表未发现尚未登记的新活动'
-          : '在线分析等待已连接账号')
+          : online?.gameUpdateEvidence
+            ? '在线活动列表读取未完成'
+            : '在线分析等待已连接账号')
         + (endedActivities.length ? `；检测到 ${endedActivities.length} 个已结束活动` : ''),
     },
   };
@@ -248,7 +276,8 @@ async function runActivityUpdateScan(options = {}) {
       }
       if (generation !== monitorGeneration) throw Object.assign(new Error('活动更新扫描已取消'), { code: 'SCAN_CANCELLED' });
       report = analyzeReport(scanned, previous, online);
-      if (report.status !== 'unavailable' && !persistUpdateDigest(report)) report.digestPersistenceFailed = true;
+      const shouldPersistDigest = report.status !== 'unavailable' || hasIndependentUpdateFacts(report.online?.gameUpdateEvidence);
+      if (shouldPersistDigest && !persistUpdateDigest(report)) report.digestPersistenceFailed = true;
       writeSavedReport(report);
       if (monitorActive) {
         armEndTimeReview(report);
@@ -281,6 +310,10 @@ function nextUnavailableRetryDelayMs(random = Math.random) {
   return UNAVAILABLE_RETRY_MIN_MS + Math.floor(random() * (UNAVAILABLE_RETRY_JITTER_MS + 1));
 }
 
+function nextReportScanDelay(value) {
+  return value?.status === 'unavailable' && !value.source ? nextUnavailableRetryDelayMs() : nextScanDelayMs();
+}
+
 function scheduleNextScan(delayMs = nextScanDelayMs()) {
   if (!monitorActive) return;
   const generation = monitorGeneration;
@@ -295,9 +328,7 @@ function scheduleNextScan(delayMs = nextScanDelayMs()) {
     } catch (error) {
       console.warn(`[活动更新] 定时分析失败: ${error.message}`);
     } finally {
-      if (monitorActive && generation === monitorGeneration) scheduleNextScan(result?.status === 'unavailable'
-        ? nextUnavailableRetryDelayMs()
-        : nextScanDelayMs());
+      if (monitorActive && generation === monitorGeneration) scheduleNextScan(nextReportScanDelay(result));
     }
   }, delay);
   timer = handle;
@@ -318,7 +349,8 @@ function startActivityUpdateMonitor(options = {}) {
   // 覆盖为 unavailable；若账号仍离线，只检查连接状态后低频重试，不发协议请求。
   scheduleNextScan(nextInitialScanDelayMs());
   // 重启后按已保存报告里的已知活动 endTime 续排单次到期复核。
-  armEndTimeReview(report);
+  clearEndTimeWake();
+  armEndTimeReview({ online: { available: true, activities: lastAvailableActivities(report) } });
 }
 
 function stopActivityUpdateMonitor() {

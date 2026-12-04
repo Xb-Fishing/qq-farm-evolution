@@ -3,11 +3,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const codec = require('./muge-codec');
-const { MUGE_ROOT_ACTIVITY_ID, MUGE_SECTION_ACTIVITY_IDS: sections, normalizeMuge, unavailable } = require('./muge-activity');
-const { decimal, itemDto, positiveId } = require('./ranch-model');
+const codec = require('./retired-muge-codec');
+const { MUGE_ROOT_ACTIVITY_ID, MUGE_SECTION_ACTIVITY_IDS: sections, normalizeMuge, unavailable } = require('./retired-muge-activity');
+const { decimal, itemDto, positiveId } = require('../../src/services/ranch-model');
 
-const questions = require('../gameConfig/MugeQuestions.json').map(({ id, title, options }) =>
+const questions = require('./retired-muge-questions.json').map(({ id, title, options }) =>
   ({ id, title, options: options.map((text, index) => ({ value: index + 1, text })) }));
 const rootId = String(MUGE_ROOT_ACTIVITY_ID);
 const claims = {
@@ -391,49 +391,4 @@ function createMugeGameplay({ network, file, now, automationAllowed = () => true
   return { read, operate, automate };
 }
 
-let instance;
-let canAutomate;
-function gameplay() {
-  if (!instance) {
-    const account = process.env.FARM_ACCOUNT_ID;
-    if (!account) fail('MUGE_ACCOUNT_REQUIRED', '牧歌操作尚未绑定账号');
-    const suffix = crypto.createHash('sha256').update(account).digest('hex').slice(0, 24);
-    const { getServerTimeSec, log } = require('../utils/utils');
-    instance = createMugeGameplay({ network: require('../utils/network'), now: getServerTimeSec,
-      file: () => require('../config/runtime-paths').getDataFile(`muge-operations-${suffix}.json`),
-      automationAllowed: () => canAutomate?.() === true,
-      advanceInteraction: (action, cursor, allowed, remaining) => {
-        const ranch = require('./ranch-service');
-        return require('./ranch-handbook').ACTIONS.has(action) ? ranch.runRanchOwnTask(action, remaining, allowed)
-          : ranch.runRanchFriendTask(action, cursor, allowed);
-      },
-      log: (label, count, rewards, automatic, event = 'muge_reward_claimed') => {
-        const detail = rewards.map(item => `${item.name}×${item.count}`).join('、');
-        log('活动', `牧歌初启 · ${label}${detail ? ` · ${detail}` : ''}`,
-          { module: 'activity', event, result: 'ok', count, automatic });
-      },
-    });
-  }
-  return instance;
-}
-
-async function safe(call) {
-  try { return { ok: true, ...await call() }; }
-  catch (cause) {
-    const known = /^MUGE_[A-Z_]+$/.test(cause?.code || '');
-    return { ok: false, code: known ? cause.code : 'MUGE_READ_FAILED', error: known ? cause.message : '牧歌初启读取失败，请稍后刷新' };
-  }
-}
-
-module.exports = {
-  createMugeGameplay, readBoard,
-  bindMugeAutomation: guard => { canAutomate = guard; },
-  getMugeActivity: () => safe(async () => ({ activity: await gameplay().read() })),
-  operateMuge: (action, input) => safe(() => gameplay().operate(action, input)),
-  runMugeAutomation: () => safe(() => gameplay().automate()),
-};
-if (process.env.FARM_SESSION_BUSINESS === '1') {
-  const { wrapBusinessFunction } = require('./business-state');
-  for (const name of ['getMugeActivity', 'operateMuge', 'runMugeAutomation'])
-    module.exports[name] = wrapBusinessFunction('muge:' + name, module.exports[name]);
-}
+module.exports = { createMugeGameplay, readBoard };

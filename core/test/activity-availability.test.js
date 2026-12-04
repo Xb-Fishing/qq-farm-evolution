@@ -40,6 +40,8 @@ const CANDIDATE_SOURCES = [
   path.join(repoRoot, 'web', 'src', 'stores', 'activity.ts'),
   path.join(repoRoot, 'web', 'src', 'views', 'Activity.vue'),
   path.join(__dirname, 'fixtures/MilkTeaActivityPanel.vue'),
+  ...['RetiredMugeActivityPage.vue', 'RetiredMugeActivityPanel.vue', 'retired-muge-store.ts']
+    .map(file => path.join(__dirname, 'fixtures', file)),
 ];
 function fingerprintOf(file) {
   const stat = fs.statSync(file);
@@ -331,6 +333,10 @@ function mountHistoricalActivityPage(api, sharedPinia) {
   return mountActivityPage(api, sharedPinia, path.join(__dirname, 'fixtures/RetiredMilkTeaView.vue'));
 }
 
+function mountRetiredMugePage(api, sharedPinia) {
+  return mountActivityPage(api, sharedPinia, path.join(__dirname, 'fixtures/RetiredMugeActivityPage.vue'));
+}
+
 function mountRetiredFriendRecallPage(api) {
   return mountActivityPage(api, undefined, path.join(__dirname, 'fixtures/RetiredFriendRecallView.vue'));
 }
@@ -338,7 +344,7 @@ function mountRetiredFriendRecallPage(api) {
 function snapshot(extra = {}) {
   return { title: '奶茶热销中', timing: { endTime: 0, phase: 'open' }, summary: {}, rules: [], ...extra };
 }
-module.exports = { vue, pinia, WEB, compileSfcModule, evaluateModule, render, makeNode, textOf, findAll, buttonsOf, click, flush, waitFor, storeHarness, historicalStoreHarness, mountActivityPage, mountHistoricalActivityPage, mountRetiredFriendRecallPage, apiMock, deferred, snapshot, privateDir, assertWriteInsidePrivateDir, isInsideOrEqualDir, fingerprintsBefore, fingerprintOf };
+module.exports = { vue, pinia, WEB, compileSfcModule, evaluateModule, render, makeNode, textOf, findAll, buttonsOf, click, flush, waitFor, storeHarness, historicalStoreHarness, mountActivityPage, mountHistoricalActivityPage, mountRetiredMugePage, mountRetiredFriendRecallPage, apiMock, deferred, snapshot, privateDir, assertWriteInsidePrivateDir, isInsideOrEqualDir, fingerprintsBefore, fingerprintOf };
 if (require.main === module) {
   test('历史奶茶：unavailable 撤下奶茶活动；普通刷新/一键零新增读写；手动重查仅一次', async () => {
     const { store, api } = historicalStoreHarness();

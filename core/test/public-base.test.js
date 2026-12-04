@@ -106,7 +106,7 @@ test('real activity scan routes remain available and ordinary admins retain upda
   assert.equal(installations, 2);
 });
 
-test('the actual scanner reviews the established Muge root once and still discovers unknown child modules', async t => {
+test('the scanner with historical Muge registration reviews its root once and still discovers unknown child modules', async t => {
   const monitor = require('../src/services/activity-update-monitor');
   t.after(() => monitor.stopActivityUpdateMonitor());
   const { registerAdminActivityUpdateRoutes, selectKnownActivityReviewRoots } = require('../src/controllers/admin-activity-update-routes');
@@ -123,14 +123,15 @@ test('the actual scanner reviews the established Muge root once and still discov
   let groupResult = id => ({ id });
   const calls = [];
   const app = require('express')();
-  registerAdminActivityUpdateRoutes({ app, requireAdminToken: (_req, _res, next) => next(), provider: {
+  const { withHistoricalMugeRegistration } = require('./fixtures/retired-muge-routes');
+  withHistoricalMugeRegistration(() => registerAdminActivityUpdateRoutes({ app, requireAdminToken: (_req, _res, next) => next(), provider: {
     getAccounts: () => ({ accounts: [{ id: 'fixture', running: true }] }),
     isAccountRunning: () => true,
     getStatus: () => ({ connection: { connected: true } }),
     getActivityDiscoveryList: async () => { calls.push('List'); return listed; },
     getActivityGroupSnapshot: async (_id, id) => { calls.push(id); return groupResult(id); },
     getBag: async () => { calls.push('Bag'); return {}; },
-  } });
+  } }));
 
   const current = await monitor.runActivityUpdateScan();
   assert.deepEqual(current.unknownActivityIds, [newRoot.id]);
@@ -182,7 +183,7 @@ test('the actual activity SFC compiles with ordinary gameplay and no optional co
   assert.ok(compiled.content.length > 0);
   assert.doesNotMatch(compiled.content, /stores\/evolution|EvolutionAgentSettings|AdminActivityUpdatePanel/);
   assert.doesNotMatch(compiled.content, /FriendRecallActivityPanel/);
-  assert.doesNotMatch(compiled.content, /MilkTeaActivityPanel/);
+  assert.doesNotMatch(compiled.content, /MilkTeaActivityPanel|MugeActivityPanel|stores\/muge/);
   assert.match(compiled.content, /FestivalSignInPanel/);
   const version = JSON.parse(fs.readFileSync(path.join(repo, 'core/package.json'))).version;
   for (const file of ['package.json','core/package.json','web/package.json'])

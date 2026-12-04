@@ -4,13 +4,13 @@ import { onBeforeUnmount, onMounted, watch } from 'vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import FriendRecallActivityPanel from './RetiredFriendRecallPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
-import MugeActivityPanel from '@/components/activity/MugeActivityPanel.vue'
+import MugeActivityPanel from './RetiredMugeActivityPanel.vue'
 import RanchPanel from '@/components/activity/RanchPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useAccountStore } from '@/stores/account'
 import { useActivityStore } from '@/stores/activity'
 import { useFriendRecallStore } from './retired-friend-recall-store'
-import { useMugeStore } from '@/stores/muge'
+import { useMugeStore } from './retired-muge-store'
 
 const accountStore = useAccountStore()
 const activityStore = useActivityStore()

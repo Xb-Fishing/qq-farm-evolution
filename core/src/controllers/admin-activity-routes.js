@@ -1,5 +1,4 @@
 const { registerAdminRanchRoutes } = require('./admin-ranch-routes');
-const { registerAdminMugeActivityRoutes } = require('./admin-muge-activity-routes');
 const { registerAdminActivityUpdateRoutes } = require('./admin-activity-update-routes');
 const { registerAdminOfficialAnnouncementRoutes } = require('./admin-official-announcement-routes');
 const { createActivityReadCache } = require('./activity-read-cache');
@@ -108,7 +107,6 @@ function registerAdminActivityRoutes({
     activityReader: createActivityReadCache(),
   };
 
-  registerAdminMugeActivityRoutes(routeContext);
   registerSweetPotatoRoute(routeContext);
   registerAdminSweetPotatoTradeRoutes(routeContext);
   registerAdminRanchRoutes(routeContext);

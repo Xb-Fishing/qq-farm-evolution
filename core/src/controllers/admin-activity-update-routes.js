@@ -1,6 +1,6 @@
 const { validClientVersion } = require('../runtime/client-runtime-version');
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const activity = require('../services/activity');
-const { MUGE_ROOT_ACTIVITY_ID, MUGE_SECTION_ACTIVITY_IDS } = require('../services/muge-activity');
 const {
   getActivityUpdateState,
   MANUAL_SCAN_UPSTREAM_CACHE_MS,
@@ -60,6 +60,26 @@ function selectKnownActivityReviewRoots(activities, knownIds, nowSeconds = Math.
     .slice(0, 4);
 }
 
+function anonymizeAnnouncementFacts(value) {
+  if (!Array.isArray(value.entries)) return {};
+  const entries = value.entries.slice(0, 30).flatMap(entry => {
+    if (typeof entry?.id !== 'string' || !/^[1-9]\d{0,18}$/.test(entry.id)
+        || !/^[a-f0-9]{64}$/.test(entry.titleHash)) return [];
+    return [{
+      id: entry.id,
+      titleHash: entry.titleHash,
+      contentHash: /^[a-f0-9]{64}$/.test(entry.contentHash) ? entry.contentHash : '',
+      detailLoaded: entry.detailLoaded === true,
+      textAvailable: entry.textAvailable === true,
+      ...(/^announcement-[a-f0-9]{64}\.json$/.test(entry.historyRef) ? { historyRef: entry.historyRef } : {}),
+      ...(entry.historyUnavailable === true ? { historyUnavailable: true } : {}),
+    }];
+  });
+  const listComplete = value.listComplete === true && entries.length === value.entries.length;
+  if (!listComplete && !entries.length) return { listComplete: false, factsHash: '' };
+  return { entries, listComplete };
+}
+
 // 证据概要脱敏：只保留各入口状态/数量/时间/语义哈希与缺证项；
 // 不透出公告标题正文、邮件 ID 明细或任何账号身份。
 function anonymizeGameUpdateEvidence(evidence) {
@@ -70,32 +90,29 @@ function anonymizeGameUpdateEvidence(evidence) {
       ? { status: value.status, fetchedAt: value.fetchedAt,
         factsHash: /^[a-f0-9]{64}$/.test(value.factsHash) ? value.factsHash : '',
         ...(name === 'clientVersion' ? { latestVersion: validClientVersion(value.latestVersion) ? value.latestVersion : '', configuredVersion: validClientVersion(value.configuredVersion) ? value.configuredVersion : '', currentVersion: validClientVersion(value.currentVersion) ? value.currentVersion : '', synchronized: value.synchronized === true && validClientVersion(value.currentVersion) && validClientVersion(value.configuredVersion), outdated: value.outdated === true } : {}),
-        ...(name === 'announcements' ? { entries: value.entries, listComplete: value.listComplete === true } : {}),
+        ...(name === 'announcements' ? anonymizeAnnouncementFacts(value) : {}),
         ...(name === 'emails' ? { boxes: Object.fromEntries([1, 2].map(box => [box, {
           status: value.boxes?.[box]?.status || 'unknown',
           factsHash: /^[a-f0-9]{64}$/.test(value.boxes?.[box]?.factsHash) ? value.boxes[box].factsHash : '',
         }])) } : {}) }
       : { status: 'unknown', errorClass: value?.errorClass || '' };
   }
+  const emptyPartialAnnouncement = Array.isArray(evidence.sources?.announcements?.entries)
+    && !Array.isArray(sources.announcements?.entries);
   return {
     status: String(evidence.status || 'unknown'),
     collectedAt: Number(evidence.collectedAt) || 0,
     semanticHash: /^[a-f0-9]{64}$/.test(evidence.semanticHash) ? evidence.semanticHash : '',
-    factsComplete: evidence.factsComplete === true,
+    factsComplete: evidence.factsComplete === true && !emptyPartialAnnouncement,
     sources,
     gaps: Array.isArray(evidence.gaps) ? evidence.gaps.map(gap => String(gap?.entry || '')).filter(Boolean) : [],
   };
 }
 
 function registerAdminActivityUpdateRoutes({ app, provider, requireAdminToken }) {
-  const sharedActivityIds = Object.entries(activity)
+  const knownActivityIds = Object.entries(activity)
     .filter(([key, value]) => key.endsWith('_ACTIVITY_ID') && Number.isFinite(Number(value)))
     .map(([, value]) => Number(value));
-  const knownActivityIds = [
-    ...sharedActivityIds,
-    MUGE_ROOT_ACTIVITY_ID,
-    ...Object.values(MUGE_SECTION_ACTIVITY_IDS).map(Number),
-  ];
   const scanOnlineActivities = async (knownIds) => {
     const accounts = provider.getAccounts()?.accounts || [];
     const account = accounts.find((item) => {
@@ -123,11 +140,36 @@ function registerAdminActivityUpdateRoutes({ app, provider, requireAdminToken })
         collectedGameUpdateEvidence = await provider.getGameUpdateEvidence(account.id, {});
         gameUpdateEvidence = anonymizeGameUpdateEvidence(collectedGameUpdateEvidence);
       } catch {
+        collectedGameUpdateEvidence = null;
         gameUpdateEvidence = { status: 'unknown', errorClass: 'read_failed' };
       }
     }
 
-    const activities = await provider.getActivityDiscoveryList(account.id);
+    const solar = collectedGameUpdateEvidence?.sources?.solarCalendar;
+    let festivalCalendar = collectedGameUpdateEvidence
+      ? { available: false, error: '节日签到读取未完成' }
+      : null;
+    if (solar?.status === 'ok' && Array.isArray(solar.state?.events) && Array.isArray(solar.state?.seasons)) {
+      festivalCalendar = { ...solar.state, available: true };
+    }
+
+    let activities;
+    try {
+      activities = await provider.getActivityDiscoveryList(account.id);
+      if (!Array.isArray(activities)) throw new Error('活动列表回包无效');
+    } catch (error) {
+      const deferral = getGameRequestDeferral(error);
+      return {
+        available: false,
+        error: deferral?.message || '活动列表读取失败',
+        ...(deferral ? { code: deferral.code } : {}),
+        activities: [],
+        groups: [],
+        unknownActivityIds: [],
+        festivalCalendar: festivalCalendar || { available: false, error: '节日签到读取未完成' },
+        gameUpdateEvidence,
+      };
+    }
     // 活动 ID 是内容批次标识，不保证按开放日期单调递增。例如服务端可能在 8 月
     // 才开放 7 月批次 ID；在线 List 已经是权威发现源，不能再用历史最大 ID 过滤。
     const unknown = selectUnknownOnlineActivities(activities, knownIds);
@@ -160,11 +202,7 @@ function registerAdminActivityUpdateRoutes({ app, provider, requireAdminToken })
       const bag = await provider.getBag(account.id);
       if (bag?.seedRecognition) seedRecognition = bag.seedRecognition;
     } catch { /* 无库存证据不等于没有识别缺口。 */ }
-    let festivalCalendar = null;
-    if (collectedGameUpdateEvidence) {
-      const solar = collectedGameUpdateEvidence.sources?.solarCalendar;
-      festivalCalendar = solar?.status === 'ok' ? { available: true, ...solar.state } : { available: false, error: '节日签到读取未完成' };
-    } else if (typeof provider.getSolarCalendar === 'function') {
+    if (!collectedGameUpdateEvidence && typeof provider.getSolarCalendar === 'function') {
       try { festivalCalendar = { available: true, ...await provider.getSolarCalendar(account.id) }; }
       catch { festivalCalendar = { available: false, error: '节日签到读取失败，不能据此认定没有活动' }; }
     }

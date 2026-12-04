@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { MugeActivity, MugeOperation, MugeReward, MugeRewardRow } from '@/stores/muge'
+import type { MugeActivity, MugeOperation, MugeReward, MugeRewardRow } from './retired-muge-store'
 import { computed, ref, watch } from 'vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 
