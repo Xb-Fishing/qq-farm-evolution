@@ -113,6 +113,37 @@ function expectFailure(response, cached, failure = ordinaryFailure, status = 502
   assert.deepEqual(response, { status, body: { ...failure, upstreamCached: cached } });
 }
 
+test('daily gift cache crosses Beijing midnight without serving or recaching the old offer', async t => {
+  const cutoff = Date.parse('2026-12-05T00:00:00+08:00');
+  let clock = cutoff - 1;
+  t.mock.method(Date, 'now', () => clock);
+  const oldGift = { ok: true, data: { serverTime: clock, mallGift: { status: 'ready', reward: { count: '1' } } } };
+  const newGift = { ok: true, data: { serverTime: cutoff, mallGift: { status: 'ready', reward: { count: '5' } } } };
+  const oldFlight = deferred();
+  const gift = { view: 'mallGift' };
+  const f = registerFixture(t, (_id, view, shop) => view !== 'mallGift' ? success
+    : clock >= cutoff ? newGift : shop === '6' ? oldFlight.promise : oldGift);
+  assert.equal((await f.state()).status, 200);
+  assert.equal((await f.state('fixture-a', gift)).body.data.mallGift.reward.count, '1');
+  const late = f.state('fixture-a', { ...gift, shopId: '6' });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.reads.length, 3);
+    clock = cutoff;
+    const [newRead, joined] = await Promise.all([f.state('fixture-a', gift), f.state('fixture-a', gift)]);
+    assert.deepEqual(newRead.body, { ...newGift, upstreamCached: false });
+    assert.deepEqual(joined.body, { ...newGift, upstreamCached: true });
+  } finally {
+    oldFlight.resolve(oldGift);
+    await late;
+  }
+  assert.equal((await late).body.code, 'RANCH_STATE_CHANGED');
+  assert.deepEqual((await f.state('fixture-a', { ...gift, shopId: '6' })).body, { ...newGift, upstreamCached: false });
+  assert.equal((await f.state()).body.upstreamCached, true);
+  assert.equal(f.reads.length, 5);
+  assert.deepEqual(f.actions, []);
+});
+
 test('three ordinary failures share one read until the 60-second TTL permits recovery', async t => {
   let upstream = ordinaryFailure;
   const f = registerFixture(t, () => upstream);

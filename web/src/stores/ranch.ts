@@ -297,6 +297,10 @@ export const useRanchStore = defineStore('ranch', () => {
         loadingOptions.value = false
     }
   }
+  function clearMallGift() {
+    if (state.value?.mallGift)
+      state.value = { ...state.value, mallGift: undefined }
+  }
   async function refresh(nextView = view.value, nextShop = shopId.value) {
     const id = accountId.value
     if (!id || operating.value || acknowledging.value)
@@ -307,6 +311,8 @@ export const useRanchStore = defineStore('ranch', () => {
     preparing.value = false
     view.value = nextView
     shopId.value = nextShop
+    if (nextView === 'mallGift')
+      clearMallGift()
     loading.value = true
     error.value = ''
     errorCode.value = ''
@@ -417,6 +423,8 @@ export const useRanchStore = defineStore('ranch', () => {
     clearQuote()
     operating.value = true
     error.value = ''
+    if (selected.intent.action === 'claimMallGift')
+      clearMallGift()
     // A re-entered panel can observe a newer result before this HTTP request settles.
     const lastOutcome = outcomes.get(id)
     const pendingOutcome = { id: selected.id, action: selected.intent.action, outcome: 'unknown', label: selected.label, message: '请求结果正在确认；不会自动重试' }

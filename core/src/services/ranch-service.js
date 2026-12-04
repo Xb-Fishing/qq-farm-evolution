@@ -66,7 +66,8 @@ const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)
 const planIdentity = plan => digest({ action: plan.action, route: plan.route, payload: plan.payload,
   costs: plan.costItems, rewards: plan.expectedRewards, targets: plan.resultKeys || null,
   ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
-  ...(plan.taskSale && { taskSale: plan.taskSale }), ...(plan.mallGiftDay && { mallGiftDay: plan.mallGiftDay }) });
+  ...(plan.taskSale && { taskSale: plan.taskSale }),
+  ...(plan.mallGiftDay && { mallGiftDay: plan.mallGiftDay, mallGiftTerms: plan.mallGiftTerms }) });
 function sumItems(items = []) {
   const values = new Map();
   for (const item of items) {
@@ -563,7 +564,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   async function getState(view = 'animals', shopId = '5', scan, manualOpen = false) {
     if (!Object.hasOwn(READ_CALLS, view)) throw error('RANCH_INVALID_ARGUMENT', '牧场页面无效');
     const observedId = read().lastOperation?.id;
-    return withScene(async ({ initial, assertCurrent }) => {
+    const state = await withScene(async ({ initial, assertCurrent }) => {
       const raw = await loadRaw(initial, view, shopId, manualOpen); assertCurrent();
       let snapshot = await stage('state', 'normalize', () => model.normalizeState(raw, now()));
       const needsShop = scan?.feed ? policyTools.chooseSmartFeed(scan.policy, snapshot).needsShop
@@ -590,6 +591,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const visible = !playerOrigin || ownsCleanQuote(quote, playerOrigin) || storedCleanReceipt(data, operation.id, playerOrigin);
       return { ...snapshot, view, lastOperation: visible ? visibleOperation(operation, quote) : null };
     }, READ_CALLS[scan ? 'shop' : view]);
+    if (state.mallGift && model.ranchDay(state.serverTime) !== model.ranchDay(now()))
+      throw error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试');
+    return state;
   }
   async function prepare(action, input = {}, autoRevision, autoSlot, activeScene) {
     if (!['buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'upgrade', 'completeUpgrade'].includes(action)
@@ -632,7 +636,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     let rewards = []; let costs = plan.costItems; let completed = plan.count;
     if (plan.action === 'claimMallGift') {
       if (reply.success !== true || reply.goods_id !== plan.payload.goods_id
-        || !model.dailyMallLimit(reply.purchase_limit, '1') || !model.mallGiftReward(reply.reward_items))
+        || !model.dailyMallLimit(reply.purchase_limit, '1') || !model.mallGiftReward(reply.reward_items, plan.expectedRewards[0]))
         unknown('礼包回执未完全匹配，请刷新商城核对领取状态');
       rewards = reply.reward_items;
     } else if (plan.action === 'buy') {
@@ -736,6 +740,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (unresolved(data)) throw error('RANCH_RESULT_UNCONFIRMED', '上一笔操作结果待核对');
     if (quote.origin !== origin()) throw error('RANCH_SESSION_CHANGED', '账号连接已变化，请刷新牧场后重新选择操作');
     if (quote.expiresAt <= quoteNow()) throw error('RANCH_QUOTE_EXPIRED', EXPIRED_MESSAGE);
+    if (quote.plan?.mallGiftDay && quote.plan.mallGiftDay !== model.ranchDay(now()))
+      throw error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试');
     return null;
   }
   async function execute(id, markOperationNotSent, activeScene) {
@@ -749,7 +755,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw error('RANCH_INVALID_ARGUMENT', '请从成长手册使用罐头');
     if (quote.autoRevision !== undefined) checkAutomaticAction(data, quote.action, quote.autoRevision, quote.autoSlot, quote.input);
     let operationAttempted = false;
-    return inActionScene(quote.action, quote.input, async ({ initial, assertCurrent, friend }) => {
+    const result = await inActionScene(quote.action, quote.input, async ({ initial, assertCurrent, friend }) => {
       const { raw: before, plan } = await loadAction(initial, quote.action, quote.input, assertCurrent, true, quote.autoSlot, quote.autoRevision,
         friend, activeScene);
       data = read(); quote = data.quotes.find(row => row.id === id);
@@ -900,6 +906,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       }
       throw failure;
     });
+    if (result.action === 'claimMallGift' && result.snapshot && model.ranchDay(result.snapshot.serverTime) !== model.ranchDay(now())) {
+      return { ...result, snapshot: null, refreshRequired: true,
+        message: result.outcome === 'confirmed' ? '操作已确认，礼包日期已切换，请刷新' : result.message };
+    }
+    return result;
   }
   function acknowledge(id) {
     if (id && typeof id === 'object' && typeof id.feedReceiptId === 'string' && /^[a-f0-9-]{36}$/.test(id.feedReceiptId)) {
@@ -956,10 +967,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   }
 
   function reconcileMallGift(data, raw, observedId) {
+    if (!raw.mallGiftDay || raw.mallGiftDay !== model.ranchDay(now())) return null;
     const entry = data.lastOperation;
     const attempt = mallGiftAttempt(data, raw.mallGiftDay);
     if (!attempt || attempt.id !== observedId || entry?.id !== observedId || inFlight.has(observedId)
-      || !unresolved(data) || model.mallGiftStatus(raw.mallGift) !== 'claimed') return null;
+      || !unresolved(data) || model.mallGiftOffer(raw.mallGift, raw.mallGiftDay).status !== 'claimed') return null;
     const result = { ...entry, outcome: 'acknowledged', message: '商城限购显示今日礼包已领取，到账回执待核实' };
     const quote = data.quotes.find(row => row.id === observedId);
     if (quote) { quote.status = result.outcome; quote.result = result; }

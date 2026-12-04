@@ -33,9 +33,9 @@ test.after(() => {
     assert.equal(fs.existsSync(root), false);
   });
 });
-function fixture(upgrade = false) {
+function fixture(upgrade = false, initialTime = 1800000000000) {
   const file = fixturePath(`operations-${Math.random().toString(16).slice(2)}.json`);
-  let now = 1800000000000; let gameOffset = 0; let allowed = true; let failure = false; let malformed = false;
+  let now = initialTime; let gameOffset = 0; let allowed = true; let failure = false; let malformed = false;
   let gold = upgrade ? 50000 : 100; let price = 10; let grass = 50; let writes = 0;
   let nextAnimal = 8;
   const cubs = new Map();
@@ -132,7 +132,7 @@ function fixture(upgrade = false) {
           reply = { goods: { id: good.id }, cost_items: [{ id: '1007', count: String(cost) }], get_items: [{ id: good.item_id, count: String(quantity) }] };
         } else if (method === 'Purchase') {
           assert.deepEqual(request, { goods_id: '2001', count: '1' });
-          reply = { goods_id: '2001', success: true, reward_items: [{ id: '80021', count: '1' }],
+          reply = { goods_id: '2001', success: true, reward_items: f.mallGoods[0].reward_items,
             purchase_limit: { type: 1, bought_count: '1', limit_count: '1' } };
           if (!f.keepMallCatalogStale) f.mallGoods[0].purchase_limit.bought_count = '1';
         } else if (method === 'Sell') {
@@ -209,13 +209,20 @@ async function setOnlyAutomation(f, flags) {
   f.advance(31000);
 }
 
+const MALL_GIFT_CUTOVER = Date.parse('2026-12-05T00:00:00+08:00');
+const OLD_GIFT_DAY = Date.parse('2026-12-04T12:00:00+08:00');
+
 function dailyMallGift(overrides = {}) {
   return { goods_id: '2001', is_free: true, is_available: true, price: { count: '0' },
     reward_items: [{ id: '80021', count: '1' }], purchase_limit: { type: 1, bought_count: '0', limit_count: '1' }, ...overrides };
 }
 
+function fiveCanGift(overrides = {}) {
+  return dailyMallGift({ reward_items: [{ id: '80021', count: '5' }], ...overrides });
+}
+
 test('牧场每日礼包手动领取验证槽位、预检、实际回执和当天去重', async () => {
-  const f = fixture();
+  const f = fixture(false, OLD_GIFT_DAY);
   f.mallGoods = [dailyMallGift()];
   f.keepMallCatalogStale = true;
   f.realScene = true;
@@ -237,11 +244,12 @@ test('牧场每日礼包手动领取验证槽位、预检、实际回执和当�
   assert.equal((await replacement.prepare('claimMallGift')).code, 'RANCH_STATE_CHANGED');
   assert.equal(f.writes, 1);
   f.advance(86400000);
+  f.mallGoods = [fiveCanGift()];
   assert.equal((await replacement.getState('mallGift')).data.mallGift.status, 'ready');
 });
 
 test('牧场礼包写前拦截收费、广告、分享、已购和未知配置', async () => {
-  const f = fixture();
+  const f = fixture(false, OLD_GIFT_DAY);
   for (const override of [
     { goods_id: '2002' }, { is_free: false }, { price: undefined }, { price: { count: '1' } },
     { ad_only: true }, { share_only: true }, { is_owned: true }, { is_available: false },
@@ -265,7 +273,7 @@ test('牧场礼包写前拦截收费、广告、分享、已购和未知配置',
 });
 
 test('牧场礼包严格检查回执，商城限购可确认领取状态但不报告未经证明的到账', async () => {
-  const f = fixture();
+  const f = fixture(false, OLD_GIFT_DAY);
   f.mallGoods = [dailyMallGift()];
   f.mutateReply = reply => ({ ...reply, success: false });
   const { data: quote } = await f.service.prepare('claimMallGift');
@@ -281,10 +289,12 @@ test('牧场礼包严格检查回执，商城限购可确认领取状态但不�
 });
 
 test('超时后只核对商城，同日手工核对可恢复其他操作但不会再发礼包领取', async () => {
-  const f = fixture();
-  f.mallGoods = [dailyMallGift()];
+  const f = fixture(false, MALL_GIFT_CUTOVER);
+  f.mallGoods = [fiveCanGift()];
   f.timeout();
-  const { data: quote } = await f.service.prepare('claimMallGift');
+  const prepared = await f.service.prepare('claimMallGift');
+  assert.equal(prepared.ok, true, prepared.error);
+  const quote = prepared.data;
   assert.equal((await f.service.execute(quote.id)).data.outcome, 'unknown');
   const replacement = f.make();
   await replacement.getState('animals');
@@ -298,8 +308,8 @@ test('超时后只核对商城，同日手工核对可恢复其他操作但不�
 });
 
 test('礼包回执超时后自动流程只读，多次查询仍不会再次领取', async () => {
-  const f = fixture();
-  f.mallGoods = [dailyMallGift()];
+  const f = fixture(false, MALL_GIFT_CUTOVER);
+  f.mallGoods = [fiveCanGift()];
   await setOnlyAutomation(f, { mallGift: true });
   f.timeout();
   assert.equal((await f.service.automate()).data.outcome, 'unknown');
@@ -315,11 +325,14 @@ test('礼包回执超时后自动流程只读，多次查询仍不会再次领�
 });
 
 test('牧场礼包跨日重新确认，明确未发出才可在同一天重试', async () => {
-  const f = fixture();
+  const f = fixture(false, OLD_GIFT_DAY);
   f.mallGoods = [dailyMallGift()];
   const { data: previousDay } = await f.service.prepare('claimMallGift');
   f.correctGameClock(86400000);
+  f.mallGoods = [fiveCanGift()];
+  const calls = f.calls.length;
   assert.equal((await f.service.execute(previousDay.id)).code, 'RANCH_STATE_CHANGED');
+  assert.equal(f.calls.length, calls);
   assert.equal(f.writes, 0);
   const { data: newDay } = await f.service.prepare('claimMallGift');
   f.rejectUnsent = true;
@@ -332,7 +345,7 @@ test('牧场礼包跨日重新确认，明确未发出才可在同一天重试',
 });
 
 test('自动领取每日礼包默认关闭，尊重账号暂停、手动确认和同日去重', async () => {
-  const f = fixture();
+  const f = fixture(false, OLD_GIFT_DAY);
   f.mallGoods = [dailyMallGift()];
   assert.equal((await f.service.getAutomation()).data.policy.mallGift, false);
   await setOnlyAutomation(f, {});
@@ -352,6 +365,152 @@ test('自动领取每日礼包默认关闭，尊重账号暂停、手动确认�
   const calls = f.mallOpens.length;
   assert.equal((await f.make().automate()).data.skipped, true);
   assert.equal(f.mallOpens.length, calls);
+  assert.equal(f.writes, 1);
+});
+
+test('北京时间零点切换礼包，按当日目录确认五个罐头并在重载后去重', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER - 1);
+  const reward = { id: '80021', count: '5', name: '无机罐头（1小时）' };
+  f.mallGoods = [fiveCanGift()];
+  assert.deepEqual((await f.service.getState('mallGift')).data.mallGift, { status: 'unconfirmed' });
+  f.mallGoods = [dailyMallGift()];
+  const old = await f.service.prepare('claimMallGift');
+  assert.equal(old.data.expectedRewards[0].count, '1');
+  assert.equal((await f.service.execute(old.data.id)).data.outcome, 'confirmed');
+  f.advance(1);
+  assert.deepEqual((await f.make().getState('mallGift')).data.mallGift, { status: 'unconfirmed' });
+  f.mallGoods = [fiveCanGift()];
+  f.keepMallCatalogStale = true;
+  const newService = f.make();
+  const gift = (await newService.getState('mallGift')).data.mallGift;
+  assert.equal(gift.status, 'ready');
+  const { id, count, name } = gift.reward;
+  assert.deepEqual({ id, count, name }, reward);
+  const quote = await newService.prepare('claimMallGift');
+  assert.deepEqual(quote.data.expectedRewards, [gift.reward]);
+  assert.equal(quote.data.count, 1);
+  assert.equal(f.writes, 1);
+  const result = await newService.execute(quote.data.id);
+  assert.equal(result.data.outcome, 'confirmed');
+  assert.deepEqual(result.data.rewards, [gift.reward]);
+  const replacement = f.make();
+  assert.equal((await replacement.getState('mallGift')).data.mallGift.status, 'claimed');
+  assert.equal((await replacement.execute(quote.data.id)).data.replayed, true);
+  assert.equal((await replacement.prepare('claimMallGift')).code, 'RANCH_STATE_CHANGED');
+  assert.equal(f.writes, 2);
+});
+
+test('新日目录缺失或不匹配不发布奖励，读后变价、变类别或变奖励均不发请求', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER);
+  for (const [catalog, status] of [
+    [[], 'unavailable'], [[fiveCanGift({ goods_id: '2002' })], 'unavailable'],
+    [[fiveCanGift({ is_available: false })], 'unavailable'],
+    [[dailyMallGift()], 'unconfirmed'], [[fiveCanGift(), fiveCanGift()], 'unconfirmed'],
+    [[fiveCanGift({ reward_items: [] })], 'unconfirmed'],
+    [[fiveCanGift({ reward_items: [{ id: '80022', count: '5' }] })], 'unconfirmed'],
+  ]) {
+    f.mallGoods = catalog;
+    assert.deepEqual((await f.service.getState('mallGift')).data.mallGift, { status });
+    assert.equal((await f.service.prepare('claimMallGift')).code, 'RANCH_STATE_CHANGED');
+  }
+  for (const changed of [fiveCanGift({ goods_type: 2 }), fiveCanGift({ price: { id: '1007', count: '0' } }), dailyMallGift()]) {
+    f.mallGoods = [fiveCanGift()];
+    const quote = await f.service.prepare('claimMallGift');
+    assert.equal(quote.ok, true, quote.error);
+    f.mallGoods = [changed];
+    assert.equal((await f.service.execute(quote.data.id)).code, 'RANCH_STATE_CHANGED');
+  }
+  assert.equal(f.writes, 0);
+});
+
+test('跨日读商城或恢复场景都拒绝旧状态，编码期间过零点不会发送', async t => {
+  for (const restore of [false, true]) {
+    const f = fixture(false, MALL_GIFT_CUTOVER - 1);
+    f.mallGoods = [dailyMallGift()];
+    if (restore) f.restoreDelayMs = 1;
+    else f.onRead = method => { if (method === 'GetMallListBySlotType') f.advance(1); };
+    assert.equal((await f.service.getState('mallGift')).code, 'RANCH_STATE_CHANGED');
+    assert.equal(f.writes, 0);
+  }
+  const f = fixture(false, MALL_GIFT_CUTOVER - 1);
+  f.mallGoods = [dailyMallGift()];
+  const quote = await f.service.prepare('claimMallGift');
+  assert.equal(quote.ok, true, quote.error);
+  const encode = codec.encode;
+  t.mock.method(codec, 'encode', (name, payload) => {
+    if (name === codec.ROUTES.claimMallGift.request) f.advance(1);
+    return encode(name, payload);
+  });
+  assert.equal((await f.service.execute(quote.data.id)).data.outcome, 'not_sent');
+  assert.equal(f.writes, 0);
+  f.mallGoods = [fiveCanGift()];
+  assert.equal((await f.make().getState('mallGift')).data.mallGift.status, 'ready');
+});
+
+test('新日礼包严格核对单条奖励与限购，异常回执重载后只读核账', async () => {
+  const correct = { id: '80021', count: '5' };
+  for (const patch of [
+    { reward_items: [] }, { reward_items: [{ ...correct, count: '1' }] },
+    { reward_items: [{ ...correct, id: '80022' }] }, { reward_items: [correct, correct] },
+    { reward_items: [correct, { id: '80022', count: '0' }] },
+    { purchase_limit: undefined }, { purchase_limit: { type: 1, limit_count: '2', bought_count: '1' } },
+  ]) {
+    const f = fixture(false, MALL_GIFT_CUTOVER);
+    f.mallGoods = [fiveCanGift()];
+    f.mutateReply = reply => ({ ...reply, ...patch });
+    const quote = await f.service.prepare('claimMallGift');
+    assert.equal(quote.ok, true, quote.error);
+    const result = await f.service.execute(quote.data.id);
+    assert.equal(result.data.outcome, 'unknown');
+    assert.equal(result.data.rewards, undefined);
+    const replacement = f.make();
+    f.mallGoods = [dailyMallGift({ purchase_limit: f.mallGoods[0].purchase_limit })];
+    assert.equal((await replacement.getState('mallGift')).data.lastOperation.outcome, 'unknown');
+    f.mallGoods = [fiveCanGift({ purchase_limit: f.mallGoods[0].purchase_limit })];
+    const observed = await replacement.getState('mallGift');
+    assert.equal(observed.data.lastOperation.outcome, 'acknowledged');
+    assert.deepEqual(observed.data.lastOperation.rewards, []);
+    assert.equal((await replacement.execute(quote.data.id)).data.replayed, true);
+    assert.equal((await replacement.prepare('claimMallGift')).code, 'RANCH_STATE_CHANGED');
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('礼包已到账后恢复场景跨日保留历史回执，清除旧日视图快照', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER - 1);
+  f.mallGoods = [dailyMallGift()];
+  const quote = await f.service.prepare('claimMallGift');
+  assert.equal(quote.ok, true, quote.error);
+  f.restoreDelayMs = 1;
+  const { data: result } = await f.service.execute(quote.data.id);
+  assert.equal(result.outcome, 'confirmed');
+  assert.equal(result.rewards[0].count, '1');
+  assert.equal(result.snapshot, null);
+  assert.equal(result.refreshRequired, true);
+  assert.match(result.message, /日期已切换/);
+  assert.equal(f.writes, 1);
+  f.restoreDelayMs = 0;
+  f.mallGoods = [fiveCanGift()];
+  const replacement = f.make();
+  assert.equal((await replacement.getState('mallGift')).data.mallGift.reward.count, '5');
+  assert.equal((await replacement.execute(quote.data.id)).data.replayed, true);
+  assert.equal(f.writes, 1);
+});
+
+test('新日自动礼包启用后核对目录，只领取一次五个罐头', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER);
+  assert.equal((await f.service.getAutomation()).data.policy.mallGift, false);
+  f.mallGoods = [dailyMallGift()];
+  await setOnlyAutomation(f, { mallGift: true });
+  await f.service.automate();
+  assert.equal(f.writes, 0);
+  f.mallGoods = [fiveCanGift()];
+  f.advance(300001);
+  const result = await f.service.automate();
+  assert.equal(result.data.outcome, 'confirmed');
+  assert.deepEqual(result.data.rewards.map(({ id, count }) => ({ id, count })), [{ id: '80021', count: '5' }]);
+  f.advance(300001);
+  assert.equal((await f.make().automate()).data.skipped, true);
   assert.equal(f.writes, 1);
 });
 

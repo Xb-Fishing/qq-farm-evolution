@@ -20,36 +20,45 @@ const EGG_SALE_TASK = '300006';
 const EGG_ITEM = '1060001';
 const MALL_GIFT_ID = '2001';
 const MALL_GIFT_ITEM = '80021';
+const MALL_GIFT_CHANGE_DAY = '2026-12-05';
 const ranchDay = now => new Date(now + 8 * 3600000).toISOString().slice(0, 10);
 
 function dailyMallLimit(limit, boughtCount) {
     return limit?.type === 1 && limit.limit_count === '1' && limit.bought_count === boughtCount && limit.share_only === false;
 }
 
-function mallGiftReward(items) {
-    return items?.length === 1 && items[0]?.id === MALL_GIFT_ITEM && items[0].count === '1';
+function mallGiftReward(items, expected) {
+    return Array.isArray(items) && items.length === 1 && expected != null
+        && items[0]?.id === expected.id && items[0].count === expected.count;
 }
 
-function mallGiftStatus(reply) {
-    const rows = reply?.goods_list?.filter(row => row.goods_id === MALL_GIFT_ID);
-    if (!rows || rows.length > 1) return 'unconfirmed';
-    if (!rows.length) return 'unavailable';
+function mallGiftOffer(reply, day) {
+    if (!day || !Array.isArray(reply?.goods_list)) return { status: 'unconfirmed' };
+    const rows = reply.goods_list.filter(row => row?.goods_id === MALL_GIFT_ID);
+    if (rows.length > 1) return { status: 'unconfirmed' };
+    if (!rows.length) return { status: 'unavailable' };
     const [gift] = rows;
     const price = gift.price;
     // An empty Item is the proto3 zero value. A currency without an amount remains unconfirmed.
     const zeroPrice = price && (price.count === '0' || (price.count === undefined && price.id === '0'));
-    if (gift.is_free !== true || !zeroPrice || price.id.startsWith('-') || gift.ad_only !== false || gift.share_only !== false
-        || !mallGiftReward(gift.reward_items)) return 'unconfirmed';
-    if (dailyMallLimit(gift.purchase_limit, '1')) return 'claimed';
-    if (!dailyMallLimit(gift.purchase_limit, '0')) return 'unconfirmed';
-    return gift.is_available === true && gift.is_owned === false ? 'ready' : 'unavailable';
+    const expected = { id: MALL_GIFT_ITEM, count: day < MALL_GIFT_CHANGE_DAY ? '1' : '5' };
+    if (gift.is_free !== true || !zeroPrice || typeof price.id !== 'string' || price.id.startsWith('-')
+        || gift.ad_only !== false || gift.share_only !== false || !mallGiftReward(gift.reward_items, expected))
+        return { status: 'unconfirmed' };
+    const reward = itemDto(gift.reward_items[0]);
+    if (dailyMallLimit(gift.purchase_limit, '1')) return { status: 'claimed', reward };
+    if (!dailyMallLimit(gift.purchase_limit, '0')) return { status: 'unconfirmed' };
+    if (gift.is_available !== true || gift.is_owned !== false) return { status: 'unavailable' };
+    return { status: 'ready', reward, terms: { goodsType: gift.goods_type, price } };
 }
 
-function mallGiftState(raw) {
-    const live = mallGiftStatus(raw.mallGift);
-    const status = live === 'claimed' || raw.mallGiftOutcome === 'confirmed' ? 'claimed'
-        : raw.mallGiftOutcome ? 'unknown' : live;
-    return { status, reward: itemDto({ id: MALL_GIFT_ITEM, count: '1' }) };
+function mallGiftState(raw, nowMs) {
+    if (raw.mallGiftDay !== ranchDay(nowMs)) return { status: 'unconfirmed' };
+    const { status, reward } = mallGiftOffer(raw.mallGift, raw.mallGiftDay);
+    if (status === 'claimed') return { status, reward };
+    if (raw.mallGiftOutcome === 'confirmed') return { status: 'claimed' };
+    if (raw.mallGiftOutcome) return { status: 'unknown' };
+    return reward ? { status, reward } : { status };
 }
 
 function fail(code, message) {
@@ -285,7 +294,7 @@ function normalizeState(raw, nowMs = Date.now()) {
         facilities: ownFacilities, animals: ownFacilities.flatMap(row => row.ranch?.animals || []), inventory, bag: inventory,
         cubs: inventory.filter(item => item.animalId), grass: balance(raw.bag, '7001').available,
         currencies: ['1007', '1002', '1005', '1008', '7002'].map(id => ({ ...itemDto({ id, count: balance(raw.bag, id).total }), ...balance(raw.bag, id) })),
-        ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw) }),
+        ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
         shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
 }
 
@@ -338,7 +347,8 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
         if (state.mallGift?.status !== 'ready') fail('RANCH_STATE_CHANGED', '当前没有可领取的牧场每日礼包');
         plan.payload = { goods_id: MALL_GIFT_ID, count: '1' };
         plan.expectedRewards = [state.mallGift.reward];
-        plan.mallGiftDay = ranchDay(nowMs);
+        plan.mallGiftDay = raw.mallGiftDay;
+        plan.mallGiftTerms = mallGiftOffer(raw.mallGift, raw.mallGiftDay).terms;
     } else if (action === 'buy') {
         if (input.autoPlace === true || input.auto_add === true) fail('INVALID_ARGUMENT', '请先购买入包再放养');
         const shopId = positiveId(input.shopId); const id = positiveId(input.goodsId); const count = positiveCount(input.count);
@@ -479,4 +489,4 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
 }
 
 module.exports = { decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
-    eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, mallGiftStatus, dailyMallLimit, mallGiftReward };
+    eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, mallGiftOffer, dailyMallLimit, mallGiftReward };

@@ -1,4 +1,5 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
+const { ranchDay } = require('../services/ranch-model');
 const RANCH_VIEWS = ['animals', 'shop', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
 const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
@@ -103,6 +104,13 @@ function registerAdminRanchRoutes(context) {
       readScopes.set(id, entry);
     }
     const key = stateKey(id, scope, view, shop);
+    const giftDay = view === 'mallGift' ? ranchDay(Date.now()) : null;
+    if (giftDay && entry.mallGiftDay !== giftDay) {
+      for (const shopId of RANCH_SHOPS) activityReader.clear(stateKey(id, scope, view, shopId));
+      entry.mallGiftDay = giftDay;
+    }
+    const currentGiftDay = () => !giftDay || entry.mallGiftDay === giftDay && ranchDay(Date.now()) === giftDay;
+    const giftDayChanged = () => respond(res, { ok: false, code: 'RANCH_STATE_CHANGED', error: '牧场礼包已切换日期，请刷新后重试' });
     function currentScope() {
       if (readScopes.get(id) !== entry) return false;
       if (readScope(id) === scope) return true;
@@ -113,6 +121,7 @@ function registerAdminRanchRoutes(context) {
       const result = await activityReader.read(key, async () => {
         // The cache dispatches the loader in a later microtask.
         if (!currentScope()) throw new Error('牧场连接已变化');
+        if (!currentGiftDay()) throw new Error('牧场礼包已切换日期');
         if (!stillAuthorized(req, id)) {
           activityReader.clear(key);
           throw new Error('无权访问此账号');
@@ -122,6 +131,10 @@ function registerAdminRanchRoutes(context) {
       });
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (!currentScope()) return unavailable(res);
+      if (!currentGiftDay()) return giftDayChanged();
+      const serverTime = result.value?.data?.serverTime;
+      if (giftDay && result.value?.ok === true && (!Number.isFinite(serverTime) || ranchDay(serverTime) !== giftDay))
+        return giftDayChanged();
       const recoveryRequired = result.value?.ok === true
         ? result.value.data?.sceneRecoveryRequired : result.value?.sceneRecoveryRequired;
       if (recoveryRequired === true) activityReader.clear(key);
@@ -129,6 +142,7 @@ function registerAdminRanchRoutes(context) {
     } catch (error) {
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (!currentScope()) return unavailable(res);
+      if (!currentGiftDay()) return giftDayChanged();
       return sendProviderError(res, error);
     }
   });
