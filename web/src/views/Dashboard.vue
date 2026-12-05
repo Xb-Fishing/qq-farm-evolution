@@ -52,7 +52,7 @@ async function reloginFromHome() {
     if (superseded)
       return
     if (result.ok) {
-      toast.success(result.mode === 'existing_connection' ? '已恢复现有连接（未重新登录游戏）' : '直接登录成功（免扫码）')
+      toast.success(result.mode === 'existing_connection' ? '已恢复现有连接（未重新登录游戏）' : '已提交登录')
       void Promise.allSettled([statusStore.fetchStatus(requestedAccountId), accountStore.fetchAccounts()])
       return
     }

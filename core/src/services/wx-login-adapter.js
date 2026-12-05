@@ -636,8 +636,12 @@ async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
                 && current.username === account.username
                 && current.credentialGeneration === account.credentialGeneration ? current : null;
         };
+        const isActive = () => {
+            const current = currentAccount();
+            return !!current && current.autoLogin !== false && shouldStart?.() !== false;
+        };
         let latestAccount = currentAccount();
-        if (!latestAccount || (shouldStart && !shouldStart())) return cancelled;
+        if (!isActive()) return cancelled;
         if (!latestAccount.loginBuffer || !latestAccount.refreshtoken) return cancelled;
         if (!latestAccount.credentialGeneration && typeof ensureAccountSessionMetadata === 'function') {
             const initialized = ensureAccountSessionMetadata(latestAccount.id);
@@ -653,8 +657,9 @@ async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
                 accesstoken: String(latestAccount.accesstoken || ''),
                 cookies: new Map(),
             }, {
-                shouldContinue: () => !!currentAccount(),
+                shouldContinue: isActive,
                 onCredentialsRefreshed: async (checkpoint) => {
+                    // A completed rotation remains usable only for the same authorization.
                     if (!currentAccount()) throw new Error(cancelled.Message);
                     persistCredentialFields(account.id, {
                         refreshtoken: checkpoint.refreshtoken, accesstoken: checkpoint.accesstoken,
@@ -662,7 +667,7 @@ async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
                     });
                 },
             });
-            if (!currentAccount()) return cancelled;
+            if (!isActive()) return cancelled;
             if (typeof addOrUpdateAccount === 'function') {
                 addOrUpdateAccount({
                     id: account.id,
@@ -694,6 +699,7 @@ async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
                     ...buildCredentialMetadata(rotatedError, latestAccount, false),
                 });
             }
+            if (!isActive()) return cancelled;
             const message = humanizeWxCodeError(rotatedError.message);
             logger.warn('keepWxCredentialAlive failed', credentialFailureDiagnostic(rotatedError));
             return {

@@ -8,8 +8,6 @@ const CONFIRMED_SESSION_TTL_MS = 300_000
 export interface WxLoginConfig {
   enabled: boolean
   apiBase: string
-  apiKey: string
-  proxyApiUrl: string
   appId: string
   autoAddAccount: boolean
   userIsolation: boolean
@@ -20,8 +18,6 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   const defaultConfig: WxLoginConfig = {
     enabled: true,
     apiBase: 'https://code.z74d.top/api',
-    apiKey: '',
-    proxyApiUrl: 'https://code.z74d.top/api',
     appId: 'wx5306c5978fdb76e4',
     autoAddAccount: true,
     userIsolation: true,
@@ -112,22 +108,11 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   // 微信协议统一经当前服务端调用；未配置 apiKey 时由进程内应用宝协议处理。
   const useProxyMode = computed(() => true)
 
-  // 获取代理API URL（确保有默认值）
-  const proxyApiUrl = computed(() =>
-    (useProxyMode.value ? config.value.proxyApiUrl : config.value.apiBase)
-    || defaultConfig.proxyApiUrl,
-  )
-
   function buildProxyHeaders() {
-    const headers: Record<string, string> = {
+    return {
       'Content-Type': 'application/json',
       'x-admin-token': localStorage.getItem('admin_token') || '',
-      'x-proxy-api-url': proxyApiUrl.value,
-      'x-proxy-app-id': config.value.appId,
     }
-    if (config.value.apiKey)
-      headers['x-proxy-api-key'] = config.value.apiKey
-    return headers
   }
 
   async function requestJson(url: string, init: RequestInit, timeoutMs: number) {

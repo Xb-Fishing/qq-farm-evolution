@@ -56,7 +56,15 @@ function registerAdminCurrentUserRoutes({
       const currentUser = requireCurrentUser(req, res);
       if (!currentUser) return;
 
-      res.json({ ok: true, config: store.getGlobalWxConfig() });
+      const config = store.getGlobalWxConfig();
+      res.json({
+        ok: true,
+        config: {
+          enabled: config.enabled !== false,
+          autoAddAccount: config.autoAddAccount !== false,
+          userIsolation: config.userIsolation !== false,
+        },
+      });
     } catch (error) {
       res.status(500).json({ ok: false, error: error.message });
     }

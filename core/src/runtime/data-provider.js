@@ -51,6 +51,16 @@ function createDataProvider(deps) {
         return findAccountByRef(getAllAccountList(), ref);
     }
 
+    const connectionRecoveryGeneration = new Map();
+    function invalidateConnectionRecovery(id) {
+        connectionRecoveryGeneration.set(id, (connectionRecoveryGeneration.get(id) || 0) + 1);
+    }
+
+    function enableAccountAutoLogin(accountId) {
+        store.addOrUpdateAccount({ id: accountId, autoLogin: true });
+        if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(accountId);
+    }
+
     // 超时配置
     const FRIEND_TIMEOUT = { _timeoutMs: 180000 };       // 3分钟
     const SYNC_TIMEOUT = { _timeoutMs: 180000 };          // 3分钟
@@ -353,6 +363,7 @@ function createDataProvider(deps) {
 
         invalidateAccountCredentialTasks: (ref) => {
             const id = resolveAccountId(ref);
+            if (id) invalidateConnectionRecovery(id);
             if (id && typeof deps.invalidateWxCredentialTasks === 'function') deps.invalidateWxCredentialTasks(id);
             else if (id && typeof stopAutoCodeRefresh === 'function') stopAutoCodeRefresh(id);
         },
@@ -365,14 +376,26 @@ function createDataProvider(deps) {
             return { autoCodeRefresh: data };
         },
 
-        recoverAccountConnection: async (ref) => {
+        recoverAccountConnection: async (ref, options) => {
             const id = resolveAccountId(ref);
-            const account = findAccount(id || ref);
+            let account = findAccount(id || ref);
             if (!account) return { state: 'missing' };
-            const stamp = value => JSON.stringify([value ? require('./session-registry').bindingIdentity(value) : '',
+            if (account.autoLogin === false) {
+                if (options?.resumeLogin !== true || account.platform !== 'wx') return { state: 'paused' };
+                enableAccountAutoLogin(account.id);
+                account = findAccount(id);
+                if (account?.autoLogin !== true || account.platform !== 'wx') return { state: 'cancelled' };
+            }
+            const stamp = value => JSON.stringify([value ? bindingIdentity({ ...value, sessionGeneration: '' }) : '',
                 value?.ownerId, value?.userId, value?.uin, value?.openId, value?.credentialGeneration, value?.autoLogin]);
             const captured = stamp(account);
-            const isCurrent = () => stamp(findAccount(id || ref)) === captured;
+            const sessionGeneration = account.sessionGeneration;
+            const generation = connectionRecoveryGeneration.get(id);
+            const isLoginCurrent = () => connectionRecoveryGeneration.get(id) === generation
+                && stamp(findAccount(id)) === captured;
+            const isCurrent = () => isLoginCurrent() && findAccount(id)?.sessionGeneration === sessionGeneration;
+            // Replacing a verified offline host rotates the session generation itself.
+            const offline = { state: 'offline', connected: false, isCurrent, isLoginCurrent };
             const legacy = workers[id];
             if (legacy && !legacy.process?.persistentSession) {
                 const legacyProcess = legacy.process;
@@ -385,7 +408,7 @@ function createDataProvider(deps) {
                 if (local?.state === 'online' && local.connected === true)
                     return local.businessReady === true ? { state: 'restored', connected: true, businessReady: true }
                         : { state: 'unhealthy', connected: true };
-                if (local?.state === 'offline' && local.connected === false) return { state: 'offline', connected: false };
+                if (local?.state === 'offline' && local.connected === false) return offline;
                 return { state: 'unknown' };
             }
             if (typeof deps.tryAdoptAccountSession !== 'function') return { state: 'unknown' };
@@ -412,16 +435,19 @@ function createDataProvider(deps) {
                     return { state: 'restored', connected: true, businessReady: true };
                 return { state: 'unhealthy', connected: live.game?.connected === true };
             }
-            if (['absent', 'offline'].includes(result?.state)) return { state: 'offline', connected: false };
+            if (['absent', 'offline'].includes(result?.state)) return offline;
             return { state: ['disabled', 'cancelled', 'unhealthy'].includes(result?.state) ? result.state : 'unknown',
                 ...(result?.facts?.game?.connected === true ? { connected: true } : {}) };
         },
 
-        refreshAccountCode: async (ref, reason) => {
+        refreshAccountCode: async (ref, reason, options) => {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
             if (typeof refreshAccountCode !== 'function') throw new Error('自动刷新服务不可用');
-            const ok = await refreshAccountCode(id, reason || 'manual');
+            const ok = options
+                ? await refreshAccountCode(id, reason || 'manual', options)
+                : await refreshAccountCode(id, reason || 'manual');
+            if (ok && typeof ok === 'object') return ok;
             return { ok, ...(!ok && typeof needsWxRescan === 'function' && needsWxRescan(id) === true ? { needScan: true } : {}) };
         },
 
@@ -494,8 +520,7 @@ function createDataProvider(deps) {
             if (!account || account.platform !== 'wx' || !account.loginBuffer
                 || !expectedCode || account.code !== expectedCode
                 || (expectedGeneration !== undefined && (account.credentialGeneration !== expectedGeneration || account.autoLogin === false))) return false;
-            store.addOrUpdateAccount({ id: account.id, autoLogin: true });
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
+            enableAccountAutoLogin(account.id);
             const latest = findAccount(id || ref) || account;
             if (typeof observeAttempt !== 'function') return startWorker(latest);
             return startWorker(latest, {
@@ -521,8 +546,7 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
-            store.addOrUpdateAccount({ id: account.id, autoLogin: true });
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
+            enableAccountAutoLogin(account.id);
             const latest = findAccount(id || ref) || account;
             if (typeof deps.tryAdoptAccountSession === 'function') {
                 const adoption = await deps.tryAdoptAccountSession(latest);
@@ -541,6 +565,7 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
+            invalidateConnectionRecovery(id);
             const result = id ? stopWorker(id) : null;
             return result && typeof result.then === 'function' ? result.then(() => true) : true;
         },
@@ -549,6 +574,7 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
+            invalidateConnectionRecovery(id);
             store.addOrUpdateAccount({ id: account.id, autoLogin: false });
             if (typeof stopAutoCodeRefresh === 'function') stopAutoCodeRefresh(account.id);
             const result = id ? stopWorker(id) : null;

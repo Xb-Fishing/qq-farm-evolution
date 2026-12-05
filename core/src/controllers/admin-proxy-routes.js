@@ -1,122 +1,133 @@
 const fetch = require("node-fetch");
 const wxLoginAdapter = require("../services/wx-login-adapter");
+const { DEFAULT_WX_CONFIG, getGlobalWxConfig } = require("../models/store");
 
-function trimTrailingSlash(value) {
-  return String(value || "").replace(/\/+$/, "");
+const ACTIONS = new Set(["getqr", "checkqr", "jslogin"]);
+const LEGACY_FAILURE_MESSAGE = "兼容微信登录服务未完成操作，请重试";
+
+function projectLegacyReply(data, action) {
+  const native = data.Success === true;
+  if (!native && !(data.Success === undefined && data.code === 0)) {
+    if (data.Success === undefined && action === "checkqr" && (data.code === -1 || data.code === -2)) {
+      return { code: data.code };
+    }
+    if (data.Success === false || Number.isSafeInteger(data.code)) {
+      return { Success: false, Message: LEGACY_FAILURE_MESSAGE, definitive: data.definitive === true };
+    }
+    throw new Error("Invalid WeChat proxy reply");
+  }
+
+  const payload = native ? data.Data : (data.data || data.Data);
+  const firstText = (...values) => values.find(value => typeof value === "string" && value) || "";
+  if (action === "getqr") {
+    const uuid = firstText(payload?.Uuid, payload?.uuid);
+    const qrBase64 = firstText(payload?.QrBase64, payload?.qrBase64);
+    if (uuid && qrBase64) return native
+      ? { Success: true, Data: { Uuid: uuid, QrBase64: qrBase64 } }
+      : { code: 0, data: { uuid, qrBase64 } };
+  } else if (action === "jslogin") {
+    const code = firstText(payload?.code, payload?.Code);
+    if (code) return native ? { Success: true, Data: { code } } : { code: 0, data: { code } };
+  } else {
+    const details = native ? (payload?.acctSectResp || payload?.AcctSectResp) : payload;
+    const identity = firstText(details?.wxid, details?.Wxid, details?.userName, details?.UserName);
+    if (identity) {
+      const nickname = firstText(details.nickname, details.Nickname, details.nickName, details.NickName);
+      const avatar = firstText(details.avatar, details.Avatar, details.avatarUrl, details.AvatarUrl,
+        details.headImgUrl, details.HeadImgUrl);
+      return native
+        ? { Success: true, Data: { acctSectResp: { userName: identity, nickName: nickname, avatar } } }
+        : { code: 0, data: { wxid: identity, nickname, avatar } };
+    }
+    if (!native) return { code: -1 };
+    if (payload?.status === 0 || payload?.status === 1) return { Success: true, Data: { status: payload.status } };
+  }
+  throw new Error("Invalid WeChat proxy reply");
 }
 
-function buildPublicApiRequest(apiUrl, action, payload, appId) {
-  const base = trimTrailingSlash(apiUrl);
-  if (action === "getqr") {
+function legacyProxyConfig() {
+  const envKey = process.env.WX_PROXY_API_KEY?.trim();
+  if (envKey) {
     return {
-      url: `${base  }/Login/LoginGetQRCar`,
-      body: {},
+      apiKey: envKey,
+      url: process.env.WX_PROXY_API_URL?.trim(),
+      appId: process.env.WX_PROXY_APP_ID?.trim() || DEFAULT_WX_CONFIG.appId,
     };
   }
-  if (action === "checkqr") {
-    const uuid = encodeURIComponent(String(payload.uuid || ""));
-    return {
-      url: `${base  }/Login/LoginCheckQR?uuid=${  uuid}`,
-      body: {},
-    };
+  const config = getGlobalWxConfig();
+  const apiKey = config.apiKey?.trim();
+  return apiKey ? {
+    apiKey,
+    url: config.proxyApiUrl || DEFAULT_WX_CONFIG.proxyApiUrl,
+    appId: config.appId || DEFAULT_WX_CONFIG.appId,
+  } : null;
+}
+
+async function requestLegacyProxy(config, action, payload) {
+  const target = new URL(config.url);
+  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password || target.hash) {
+    throw new Error("Invalid WeChat proxy configuration");
   }
-  if (action === "jslogin") {
-    return {
-      url: `${base  }/Wxapp/JSLogin`,
-      body: {
-        Wxid: payload.Wxid || payload.wxid || "",
-        Appid: payload.Appid || payload.appid || appId || "wx5306c5978fdb76e4",
-      },
-    };
-  }
-  return {
-    url: `${base  }?action=${  encodeURIComponent(action)}`,
-    body: payload,
-  };
+  target.searchParams.set("api_key", config.apiKey);
+  target.searchParams.set("action", action);
+
+  let body = {};
+  if (action === "checkqr") body = { uuid: payload.uuid };
+  if (action === "jslogin") body = { wxid: payload.wxid || payload.Wxid || "", appid: config.appId };
+  const response = await fetch(target.toString(), {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(action === "getqr" ? 85_000 : 110_000),
+    size: 2 * 1024 * 1024,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error("Unexpected WeChat proxy HTTP status");
+  const data = await response.json();
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid WeChat proxy reply");
+  return projectLegacyReply(data, action);
 }
 
 function registerAdminProxyRoutes({ app, logger }) {
   app.post("/api/proxy", async (req, res) => {
-    const body = req.body && typeof req.body === "object" ? req.body : {};
-    const { action, ...payload } = body;
-    if (!action) {
-      return res.status(400).json({ code: -1, msg: "缺少 action 参数" });
+    const owner = req.currentUser?.username;
+    if (!owner) return res.status(401).json({ code: -1, msg: "未登录" });
+
+    const body = req.body;
+    const action = body?.action;
+    if (!ACTIONS.has(action) || Array.isArray(body)) {
+      return res.status(400).json({ code: -1, msg: "不支持的微信登录操作" });
     }
 
-    const apiUrl =
-      req.headers["x-proxy-api-url"] ||
-      process.env.WX_PROXY_API_URL ||
-      "https://code.z74d.top/api";
-    const apiKey =
-      req.headers["x-proxy-api-key"] || process.env.WX_PROXY_API_KEY || "";
-    const appId =
-      req.headers["x-proxy-app-id"] ||
-      process.env.WX_PROXY_APP_ID ||
-      "wx5306c5978fdb76e4";
-
     try {
-      // 默认使用进程内应用宝协议。显式配置 apiKey 时仍保留旧代理服务作为回退。
-      if (!apiKey && ["getqr", "checkqr", "jslogin"].includes(action)) {
-        const owner = req.currentUser && req.currentUser.username;
-        let data;
-        if (action === "getqr") {
-          data = await wxLoginAdapter.getQRCode(owner);
-        } else if (action === "checkqr") {
-          data = await wxLoginAdapter.checkQR(payload.uuid, owner);
-        } else {
-          data = await wxLoginAdapter.getFarmCode(payload.wxid || payload.Wxid, {
-            sessionId: payload.sessionId || payload.uuid,
-            owner,
-            accountId: payload.accountId,
-          });
-        }
-        if (data?.Success === false) {
-          const message = String(data.Message || "");
-          const reason = /40188|授权范围|invalid scope/i.test(message) ? "authorization_invalid"
-            : /过期|会话无效|session.*expired/i.test(message) ? "session_expired"
-              : /timeout|超时|无法连接|网络/i.test(message) ? "transport"
-                : /callback|授权兑换/i.test(message) ? "oauth_callback"
-                  : /buffer/i.test(message) ? "credential_exchange" : "unknown";
-          logger.warn?.("微信登录阶段未完成", { event: "wx_login_stage_failure", phase: action, reason });
-        }
-        return res.json(data);
-      }
+      const config = legacyProxyConfig();
+      if (config) return res.json(await requestLegacyProxy(config, action, body));
 
-      let targetUrl = "";
-      let requestBody = { ...payload };
-      if (apiKey) {
-        const params = new URLSearchParams();
-        params.set("api_key", apiKey);
-        params.set("action", action);
-        targetUrl = `${trimTrailingSlash(apiUrl)  }?${  params.toString()}`;
-        if (action === "jslogin") {
-          requestBody = {
-            ...payload,
-            wxid: payload.wxid || payload.Wxid || "",
-            appid: appId,
-          };
-        }
+      let data;
+      if (action === "getqr") {
+        data = await wxLoginAdapter.getQRCode(owner);
+      } else if (action === "checkqr") {
+        data = await wxLoginAdapter.checkQR(body.uuid, owner);
+      } else {
+        data = await wxLoginAdapter.getFarmCode(body.wxid || body.Wxid, {
+          sessionId: body.sessionId || body.uuid,
+          owner,
+          accountId: body.accountId,
+        });
       }
-      else {
-        const request = buildPublicApiRequest(apiUrl, action, payload, appId);
-        targetUrl = request.url;
-        requestBody = request.body;
+      if (data?.Success === false) {
+        const message = String(data.Message || "");
+        const reason = /40188|授权范围|invalid scope/i.test(message) ? "authorization_invalid"
+          : /过期|会话无效|session.*expired/i.test(message) ? "session_expired"
+            : /timeout|超时|无法连接|网络/i.test(message) ? "transport"
+              : /callback|授权兑换/i.test(message) ? "oauth_callback"
+                : /buffer/i.test(message) ? "credential_exchange" : "unknown";
+        logger.warn?.("微信登录阶段未完成", { event: "wx_login_stage_failure", phase: action, reason });
       }
-
-      logger.info("proxy request", { action, apiUrl, hasApiKey: !!apiKey });
-      const response = await fetch(targetUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody),
-      });
-      const data = await response.json();
-      res.json(data);
-    } catch (error) {
-      logger.error("proxy error", { error: error.message, action });
-      res.status(500).json({
-        code: -1,
-        msg: `代理请求失败: ${  error.message}`,
-      });
+      return res.json(data);
+    } catch {
+      logger.error("微信登录请求失败", { phase: action });
+      return res.status(502).json({ code: -1, msg: "微信登录服务暂不可用，请稍后重试" });
     }
   });
 }

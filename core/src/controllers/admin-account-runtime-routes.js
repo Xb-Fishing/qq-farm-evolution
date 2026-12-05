@@ -4,30 +4,58 @@ function registerAdminAccountRuntimeRoutes({
   resolveAccountReference,
   canAccessAccount,
 }) {
-  // 直接登录：凭据刷新（refreshtoken→loginBuffer）+ 换新 Code + 重启，全程
-  // 不需要微信扫码。refreshtoken 失效时才需要人工扫码（错误信息如实返回）。
+  function replyPendingRecovery(res, connected) {
+    return res.status(409).json({ ok: false, needScan: false,
+      connected, recoveryPending: true,
+      error: connected
+        ? "原游戏连接仍在线，业务接管暂未完成；已保留连接，请稍后重试"
+        : "暂时无法确认原连接状态，已停止本次登录，请稍后重试" });
+  }
+
+  // 优先恢复原连接，确认离线后才尝试刷新登录凭据。
   app.post("/api/accounts/:id/relogin", async (req, res) => {
     try {
       const accountId = resolveAccountReference(req.params.id);
       if (!canAccessAccount(req, accountId)) {
         return res.status(403).json({ ok: false, error: "无权访问此账号" });
       }
+      const hasResumeIntent = Object.hasOwn(req.body ?? {}, "resumeLogin");
+      if (hasResumeIntent && typeof req.body.resumeLogin !== "boolean") {
+        return res.status(400).json({ ok: false, error: "resumeLogin 必须为布尔值" });
+      }
 
       // A live physical session takes priority over credential refresh. Unknown
       // or failed adoption must never fall through into a new game login.
       const recovery = typeof provider.recoverAccountConnection === "function"
-        ? await provider.recoverAccountConnection(accountId) : { state: "unknown" };
+        ? await (req.body?.resumeLogin === true
+          ? provider.recoverAccountConnection(accountId, { resumeLogin: true })
+          : provider.recoverAccountConnection(accountId))
+        : { state: "unknown" };
+      if (recovery?.state === "paused") {
+        return res.status(409).json({ ok: false, needScan: false,
+          error: "账号已设为不登录，请在账号管理点击「立即登录」恢复" });
+      }
       if (recovery?.state === "restored" && recovery.connected === true && recovery.businessReady === true) {
         return res.json({ ok: true, mode: "existing_connection", connected: true, businessReady: true });
       }
       if (recovery?.state !== "offline") {
-        return res.status(409).json({ ok: false, needScan: false,
-          connected: recovery?.connected === true, recoveryPending: true,
-          error: recovery?.connected === true
-            ? "原游戏连接仍在线，业务接管暂未完成；已保留连接，请稍后重试"
-            : "暂时无法确认原连接状态，已停止本次登录，请稍后重试" });
+        return replyPendingRecovery(res, recovery?.connected === true);
       }
-      const refreshed = await provider.refreshAccountCode(accountId, "manual_relogin");
+      const refreshed = typeof recovery.isCurrent === "function"
+        ? await provider.refreshAccountCode(accountId, "manual_relogin", {
+          isCurrent: recovery.isCurrent, isLoginCurrent: recovery.isLoginCurrent,
+          confirmConnection: () => provider.recoverAccountConnection(accountId),
+        })
+        : await provider.refreshAccountCode(accountId, "manual_relogin");
+      if ((recovery.isLoginCurrent || recovery.isCurrent)?.() === false) {
+        return res.status(409).json({ ok: false, needScan: false,
+          error: "账号状态已变更，已停止本次登录" });
+      }
+      if (refreshed?.ok === true && refreshed.mode === "existing_connection"
+        && refreshed.connected === true && refreshed.businessReady === true) {
+        return res.json(refreshed);
+      }
+      if (refreshed?.recoveryPending === true) return replyPendingRecovery(res, refreshed.connected === true);
       // provider 返回 { ok }，旧代码按对象真值判断导致失败也报"直接登录成功"，
       // 用户永远等不到扫码入口。必须按 ok 字段判断。
       if (!refreshed || refreshed.ok !== true) {
@@ -39,7 +67,7 @@ function registerAdminAccountRuntimeRoutes({
         return res.status(409).json({
           ok: false,
           needScan,
-          error: needScan ? "账号缺少刷新凭证，需扫码重新授权" : "直接登录失败，请查看账号日志（凭证可能已失效，需扫码重新授权）",
+          error: needScan ? "微信刷新凭证缺失或已失效，需扫码重新授权" : "登录未完成，请查看账号日志",
         });
       }
 

@@ -113,11 +113,13 @@ test('actual land push retains passive observations and rejects both new and pre
   const c = scope({ friendActivity: { noteSocialItems() { observations++; }, noteMischiefOwners() { observations++; } },
     getUserState: () => ({ gid: 42 }), isAutomationOn: () => true, isIdleQuiet: () => false,
     analyzeLands: () => ({ matureSchedule: [], harvestable: [] }), ownMatureSchedule: new Map(),
+    ownQuietState: { harvestCrops: {}, capacityRetries: {} }, toNum: Number,
     rememberOwnLands() {}, publishOwnMaturitySchedule() {}, getServerTimeMs: () => Date.now(),
     isCheckingFarm: false, lastPushTime: 0, shouldRefresh2x2Plan: false, log() {},
     farmScheduler: { setTimeoutTask(_name, _delay, fn) { queued = fn; } },
     checkFarm: async () => { runs++; },
-  }, [['services/farming-orchestrator.js', 'onLandsChangedPush'], ['services/farming-orchestrator.js', 'onFarmPushTimer']]);
+  }, [['services/farming-orchestrator.js', 'updateOwnMaturitySchedule'],
+    ['services/farming-orchestrator.js', 'onLandsChangedPush'], ['services/farming-orchestrator.js', 'onFarmPushTimer']]);
   clock('2026-10-22T02:03:59+08:00'); c.onLandsChangedPush([]); assert.equal(typeof queued, 'function');
   clock('2026-10-22T02:04:00+08:00'); await queued(); assert.equal(runs, 0);
   queued = null; c.onLandsChangedPush([]); assert.equal(queued, null); assert.equal(observations, 4);

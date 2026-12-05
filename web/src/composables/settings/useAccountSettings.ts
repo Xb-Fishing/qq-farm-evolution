@@ -86,12 +86,14 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
     // 微信账号优先恢复原连接；不确定或需要扫码时停止，不回退旧 Code。
     if (account.platform === 'wx') {
       try {
-        const result = await accountStore.reloginAccount(account.id)
+        const result = account.autoLogin === false
+          ? await accountStore.reloginAccount(account.id, { resumeLogin: true })
+          : await accountStore.reloginAccount(account.id)
         if (result.ok) {
           await accountStore.fetchAccounts()
           showAlert(result.mode === 'existing_connection'
             ? `已恢复现有连接：${account.name || account.nick || account.id}`
-            : `直接登录成功：${account.name || account.nick || account.id}（免扫码）`, 'primary')
+            : `已提交登录：${account.name || account.nick || account.id}`, 'primary')
           return
         }
         if (result.needScan) {
@@ -102,7 +104,12 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
         return
       }
       catch (e: any) {
-        showAlert(e?.response?.data?.error || '暂时无法恢复连接，请稍后重试', 'danger')
+        if (e?.response?.data?.needScan === true)
+          showAlert('账号刷新凭证已失效，请到「账号管理 → 添加账号 → 微信扫码」重新扫码授权', 'danger')
+        else
+          showAlert(e?.response?.data?.error || '暂时无法恢复连接，请稍后重试', 'danger')
+        if (account.autoLogin === false)
+          await accountStore.fetchAccounts()
         return
       }
     }

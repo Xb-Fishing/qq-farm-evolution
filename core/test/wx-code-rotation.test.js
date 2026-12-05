@@ -4,8 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function fixture({ failSave = false, refreshError } = {}) {
+function fixture({ failSave = false, refreshError, refreshResult } = {}) {
   let stored = { id: 'fixture-account', wxid: 'fixture-openid', loginBuffer: 'old-buffer',
+    platform: 'wx', autoLogin: true, credentialGeneration: 'fixture-original',
     refreshtoken: 'old-refresh', accesstoken: 'aold' };
   const calls = { buffers: [], refresh: 0, saves: [], logs: [] };
   let failNewCode = true;
@@ -16,10 +17,11 @@ function fixture({ failSave = false, refreshError } = {}) {
       if (failNewCode) throw new Error('socket read timeout');
       return 'fixture-code';
     }
-    async refreshLoginBuffer({ refreshtoken }) {
+    async refreshLoginBuffer({ refreshtoken }, options) {
       calls.refresh += 1;
       assert.equal(refreshtoken, 'old-refresh');
       if (refreshError) throw refreshError;
+      if (refreshResult) return refreshResult(options);
       return { loginBuffer: 'new-buffer', refreshtoken: 'new-refresh', accesstoken: 'anew',
         credentialExpiresIn: 7200, credentialExpiresAt: Date.now() + 7200000, refreshTokenRotated: true };
     }
@@ -46,8 +48,55 @@ function fixture({ failSave = false, refreshError } = {}) {
   }, { filename });
   return { calls, read: () => stored, recover: () => { failNewCode = false; },
     definitive: module.exports.isDefinitiveWxCredentialError,
-    run: () => module.exports.getFarmCode(stored.wxid, { accountId: stored.id }) };
+    run: () => module.exports.getFarmCode(stored.wxid, { accountId: stored.id }),
+    keep: options => module.exports.keepWxCredentialAlive(stored, options),
+    patch: fields => { stored = { ...stored, ...fields }; } };
 }
+
+test('paused or withdrawn keepalive does not start credential transport', async () => {
+  const f = fixture();
+  assert.equal((await f.keep({ shouldStart: () => false })).superseded, true);
+  f.patch({ autoLogin: false });
+  assert.equal((await f.keep()).superseded, true);
+  assert.equal(f.calls.refresh, 0);
+  assert.deepEqual(f.calls.saves, []);
+});
+
+test('a pause or authorization change while awaiting the buffer stops late credential writes', async () => {
+  for (const change of [{ autoLogin: false }, { credentialGeneration: 'fixture-replaced' }]) {
+    let finish;
+    let began;
+    const reached = new Promise(resolve => { began = resolve; });
+    const f = fixture({ refreshResult: options => {
+      began(options);
+      return new Promise(resolve => { finish = resolve; });
+    } });
+    const running = f.keep();
+    const options = await reached;
+    f.patch(change);
+    finish({ loginBuffer: 'late-buffer', refreshtoken: 'fixture-late-refresh' });
+    assert.equal((await running).superseded, true);
+    assert.equal(options.shouldContinue(), false);
+    assert.equal(f.read().loginBuffer, 'old-buffer');
+    assert.deepEqual(f.calls.saves, []);
+  }
+});
+
+test('same-authorization token rotation may finish its checkpoint while a pause stops the next buffer step', async () => {
+  const checkpointRefresh = 'checkpoint-refresh';
+  const checkpointAccess = 'checkpoint-access';
+  let f;
+  f = fixture({ refreshResult: async options => {
+    f.patch({ autoLogin: false });
+    await options.onCredentialsRefreshed({ refreshtoken: checkpointRefresh, accesstoken: checkpointAccess });
+    assert.equal(options.shouldContinue(), false);
+    return { loginBuffer: 'late-buffer', refreshtoken: checkpointRefresh };
+  } });
+  assert.equal((await f.keep()).superseded, true);
+  assert.equal(f.read().refreshtoken, checkpointRefresh);
+  assert.equal(f.read().loginBuffer, 'old-buffer');
+  assert.equal(f.calls.saves.length, 1);
+});
 
 test('续期成功后换 Code 超时仍落盘完整新凭据，重试直接复用新 buffer', async () => {
   const f = fixture();

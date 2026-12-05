@@ -45,8 +45,11 @@ let lastNextMatureDueAtMs = 0;
 let lastNextMatureLandIds = [];
 let ownMatureSchedule = new Map();
 let ownHarvestInFlight = null;
-let ownQuietState = { initialized: false, pending: [], retryAt: 0, attempts: 0,
-  bagOnly: false, refreshNeeded: false, uncertainHarvest: [], footprints: {}, salePending: false, fertilizerPending: [] };
+const HARVEST_CAPACITY_RETRY_MS = 120_000;
+const newOwnQuietState = () => ({ initialized: false, pending: [], retryAt: 0, attempts: 0,
+  harvestCrops: {}, capacityRetries: {},
+  bagOnly: false, refreshNeeded: false, uncertainHarvest: [], footprints: {}, salePending: false, fertilizerPending: [] });
+let ownQuietState = newOwnQuietState();
 
 function rememberOwnLands(lands) {
   for (const land of lands || []) {
@@ -168,21 +171,24 @@ function serverMatureSecToLocalMs(matureSec, localNow = Date.now(), serverNowMs 
 }
 
 function publishOwnMaturitySchedule(source = 'snapshot') {
-  let nextSec = 0;
+  let dueAt = 0;
   const nextIds = [];
-  for (const [landId, matureAtSec] of ownMatureSchedule.entries()) {
+  const now = Date.now();
+  const serverNowMs = getServerTimeMs();
+  for (const [landId, matureAtSec] of ownMatureSchedule) {
     if (!matureAtSec) continue;
-    if (!nextSec || matureAtSec < nextSec) {
-      nextSec = matureAtSec;
+    const landDueAt = Math.max(serverMatureSecToLocalMs(matureAtSec, now, serverNowMs),
+      ownQuietState.capacityRetries[landId]?.retryAt || 0);
+    if (!dueAt || landDueAt < dueAt) {
+      dueAt = landDueAt;
       nextIds.length = 0;
       nextIds.push(landId);
-    } else if (matureAtSec === nextSec) {
+    } else if (landDueAt === dueAt) {
       nextIds.push(landId);
     }
   }
 
   nextIds.sort((a, b) => a - b);
-  const dueAt = serverMatureSecToLocalMs(nextSec);
   const changed = Math.abs(dueAt - lastNextMatureDueAtMs) > 5
     || nextIds.join(',') !== lastNextMatureLandIds.join(',');
   lastNextMatureDueAtMs = dueAt;
@@ -200,59 +206,119 @@ function publishOwnMaturitySchedule(source = 'snapshot') {
   }
 }
 
-/** 用完整 AllLands 快照替换自己的成熟日程。 */
-function replaceOwnMaturitySchedule(analysis) {
-  ownQuietState.initialized = true;
-  const schedule = new Map();
-  for (const item of Array.isArray(analysis && analysis.matureSchedule)
-    ? analysis.matureSchedule : []) {
-    const landId = toNum(item && item.landId);
-    const matureAtSec = toNum(item && item.matureAtSec);
-    if (landId && matureAtSec) schedule.set(landId, matureAtSec);
+function isNewHarvestCrop(previous, next, previousMatureSec) {
+  return (previous.plantId && next.plantId && previous.plantId !== next.plantId)
+    || (previous.season != null && next.season != null && previous.season !== next.season)
+    || (next.matureAtSec && (previous.matureAtSec
+      ? next.matureAtSec !== previous.matureAtSec : next.matureAtSec > previousMatureSec));
+}
+
+/** 合并实际作物与成熟点。缺失 begin_time 时沿用同茬被拒绝时的合成成熟秒。 */
+function updateOwnMaturitySchedule(lands, analysis, { replace = false, futureOnly = false } = {}) {
+  const observed = new Map(analysis.matureSchedule.map(item => [toNum(item.landId), toNum(item.matureAtSec)]));
+  const mature = new Set(analysis.harvestable);
+  const now = Date.now();
+  const serverNowMs = getServerTimeMs();
+  const serverNowSec = Math.floor(serverNowMs / 1000);
+  if (replace) {
+    ownMatureSchedule = new Map();
+    ownQuietState.harvestCrops = {};
   }
 
-  // 极少数协议快照可能不给成熟阶段 begin_time；已经成熟仍必须立即保护。
-  const serverNowSec = Math.floor(getServerTimeMs() / 1000);
-  for (const rawLandId of Array.isArray(analysis && analysis.harvestable)
-    ? analysis.harvestable : []) {
-    const landId = toNum(rawLandId);
-    if (landId && !schedule.has(landId)) schedule.set(landId, serverNowSec);
+  for (const land of lands) {
+    const id = toNum(land?.id);
+    if (!id) continue;
+    const matureAtSec = observed.get(id) || 0;
+    if (futureOnly && matureAtSec * 1000 <= serverNowMs + 100) continue;
+    const crop = { plantId: toNum(land.plant?.id),
+      season: land.plant?.season == null ? null : toNum(land.plant.season), matureAtSec };
+    let retry = ownQuietState.capacityRetries[id];
+    if (retry && (retry.retryAt <= now || (!matureAtSec && !mature.has(id))
+      || isNewHarvestCrop(retry.crop, crop, retry.matureSec))) {
+      delete ownQuietState.capacityRetries[id];
+      retry = undefined;
+    }
+    if (retry && !retry.crop.matureAtSec && matureAtSec) retry.crop = crop;
+    if (matureAtSec || mature.has(id)) {
+      ownMatureSchedule.set(id, matureAtSec || retry?.matureSec || serverNowSec);
+      ownQuietState.harvestCrops[id] = crop;
+    } else {
+      ownMatureSchedule.delete(id);
+      delete ownQuietState.harvestCrops[id];
+    }
   }
-  ownMatureSchedule = schedule;
+  if (replace) {
+    for (const id of Object.keys(ownQuietState.capacityRetries)) {
+      if (!ownMatureSchedule.has(Number(id))) delete ownQuietState.capacityRetries[id];
+    }
+  }
+}
+
+/** 用完整 AllLands 快照替换自己的成熟日程。 */
+function replaceOwnMaturitySchedule(lands, analysis) {
+  ownQuietState.initialized = true;
+  updateOwnMaturitySchedule(lands, analysis, { replace: true });
   publishOwnMaturitySchedule('all_lands');
 }
 
 /** 收获返回是增量快照：只替换本次目标，保留其他地块的已知成熟墙钟。 */
 function reconcileOwnMaturityAfterHarvest(landIds, harvestReply) {
   const targets = new Set((Array.isArray(landIds) ? landIds : []).map(toNum).filter(Boolean));
-  for (const landId of targets) ownMatureSchedule.delete(landId);
+  for (const landId of targets) {
+    ownMatureSchedule.delete(landId);
+    delete ownQuietState.harvestCrops[landId];
+    delete ownQuietState.capacityRetries[landId];
+  }
 
   const replyLands = Array.isArray(harvestReply && harvestReply.land) ? harvestReply.land : [];
   if (replyLands.length > 0) {
-    const partial = analyzeLands(replyLands, false);
-    const serverNowMs = getServerTimeMs();
-    for (const item of partial.matureSchedule) {
-      const landId = toNum(item && item.landId);
-      const matureAtSec = toNum(item && item.matureAtSec);
-      // 本次已接受的成熟收获不再重挂；只接续多季作物的新一季未来墙钟。
-      if (landId && matureAtSec * 1000 > serverNowMs + 100) {
-        ownMatureSchedule.set(landId, matureAtSec);
-      }
-    }
+    // 本次已接受的成熟收获不再重挂；只接续多季作物的新一季未来墙钟。
+    updateOwnMaturitySchedule(replyLands, analyzeLands(replyLands, false), { futureOnly: true });
   }
   publishOwnMaturitySchedule('harvest_reply');
+}
+
+function isHarvestCapacityRejection(error) {
+  return error?.isServerBusinessError === true && error.serverErrorCode === 1003001
+    && error.isGovernedRejection !== true && error.unknown !== true
+    && /^(?:[\w.]+\.Harvest 错误: code=1003001 )?仓库已满[，,]请及时清理[。！!]?$/u.test(String(error.message || '').trim());
+}
+
+function capacityRetryActive(id, now) {
+  return (ownQuietState.capacityRetries[id]?.retryAt || 0) > now;
 }
 
 /**
  * 自己的所有收获请求共用一个在途 Promise，防止成熟定时器、farm tick 和推送重复发 Harvest。
  */
 async function performOwnHarvest(landIds, options = {}) {
-  const ids = [...new Set((Array.isArray(landIds) ? landIds : []).map(toNum).filter(Boolean))];
+  const now = Date.now();
+  const ids = [...new Set((Array.isArray(landIds) ? landIds : []).map(toNum).filter(Boolean))]
+    .filter(id => options.manual === true || !capacityRetryActive(id, now));
   if (ids.length === 0) return { harvestedCount: 0, landIds: [], reply: null };
   if (ownHarvestInFlight) return ownHarvestInFlight;
 
+  const sentCrops = ids.map(id => [id, ownMatureSchedule.get(id),
+    ownQuietState.capacityRetries[id]?.crop || ownQuietState.harvestCrops[id] || {}]);
   const task = (async () => {
-    const reply = await harvest(ids);
+    let reply;
+    try {
+      reply = await harvest(ids);
+    } catch (error) {
+      if (!isHarvestCapacityRejection(error)) throw error;
+      const retryAt = Date.now() + HARVEST_CAPACITY_RETRY_MS;
+      for (const [id, matureSec, crop] of sentCrops) {
+        const currentSec = ownMatureSchedule.get(id);
+        const currentCrop = ownQuietState.harvestCrops[id] || {};
+        if (matureSec && currentSec && !isNewHarvestCrop(crop, currentCrop, matureSec)) {
+          ownQuietState.capacityRetries[id] = { matureSec, crop, retryAt };
+          ownMatureSchedule.set(id, currentCrop.matureAtSec || matureSec);
+        }
+      }
+      publishOwnMaturitySchedule('harvest_capacity');
+      logWarn('收获', '仓库已满，请及时清理', { module: 'farm', event: '收获作物', result: 'error' });
+      return { harvestedCount: 0, landIds: [], reply: null };
+    }
     // 成功收获即结束旧茬；即使两次巡田之间已同种补种，也不得比较旧基线。
     for (const landId of ids) ownNudgeLandSnapshots.delete(landId);
     if (options.priority || getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) addPendingReplant(ids);
@@ -309,25 +375,29 @@ async function harvestOwnAtMaturity() {
         addPendingReplant(ownQuietState.uncertainHarvest.filter(id => resolved.has(id)));
         ownQuietState.uncertainHarvest = [];
         rememberOwnLands(snapshot.lands);
-        replaceOwnMaturitySchedule(analysis);
+        replaceOwnMaturitySchedule(snapshot.lands, analysis);
         ownQuietState.refreshNeeded = false;
       }
       const nowSec = Math.floor(getServerTimeMs() / 1000);
-      const ids = [...ownMatureSchedule].filter(([, sec]) => sec <= nowSec).map(([id]) => id);
+      const now = Date.now();
+      const ids = [...ownMatureSchedule].filter(([id, sec]) => sec <= nowSec && !capacityRetryActive(id, now)).map(([id]) => id);
       if (ids.length) {
         scope.phase = 'harvest'; scope.landIds = ids;
-        ownQuietState.uncertainHarvest = [...ids];
+        ownQuietState.uncertainHarvest = [...new Set([...ownQuietState.uncertainHarvest, ...ids])];
         try { outcome = await performOwnHarvest(ids, { opType: 'maturity_guard', priority: true, dueAt }); }
         catch (error) { ownQuietState.refreshNeeded = true; throw error; }
-        ownQuietState.uncertainHarvest = [];
+        ownQuietState.uncertainHarvest = ownQuietState.uncertainHarvest.filter(id => !ids.includes(id));
       }
       if (!ownQuietState.pending.length) return;
       // 连续成熟合并：plant 开且下一块自己作物 10 秒内到期时，跳过本轮收后读地/补种，
       // 待下一趟到点事务一并批量处理（每块的 AllLands×2/Plant 请求坍缩为最后一批）。
       if (isAutomationOn('plant')) {
         const nowMs = Date.now();
-        if (lastNextMatureDueAtMs > nowMs && lastNextMatureDueAtMs <= nowMs + 10_000) {
-          deferReplantUntil = lastNextMatureDueAtMs;
+        const nextHealthyMaturity = Math.min(...[...ownMatureSchedule]
+          .filter(([id]) => !capacityRetryActive(id, nowMs))
+          .map(([, sec]) => serverMatureSecToLocalMs(sec, nowMs)));
+        if (nextHealthyMaturity > nowMs && nextHealthyMaturity <= nowMs + 10_000) {
+          deferReplantUntil = nextHealthyMaturity;
           return;
         }
       }
@@ -336,7 +406,7 @@ async function harvestOwnAtMaturity() {
       const snapshot = await getAllLands();
       if (!Array.isArray(snapshot.lands) || !snapshot.lands.length) throw new Error('收后土地快照暂不可用');
       const analysis = analyzeLands(snapshot.lands, false);
-      rememberOwnLands(snapshot.lands); replaceOwnMaturitySchedule(analysis);
+      rememberOwnLands(snapshot.lands); replaceOwnMaturitySchedule(snapshot.lands, analysis);
       const targets = new Set(ownQuietState.pending);
       const dead = analysis.dead.filter(id => targets.has(id));
       const empty = analysis.empty.filter(id => targets.has(id));
@@ -365,7 +435,7 @@ async function harvestOwnAtMaturity() {
         const after = await getAllLands();
         if (!Array.isArray(after.lands) || !after.lands.length) throw new Error('补种后土地快照暂不可用');
         const fresh = analyzeLands(after.lands, false);
-        rememberOwnLands(after.lands); replaceOwnMaturitySchedule(fresh);
+        rememberOwnLands(after.lands); replaceOwnMaturitySchedule(after.lands, fresh);
         const remaining = new Set([...fresh.empty, ...fresh.dead]);
         const confirmed = new Set(after.lands.map(land => toNum(land.id)));
         ownQuietState.pending = [...targets].filter(id => !confirmed.has(id) || remaining.has(id));
@@ -461,7 +531,7 @@ async function runFarmOperation(opType, options = {}) {
   rememberOwnLands(lands);
   const analysis = analyzeLands(lands, isFirstFarmCheck);
   noteOwnFarmNudge(lands, analysis.nextMatureSec, analysis.matureSchedule);
-  replaceOwnMaturitySchedule(analysis);
+  replaceOwnMaturitySchedule(lands, analysis);
   const labels = [];
 
   // 构建状态标签
@@ -487,7 +557,9 @@ async function runFarmOperation(opType, options = {}) {
   if (opType === 'harvest' || (opType === 'all' && isAutomationOn('harvest'))) {
     if (analysis.harvestable.length > 0) {
       try {
-        const outcome = await performOwnHarvest(analysis.harvestable, { opType });
+        const outcome = await performOwnHarvest(analysis.harvestable, {
+          opType, manual: opType === 'harvest' && options.automatic !== true,
+        });
         harvestResult = outcome.reply;
         harvestedLands = [...outcome.landIds];
         if (outcome.harvestedCount > 0) actions.push(`收获${outcome.harvestedCount}`);
@@ -749,14 +821,7 @@ function onLandsChangedPush(lands) {
   } catch { /* 证据失败不影响主流程 */ }
   // LandsNotify is partial: merge affected own deadlines without dropping other crops.
   if (isAutomationOn('farm') && isAutomationOn('harvest') && Array.isArray(lands)) {
-    for (const land of lands) {
-      const id = toNum(land?.id);
-      if (id) ownMatureSchedule.delete(id);
-    }
-    const partial = analyzeLands(lands, false);
-    for (const item of partial.matureSchedule) ownMatureSchedule.set(toNum(item.landId), toNum(item.matureAtSec));
-    const nowSec = Math.floor(getServerTimeMs() / 1000);
-    for (const id of partial.harvestable) if (!ownMatureSchedule.has(id)) ownMatureSchedule.set(id, nowSec);
+    updateOwnMaturitySchedule(lands, analyzeLands(lands, false));
     rememberOwnLands(lands); publishOwnMaturitySchedule('own_push');
   }
   if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
@@ -833,7 +898,12 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       lastNextMatureDueAtMs = value.lastNextMatureDueAtMs;
       lastNextMatureLandIds = value.lastNextMatureLandIds;
       ownMatureSchedule = value.ownMatureSchedule;
-      ownQuietState = value.ownQuietState || { ...ownQuietState, initialized: ownMatureSchedule.size > 0 };
+      ownQuietState = { ...newOwnQuietState(), initialized: ownMatureSchedule.size > 0, ...value.ownQuietState };
+      for (const [id, retry] of Object.entries(ownQuietState.capacityRetries)) {
+        if (!retry?.crop || !Number.isFinite(retry.matureSec) || !Number.isFinite(retry.retryAt) || retry.retryAt <= Date.now()) {
+          delete ownQuietState.capacityRetries[id];
+        }
+      }
       restoreContainer(ownNudgeLandSnapshots, value.ownNudgeLandSnapshots);
   }, { optionalKeys: ['ownQuietState'], idle: () => !isCheckingFarm && !ownHarvestInFlight, bind: bindFarmSessionState, });
 }
