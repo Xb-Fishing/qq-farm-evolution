@@ -62,6 +62,7 @@ async function performSweetPotatoPlotAction(action, landId, checkConnection, onD
     }
     const result = await harvest([landId], { all: false });
     checkConnection();
+    if (result.linkedHarvestLandIds?.length === 0) throw new Error('等待关联大号偷取这块土地');
     const items = (result.items || []).map(row => ({ id: Number(row.id), count: Number(row.count) }))
       .filter(row => HARVEST_ITEMS.has(row.id) && Number.isSafeInteger(row.count) && row.count > 0);
     if (!items.length) throw new Error('红薯收获回执待核对，请刷新背包和土地');

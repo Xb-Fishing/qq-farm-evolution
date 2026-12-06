@@ -31,7 +31,7 @@ const { registerAdminActivityRoutes } = require("./admin-activity-routes");
 const {
   registerAdminAccountRuntimeRoutes,
 } = require("./admin-account-runtime-routes");
-const { registerAdminAccountRoutes } = require("./admin-account-routes");
+const { registerAdminAccountRoutes, registerHarvestLinkRoutes } = require("./admin-account-routes");
 const { registerAdminAnalyticsRoutes } = require("./admin-analytics-routes");
 const { createAdminAccountAccess } = require("./admin-account-access");
 const { registerAdminAuthRoutes } = require("./admin-auth-routes");
@@ -564,6 +564,7 @@ function startAdminServer(dataProvider) {
     store,
     updateRuntimeConfig,
   });
+  registerHarvestLinkRoutes({ app, store, canAccessAccount });
   registerAdminQrLoginRoutes({ app });
   registerAdminWxLoginReminderRoutes({
     app,

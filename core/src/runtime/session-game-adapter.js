@@ -4,6 +4,7 @@ const { encode } = require('./session-codec');
 const { bindingIdentity } = require('./session-registry');
 const { sessionError } = require('./session-host-core');
 const { prepareClientRuntime, validClientVersion } = require('./client-runtime-version');
+const { LINKED_HARVEST_GUARD_VERSION } = require('./linked-account-wire');
 
 const STATS_METHODS = new Set(['recordOperation', 'recordTongQiGift', 'getTongQiGiftCount', 'getTongQiGiftLimit',
   'initStats', 'initStatsWithPersistence', 'updateStats', 'setInitialValues', 'recordGoldExp', 'resetSessionGains',
@@ -73,6 +74,7 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
     const socket = network.getWs();
     if (socket && socket !== lastSocket) { lastSocket = socket; connectionEpoch++; }
     return { connectionEpoch, loginEpoch, configRevision, loginReadyAt, firstLoginReadyAt, loginCredentialGeneration,
+      linkedHarvestGuardVersion: LINKED_HARVEST_GUARD_VERSION,
       requestPolicy: { supported: true, ...governor.getRequestProfile().policy },
       clientVersion: CONFIG.clientVersion, platform: CONFIG.platform,
       sessionGeneration: account.sessionGeneration, connected: loginReady && network.isConnected(),

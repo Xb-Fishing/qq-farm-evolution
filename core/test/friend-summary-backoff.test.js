@@ -118,7 +118,10 @@ function makeHarness(t, options = {}) {
         else if (state.enterMode === 'budget') throw governed();
         else if (state.enterMode === 'ordinary') throw new Error('synthetic enter failure');
         else reply = { lands: [], at_home: false };
-      } else if (method === 'CheckCanOperate') reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+      } else if (method === 'CheckCanOperate') {
+        if (state.precheckHook) await state.precheckHook();
+        reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+      }
       else if (method === 'Leave') reply = {};
       else throw new Error(`unexpected mock transport method ${  method}`);
       state.sends.push({ method, at: clock.now });
@@ -554,6 +557,32 @@ test('own last-ten-second protection and real unified pause prevent new friend r
   await worker.runUnifiedTick();
   assert.equal(h.state.composites.length, 0); assert.equal(h.state.visits.length, 0);
 });
+
+for (const scenario of ['ok', 'wrong farm', 'changed crop', 'revoked', 'inconclusive', 'not in roster', 'already stolen']) {
+  test(`linked maturity notification: ${scenario}`, async t => {
+    const h = makeHarness(t);
+    const gid = 81001;
+    let current = true;
+    const wireGuard = { role: 'visitor', smallId: 'sub', mainId: 'main', linkId: 'fixture' };
+    const linkedTarget = { gid, landIds: new Set([1]), crops: { 1: '701/1/100' }, current: () => current, wireGuard };
+    h.state.summaryMode = 'success';
+    h.state.friends = [dueFriend(scenario === 'not in roster' ? 81002 : gid, 0, { steal_plant_num: 3 })];
+    const lands = [1, 2].map(id => ({ id, plant: { id: 701, season: 1, stealable: true,
+      stealers: scenario === 'already stolen' ? [80001] : [],
+      phases: [{ phase: 6, begin_time: scenario === 'changed crop' ? 200 : 100 }] } }));
+    h.state.enterGate = { promise: Promise.resolve({ basic: { gid: scenario === 'wrong farm' ? 81002 : gid }, lands }) };
+    h.state.analyzer = { stealable: [1, 2], stealableInfo: [{ landId: 1, name: 'fixture' }] };
+    h.state.precheckHook = async () => {
+      if (scenario === 'revoked') current = false;
+      if (scenario === 'inconclusive') throw Object.assign(new Error('fixture'), { isServerBusinessError: true, serverErrorCode: 1000020 });
+    };
+    await h.orchestrator.checkFriends({ onlySteal: true, linkedTarget });
+    if (scenario === 'ok') {
+      assert.equal(h.state.harvests.length, 1);
+      assert.deepEqual([...h.state.harvests[0].lands], [1]);
+    } else assert.equal(h.state.harvests.length, 0);
+  });
+}
 
 test('a local communication budget rejection on entry sends no harvest request', async t => {
   const h = makeHarness(t); h.state.enterMode = 'budget';

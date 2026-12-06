@@ -31,6 +31,8 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false }
       setTimeoutTask(name, _delay, callback) { timers.set(name, callback); },
       bindTimeoutTask() {}, clearAll() { timers.clear(); },
     }) },
+    './linked-harvest': { linkedHarvest: { retryAt: () => 0 } },
+    './linked-planting-reminder': { observeLinkedEmptyPlots() {} },
     './farm-api': { getAllLands: async () => { calls.push(['AllLands']); return { lands: incomplete ? [] : lands }; },
       harvest: async ids => { calls.push(['Harvest', [...ids]]);
         if (failHarvest) throw failHarvest === true ? new Error('uncertain Harvest') : failHarvest;

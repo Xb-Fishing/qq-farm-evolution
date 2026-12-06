@@ -751,7 +751,13 @@ function registerAdminCaptureRoutes({
         ...(flow.accountGid ? { gid: flow.accountGid } : {}),
         ...(flow.openId ? { openId: flow.openId } : {}),
       };
-      const accounts = store.addOrUpdateAccount(accountPayload);
+      const sameCapturedIdentity = existing && (
+        (flow.accountGid && String(existing.gid) === String(flow.accountGid))
+        || (flow.openId && existing.openId === flow.openId)
+      );
+      const accounts = store.addOrUpdateAccount(accountPayload, {
+        invalidateHarvestLinkOnCodeChange: isUpdate && !sameCapturedIdentity,
+      });
       const created = isUpdate
         ? accounts.accounts.find((account) => String(account.id) === flow.accountId)
         : accounts.accounts.at(-1);

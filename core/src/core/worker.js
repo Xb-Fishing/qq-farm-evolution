@@ -186,6 +186,32 @@ function sendToMaster(message) {
     }
 }
 
+const plantingReminders = require('../services/linked-planting-reminder');
+const { linkedHarvest, isCurrentLink, currentDelivery } = require('../services/linked-harvest');
+linkedHarvest.bind(sendToMaster);
+
+async function onLinkedHarvestReady(msg) {
+    const accountId = process.env.FARM_ACCOUNT_ID;
+    const gid = toNum(getUserState()?.gid);
+    if (!loginReady || !isRunning || !gid || accountId !== msg.mainId || gid === Number(msg.smallGid)
+        || !Array.isArray(msg.landIds) || !msg.landIds.length) return;
+    const current = () => currentDelivery(msg) && loginReady && isRunning
+        && toNum(getUserState()?.gid) === gid && isCurrentLink(msg.smallId, accountId, msg.linkId);
+    if (!current()) return;
+    sendToMaster({ type: 'linked_harvest_actor', sourceEpoch: process.env.FARM_SESSION_EPOCH || '', at: Date.now(), smallId: msg.smallId,
+        smallGid: msg.smallGid, mainGid: gid, linkId: msg.linkId });
+    const automation = getAutomation();
+    linkedHarvest.noteReady(msg, automation.friend && automation.friend_steal, log);
+    if (friendSyncPaused || pauseRemainMsNow() > 0 || !automation.friend || !automation.friend_steal
+        || !require('../runtime/linked-account-wire').supportsLinkedHarvestGuard()) return;
+    await checkFriends({ onlySteal: true, linkedTarget: {
+        gid: Number(msg.smallGid), landIds: new Set(msg.landIds), crops: msg.crops || {}, current,
+        wireGuard: { role: 'visitor', smallId: msg.smallId, mainId: accountId, linkId: msg.linkId,
+          gameGid: gid, smallGid: msg.smallGid, at: msg.at,
+          smallGeneration: msg.smallGeneration, mainGeneration: msg.mainGeneration },
+    } });
+}
+
 /** 监听主进程消息 */
 let sessionMasterHandler = null;
 function onMasterMessage(handler) {
@@ -1265,6 +1291,14 @@ onMasterMessage(async (msg) => {
         } else if (msg.type === 'config_sync') {
             applyRuntimeConfig(msg.config || {}, true);
             globalThis.__farmSessionBridge?.setAppliedRevision(appliedConfigRevision);
+        } else if (msg.type === 'linked_planting_prompt') {
+            if (loginReady && isRunning) plantingReminders.receivePlantingReminder(process.env.FARM_ACCOUNT_ID, msg);
+        } else if (msg.type === 'linked_harvest_ready') {
+            // Leave the management channel free for config_sync, pause and stop while a visit awaits game I/O.
+            void require('../services/business-state').businessTask('linked:harvest', () => onLinkedHarvestReady(msg))
+                .catch(() => log('账号联动', '本次联动巡查未完成，小号将重新核对土地', { event: '联动巡查', result: 'deferred' }));
+        } else if (msg.type === 'linked_harvest_actor') {
+            linkedHarvest.acceptActor(process.env.FARM_ACCOUNT_ID, getUserState()?.gid, msg);
         } else if (msg.type === 'watchdog_ping') {
             sendToMaster({ type: 'watchdog_pong', at: msg.at || Date.now() });
         }

@@ -330,7 +330,7 @@ function createSendContext(methodName, callback, timeout = undefined) {
     return request;
 }
 
-async function sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope) {
+async function sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope, options = {}) {
     try {
         if (!request.check()) return false;
         const beforeEncoding = sessionAuthorityError(serviceName, methodName)
@@ -351,6 +351,14 @@ async function sendWithContext(serviceName, methodName, bodyBytes, request, auto
                 request.finish(Object.assign(new Error('自动出售设置或当前保护状态已变化'), { code: 'COMMERCE_PAUSED' }));
                 return false;
             }
+        }
+        if (options && Object.hasOwn(options, 'linkedHarvestGuard')) {
+            const error = require('../runtime/linked-account-wire').linkedHarvestSendError({
+                guard: options.linkedHarvestGuard, service: serviceName, method: methodName, body: bodyBytes,
+                account: String(process.env.FARM_ACCOUNT_ID || ''), gameGid: userState.gid, platform: CONFIG.platform,
+                types, store: getStoreModule(),
+            });
+            if (error) { request.finish(error); return false; }
         }
         // Recheck after all synchronous guards; their IO may consume the budget.
         if (!request.check()) return false;
@@ -455,7 +463,7 @@ function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, optio
                 request.finish(error);
                 return;
             }
-            sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope).catch(error => request.finish(error));
+            sendWithContext(serviceName, methodName, bodyBytes, request, automaticFruitSaleScope, options).catch(error => request.finish(error));
         } catch (error) { request.finish(error); }
     });
 }

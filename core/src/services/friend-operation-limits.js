@@ -363,7 +363,7 @@ async function helpInsecticide(gid, landIds, checkExpLimit = false) {
 /**
  * Steal harvest from a friend's lands (bulk or single).
  */
-async function stealHarvest(gid, landIds) {
+async function stealHarvest(gid, landIds, { all = true, linkedHarvestGuard } = {}) {
   // 好友 Harvest 的批量失败→逐地回退是成熟竞速常态。所有入口（定时偷菜、
   // 重点盯梢、帮助/捣乱顺带偷、手动偷）都在唯一 API 层续上短竞速窗口，
   // 避免上层遗漏导致成熟竞争的预期业务失败累计进异常降速阈值。
@@ -372,14 +372,14 @@ async function stealHarvest(gid, landIds) {
     types.HarvestRequest.create({
       land_ids: landIds,
       host_gid: toLong(gid),
-      is_all: true,
+      is_all: all,
     })
   ).finish();
   const reply = await withSelfEchoTicket('Harvest', gid, landIds, async () => {
     const { body } = await sendMsgAsync(
       'gamepb.plantpb.PlantService',
       'Harvest',
-      payload
+      payload, undefined, linkedHarvestGuard ? { linkedHarvestGuard } : undefined
     );
     return types.HarvestReply.decode(body);
   });

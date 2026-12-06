@@ -46,6 +46,8 @@ function fixture(snapshot) {
     './stats': { recordOperation() {} },
     './daily-events': { recordEvent() {} },
     './scheduler': { createScheduler: () => ({ bindTimeoutTask() {}, clearAll() {} }) },
+    './linked-harvest': { linkedHarvest: { retryAt: () => 0 } },
+    './linked-planting-reminder': { observeLinkedEmptyPlots() {} },
     './farm-api': { getAllLands: async () => ({ lands }), harvest: async ids => {
       calls.push([...ids]); if (harvestReply instanceof Error) throw harvestReply; return harvestReply;
     },

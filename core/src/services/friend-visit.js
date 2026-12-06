@@ -105,7 +105,7 @@ function noteVisitFailure(trace, phase, count, error, details = {}) {
 
 // A non-business failure can mean an already-sent write has an unknown result.
 // Stop this visit and keep its due evidence for a new land read, not a replay.
-async function stealVisitBatch(gid, targetLands, analysis, trace) {
+async function stealVisitBatch(gid, targetLands, analysis, trace, linked) {
   const result = { stolen: 0, stolenQty: 0, stolenItems: [], stolenNames: [], interrupted: false };
   const collect = (reply, ids) => {
     const got = sumHarvestItemCount(reply);
@@ -116,7 +116,7 @@ async function stealVisitBatch(gid, targetLands, analysis, trace) {
       if (info) result.stolenNames.push(info.name);
     }
   };
-  try { collect(await stealHarvest(gid, targetLands), targetLands); }
+  try { collect(await stealHarvest(gid, targetLands, linked ? { all: false, linkedHarvestGuard: linked.wireGuard } : undefined), targetLands); }
   catch (error) {
     if (!strictServerBusinessError(error)) {
       result.interrupted = true;
@@ -124,7 +124,8 @@ async function stealVisitBatch(gid, targetLands, analysis, trace) {
     } else if (isPriorityGid(gid)) {
       let finalError = error;
       for (const landId of targetLands) {
-        try { collect(await stealHarvest(gid, [landId]), [landId]); }
+        if (linked && !linked.current()) break;
+        try { collect(await stealHarvest(gid, [landId], linked ? { all: false, linkedHarvestGuard: linked.wireGuard } : undefined), [landId]); }
         catch (singleError) {
           if (!strictServerBusinessError(singleError)) {
             result.interrupted = true;
@@ -892,6 +893,17 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
 
   const plantBlacklist = getPlantBlacklist(accountId);
   const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist });
+  const linked = options.linkedTarget;
+  if (linked) {
+    const { cropStamp } = require('./linked-harvest');
+    const currentPlots = new Set(lands.filter(land => {
+      const id = toNum(land.id);
+      return linked.landIds.has(id) && linked.crops[id] && linked.crops[id] === cropStamp(land.plant)
+        && !land.plant.stealers?.some(actor => String(actor) === String(myGid));
+    }).map(land => toNum(land.id)));
+    analysis.stealable = toNum(enterReply.basic?.gid) === gid
+      ? analysis.stealable.filter(id => currentPlots.has(id)) : [];
+  }
   const actionLogs = [];
   let stealAttemptFailed = false;
 
@@ -918,16 +930,16 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
   }
 
   // Steal
-  if (analysis.stealable.length > 0) {
-    const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
+  if (analysis.stealable.length > 0 && (!linked || linked.current())) {
+    const canOp = await checkCanOperateRemote(gid, 0x2714, linked ? { requireConfirmation: true } : undefined); // 10004
     if (canOp.deferred === true) { stealAttemptFailed = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
-    if (canOp.canOperate) {
+    if (canOp.canOperate && (!linked || linked.current())) {
       const stealCount = canOp.canStealNum > 0
         ? canOp.canStealNum
         : analysis.stealable.length;
       const targetLands = analysis.stealable.slice(0, stealCount);
       const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
-        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace);
+        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, linked);
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stealAttemptFailed = true;
       if (stolen > 0) {

@@ -862,6 +862,23 @@ function trackBadVisitResult(result, target, context = {}) {
   });
 }
 
+// A maturity notification uses the normal roster and visit lock; it cannot add a friend.
+async function visitLinkedFarm(target, userState, accountId, roundSeq, owner) {
+  const eligible = () => roundSeq === friendReadLifecycleSeq && target.current()
+    && isAutomationOn('friend') && isAutomationOn('friend_steal') && isConnected()
+    && !inFriendQuietHours() && getPauseRemainMs(accountId) <= 0 && !getBreakerState().active
+    && !ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS) && !getFriendBlacklist(accountId).includes(target.gid);
+  if (!eligible() || isSummaryReadBlocked()) return false;
+  const roster = await getAllFriends(false, observation => settleSummaryReadGate(roundSeq, observation));
+  const friend = extractReplyFriends(roster).find(row => toNum(row.gid) === target.gid);
+  if (!friend || !eligible()) return false;
+  owner.phase = 'visit';
+  const tally = { steal: 0 };
+  await visitFriendForSteal({ gid: target.gid, name: friend.remark || friend.name }, tally,
+    userState.gid, accountId, { linkedTarget: { ...target, current: eligible } });
+  return tally.steal > 0;
+}
+
 // ===== Main friend check routine =====
 
 /**
@@ -922,6 +939,9 @@ async function checkFriends(options = {}) {
   checkDailyReset();
 
   try {
+    if (options.linkedTarget) {
+      return await visitLinkedFarm(options.linkedTarget, userState, accountId, roundSeq, placeholderOwner);
+    }
     // 抢收快路径：有到点的盯梢目标（临近成熟/催熟）→ 跳过好友列表刷新直接进门，
     // 省掉一次全量 getAllFriends 往返，抢的是这几百毫秒
     if (onlySteal) {

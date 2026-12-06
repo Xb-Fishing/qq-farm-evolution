@@ -1,5 +1,6 @@
 const { prepareMengkaNtAccount } = require('./mengka-nt-bridge');
 const { hasAccountSubject } = require('./admin-account-access');
+const { stripHarvestLinkFields } = require('../models/harvest-links');
 
 const LOG_SNAPSHOT_LIMIT = 100;
 const logAccountId = log => String(log.accountId || log.id || "");
@@ -117,6 +118,48 @@ function syncGatewayClientVersion(gateway, store, updateRuntimeConfig) {
     updateRuntimeConfig(savedSystemConfig);
   }
   return !!savedSystemConfig;
+}
+
+function registerHarvestLinkRoutes({ app, store, canAccessAccount }) {
+  const path = "/api/accounts/:id/harvest-link";
+
+  function withAccount(handler) {
+    return (req, res) => {
+      if (!hasAccountSubject(req.currentUser)) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const accountId = String(req.params.id || "").trim();
+      if (!canAccessAccount(req, accountId)) {
+        return res.status(403).json({ ok: false, error: "无权访问此账号" });
+      }
+      try {
+        return handler(req, res, accountId);
+      } catch {
+        return res.status(500).json({ ok: false, error: "无法读取或保存账号关联" });
+      }
+    };
+  }
+
+  app.get(path, withAccount((req, res, accountId) => {
+    const data = store.getHarvestLinkSettings(accountId);
+    if (!data) return res.status(404).json({ ok: false, error: "账号不存在" });
+    return res.json({ ok: true, data });
+  }));
+
+  app.put(path, withAccount((req, res, accountId) => {
+    const body = req.body;
+    if (!body || typeof body !== "object" || Object.keys(body).length !== 1 || !Object.hasOwn(body, "mainAccountId")
+        || (body.mainAccountId !== null && (typeof body.mainAccountId !== "string" || !body.mainAccountId.trim()))) {
+      return res.status(400).json({ ok: false, error: "请选择大号，或提交 null 解除关联" });
+    }
+    const selectedId = body.mainAccountId?.trim() || null;
+    if (selectedId && !canAccessAccount(req, selectedId)) {
+      return res.status(403).json({ ok: false, error: "无权访问所选账号" });
+    }
+    const result = store.setHarvestLink(accountId, selectedId);
+    if (result.error) return res.status(result.status).json({ ok: false, error: result.error });
+    return res.json({ ok: true, data: result.data });
+  }));
 }
 
 function registerAdminAccountRoutes({
@@ -265,7 +308,7 @@ function registerAdminAccountRoutes({
         bridgeAccount = prepareMengkaNtAccount(rawBody, getAccountsForUser(), req.currentUser, resolveAccountReference);
         if (bridgeAccount.error) return res.status(bridgeAccount.status).json({ ok: false, error: bridgeAccount.error });
       }
-      const body = stripProtectedWxCredentials(bridgeAccount ? bridgeAccount.body : rawBody);
+      const body = stripHarvestLinkFields(stripProtectedWxCredentials(bridgeAccount ? bridgeAccount.body : rawBody));
       const gateway = parseOfficialGatewayUrl(body.gatewayUrl);
       if (body.gatewayUrl && !gateway) {
         return res.status(400).json({ ok: false, error: "WebSocket URL 无效或缺少有效的 code/ver" });
@@ -411,7 +454,10 @@ function registerAdminAccountRoutes({
           throw error;
         }
         const before = isUpdate ? lookup(nextAccount.id) : null;
-        const saved = addOrUpdateAccount(nextAccount, { newAuthorization: wxScan });
+        const saved = addOrUpdateAccount(nextAccount, {
+          newAuthorization: wxScan,
+          invalidateHarvestLinkOnCodeChange: !wxScan && !bridgeAccount?.existing,
+        });
         const after = isUpdate
           ? saved.accounts.find(account => String(account.id) === String(nextAccount.id))
           : saved.accounts.at(-1);
@@ -689,6 +735,7 @@ function registerAdminAccountRoutes({
 }
 
 module.exports = {
+  registerHarvestLinkRoutes,
   parseOfficialGatewayUrl,
   registerAdminAccountRoutes,
   stripProtectedWxCredentials,

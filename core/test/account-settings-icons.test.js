@@ -32,10 +32,11 @@ function actionButton(root, label) {
 }
 
 test('owner account toggle renders Carbon icons and ignores a legacy expiration flag', async () => {
-  const modalStub = { __esModule: true, default: { render: () => null } };
+  const stub = { __esModule: true, default: { render: () => null } };
   const AccountSettingsTab = compileSfcModule(accountTabPath, (spec) => {
     if (spec === 'vue') return vue;
-    if (spec === '@/components/AccountModal.vue' || spec === '@/components/ConfirmModal.vue') return modalStub;
+    if (spec === '@/components/AccountModal.vue' || spec === '@/components/ConfirmModal.vue'
+      || spec === '@/components/settings/HarvestLinkSettings.vue') return stub;
     if (spec === '@/stores/account') return { getPlatformClass: () => '', getPlatformLabel: () => '' };
     return undefined;
   });

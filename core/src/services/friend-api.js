@@ -1068,8 +1068,9 @@ function recordPrecheckFailure(operationId, err, inconclusive = false) {
 }
 
 /** Check whether we can perform a remote operation on a friend's farm. */
-async function checkCanOperateRemote(gid, operationId) {
+async function checkCanOperateRemote(gid, operationId, { requireConfirmation = false } = {}) {
   if (!types.CheckCanOperateRequest || !types.CheckCanOperateReply) {
+    if (requireConfirmation) return { canOperate: false, canStealNum: 0, deferred: true };
     return { canOperate: true, canStealNum: 0 };
   }
 
@@ -1094,6 +1095,7 @@ async function checkCanOperateRemote(gid, operationId) {
     const businessError = strictServerBusinessError(err);
     const inconclusive = businessError?.code === 1000020;
     recordPrecheckFailure(operationId, err, inconclusive);
+    if (requireConfirmation) return { canOperate: false, canStealNum: 0, deferred: true };
     if (inconclusive) {
       return { canOperate: true, canStealNum: 0, inconclusiveOperationId: toNum(operationId) };
     }

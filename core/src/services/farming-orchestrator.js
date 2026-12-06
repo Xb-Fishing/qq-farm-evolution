@@ -46,6 +46,7 @@ let lastNextMatureLandIds = [];
 let ownMatureSchedule = new Map();
 let ownHarvestInFlight = null;
 const HARVEST_CAPACITY_RETRY_MS = 120_000;
+const { linkedHarvest } = require('./linked-harvest');
 const newOwnQuietState = () => ({ initialized: false, pending: [], retryAt: 0, attempts: 0,
   harvestCrops: {}, capacityRetries: {},
   bagOnly: false, refreshNeeded: false, uncertainHarvest: [], footprints: {}, salePending: false, fertilizerPending: [] });
@@ -178,7 +179,7 @@ function publishOwnMaturitySchedule(source = 'snapshot') {
   for (const [landId, matureAtSec] of ownMatureSchedule) {
     if (!matureAtSec) continue;
     const landDueAt = Math.max(serverMatureSecToLocalMs(matureAtSec, now, serverNowMs),
-      ownQuietState.capacityRetries[landId]?.retryAt || 0);
+      ownQuietState.capacityRetries[landId]?.retryAt || 0, linkedHarvest.retryAt(landId));
     if (!dueAt || landDueAt < dueAt) {
       dueAt = landDueAt;
       nextIds.length = 0;
@@ -285,7 +286,7 @@ function isHarvestCapacityRejection(error) {
 }
 
 function capacityRetryActive(id, now) {
-  return (ownQuietState.capacityRetries[id]?.retryAt || 0) > now;
+  return (ownQuietState.capacityRetries[id]?.retryAt || 0) > now || linkedHarvest.retryAt(id) > now;
 }
 
 /**
@@ -293,7 +294,7 @@ function capacityRetryActive(id, now) {
  */
 async function performOwnHarvest(landIds, options = {}) {
   const now = Date.now();
-  const ids = [...new Set((Array.isArray(landIds) ? landIds : []).map(toNum).filter(Boolean))]
+  let ids = [...new Set((Array.isArray(landIds) ? landIds : []).map(toNum).filter(Boolean))]
     .filter(id => options.manual === true || !capacityRetryActive(id, now));
   if (ids.length === 0) return { harvestedCount: 0, landIds: [], reply: null };
   if (ownHarvestInFlight) return ownHarvestInFlight;
@@ -304,10 +305,18 @@ async function performOwnHarvest(landIds, options = {}) {
     let reply;
     try {
       reply = await harvest(ids);
+      if (reply?.linkedHarvestLandIds) {
+        ids = reply.linkedHarvestLandIds;
+        if (!ids.length) {
+          publishOwnMaturitySchedule('linked_wait');
+          return { harvestedCount: 0, landIds: [], reply };
+        }
+      }
     } catch (error) {
       if (!isHarvestCapacityRejection(error)) throw error;
       const retryAt = Date.now() + HARVEST_CAPACITY_RETRY_MS;
       for (const [id, matureSec, crop] of sentCrops) {
+        if (error.linkedHarvestAttemptedLandIds && !error.linkedHarvestAttemptedLandIds.includes(id)) continue;
         const currentSec = ownMatureSchedule.get(id);
         const currentCrop = ownQuietState.harvestCrops[id] || {};
         if (matureSec && currentSec && !isNewHarvestCrop(crop, currentCrop, matureSec)) {
@@ -532,6 +541,10 @@ async function runFarmOperation(opType, options = {}) {
   const analysis = analyzeLands(lands, isFirstFarmCheck);
   noteOwnFarmNudge(lands, analysis.nextMatureSec, analysis.matureSchedule);
   replaceOwnMaturitySchedule(lands, analysis);
+  if (opType === 'all' && options.automatic === true) {
+    require('./linked-planting-reminder').observeLinkedEmptyPlots(process.env.FARM_ACCOUNT_ID, analysis.empty,
+      isAutomationOn('plant'), linkedHarvest.notify);
+  }
   const labels = [];
 
   // 构建状态标签

@@ -7,6 +7,14 @@ const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
 const { parsePauseUntilMs, normalizePauseUntil, getDailyQuietRemainMs } = require('../utils/pause-until');
+const {
+    canLinkHarvestAccounts,
+    createHarvestLink,
+    getHarvestLinkSnapshot,
+    harvestIdentityChanged,
+    normalizeHarvestLinks,
+    stripHarvestLinkFields,
+} = require('./harvest-links');
 
 // ==================== 文件路径 ====================
 
@@ -1603,12 +1611,33 @@ function getKickoutRelogin(accountId) {
 
 /** Automatic pause: daily Beijing window, manual deadline and optional idle protection. */
 function getPauseRemainMs(accountId) {
-    const quiet = getFriendQuietHours(accountId);
+    return getPauseRemainForQuietHours(getFriendQuietHours(accountId));
+}
+
+function getPauseRemainForQuietHours(quiet) {
     const until = parsePauseUntil(quiet.pauseUntil);
     const now = Date.now();
     const idleUntil = quiet.idleProtectionEnabled === true
         ? require('../utils/idle-protection').getIdleProtectionUntil(now) : 0;
     return Math.max(0, getDailyQuietRemainMs(quiet, now), (until ? until.getTime() : 0) - now, idleUntil - now);
+}
+
+function getPersistedHarvestAutomation(accountId) {
+    const data = JSON.parse(fs.readFileSync(STORE_FILE, 'utf8'));
+    if (!data || typeof data !== 'object' || Array.isArray(data)
+        || (Object.hasOwn(data, 'accountConfigs') && (!data.accountConfigs
+            || typeof data.accountConfigs !== 'object' || Array.isArray(data.accountConfigs)))) {
+        throw new Error('收获配置无法核对');
+    }
+    const configs = data.accountConfigs || {};
+    const raw = Object.hasOwn(configs, accountId) ? configs[accountId] : undefined;
+    if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
+        throw new Error('账号收获配置无法核对');
+    }
+    const config = normalizeAccountConfig(raw, DEFAULT_ACCOUNT_CONFIG);
+    const friendQuietHours = normalizeFriendQuietHours(config.friendQuietHours);
+    return { automation: config.automation, friendQuietHours, friendBlacklist: config.friendBlacklist,
+        pauseRemainMs: getPauseRemainForQuietHours(friendQuietHours) };
 }
 
 /** Optional idle protection alone blocks the wire; manual quiet pauses dispatch. */
@@ -1848,7 +1877,9 @@ function loadAccounts() {
 
 function saveAccounts(data) {
     ensureDataDir();
-    writeJsonFileAtomic(ACCOUNTS_FILE, normalizeAccountsData(data));
+    const publicData = normalizeAccountsData(data);
+    const harvestLinks = normalizeHarvestLinks(data.harvestLinks, publicData.accounts);
+    writeJsonFileAtomic(ACCOUNTS_FILE, { ...publicData, ...(harvestLinks.length ? { harvestLinks } : {}) });
 }
 
 function getAccounts() {
@@ -1861,7 +1892,7 @@ function isAccountAutoLogin(account) {
 
 function normalizeAccountsData(data) {
     const input = data && typeof data === 'object' ? data : {};
-    const accounts = Array.isArray(input.accounts) ? input.accounts : [];
+    const accounts = Array.isArray(input.accounts) ? input.accounts.map(stripHarvestLinkFields) : [];
     const maxId = accounts.reduce((max, acc) =>
         Math.max(max, Number.parseInt(acc && acc.id, 10) || 0), 0);
 
@@ -1873,12 +1904,78 @@ function normalizeAccountsData(data) {
     return { accounts, nextId };
 }
 
+// Account binding changes and link removal are committed by one atomic write.
+function loadAccountsWithHarvestLinks({ allowMissing = false } = {}) {
+    let source;
+    try {
+        source = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
+    } catch (error) {
+        if (!allowMissing || error.code !== 'ENOENT') throw error;
+        source = { accounts: [], nextId: 1 };
+    }
+    if (!source || !Array.isArray(source.accounts)
+        || (Object.hasOwn(source, 'harvestLinks') && !Array.isArray(source.harvestLinks))) {
+        throw new Error('账号关联数据格式无效');
+    }
+    const accountIds = source.accounts.map(account => String(account?.id || '').trim());
+    if (accountIds.includes('') || new Set(accountIds).size !== accountIds.length) {
+        throw new Error('账号关联数据包含缺失或重复的账号编号');
+    }
+    const data = normalizeAccountsData(source);
+    const harvestLinks = normalizeHarvestLinks(source.harvestLinks, data.accounts);
+    if (source.harvestLinks && harvestLinks.length !== source.harvestLinks.length) {
+        throw new Error('账号关联数据不一致');
+    }
+    return { ...data, harvestLinks };
+}
+
+function getHarvestLink(accountId) {
+    const { harvestLinks } = loadAccountsWithHarvestLinks();
+    return getHarvestLinkSnapshot(harvestLinks, String(accountId));
+}
+
+function buildHarvestLinkSettings(data, accountId) {
+    const account = data.accounts.find(item => String(item.id) === accountId);
+    if (!account) return null;
+    const { mainAccountId, altAccountIds } = getHarvestLinkSnapshot(data.harvestLinks, accountId);
+    return {
+        mainAccountId,
+        altAccountIds,
+        eligibleMainAccountIds: data.accounts.filter(candidate => canLinkHarvestAccounts(account, candidate, data.harvestLinks))
+            .map(candidate => String(candidate.id)),
+    };
+}
+
+function getHarvestLinkSettings(accountId) {
+    return buildHarvestLinkSettings(loadAccountsWithHarvestLinks({ allowMissing: true }), String(accountId));
+}
+
+function setHarvestLink(altAccountId, mainAccountId) {
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
+    const alt = data.accounts.find(item => String(item.id) === altAccountId);
+    const main = data.accounts.find(item => String(item.id) === mainAccountId);
+    if (!alt || (mainAccountId !== null && !main)) return { status: 404, error: '账号不存在' };
+    if (mainAccountId === altAccountId) return { status: 400, error: '账号不能关联自己' };
+    if (main && !canLinkHarvestAccounts(alt, main, data.harvestLinks)) {
+        return { status: 409, error: '请使用同属主、同平台的独立账号，且小号与大号角色不能重叠' };
+    }
+
+    const existing = data.harvestLinks.find(link => link.altAccountId === altAccountId);
+    if ((existing?.mainAccountId || null) !== mainAccountId) {
+        data.harvestLinks = data.harvestLinks.filter(link => link.altAccountId !== altAccountId);
+        if (main) data.harvestLinks.push(createHarvestLink(altAccountId, mainAccountId));
+        saveAccounts(data);
+    }
+    return { data: buildHarvestLinkSettings(data, altAccountId) };
+}
+
 function validGeneration(value) {
     return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 }
 
 function ensureAccountSessionMetadata(accountId) {
-    const data = loadAccounts(); const account = data.accounts.find(item => String(item.id) === String(accountId));
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
+    const account = data.accounts.find(item => String(item.id) === String(accountId));
     if (!account) return null;
     let changed = false;
     for (const key of ['credentialGeneration', 'sessionGeneration']) {
@@ -1891,9 +1988,9 @@ function ensureAccountSessionMetadata(accountId) {
 function addOrUpdateAccount(account, options = {}) {
     // Authorization identities are server-owned. Request bodies and imports
     // cannot supply a live session's identity.
-    account = { ...account };
+    account = stripHarvestLinkFields(account);
     delete account.credentialGeneration; delete account.sessionGeneration;
-    const data = normalizeAccountsData(loadAccounts());
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     let accountId = '';
     let created = false;
     const nextAvatar = account.avatar || account.avatarUrl || account.avatar_url;
@@ -1921,7 +2018,12 @@ function addOrUpdateAccount(account, options = {}) {
                 credentialGeneration, sessionGeneration,
                 updatedAt: Date.now()
             };
-            accountId = String(data.accounts[idx].id || '');
+            const next = data.accounts[idx];
+            accountId = String(next.id || '');
+            if (rebound || harvestIdentityChanged(previous, next)
+                || (options.invalidateHarvestLinkOnCodeChange && previous.code !== next.code)) {
+                data.harvestLinks = data.harvestLinks.filter(link => link.altAccountId !== accountId && link.mainAccountId !== accountId);
+            }
         }
     } else {
         // 新建账号
@@ -1965,17 +2067,17 @@ function addOrUpdateAccount(account, options = {}) {
             ensureAccountConfig(accountId);
         }
     }
-    return data;
+    return normalizeAccountsData(data);
 }
 
 function deleteAccount(accountId) {
-    const data = normalizeAccountsData(loadAccounts());
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     data.accounts = data.accounts.filter(a => a.id !== String(accountId));
     if (data.accounts.length === 0) data.nextId = 1;
     saveAccounts(data);
     removeAccountConfig(accountId);
     deleteAccountCaches(accountId);
-    return data;
+    return normalizeAccountsData(data);
 }
 
 function deleteAllAccounts() {
@@ -1993,7 +2095,7 @@ function getAccountsByUser(username) {
 }
 
 function deleteAccountsByUser(username) {
-    const data = loadAccounts();
+    const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     const deletedIds = [];
     data.accounts = data.accounts.filter(a => {
         if (a.username === username) {
@@ -2410,6 +2512,7 @@ module.exports = {
     getBagSeedFallbackStrategy,
     getIntervals,
     getFriendQuietHours,
+    getPersistedHarvestAutomation,
     getKickoutRelogin,
     getPauseRemainMs,
     getSellFruitScope,
@@ -2442,6 +2545,9 @@ module.exports = {
     setOfflineReminder,
     deleteUserOfflineReminder,
     getAccounts,
+    getHarvestLink,
+    getHarvestLinkSettings,
+    setHarvestLink,
     isAccountAutoLogin,
     addOrUpdateAccount,
     deleteAccount,

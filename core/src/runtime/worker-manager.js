@@ -379,7 +379,7 @@ function createWorkerManager(deps) {
             return false;
         }
         if (workers[latest.id]) return false;
-        if (persistentMode) latest = deps.store.ensureAccountSessionMetadata(latest.id) || latest;
+        latest = deps.store?.ensureAccountSessionMetadata?.(latest.id) || latest;
 
         const startNotice = persistentMode
             ? (startOptions.adoptOnly === true ? '正在接管已有农场连接' : '正在初始化常驻账号管理')
@@ -647,6 +647,15 @@ function createWorkerManager(deps) {
         const wrk = workers[accountId];
         if (!wrk) return;
 
+        if (msg.type === 'linked_planting_reminder') {
+            require('../services/linked-planting-reminder').relayPlantingReminder(String(accountId), msg, workers);
+            return;
+        }
+        if (msg.type === 'linked_harvest_ready' || msg.type === 'linked_harvest_actor') {
+            try { require('../services/linked-harvest').relayLinkedHarvest(String(accountId), msg, workers); }
+            catch { /* A missing binding or stopping worker leaves the small account waiting. */ }
+            return;
+        }
         if (msg.type === 'status_sync') {
             // 状态同步
             wrk.status = normalizeStatusForPanel(msg.data, accountId, wrk.name);

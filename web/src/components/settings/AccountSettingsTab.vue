@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import type { Account } from '@/stores/account'
+import { nextTick, ref } from 'vue'
 import AccountModal from '@/components/AccountModal.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import HarvestLinkSettings from '@/components/settings/HarvestLinkSettings.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { getPlatformClass, getPlatformLabel } from '@/stores/account'
 
 defineProps<{
-  accounts: any[]
+  accounts: Account[]
   accountsLoading: boolean
   currentAccountId: string | number | null | undefined
   userIsAdmin: boolean
@@ -39,6 +42,14 @@ const emit = defineEmits<{
   closeClearStoppedConfirm: []
   confirmClearStopped: []
 }>()
+
+const harvestLinkAccountId = ref('')
+
+async function openRelatedHarvestLink(accountId: string) {
+  harvestLinkAccountId.value = accountId
+  await nextTick()
+  document.getElementById(`harvest-link-button-${accountId}`)?.focus()
+}
 
 function accountAvatar(acc: any) {
   const direct = String(acc?.avatar || acc?.avatarUrl || acc?.avatar_url || '').trim()
@@ -190,7 +201,18 @@ function accountAvatar(acc: any) {
             </span>
           </div>
 
-          <div class="flex flex-1 justify-end gap-1 sm:flex-initial sm:gap-2">
+          <div class="flex flex-1 flex-wrap justify-end gap-1 sm:flex-initial sm:gap-2">
+            <BaseButton
+              :id="`harvest-link-button-${acc.id}`"
+              variant="ghost"
+              size="sm"
+              :aria-expanded="harvestLinkAccountId === String(acc.id)"
+              :aria-controls="`harvest-link-${acc.id}`"
+              @click.stop="harvestLinkAccountId = harvestLinkAccountId === String(acc.id) ? '' : String(acc.id)"
+            >
+              <div class="i-carbon-link mr-1" aria-hidden="true" />
+              收获关联
+            </BaseButton>
             <BaseButton
               :data-testid="`apply-default-plan-${acc.id}`"
               variant="ghost"
@@ -227,6 +249,14 @@ function accountAvatar(acc: any) {
               <div i-carbon-trash-can />
             </BaseButton>
           </div>
+        </div>
+        <div :id="`harvest-link-${acc.id}`" @click.stop>
+          <HarvestLinkSettings
+            v-if="harvestLinkAccountId === String(acc.id)"
+            :account-id="String(acc.id)"
+            :accounts="accounts"
+            @open-account="openRelatedHarvestLink"
+          />
         </div>
       </div>
     </div>
