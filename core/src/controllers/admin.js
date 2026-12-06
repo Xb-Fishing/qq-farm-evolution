@@ -565,6 +565,7 @@ function startAdminServer(dataProvider) {
     updateRuntimeConfig,
   });
   registerHarvestLinkRoutes({ app, store, canAccessAccount });
+  require("./admin-scheduled-ripen-routes").registerScheduledRipenRoutes({ app, provider, canAccessAccount });
   registerAdminQrLoginRoutes({ app });
   registerAdminWxLoginReminderRoutes({
     app,

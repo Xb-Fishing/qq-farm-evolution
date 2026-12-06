@@ -310,6 +310,34 @@ let lastDailyRunDate = '';
 let friendSyncPaused = false;
 
 const workerScheduler = createScheduler('worker');
+let ripenClock;
+function initializeScheduledRipen() {
+    if (!ripenClock) {
+        const { createRipenClock } = require('../services/scheduled-ripen-clock');
+        const legacyBusinessTimers = process.env.FARM_SESSION_BUSINESS === '1' && !workerScheduler.bindCheckpointScope;
+        ripenClock = createRipenClock({
+            scheduler: legacyBusinessTimers ? null : createScheduler('scheduled-ripen'),
+            runDue: callback => require('../services/business-state').businessProducer('scheduled-ripen:daily-ripen', callback),
+            state: require('../services/scheduled-ripen-state'),
+            accountId: () => process.env.FARM_ACCOUNT_ID,
+            connection: () => {
+                const socket = isRunning && loginReady ? getWs() : null;
+                return socket?.readyState === 1 ? { socket, gid: getUserState()?.gid } : null;
+            },
+            paused: () => friendSyncPaused || pauseRemainMsNow() > 0,
+            run: options => require('../services/scheduled-ripen').runScheduledRipening(options),
+            report: result => log('农场', `定时催熟：${result.message}`, {
+                module: 'farm', event: '定时催熟', result: result.status,
+            }),
+        });
+    }
+    return ripenClock;
+}
+
+function refreshScheduledRipen() {
+    initializeScheduledRipen().refresh();
+}
+
 
 /** 每日任务是否启用 */
 function isDailyRoutineEnabled() { return true; }
@@ -1346,6 +1374,7 @@ async function stopBot() {
     saveStats();
     isRunning = false;
     loginReady = false;
+    ripenClock?.stop();
     friendSyncPaused = false;
 
     clearSentinel();
@@ -1615,6 +1644,10 @@ async function handleApiCall(msg) {
 
     try {
         switch (method) {
+            case 'refreshScheduledRipen':
+                refreshScheduledRipen();
+                result = { ok: true };
+                break;
             case 'feedDog':
                 result = await require('../services/manual-commerce').guardedDogFeeding(args[0]);
                 break;
@@ -2141,6 +2174,7 @@ async function getDailyGiftOverview() {
 function syncStatus() {
     if (!process.send && !parentPort) return;
 
+    ripenClock?.refresh(true);
     const userState = getUserState();
     const ws = getWs();
     const connected = globalThis.__farmSessionBridge
@@ -2294,6 +2328,7 @@ function bindWorkerReadyEvents() {
 
 async function onLoginReady() {
     loginReady = true;
+    refreshScheduledRipen();
 
     bindWorkerReadyEvents();
 
@@ -2403,6 +2438,7 @@ function bindWorkerNetworkEvents() {
     onDisconnectHandler = () => {
         if (!loginReady) return;
         loginReady = false;
+        ripenClock?.stop();
         log('系统', '连接断开，暂停自动化任务，等待重连...');
     };
     networkEvents.on('disconnect', onDisconnectHandler);
@@ -2493,6 +2529,7 @@ function onTimer_ws_error_cleanup() {
             }
 
 function bindWorkerSessionState() {
+    initializeScheduledRipen();
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation);
     workerScheduler.bindIntervalTask('ranch_automation', onTimer_ranch_automation);
     workerScheduler.bindIntervalTask('sweet_potato_automation', onTimer_sweet_potato_automation);
@@ -2524,6 +2561,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
     onSentinelPreEnterTimer = require('../services/business-state').wrapBusinessFunction('worker:sentinelPreEnter', onSentinelPreEnterTimer);
     module.exports.sessionRuntime = {
         refreshRewardsSchedule: () => {
+            refreshScheduledRipen();
             startRanchAutomationTimer();
             // Active rewardSchedule scope, never the checkpoint preparation gate.
             require('../services/fertilizer-watch').retireFertilizerWatchMode();

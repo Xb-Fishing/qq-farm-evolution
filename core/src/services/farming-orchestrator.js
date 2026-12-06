@@ -297,16 +297,21 @@ async function performOwnHarvest(landIds, options = {}) {
   let ids = [...new Set((Array.isArray(landIds) ? landIds : []).map(toNum).filter(Boolean))]
     .filter(id => options.manual === true || !capacityRetryActive(id, now));
   if (ids.length === 0) return { harvestedCount: 0, landIds: [], reply: null };
-  if (ownHarvestInFlight) return ownHarvestInFlight;
+  if (ownHarvestInFlight) return options.exactCrop
+    ? { harvestedCount: 0, landIds: [], reply: null, busy: true } : ownHarvestInFlight;
 
   const sentCrops = ids.map(id => [id, ownMatureSchedule.get(id),
     ownQuietState.capacityRetries[id]?.crop || ownQuietState.harvestCrops[id] || {}]);
   const task = (async () => {
     let reply;
     try {
-      reply = await harvest(ids);
-      if (reply?.linkedHarvestLandIds) {
-        ids = reply.linkedHarvestLandIds;
+      reply = options.exactCrop
+        ? await harvest(ids, { all: false, exactCrop: options.exactCrop, beforeDispatch: options.beforeDispatch,
+          checkCurrent: options.checkCurrent })
+        : await harvest(ids);
+      const checkedIds = reply?.exactHarvestLandIds ?? reply?.linkedHarvestLandIds;
+      if (checkedIds) {
+        ids = checkedIds;
         if (!ids.length) {
           publishOwnMaturitySchedule('linked_wait');
           return { harvestedCount: 0, landIds: [], reply };
@@ -326,7 +331,7 @@ async function performOwnHarvest(landIds, options = {}) {
       }
       publishOwnMaturitySchedule('harvest_capacity');
       logWarn('收获', '仓库已满，请及时清理', { module: 'farm', event: '收获作物', result: 'error' });
-      return { harvestedCount: 0, landIds: [], reply: null };
+      return { harvestedCount: 0, landIds: [], reply: null, ...(options.exactCrop ? { capacityBlocked: true } : {}) };
     }
     // 成功收获即结束旧茬；即使两次巡田之间已同种补种，也不得比较旧基线。
     for (const landId of ids) ownNudgeLandSnapshots.delete(landId);
@@ -359,6 +364,17 @@ async function performOwnHarvest(landIds, options = {}) {
   } finally {
     if (ownHarvestInFlight === task) ownHarvestInFlight = null;
   }
+}
+
+async function harvestScheduledLand(landId, { crop, checkCurrent, beforeDispatch }) {
+  const result = await performOwnHarvest([landId], { opType: 'scheduled_ripening', exactCrop: crop, checkCurrent, beforeDispatch });
+  if (result.harvestedCount) return 'harvested';
+  if (result.capacityBlocked) return 'harvest_rejected';
+  if (result.reply?.cropChanged) return 'skipped';
+  if (result.reply?.exactHarvestLandIds || result.reply?.linkedHarvestAttemptedLandIds?.length) return 'harvest_unconfirmed';
+  if ((result.reply?.linkedHarvestLandIds || linkedHarvest.retryAt(landId) > Date.now())
+      && require('../models/store').getHarvestLink(process.env.FARM_ACCOUNT_ID).mainAccountId) return 'linked_waiting';
+  return 'skipped';
 }
 
 /** A single own-only transaction. Quiet deadlines and friend dispatch remain unchanged. */
@@ -869,6 +885,7 @@ module.exports = {
   checkFarm,
   runFarmOperation,
   harvestOwnAtMaturity,
+  harvestScheduledLand,
   deferOwnHarvestSale,
   flushOwnPriorityDeferred,
   getNextMatureInMs,

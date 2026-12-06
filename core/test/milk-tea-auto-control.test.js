@@ -193,8 +193,16 @@ test('current store and page have zero expired runtime requests through refresh,
   } finally { h.render(null, page.root); }
 });
 
-test('current settings renders no retired switches even when saved legacy preferences are all true', () => {
+test('current settings renders no retired switches even when saved legacy preferences are all true', async () => {
   const api = h.apiMock(); const stub = { render: () => null };
+  const accountId = 'synthetic-current';
+  const scheduledRipenPath = `/api/accounts/${accountId}/scheduled-ripen`;
+  const puts = [];
+  api.setGet(async (url) => {
+    assert.equal(url, scheduledRipenPath);
+    return { data: { ok: true, data: { enabled: false, time: '08:00', nextRunAt: null, lastRun: null } } };
+  });
+  api.instance.put = async url => { puts.push(url); return { data: { ok: false } }; };
   const resolve = spec => spec === 'vue' ? h.vue : spec === 'pinia' ? h.pinia
     : spec === '@/api' ? { __esModule: true, default: api.instance }
       : ['@/components/ui/BaseSelect.vue', '@/components/ui/BaseInput.vue'].includes(spec) ? { __esModule: true, default: stub } : undefined;
@@ -204,10 +212,13 @@ test('current settings renders no retired switches even when saved legacy prefer
     milk_tea_auto_upgrade: true, milk_tea_auto_craft: true, milk_tea_auto_hire: true, milk_tea_auto_open: true, milk_tea_auto_boost: true };
   try {
     h.render(h.vue.h(component, { settings: { automation, kickoutRelogin: { delayMinutes: 0, validUntil: '' } },
-      autoCodeRefresh: { enabled: false }, fertilizerOptions: [], fertilizerLandTypeOptions: [], currentAccountId: 'synthetic-current' }), root);
+      autoCodeRefresh: { enabled: false }, fertilizerOptions: [], fertilizerLandTypeOptions: [], currentAccountId: accountId }), root);
+    await h.flush();
     assert.match(h.textOf(root), /自动收菜/);
     assert.doesNotMatch(h.textOf(root), /奶茶/);
-    assert.equal(api.calls.get.length, 0); assert.equal(api.calls.post.length, 0);
+    assert.deepEqual(api.calls.get.map(call => call.url), [scheduledRipenPath]);
+    assert.deepEqual(api.calls.post, []);
+    assert.deepEqual(puts, []);
   } finally { h.render(null, root); }
 });
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { SellFruitScope } from '@/stores/setting'
 import { computed, ref } from 'vue'
+import ScheduledRipenCard from '@/components/settings/ScheduledRipenCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
@@ -514,17 +515,23 @@ const mysteryShopSettingsVisible = ref(false)
           </div>
         </div>
       </div>
+    </div>
 
-      <div class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
-        <BaseButton
-          variant="primary"
-          size="sm"
-          :loading="saving"
-          @click="emit('save')"
-        >
-          {{ saveLabel }}
-        </BaseButton>
-      </div>
+    <ScheduledRipenCard
+      v-if="currentAccountId && !templateMode"
+      :key="String(currentAccountId)"
+      :account-id="String(currentAccountId)"
+    />
+
+    <div v-if="!loading && currentAccountId" class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
+      <BaseButton
+        variant="primary"
+        size="sm"
+        :loading="saving"
+        @click="emit('save')"
+      >
+        {{ saveLabel }}
+      </BaseButton>
     </div>
   </div>
 </template>

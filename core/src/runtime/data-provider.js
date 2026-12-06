@@ -193,6 +193,10 @@ function createDataProvider(deps) {
         clearBreaker: (ref) => callWorkerApi(resolveAccountId(ref), 'clearBreaker'),
         getDogSkillGiftStatus: (ref) => callWorkerApi(resolveAccountId(ref), 'getDogSkillGiftStatus'),
         claimDogSkillGifts: (ref) => callWorkerApi(resolveAccountId(ref), 'claimDogSkillGifts'),
+        refreshScheduledRipen: (ref) => {
+            const id = resolveAccountId(ref);
+            return id && workers[id] ? callWorkerApi(id, 'refreshScheduledRipen') : null;
+        },
         doFarmOp: (ref, op) => callWorkerApi(resolveAccountId(ref), 'doFarmOp', op),
         buyFertilizer: (ref, type, count) => callWorkerApi(resolveAccountId(ref), 'buyFertilizer', type, count),
         checkAndBuyFertilizer: (ref, opts) => callWorkerApi(resolveAccountId(ref), 'checkAndBuyFertilizer', opts),

@@ -20,6 +20,8 @@ async function fixture(t, { historical = false, initial } = {}) {
       if (url === '/api/activity/milk-tea/seed-catalog') return { data: { ok: true, seeds: [20525, 20526, 29005, 21435].map(id => ({ id, name: ({20525:'森野甜莓种子',20526:'森野白桃种子',29005:'森野黄金芽种子',21435:'森野柿子种子'})[id] })) } };
       if (url === '/api/activity/milk-tea') return { data: { ok: true, activity: { timing: { phase: 'open' }, exchangeShop: { items: [20525,20526,29005,21435].map(id => ({ id, rewards: [{id,count:'1'}], costs:[{id:1001,count:'10000'}], condHints:[], automaticPurchaseDataComplete:true,purchaseLimitKnown:true,purchasedCountKnown:true,purchaseLimit:100,purchasedCount:0 })) } } } };
       requests.push(['GET', url, options?.headers?.['x-account-id']]);
+      if (url === `/api/accounts/${account.value}/scheduled-ripen`)
+        return { data: { ok: true, data: { enabled: false, time: '08:00', nextRunAt: null, lastRun: null } } };
       return { data: { ok: true, data: clone(saved) } };
     },
     async post(url, body, options) { requests.push(['POST', url, options?.headers?.['x-account-id']]); calls.push({ url, body: clone(body) }); if (api.pending) await api.pending.promise;
@@ -27,6 +29,7 @@ async function fixture(t, { historical = false, initial } = {}) {
       if (url === '/api/automation') {
         saved.automation = { ...saved.automation, ...clone(body) };
       } return { data: { ok: true } }; },
+    async put(url, _body, options) { requests.push(['PUT', url, options?.headers?.['x-account-id']]); return { data: { ok: false } }; },
   };
   const useAccountStore = pinia.defineStore('account', () => ({ currentAccountId: account }));
   const policyPath = path.join(WEB, 'src/utils/request-policy.ts');
@@ -119,6 +122,7 @@ test('current automation saves ordinary edits with a normalized disabled legacy 
   click(button(f.root, '保存自动控制')); await flush();
   assert.deepEqual(f.requests, [
     ['GET', '/api/settings', accountId],
+    ['GET', `/api/accounts/${accountId}/scheduled-ripen`, undefined],
     ['POST', '/api/settings/save', accountId],
     ['POST', '/api/automation', accountId],
     ['GET', '/api/settings', accountId],
