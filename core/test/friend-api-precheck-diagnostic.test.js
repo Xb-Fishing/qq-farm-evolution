@@ -132,6 +132,31 @@ test('成功/业务错误/传输错误各只发一次预检查请求，已确认
   }
 });
 
+test('1000020 is an inconclusive eligibility query; each visit still checks real permission', async () => {
+  const { api, state } = loadFriendApiWithMocks();
+  try {
+    for (const op of [10004, 10005, 10006, 10007]) {
+      state.behaviors.push({ reject: businessError('1000020', 'fixture') });
+      assert.deepEqual(await api.checkCanOperateRemote(SYNTHETIC_GID, op), {
+        canOperate: true, canStealNum: 0, inconclusiveOperationId: op,
+      });
+      state.reply = { can_operate: false, can_steal_num: 0 };
+      assert.deepEqual(await api.checkCanOperateRemote(SYNTHETIC_GID, op), {
+        canOperate: false, canStealNum: 0,
+      });
+    }
+    assert.equal(state.calls.length, 8);
+    assert.equal(diagnosticEntries(state).length, 0);
+    assert.equal(state.logs.filter(row => row[2]?.event === '好友资格查询').length, 4);
+    const conflict = businessError(1000020, 'fixture');
+    conflict.isGovernedRejection = true;
+    state.behaviors.push({ reject: conflict });
+    assert.deepEqual(await api.checkCanOperateRemote(SYNTHETIC_GID, 10004),
+      { canOperate: false, canStealNum: 0, deferred: true });
+    assert.equal(diagnosticEntries(state).length, 1);
+  } finally { state.restore(); }
+});
+
 test('诊断脱敏：固定事件名，不含错误原文、好友身份与请求回包', async () => {
   const { api, state } = loadFriendApiWithMocks();
   try {

@@ -1043,20 +1043,21 @@ function classifyPrecheckFailure(err) {
 
 /** 同一签名只记一次；签名表与日志总量各有固定上限，防未知错误码风暴。
  *  自身绝不抛错：诊断故障不得把 checkCanOperateRemote 的兜底返回变成拒绝。 */
-function recordPrecheckFailure(operationId, err) {
+function recordPrecheckFailure(operationId, err, inconclusive = false) {
   try {
     const info = classifyPrecheckFailure(err);
-    const signature = `${info.category}|${info.code}|${toNum(operationId)}`;
+    const signature = `${inconclusive ? 'inconclusive' : info.category}|${info.code}|${toNum(operationId)}`;
     if (precheckFailureSignatures.has(signature)) return;
     if (precheckFailureSignatures.size >= MAX_PRECHECK_FAILURE_SIGNATURES) return;
     if (precheckFailureLogCount >= MAX_PRECHECK_FAILURE_LOGS) return;
     precheckFailureSignatures.add(signature);
     precheckFailureLogCount += 1;
     log('好友',
-      `CheckCanOperate 预检查失败: category=${info.category} code=${info.code} operationId=${toNum(operationId)}`,
+      inconclusive ? `好友资格查询未返回结果（1000020，操作 ${toNum(operationId)}），以实际操作回执为准`
+        : `CheckCanOperate 预检查失败: category=${info.category} code=${info.code} operationId=${toNum(operationId)}`,
       {
         module: 'friend',
-        event: PRECHECK_FAILURE_EVENT,
+        event: inconclusive ? '好友资格查询' : PRECHECK_FAILURE_EVENT,
         category: info.category,
         serverCode: info.code,
         operationId: toNum(operationId),
@@ -1090,8 +1091,13 @@ async function checkCanOperateRemote(gid, operationId) {
       canStealNum: toNum(reply.can_steal_num),
     };
   } catch (err) {
-    recordPrecheckFailure(operationId, err);
-    if (strictServerBusinessError(err)) return { canOperate: true, canStealNum: 0 };
+    const businessError = strictServerBusinessError(err);
+    const inconclusive = businessError?.code === 1000020;
+    recordPrecheckFailure(operationId, err, inconclusive);
+    if (inconclusive) {
+      return { canOperate: true, canStealNum: 0, inconclusiveOperationId: toNum(operationId) };
+    }
+    if (businessError) return { canOperate: true, canStealNum: 0 };
     // An unconfirmed precheck is not permission to write. Keep the visit due
     // for a fresh read through the existing scheduler, never replay here.
     return { canOperate: false, canStealNum: 0, deferred: true };
