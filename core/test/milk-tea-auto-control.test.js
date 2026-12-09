@@ -178,7 +178,7 @@ test('current store and page have zero expired runtime requests through refresh,
   let page = h.mountActivityPage(api);
   try {
     const check = () => {
-      assert.match(h.textOf(page.root), /以薯换福/);
+      assert.match(h.textOf(page.root), /节日签到与节令日历/);
       // 牧场已独立成页，活动中心只保留当期活动内容。
       assert.doesNotMatch(h.textOf(page.root), /牧场经营/);
       assert.doesNotMatch(h.textOf(page.root), /牧歌初启|奶茶|一键领取|重新检查/);

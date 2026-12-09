@@ -22,10 +22,11 @@ test('actual old adapter and old store pass new policy to real business Workers,
     sendMsgAsync: () => { writes++; throw new Error('No game requests allowed in the host configuration fixture'); } };
   const methods = new Proxy({}, { get: (_target, key) => ['getStats', 'getRequestProfile'].includes(key) ? () => ({}) : () => undefined });
   Object.assign(network, { pauseAceReports() {}, resumeAceReports() {}, cleanup() {}, getBreakerState: () => ({}), getRequestProfile: () => ({}), buildLoginDeviceInfo: () => ({}), buildWebSocketHeaders: () => ({}), extractServerClientVersion: () => '' });
+  const runtimeConfig = {};
   const replacements = { '../utils/network': network, '../services/stats': methods, '../services/status': { setStatusPlatform() {}, setRecordGoldExpHook() {}, statusData: {} },
     '../services/request-governor': methods, '../models/store': { ...oldStore, getAccounts: () => ({ accounts: [account] }) },
     '../utils/idle-protection': { getIdleProtectionUntil: () => 0, setIdleProtectionUntil() {} },
-    '../utils/utils': { setLogHook() {}, getServerClockSnapshot: () => ({}) }, '../utils/proto': { loadProto: async () => {} }, '../config/config': { CONFIG: {} } };
+    '../utils/utils': { setLogHook() {}, getServerClockSnapshot: () => ({}) }, '../utils/proto': { loadProto: async () => {} }, '../config/config': { CONFIG: runtimeConfig, updateRuntimeConfig: patch => Object.assign(runtimeConfig, patch) } };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, exports: module.exports, Buffer, process, queueMicrotask, Uint8Array, require: name => replacements[name] || native(name) }, { filename });
   const adapter = await module.exports.createSessionGameAdapter({ account });
   t.after(() => adapter.dispose());

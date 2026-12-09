@@ -112,13 +112,14 @@ test('the real adapter refuses business before login and rechecks login/policy a
     sendMsgAsync: async (service, method) => { if (encoding) await encoding.promise; hooks.assertSend(service, method); sent++; return { body: Buffer.from('ok') }; } };
   // connect starts from no socket, then the fixture exposes an OPEN socket.
   let socketPresent = false; network.getWs = () => socketPresent ? socket : null;
+  const runtimeConfig = {};
   const replacements = { '../utils/network': network, '../services/stats': {}, '../services/status': { setStatusPlatform: () => {}, setRecordGoldExpHook: () => {}, statusData: {} },
     '../services/request-governor': governor, '../models/store': { getAccounts: () => ({ accounts: [account] }),
       getConfigSnapshot: () => ({ requestPolicy }),
       applyConfigSnapshot: config => { if (config.requestPolicy) requestPolicy = config.requestPolicy; }, getFriendQuietHours: () => ({ idleProtectionEnabled: true }) },
     '../utils/idle-protection': { getIdleProtectionUntil: () => 0 },
     '../utils/utils': { setLogHook: () => {}, getServerClockSnapshot: () => ({}) },
-    '../utils/proto': { loadProto: async () => {} }, '../config/config': { CONFIG: {} } };
+    '../utils/proto': { loadProto: async () => {} }, '../config/config': { CONFIG: runtimeConfig, updateRuntimeConfig: patch => Object.assign(runtimeConfig, patch) } };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, exports: module.exports, Buffer, process, queueMicrotask,
     Uint8Array, require: name => replacements[name] || native(name) }, { filename });
   const adapter = await module.exports.createSessionGameAdapter({ account });

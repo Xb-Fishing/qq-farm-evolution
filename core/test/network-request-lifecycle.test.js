@@ -75,6 +75,8 @@ function createHarness(name) {
   };
   const replacements = {
     'node:crypto': require('node:crypto'),
+    '../runtime/connection-errors': require('../src/runtime/connection-errors'),
+    '../runtime/client-runtime-version': require('../src/runtime/client-runtime-version'),
     '../runtime/ranch-scene-binding': require('../src/runtime/ranch-scene-binding'),
     'node:perf_hooks': { performance: { now: () => now - baseNow } }, 'node:buffer': { Buffer }, 'node:events': EventEmitter, 'node:process': localProcess, ws: Socket,
     '../config/config': { CONFIG: config }, '../services/ace-service': { AceService: class { constructor() { throw new Error('Unexpected ACE initialization'); } } },
