@@ -156,29 +156,14 @@ function getFinalStageLands(lands, options = {}) {
     if (!landId) continue;
 
     const plant = land.plant;
-    if (!plant || !Array.isArray(plant.phases) || plant.phases.length === 0) continue;
+    // 服务端只返回当前阶段及后续阶段，成熟前一阶段应恰好剩两条记录。
+    if (!plant || !Array.isArray(plant.phases) || plant.phases.length !== 2) continue;
+    if (!plant.phases[0] || !plant.phases[1] || toTimeSec(plant.phases[1].begin_time) <= 0) continue;
 
     const currentPhase = getCurrentPhase(plant.phases, false, '', plant.id);
-    if (!currentPhase) continue;
-
-    const currentPhaseValue = toNum(currentPhase.phase);
-    if (currentPhaseValue === PlantPhase.DEAD) continue;
-    if (currentPhaseValue === PlantPhase.MATURE) continue;
-
-    const orderedPhases = plant.phases
-      .map((phase, index) => ({
-        phase,
-        index,
-        beginTime: toTimeSec(phase && phase.begin_time)
-      }))
-      .filter(item => item.beginTime > 0)
-      .sort((a, b) => (a.beginTime - b.beginTime) || (a.index - b.index));
-
-    const matureIndex = orderedPhases.findIndex(item => toNum(item.phase && item.phase.phase) === PlantPhase.MATURE);
-    if (matureIndex <= 0) continue;
-
-    const currentIndex = orderedPhases.findIndex(item => item.phase === currentPhase);
-    if (currentIndex !== matureIndex - 1) continue;
+    if ([PlantPhase.UNKNOWN, PlantPhase.MATURE, PlantPhase.DEAD].includes(currentPhase.phase)) continue;
+    const nextPhase = getCurrentPhase(plant.phases.slice(1), false, '', plant.id);
+    if (nextPhase.phase !== PlantPhase.MATURE) continue;
 
     if (organicOnly && Object.hasOwn(plant, 'left_inorc_fert_times')) {
       const left = toNum(plant.left_inorc_fert_times);
