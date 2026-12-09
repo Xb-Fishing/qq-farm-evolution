@@ -203,10 +203,10 @@ function createRuntimeEngine(options = {}) {
         scheduleAccountRefresh: autoCodeRefresh.scheduleAccount,
         stopAccountRefresh: autoCodeRefresh.stopAccount,
         refreshAccountCode: autoCodeRefresh.refreshAccountCode,
-        updateSystemClientVersion: (clientVersion) => {
+        updateSystemClientVersion: (clientVersion, platform) => {
             const value = String(clientVersion || '').trim();
             const current = store.getSystemConfig() || store.DEFAULT_SYSTEM_CONFIG || {};
-            if (!value || current.clientVersion === value) return false;
+            if (!value || current.clientVersion === value || (platform && platform !== (current.platform || 'qq'))) return false;
             const saved = store.setSystemConfig({ ...current, clientVersion: value });
             if (saved) updateRuntimeConfig(saved);
             return !!saved;

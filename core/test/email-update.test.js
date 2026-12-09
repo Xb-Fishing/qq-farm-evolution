@@ -22,14 +22,35 @@ test('same id in two boxes remains distinct; concurrent claims issue one batch p
   const result = await Promise.all([h.service.checkAndClaimEmails(), h.service.checkAndClaimEmails(true)]);
   assert.equal(h.count('BatchClaimEmail'), 2); assert.equal(result[0].claimed, 2); assert.equal(result[1].claimed, 2);
 });
-test('unknown batch survives later mail, restart and midnight; no individual fallback or overwritten reservation', async t => {
+test('a lost batch reply is retried as one batch with later mail, and a confirmed rest never replays', async t => {
   const h = harness(t); h.add(1, 'pending');
   h.state.hook = async method => { if (method === 'BatchClaimEmail') throw new Error('synthetic timeout'); };
   await h.service.checkAndClaimEmails(); h.add(1, 'new'); h.state.now += 86400000;
-  await h.service.checkAndClaimEmails(); assert.equal(h.count('BatchClaimEmail'), 1);
+  h.state.hook = null;
+  // 回包丢失但邮件仍在且未领取：下一次检查必须重新批量领取（含新邮件），不能永久锁死邮箱。
+  await h.service.checkAndClaimEmails(); assert.equal(h.count('BatchClaimEmail'), 2);
+  assert.equal(h.count('ClaimEmail'), 0, 'recovery stays batched, never per-mail');
+  assert.equal(h.service.getEmailDailyState().doneToday, true);
   const next = harness(t, { dir: h.dir }); next.state.boxes = h.state.boxes; next.state.now = h.state.now;
   await next.service.checkAndClaimEmails(); assert.equal(next.count('BatchClaimEmail'), 0);
-  assert.equal(next.count('ClaimEmail'), 0); assert.equal(next.service.getEmailDailyState().doneToday, false);
+  assert.equal(next.count('ClaimEmail'), 0);
+});
+test('a batch that confirms only part of its declaration re-claims the rest instead of blocking the mailbox', async t => {
+  const h = harness(t); h.add(1, 'first'); h.add(1, 'second');
+  let calls = 0;
+  h.state.hook = async method => {
+    if (method !== 'BatchClaimEmail') return;
+    calls += 1; const rows = h.state.boxes[1];
+    if (calls === 1) rows[0].claimed = true; else rows[1].claimed = true;
+    return { body: h.encode('BatchClaimEmailReply', { items: [{ id: 1002, count: 150 }] }) };
+  };
+  await h.service.checkAndClaimEmails();
+  assert.equal(h.count('BatchClaimEmail'), 1);
+  assert.equal(h.service.getEmailDailyState().doneToday, false, 'unclaimed mail keeps the day open for retry');
+  h.state.now += 300001; await h.service.checkAndClaimEmails();
+  assert.equal(h.count('BatchClaimEmail'), 2, 'the still-claimable mail is released and re-claimed');
+  assert.equal(h.count('ClaimEmail'), 0);
+  assert.equal(h.service.getEmailDailyState().doneToday, true);
 });
 test('only an explicit claimed marker resolves a reservation; disappearance alone cannot inflate claimed count', async t => {
   const h = harness(t); h.add(1, 'pending'); h.state.hook = async method => { if (method === 'BatchClaimEmail') throw new Error('unknown'); };
@@ -52,15 +73,17 @@ test('connection replacement during a read discards late data and starts no rema
   const read = h.service.getEmailSnapshot(); h.state.connection = {}; gate.resolve(); await assert.rejects(read);
   assert.equal(h.count('GetEmailList'), 1); assert.equal(h.count('BatchClaimEmail'), 0);
 });
-test('strict zero-send local budget rejection may release once; ordinary business refusal remains reserved', async t => {
+test('claim retries stay batched and are bounded to three attempts per mailbox per day', async t => {
   for (const strict of [true, false]) {
-    const h = harness(t); h.add(1, 'one'); let reject = true;
-    h.state.hook = async method => { if (method === 'BatchClaimEmail' && reject) {
-      reject = false;
+    const h = harness(t); h.add(1, 'one');
+    h.state.hook = async method => { if (method === 'BatchClaimEmail') {
       throw Object.assign(new Error('synthetic rejection'), strict ? { isGovernedRejection: true, governedReason: 'budget_total' } : { isServerBusinessError: true, serverErrorCode: 71 });
     } };
-    await h.service.checkAndClaimEmails(); h.state.now += 300001; await h.service.checkAndClaimEmails();
-    assert.equal(h.count('BatchClaimEmail'), strict ? 2 : 1);
+    for (let i = 0; i < 6; i++) { h.state.now += 300001; await h.service.checkAndClaimEmails(); }
+    assert.equal(h.count('BatchClaimEmail'), 3, `${strict ? 'budget' : 'business'} refusals retry up to the daily cap`);
+    assert.equal(h.count('ClaimEmail'), 0);
+    h.state.now += 86400000; await h.service.checkAndClaimEmails();
+    assert.equal(h.count('BatchClaimEmail'), 4, 'a new day restores the retry budget');
   }
 });
 
@@ -86,4 +109,14 @@ test('read-only caller reports unknown busy state without waiting for a potentia
   const reads = h.count('GetEmailList'); const snapshot = await h.service.getEmailSnapshot();
   assert.equal(snapshot.busy, true); assert.equal(snapshot.boxes[1].ok, false); assert.equal(snapshot.boxes[1].errorClass, 'claim_busy');
   assert.equal(h.count('GetEmailList'), reads); gate.resolve(); await claim;
+});
+
+test('a reward mail is opened before claiming; failed opening cannot dispatch a claim', async t => {
+  const h = harness(t); h.add(1, 'one');
+  h.state.hook = async method => { if (method === 'ReadEmail') throw new Error('read failed'); };
+  assert.equal((await h.service.checkAndClaimEmails()).partial, true);
+  assert.equal(h.count('BatchClaimEmail'), 0);
+  h.state.now += 300001; h.state.hook = null;
+  assert.equal((await h.service.checkAndClaimEmails()).claimed, 1);
+  assert.deepEqual(h.state.calls.slice(-5).map(row => row.method), ['GetEmailList','ReadEmail','BatchClaimEmail','GetEmailList','GetEmailList']);
 });

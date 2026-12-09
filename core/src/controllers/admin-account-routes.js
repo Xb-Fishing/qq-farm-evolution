@@ -86,7 +86,7 @@ function stripProtectedWxCredentials(source) {
   return result;
 }
 
-const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
+const { CLIENT_VERSION_RE } = require('../runtime/client-runtime-version');
 
 function parseOfficialGatewayUrl(value) {
   const raw = String(value || "").trim();
@@ -483,7 +483,8 @@ function registerAdminAccountRoutes({
       const data = isUpdate
         ? await wxLoginAdapter.withAccountCredentialLock(nextAccount.wxid || '', nextAccount.id, saveAccount)
         : saveAccount();
-      const clientVersionUpdated = syncGatewayClientVersion(gateway, store, updateRuntimeConfig);
+      const clientVersionUpdated = !!gateway && (nextAccount.platform || 'qq') === (store.getSystemConfig?.()?.platform || 'qq')
+        && syncGatewayClientVersion(gateway, store, updateRuntimeConfig);
       const scanAccountId = savedScan?.id;
       const currentScanAccount = () => {
         if (!savedScan || req.currentUser?.username !== scanUser) return null;

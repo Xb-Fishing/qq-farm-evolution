@@ -1,3 +1,4 @@
+const { LOGIN_INIT_FAILED } = require('../runtime/connection-errors');
 const { Buffer } = require('node:buffer');
 const EventEmitter = require('node:events');
 const { performance } = require('node:perf_hooks');
@@ -19,7 +20,13 @@ const { createGatewayToken } = require('./gateway-token');
 const { TsdkRuntime } = require('./tsdk-runtime');
 const requestGovernor = require('../services/request-governor');
 
-const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
+const { CLIENT_VERSION_RE } = require('../runtime/client-runtime-version');
+const PASSIVE_NOTIFICATIONS = new Set([
+    'gamepb.achievepb.AchieveRedDotNotify',
+    'gamepb.illustratedpb.IllustratedRewardRedDotNotifyV2',
+    'gamepb.itempb.ItemUseDailyNotify',
+    'gamepb.avatarframepb.AvatarFrameRedDotNotify',
+]);
 
 function extractServerClientVersion(versionInfo) {
     const source = versionInfo && typeof versionInfo === 'object' ? versionInfo : {};
@@ -560,6 +567,7 @@ function handleNotify(msg) {
                 log('推送', `原因: ${notify.reason_message || '未知'}`);
                 networkEvents.emit('kickout', {
                     type,
+                    code: toNum(notify.reason),
                     reason: notify.reason_message || '未知',
                 });
             } catch { }
@@ -756,6 +764,8 @@ function handleNotify(msg) {
             return;
         }
 
+        if (PASSIVE_NOTIFICATIONS.has(type)) return;
+
         // 未识别推送绝不触发新接口或重试，只留一条有界证据给下一轮安全巡检。
         const safeType = String(type || '(empty)')
             .replace(/[^\w.$/-]/g, '?')
@@ -825,8 +835,10 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             }
             return;
         }
+        let stage = '解码登录回包';
         try {
             const reply = types.LoginReply.decode(bodyBytes);
+            stage = '初始化登录会话';
             applyServerVersionInfo(reply.version_info);
             if (reply.basic) {
                 clearWsErrorState();
@@ -838,6 +850,7 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
                 userState.openId = String(reply.basic.open_id || '').trim();
                 userState.avatar = String(reply.basic.avatar_url || '').trim();
                 if (tsdkRuntime && userState.openId) {
+                    stage = '初始化安全组件';
                     tsdkRuntime.bindUser(userState.openId);
                     initialGamePackInfo = tsdkRuntime.getEncryptedInitInfo();
                     logAce('info', `ACE 用户身份已绑定：初始化凭据长度 ${initialGamePackInfo.length}`);
@@ -869,11 +882,14 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
 
             }
 
+            stage = '启动登录后服务';
             startHeartbeat();
             startAceService();
             if (onLoginSuccess) onLoginSuccess();
         } catch (e) {
-            log('登录', `解码失败: ${e.message}`);
+            logWarn('登录', `${stage}失败: ${e.message}`, { event: 'login_init_failed', stage });
+            networkEvents.emit('ws_error', { code: LOGIN_INIT_FAILED, message: stage });
+            stopNetwork();
         }
     });
 }

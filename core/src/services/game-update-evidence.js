@@ -6,7 +6,7 @@ const { gameDateKey } = require('../config/game-date');
 const { solarCatalog } = require('./activity-catalog-facts');
 const network = require('../utils/network');
 const { getDataDir } = require('../config/runtime-paths');
-const { VERIFIED_CLIENT_VERSION, validClientVersion, compareClientVersions } = require('../runtime/client-runtime-version');
+const { validClientVersion, compareClientVersions } = require('../runtime/client-runtime-version');
 const CACHE_MS = 60000;
 const COLLECT_BUDGET_MS = 90000;
 // Refuse to start a reader when its declared finite RPC chain no longer fits.
@@ -107,15 +107,17 @@ async function collectGameUpdateEvidence(options = {}) {
     // no extra game RPC. Never infer a host upgrade from manager settings alone.
     try {
       const currentVersion = require('../config/config').CONFIG.clientVersion;
-      let configuredVersion = VERIFIED_CLIENT_VERSION;
+      const platform = require('../config/config').CONFIG.platform || 'qq';
+      const versions = require('../runtime/client-runtime-version');
+      const latestVersion = versions.platformVersion(platform);
+      let configuredVersion = latestVersion;
       try {
         const file = safeTarget(getDataDir(), path.join(getDataDir(), 'store.json'));
         const stat = fs.lstatSync(file);
         if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('invalid_config_snapshot');
-        configuredVersion = JSON.parse(fs.readFileSync(file, 'utf8')).systemConfig?.clientVersion || VERIFIED_CLIENT_VERSION;
+        configuredVersion = versions.configuredClientVersion(platform, JSON.parse(fs.readFileSync(file, 'utf8')).systemConfig);
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
       if (!validClientVersion(currentVersion) || !validClientVersion(configuredVersion)) throw new Error('invalid_client_version');
-      const latestVersion = VERIFIED_CLIENT_VERSION;
       value.sources.clientVersion = { status: 'ok', fetchedAt: deps.now(), currentVersion, configuredVersion, latestVersion,
         synchronized: currentVersion === configuredVersion, outdated: compareClientVersions(currentVersion, latestVersion) < 0,
         factsHash: digest([latestVersion, configuredVersion, currentVersion]) };

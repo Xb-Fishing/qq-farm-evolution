@@ -16,7 +16,7 @@ const MAX_EMAILS = 2000;
 let doneDateKey = ''; let lastCheckAt = 0; let stateOwner = '';
 let cachedSnapshot = null; let cachedConnection = null; let snapshotInFlight = null; let claimInFlight = null;
 let snapshotRevision = 0;
-function getDateKey() { const date = new Date(); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`; }
+function getDateKey() { return gameDateKey(Date.now()); }
 function accountKey() { return crypto.createHash('sha256').update(String(process.env.FARM_ACCOUNT_ID || 'default')).digest('hex').slice(0, 24); }
 function hash(box, id) { return crypto.createHash('sha256').update(`${box}:${id}`).digest('hex'); }
 function ownership() {
@@ -71,13 +71,28 @@ function rows(reply) {
 function claimable(row) { return row.has_reward === true && row.claimed !== true; }
 function reconcile(journal, box, list) {
   const declaration = journal.boxes[box];
-  if (!declaration) return 0;
-  // 消失/过期不能证明领取成功；只有显式 claimed 确认才结算封数。
+  if (!declaration) return { confirmed: 0, released: 0 };
+  // 只有显式 claimed 能结算封数；消失的条目保留未知状态。仍在列表中且未领取
+  // 的邮件说明上次批量领取没有生效，释放声明后可以安全地重新批量领取——
+  // 否则一次丢失的回包就会把整个邮箱永久锁死（用户实测邮件不再领取）。
+  const present = new Map(list.map(row => [hash(box, row.id), row]));
   const confirmed = new Set(list.filter(row => row.claimed === true).map(row => hash(box, row.id)));
   const count = declaration.hashes.filter(id => confirmed.has(id)).length;
-  declaration.hashes = declaration.hashes.filter(id => !confirmed.has(id));
+  let released = 0;
+  declaration.hashes = declaration.hashes.filter((id) => {
+    if (confirmed.has(id)) return false;
+    if (!present.has(id) || !claimable(present.get(id))) return true;
+    released += 1;
+    return false;
+  });
   if (!declaration.hashes.length) delete journal.boxes[box];
-  return count;
+  return { confirmed: count, released };
+}
+// 同一天同一邮箱的批量领取最多重试次数：避免持续拒领的邮件每 5 分钟轰炸服务端。
+const MAX_CLAIM_ATTEMPTS = 3;
+function retryAttempts(journal, box) {
+  const entry = journal.retry && journal.retry[box];
+  return entry && entry.date === getDateKey() ? Number(entry.attempts) || 0 : 0;
 }
 async function getEmailList(boxType = 1, options = {}) {
   const request = types.GetEmailListRequest.encode(
@@ -86,6 +101,12 @@ async function getEmailList(boxType = 1, options = {}) {
   const timeoutMs = Number.isSafeInteger(options.timeoutMs) ? Math.max(1, Math.min(20000, options.timeoutMs)) : 20000;
   const { body } = await sendMsgAsync('gamepb.emailpb.EmailService', 'GetEmailList', request, timeoutMs);
   return types.GetEmailListReply.decode(body);
+}
+
+async function readEmail(box, id) {
+  const request = types.ReadEmailRequest.encode({ box_type: box, email_id: id }).finish();
+  const { body } = await sendMsgAsync('gamepb.emailpb.EmailService', 'ReadEmail', request);
+  types.ReadEmailReply.decode(body);
 }
 
 async function claimEmail(boxType = 1, emailId = '') {
@@ -152,7 +173,8 @@ async function getEmailSnapshot() {
         const list = rows(await getEmailList(box, { timeoutMs: 10000 }));
         if (!owner.valid()) throw new Error('账号连接已变更');
         if (snapshotRevision !== revision) throw Object.assign(new Error('邮箱状态正在变更，请稍后刷新'), { code: 'EMAIL_STATE_CHANGED' });
-        value.boxes[box] = { ok: true, fetchedAt: Date.now(), total: list.length,
+        const pending = loadJournal(owner.account).boxes[box]?.hashes.length || 0;
+        value.boxes[box] = { ok: true, fetchedAt: Date.now(), total: list.length, pending,
           claimable: list.filter(claimable).length, idHashes: list.map(row => hash(box, row.id)).sort() };
       } catch (error) {
         if (!owner.valid()) throw new Error('账号连接已变更');
@@ -194,16 +216,39 @@ async function runCheck(force, owner) {
     try { list = rows(await getEmailList(box)); }
     catch { result.boxes[box] = { ok: false }; result.partial = true; continue; }
     if (!owner.valid()) { result.unknown = true; break; }
+    if (journal.boxes[box] && Date.now() - journal.boxes[box].declaredAt < CHECK_COOLDOWN_MS) {
+      result.unknown = true; result.boxes[box] = { ok: true, pending: true }; continue;
+    }
     const work = structuredClone(journal);
-    const confirmed = reconcile(work, box, list);
-    try { atomicWrite('email-claim-declarations', owner.account, work); journal = work; result.claimed += confirmed; }
+    const reconciled = reconcile(work, box, list);
+    try { atomicWrite('email-claim-declarations', owner.account, work); journal = work; result.claimed += reconciled.confirmed; }
     catch { result.partial = true; continue; }
     // batch 的范围不缩为某个新 ID：任何未决声明都保留整箱，禁止新邮件覆盖旧声明。
     if (journal.boxes[box]) { result.unknown = true; result.boxes[box] = { ok: true, pending: true }; continue; }
     const candidates = list.filter(claimable);
     if (!candidates.length) { result.boxes[box] = { ok: true, claimable: 0 }; continue; }
+    const attempts = retryAttempts(journal, box);
+    if (attempts >= MAX_CLAIM_ATTEMPTS) {
+      // 今日重试额度已用完：保留待领取邮件，明天再试，不持续冲击服务端。
+      result.unknown = true;
+      result.boxes[box] = { ok: true, claimable: candidates.length, attempts };
+      continue;
+    }
+    // Only a connected claim run opens reward-bearing messages. Panel refreshes remain read-only.
+    try {
+      for (const row of candidates) {
+        if (!owner.valid()) break;
+        await readEmail(box, row.id);
+      }
+    } catch {
+      result.partial = true;
+      result.boxes[box] = { ok: false, errorClass: 'read' };
+      continue;
+    }
+    if (!owner.valid()) { result.unknown = true; break; }
     const declared = structuredClone(journal);
     declared.boxes[box] = { hashes: candidates.map(row => hash(box, row.id)), declaredAt: Date.now() };
+    declared.retry = { ...(declared.retry || {}), [box]: { date: getDateKey(), attempts: attempts + 1 } };
     try { atomicWrite('email-claim-declarations', owner.account, declared); journal = declared; }
     catch { result.partial = true; continue; }
     if (!owner.valid()) { result.unknown = true; break; }
@@ -225,9 +270,11 @@ async function runCheck(force, owner) {
     try {
       const fresh = rows(await getEmailList(box));
       if (!owner.valid()) { result.unknown = true; break; }
-      const checked = structuredClone(journal); const count = reconcile(checked, box, fresh);
-      atomicWrite('email-claim-declarations', owner.account, checked); journal = checked; result.claimed += count;
-      if (journal.boxes[box]) result.unknown = true;
+      const checked = structuredClone(journal); const second = reconcile(checked, box, fresh);
+      if (!checked.boxes[box] && !second.released && checked.retry) delete checked.retry[box];
+      atomicWrite('email-claim-declarations', owner.account, checked); journal = checked; result.claimed += second.confirmed;
+      // 仍有待领取邮件（回包未生效）也必须保持“今日未完成”，让下一次检查继续批量补领。
+      if (journal.boxes[box] || second.released) result.unknown = true;
       result.boxes[box] = { ok: true, batch: 'ok', pending: !!journal.boxes[box] };
     } catch { result.unknown = true; }
   }

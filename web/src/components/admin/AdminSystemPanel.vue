@@ -198,7 +198,7 @@ function handleLogoFileChange(event: Event) {
               默认版本
             </div>
             <div class="mt-1 font-semibold">
-              {{ defaultSystemConfig.clientVersion }}
+              {{ localSystemConfig.platform === 'wx' ? '1.18.0.7' : defaultSystemConfig.clientVersion }}
             </div>
           </div>
         </div>
@@ -223,7 +223,7 @@ function handleLogoFileChange(event: Event) {
             v-model="localSystemConfig.clientVersion"
             label="客户端版本"
             type="text"
-            placeholder="1.17.0.4_20261117"
+            :placeholder="localSystemConfig.platform === 'wx' ? '1.18.0.7' : '1.17.0.4_20261117'"
             class="col-span-2"
           />
           <div class="flex flex-col gap-1.5">

@@ -263,6 +263,8 @@ async function performLoad() {
     resolved.ClaimDailyRewardReply = newRoot.lookupType('gamepb.taskpb.ClaimDailyRewardReply');
 
     // 邮箱
+    resolved.ReadEmailRequest = newRoot.lookupType('gamepb.emailpb.ReadEmailRequest');
+    resolved.ReadEmailReply = newRoot.lookupType('gamepb.emailpb.ReadEmailReply');
     resolved.GetEmailListRequest = newRoot.lookupType('gamepb.emailpb.GetEmailListRequest');
     resolved.GetEmailListReply = newRoot.lookupType('gamepb.emailpb.GetEmailListReply');
     resolved.ClaimEmailRequest = newRoot.lookupType('gamepb.emailpb.ClaimEmailRequest');

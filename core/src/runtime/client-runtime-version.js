@@ -1,9 +1,22 @@
-const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
-// Current official UI version agrees with reviewed platform build metadata.
+const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}(?:_\d{8})?$/;
+// QQ build metadata and the WeChat client version are maintained independently.
 const VERIFIED_CLIENT_VERSION = '1.17.0.4_20261117';
+const WECHAT_CLIENT_VERSION = '1.18.0.7';
+function platformVersion(platform) {
+  return platform === 'wx' ? WECHAT_CLIENT_VERSION : VERIFIED_CLIENT_VERSION;
+}
+function configuredClientVersion(platform, settings) {
+  const value = settings?.clientVersion;
+  if (!validClientVersion(value) || (settings.platform && settings.platform !== platform)) return platformVersion(platform);
+  if (platform === 'wx' && value === VERIFIED_CLIENT_VERSION) return WECHAT_CLIENT_VERSION;
+  return value;
+}
+function isVersionKickout(code, reason) {
+  return Number(code) === 10 || /客户端版本过低/.test(String(reason || ''));
+}
 function validClientVersion(value) { return typeof value === 'string' && value.length <= 64 && CLIENT_VERSION_RE.test(value); }
 function compareClientVersions(a, b) {
-  const parts = value => { const [version, date] = value.split('_'); return [...version.split('.').map(BigInt), ...Array(5 - version.split('.').length).fill(0n), BigInt(date)]; };
+  const parts = value => { const [version, date] = value.split('_'); return [...version.split('.').map(BigInt), ...Array(5 - version.split('.').length).fill(0n), BigInt(date || 0)]; };
   const left = parts(a); const right = parts(b);
   for (let i = 0; i < left.length; i++) { if (left[i] > right[i]) return 1; if (left[i] < right[i]) return -1; }
   return 0;
@@ -30,4 +43,4 @@ function prepareClientRuntime(envelope, { accountId, platform, currentVersion, s
   return { apply: !same && !older, clientVersion: envelope.clientVersion,
     nextState: { issuer: envelope.issuer, revision: state.issuer === envelope.issuer ? Math.max(state.revision || 0, envelope.revision) : envelope.revision } };
 }
-module.exports = { CLIENT_VERSION_RE, VERIFIED_CLIENT_VERSION, validClientVersion, compareClientVersions, prepareClientRuntime };
+module.exports = { platformVersion, configuredClientVersion, isVersionKickout, CLIENT_VERSION_RE, VERIFIED_CLIENT_VERSION, validClientVersion, compareClientVersions, prepareClientRuntime };

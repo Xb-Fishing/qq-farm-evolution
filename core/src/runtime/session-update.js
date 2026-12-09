@@ -1,3 +1,4 @@
+const { isTerminalConnectionError } = require('./connection-errors');
 const fs = require('node:fs'); const path = require('node:path');
 const { connectSession, processIsLive, bindingIdentity, privateJson } = require('./session-registry');
 const { readLifecycleJournal } = require('./session-lifecycle-journal');
@@ -80,7 +81,7 @@ async function verifySessionProofs({ dataDir, proofs = [], expectedBusinessCommi
         const genuineStop = lifecycle.events.find(event => event.hostId === proof.hostId
           && event.connectionEpoch >= proof.connectionEpoch && event.observedAt >= proof.observedAt
           && event.credentialGeneration === proof.credentialGeneration
-          && (['kickout', 'reconnect_failed'].includes(event.kind) || (event.kind === 'ws_error' && event.code === 400)));
+          && (['kickout', 'reconnect_failed'].includes(event.kind) || (event.kind === 'ws_error' && isTerminalConnectionError(event.code))));
         if (genuineStop && !processIsLive(proof.pid, proof.starttime)) {
           outcomes.push({ accountId: proof.accountId, state: 'upstream_disconnected', eventId: genuineStop.eventId }); continue;
         }

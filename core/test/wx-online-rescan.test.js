@@ -295,7 +295,7 @@ class FakeChild extends EventEmitter {
   kill() { this.killed = true; }
 }
 
-function setupManager() {
+function setupManager(overrides = {}) {
   const account = { id: 'fixture-mgr', name: 'Mgr', platform: 'wx', code: 'code-1', autoLogin: true };
   const children = [];
   const workers = {};
@@ -317,6 +317,7 @@ function setupManager() {
     getAccounts: () => ({ accounts: [account] }),
     scheduleAccountRefresh: () => { calls.refreshArms += 1; },
     stopAccountRefresh: () => { calls.refreshStops += 1; },
+    ...overrides,
   });
   return { account, children, workers, manager, calls };
 }
@@ -545,4 +546,22 @@ test('a restart callback for a superseded scan cannot launch a Worker on old pro
   f.account.code = 'latest-code';
   assert.equal(f.manager.startWorker(f.account), true);
   assert.equal(startConfigOf(f.children[1]).config.code, 'latest-code');
+});
+
+test('版本拒绝会撤销保活和重试，只有其他终端登录才触发接管', () => {
+  for (const [reason, code, expected] of [
+    ['', 10, 0], ['客户端版本过低，请升级到最新版本。', undefined, 0], ['已在其他终端登录', 1, 1],
+  ]) {
+    let takeovers = 0;
+    const fixture = setupManager({
+      scheduleKickoutRelogin() { takeovers++; return true; },
+      scheduleAutoRelogin() { assert.fail('unexpected retry'); },
+    });
+    fixture.manager.startWorker(fixture.account);
+    const child = fixture.children[0];
+    child.emit('message', { type: 'account_kicked', reason, code });
+    assert.equal(fixture.calls.refreshStops, 1);
+    assert.equal(takeovers, expected);
+    child.emit('exit', 0, null);
+  }
 });

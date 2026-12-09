@@ -3,7 +3,8 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const { createRequire } = require('node:module'); const { EventEmitter } = require('node:events');
 const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'client-version-fixture-'));process.env.FARM_DATA_DIR=root;
 test.after(()=>fs.rmSync(root,{recursive:true,force:true}));
-const { VERIFIED_CLIENT_VERSION: target, prepareClientRuntime, compareClientVersions } = require('../src/runtime/client-runtime-version');
+const { platformVersion, prepareClientRuntime, compareClientVersions } = require('../src/runtime/client-runtime-version');
+const target=platformVersion('wx');
 const old='1.13.0.5_20260723', issuer='00000000-0000-4000-8000-000000000001';
 const envelope=(revision=2,clientVersion=target)=>({schema:1,accountId:'fixture-account',platform:'wx',clientVersion,issuer,revision});
 test('strict version envelope rejects unrelated data, stale changed versions and cross-account/platform requests; same-version retries retain highest revision',()=>{
@@ -12,7 +13,7 @@ test('strict version envelope rejects unrelated data, stale changed versions and
  for(const value of [{...envelope(),accountId:'other'},{...envelope(),platform:'qq'},{...envelope(),schema:2},{...envelope(),serverUrl:'untrusted'},{...envelope(),revision:-1},{...envelope(),clientVersion:'arbitrary'}]) assert.throws(()=>prepareClientRuntime(value,context),/校验/);
  assert.throws(()=>prepareClientRuntime(envelope(1,'1.17.0.1_20261108'),context),{code:'SESSION_CLIENT_VERSION_STALE'});
  assert.equal(prepareClientRuntime(undefined,context),null);
- assert.equal(prepareClientRuntime(envelope(21),{...context,currentVersion:'1.18.0.1_20300101'}).apply,false,'server upgrade is not downgraded');
+ assert.equal(prepareClientRuntime(envelope(21),{...context,currentVersion:'1.18.0.8_20300101'}).apply,false,'server upgrade is not downgraded');
  assert.ok(compareClientVersions('1.16.3.8_20261028',old)>0);assert.equal(compareClientVersions('1.16.3_20261028','1.16.3.0_20261028'),0);
 });
 async function adapterFixture(savedVersion=old){
@@ -42,4 +43,13 @@ test('real manager snapshot includes configured version bound to the account; no
  const res={json(value){this.body=value;},status(){return this;}};const handler=routes.get('/api/admin/system-config');handler({body:{clientVersion:target},currentUser:{}},res);assert.deepEqual(calls,[]);
  handler({body:{clientVersion:target,confirmation:'UPDATE_SYSTEM_CONFIG'},currentUser:{}},res);assert.equal(res.body.ok,true);assert.deepEqual(calls,['manager','broadcast']);
  const reset=routes.get('/api/admin/system-config/reset');calls.length=0;reset({body:{confirmation:'RESET_SYSTEM_CONFIG'},currentUser:{}},res);assert.equal(res.body.ok,true);assert.deepEqual(calls,['manager','broadcast']);runtime.stopClientRuntimeVersionSync();
+});
+
+test('version rejection and platform-specific defaults are kept distinct', () => {
+ const { configuredClientVersion, isVersionKickout } = require('../src/runtime/client-runtime-version');
+ assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.0.7');
+ assert.equal(configuredClientVersion('qq', {platform:'wx',clientVersion:'1.18.0.7'}), platformVersion('qq'));
+ assert.equal(isVersionKickout(10,''), true);
+ assert.equal(isVersionKickout(undefined,'客户端版本过低，请升级到最新版本。'), true);
+ assert.equal(isVersionKickout(1,'已在其他终端登录'), false);
 });

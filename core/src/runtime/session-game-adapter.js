@@ -1,3 +1,4 @@
+const { isTerminalConnectionError } = require('./connection-errors');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { EventEmitter } = require('node:events');
 const { encode } = require('./session-codec');
@@ -26,7 +27,7 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
   const utils = require('../utils/utils'); const proto = require('../utils/proto');
   const { CONFIG, updateRuntimeConfig } = require('../config/config');
   const clientRuntimeState = {};
-  const savedVersion = store.getSystemConfig?.()?.clientVersion;
+  const savedVersion = require('./client-runtime-version').configuredClientVersion(account.platform || 'qq', store.getSystemConfig?.());
   if (validClientVersion(savedVersion)) updateRuntimeConfig({ clientVersion: savedVersion });
   const authority = new AsyncLocalStorage(); const events = new EventEmitter();
   const expectedBinding = bindingIdentity(account); let stopped = false; let loginReady = false;
@@ -66,7 +67,7 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
   const originalEmit = network.networkEvents.emit;
   network.networkEvents.emit = function (name, ...args) {
     if (name === 'disconnect' || name === 'kickout' || name === 'reconnect_failed') loginReady = false;
-    if (name === 'kickout' || name === 'reconnect_failed' || (name === 'ws_error' && Number(args[0]?.code) === 400)) terminationPending = true;
+    if (name === 'kickout' || name === 'reconnect_failed' || (name === 'ws_error' && isTerminalConnectionError(args[0]?.code))) terminationPending = true;
     const result = originalEmit.call(this, name, ...args);
     emit(name, args); return result;
   };

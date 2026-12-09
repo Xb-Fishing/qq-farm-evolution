@@ -1,3 +1,4 @@
+const { isTerminalConnectionError } = require('./connection-errors');
 const fs = require('node:fs'); const path = require('node:path'); const net = require('node:net'); const crypto = require('node:crypto');
 const { framed } = require('./session-rpc');
 const { createSessionHostCore, sessionError } = require('./session-host-core');
@@ -61,7 +62,9 @@ async function startSessionHost({ bootstrap, game, createBusiness, validateTarge
     let args = [];
     try { args = decode(envelope.args); } catch { /* No raw body enters lifecycle evidence. */ }
     const detail = envelope.name === 'kickout' ? { otherTerminal: args[0]?.reason === '已在其他终端登录',
-      reason: args[0]?.reason === '已在其他终端登录' ? '已在其他终端登录' : '其他原因' }
+      ...(require('./client-runtime-version').isVersionKickout(args[0]?.code, args[0]?.reason)
+        ? { code: 10, reason: '客户端版本过低' }
+        : { reason: args[0]?.reason === '已在其他终端登录' ? '已在其他终端登录' : '其他原因' }) }
       : envelope.name === 'ws_error' ? { code: Number(args[0]?.code) || 0 } : {};
     let row;
     try { row = lifecycle.append(envelope.name, envelope.facts.game, detail); }
@@ -70,7 +73,7 @@ async function startSessionHost({ bootstrap, game, createBusiness, validateTarge
     // These deadlines belong to the physical session and survive any business
     // swap. They may never be copied onto a later connection epoch.
     if (envelope.name === 'kickout' || envelope.name === 'reconnect_failed'
-      || (envelope.name === 'ws_error' && detail.code === 400)) {
+      || (envelope.name === 'ws_error' && isTerminalConnectionError(detail.code))) {
       const epoch = envelope.facts.game.connectionEpoch;
       const timer = setTimeout(() => {
         cleanupTimers.delete(timer);

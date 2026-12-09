@@ -14,7 +14,7 @@ process.env.FARM_DATA_DIR = root;
 const protobuf = require('protobufjs');
 const source = path.resolve(__dirname, '../src/services/email.js');
 const schema = new protobuf.Root().loadSync([path.resolve(__dirname, '../src/proto/corepb.proto'), path.resolve(__dirname, '../src/proto/emailpb.proto')], { keepCase: true }).resolveAll();
-const types = Object.fromEntries(['GetEmailListRequest','GetEmailListReply','ClaimEmailRequest','ClaimEmailReply','BatchClaimEmailRequest','BatchClaimEmailReply'].map(n => [n, schema.lookupType(`gamepb.emailpb.${n}`)]));
+const types = Object.fromEntries(['ReadEmailRequest','ReadEmailReply','GetEmailListRequest','GetEmailListReply','ClaimEmailRequest','ClaimEmailReply','BatchClaimEmailRequest','BatchClaimEmailReply'].map(n => [n, schema.lookupType(`gamepb.emailpb.${n}`)]));
 const encode = (n, data) => types[n].encode(types[n].create(data)).finish();
 const initial = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');
 test.after(() => { assert.equal(crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex'), initial); fs.rmSync(root, { recursive: true, force: true }); });
@@ -28,6 +28,10 @@ function harness(t, options = {}) {
       const request = types[`${method}Request`].decode(bytes); const box = Number(request.box_type);
       state.calls.push({ method, box, timeoutMs });
       if (state.hook) { const response = await state.hook(method, box, request); if (response) return response; }
+      if (method === 'ReadEmail') {
+        assert.ok(state.boxes[box].some(row => row.id === request.email_id));
+        return { body: encode('ReadEmailReply', {}) };
+      }
       if (method === 'GetEmailList') {
         if (state.fail.has(box)) throw new Error('synthetic read failure');
         return { body: encode('GetEmailListReply', { emails: state.boxes[box] }) };
