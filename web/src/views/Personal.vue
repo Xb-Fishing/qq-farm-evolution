@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { RouterLink } from 'vue-router'
 import BagPanel from '@/components/BagPanel.vue'
 import FarmPanel from '@/components/FarmPanel.vue'
 import TaskPanel from '@/components/TaskPanel.vue'
@@ -9,7 +10,7 @@ const currentTab = ref<'farm' | 'bag' | 'task'>('farm')
 
 <template>
   <div class="h-full flex flex-col p-4">
-    <div class="mb-4 flex space-x-2">
+    <div class="mb-4 flex flex-wrap items-center gap-2">
       <button
         class="rounded-lg px-4 py-2 font-medium transition-colors"
         :class="currentTab === 'farm'
@@ -49,6 +50,14 @@ const currentTab = ref<'farm' | 'bag' | 'task'>('farm')
           <span>我的任务</span>
         </div>
       </button>
+      <RouterLink
+        to="/ranch"
+        class="ml-auto inline-flex items-center gap-2 rounded-lg bg-white px-4 py-2 font-medium text-emerald-700 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md dark:bg-gray-800 dark:text-emerald-300"
+        title="打开牧场经营：动物生产、收获、补草与好友牧场"
+      >
+        <div class="i-fas-horse text-lg" />
+        <span>牧场经营</span>
+      </RouterLink>
     </div>
 
     <div class="flex-1 overflow-hidden overflow-y-auto">

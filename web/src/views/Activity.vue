@@ -3,7 +3,6 @@ import { storeToRefs } from 'pinia'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
-import RanchPanel from '@/components/activity/RanchPanel.vue'
 import SweetPotatoActivityPanel from '@/components/activity/SweetPotatoActivityPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useAccountStore } from '@/stores/account'
@@ -43,13 +42,11 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
     </div>
     <template v-else>
       <nav class="activity-nav" aria-label="活动快速导航">
-        <a href="#ranch">牧场经营</a>
         <a v-if="sweetPotatoPanel?.available" href="#sweet-potato">以薯换福</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
-      <RanchPanel :account-id="String(currentAccountId)" />
       <SweetPotatoActivityPanel ref="sweetPotatoPanel" :account-id="String(currentAccountId)" />
-      <GameUpdatePanel :key="`update-${currentAccountId}`" :account-id="String(currentAccountId || '')" />
+      <GameUpdatePanel :open-guard-dog="$route?.query.panel === 'dog'" :key="`update-${currentAccountId}`" :account-id="String(currentAccountId || '')" />
       <FestivalSignInPanel :key="`festival-${currentAccountId}`" :account-id="String(currentAccountId)" />
       <p v-if="!sweetPotatoPanel?.active" class="rounded-lg bg-white p-8 text-center text-sm text-gray-500 dark:bg-gray-800">
         当前暂无可显示的专属活动；节令日历与游戏动态可独立查询。

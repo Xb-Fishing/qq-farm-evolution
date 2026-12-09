@@ -24,6 +24,13 @@ export const menuRoutes: MenuItem[] = [
     component: () => import('@/views/Personal.vue'),
   },
   {
+    path: 'ranch',
+    name: 'ranch',
+    label: '牧场',
+    icon: 'i-fas-horse',
+    component: () => import('@/views/Ranch.vue'),
+  },
+  {
     path: 'friends',
     name: 'friends',
     label: '好友',

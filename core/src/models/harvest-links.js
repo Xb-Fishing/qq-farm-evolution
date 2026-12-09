@@ -19,12 +19,23 @@ function hasSameHarvestIdentity(alt, main) {
     return qq && qq !== '0' && qq === String(main.qq || main.uin || '').trim();
 }
 
+// Only a change of the account's stable player identity may break a harvest
+// link. QQ uses qq/uin, WeChat uses openId/wxid; gid is the next fallback.
+// Fields that can be refreshed per login (openId on some QQ paths) must not
+// invalidate links while a stable identifier still exists and matches.
 function harvestIdentityChanged(previous, next) {
-    return ['gid', 'openId', 'uin', 'qq'].some(field => {
-        const before = String(previous[field] || '').trim();
-        const after = String(next[field] || '').trim();
-        return before && before !== '0' && before !== after;
-    });
+    const value = (account, fields) => fields
+        .map(field => String(account[field] || '').trim())
+        .find(row => row && row !== '0') || '';
+    const platform = String(previous.platform || next.platform || '').trim().toLowerCase();
+    const fields = platform === 'qq'
+        ? ['qq', 'uin', 'gid', 'openId']
+        : platform === 'wx'
+            ? ['openId', 'wxid', 'gid', 'qq', 'uin']
+            : ['qq', 'uin', 'openId', 'wxid', 'gid'];
+    const before = value(previous, fields);
+    const after = value(next, fields);
+    return Boolean(before && after && before !== after);
 }
 
 function stripHarvestLinkFields(account) {

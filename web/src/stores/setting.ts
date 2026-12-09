@@ -95,6 +95,7 @@ export interface FriendQuietHoursConfig {
 export interface KickoutReloginConfig {
   delayMinutes?: number
   validUntil?: string
+  maxAttempts?: number
 }
 
 export interface OfflineConfig {
@@ -137,6 +138,7 @@ export interface SettingsState {
   prioritize2x2Crops: boolean
   bagSeedPriority: number[]
   bagSeedKnownIds: number[]
+  bagSeedSkip: number[]
   bagSeedFallbackStrategy: string
   autoAcceptFriendMinLevel: number
   intervals: IntervalsConfig
@@ -188,6 +190,7 @@ function createDefaultKickoutRelogin(): KickoutReloginConfig {
   return {
     delayMinutes: 0,
     validUntil: '',
+    maxAttempts: 0,
   }
 }
 
@@ -205,6 +208,7 @@ export const useSettingStore = defineStore('setting', () => {
     prioritize2x2Crops: false,
     bagSeedPriority: [],
     bagSeedKnownIds: [],
+    bagSeedSkip: [],
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     intervals: {},
@@ -242,6 +246,7 @@ export const useSettingStore = defineStore('setting', () => {
       prioritize2x2Crops: false,
       bagSeedPriority: [],
       bagSeedKnownIds: [],
+      bagSeedSkip: [],
       bagSeedFallbackStrategy: 'level',
       autoAcceptFriendMinLevel: 0,
       intervals: {},
@@ -321,6 +326,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.goldenBugRoundLimit = d.goldenBugRoundLimit ?? 24
         settings.value.bagSeedPriority = d.bagSeedPriority ?? []
         settings.value.bagSeedKnownIds = d.bagSeedKnownIds ?? []
+        settings.value.bagSeedSkip = d.bagSeedSkip ?? []
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
       }
     }
@@ -356,6 +362,7 @@ export const useSettingStore = defineStore('setting', () => {
         prioritize2x2Crops: settingsSnapshot.prioritize2x2Crops === true,
         bagSeedPriority: settingsSnapshot.bagSeedPriority ?? [],
         bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds ?? [],
+        bagSeedSkip: settingsSnapshot.bagSeedSkip ?? [],
         bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy ?? 'level',
         autoAcceptFriendMinLevel: settingsSnapshot.autoAcceptFriendMinLevel ?? 0,
         autoCodeRefresh: settingsSnapshot.autoCodeRefresh,

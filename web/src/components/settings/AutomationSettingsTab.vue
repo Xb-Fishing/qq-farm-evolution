@@ -42,6 +42,7 @@ interface AutomationSettings {
   kickoutRelogin: {
     delayMinutes: number
     validUntil: string
+    maxAttempts: number
   }
   fertilizerBuyOrganicCount: number
   fertilizerBuyOrganicThresholdHours: number
@@ -318,6 +319,15 @@ const mysteryShopSettingsVisible = ref(false)
               max="4320"
               placeholder="0=默认规则"
             />
+            <BaseInput
+              v-model.number="settings.kickoutRelogin.maxAttempts"
+              class="sm:w-40"
+              label="每日接管次数上限"
+              type="number"
+              min="0"
+              max="50"
+              placeholder="0=默认 5 次"
+            />
             <div class="flex flex-col gap-1">
               <label class="text-xs text-gray-500 dark:text-gray-400">设置有效期至（过期自动回退默认规则）</label>
               <input
@@ -354,6 +364,7 @@ const mysteryShopSettingsVisible = ref(false)
           <p class="text-xs text-gray-500 dark:text-gray-400">
             留空或填 0 用默认递增退避：5分钟 → 30分钟 → 1小时 → 3小时，当日最多自动接管 5 次。
             设置了延迟且在有效期内时，被顶号后固定按该延迟重登；有效期过了自动回退默认规则。
+            「每日接管次数上限」填 0 表示沿用默认 5 次，最大可调到 50 次，适合长时间无人值守的账号。
           </p>
         </div>
       </div>

@@ -50,7 +50,7 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
     const { loadProto, types } = require('../src/utils/proto');
     await loadProto();
     const calendar = require('../src/services/solar-calendar');
-    await t.test('reviewed reward metadata preserves both seeds and leaves 26084 item-only', () => {
+    await t.test('reviewed reward metadata preserves both seeds and verifies camellia footprint and fruit mapping', () => {
       const items = JSON.parse(fs.readFileSync(path.join(base, 'EventItems.json')));
       for (const row of targets) {
         assert.equal(items.filter(item => item.id === row.id).length, 1);
@@ -59,7 +59,11 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
           [row.name, 5, 'plant', row.asset, 41, '1001:2000', null, null]);
         assert.equal(config.isSeedItem(row.id), true);
       }
-      assert.equal(config.getPlantBySeedId(26084), undefined, 'ItemInfo level is not Plant.land_level_need');
+      assert.equal(config.getPlantBySeedId(26084).size, 1);
+      assert.equal(config.getPlantByFruitId(46084).id, 1026084);
+      assert.equal(config.getMutantDisplayPlantId(1026084, [5]), 1126084);
+      assert.equal(config.getPlantByFruitId(1046084).size, 1);
+      assert.equal(config.getItemById(1046084).auto_sell, false);
     });
     await t.test('winter Plant and reverse indexes resolve the exact base and seedless variant', () => {
       const rows = JSON.parse(fs.readFileSync(path.join(base, 'EventPlants.json')));
@@ -270,8 +274,8 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
           if (method === 'Plant') {
             assert.equal(service, 'gamepb.plantpb.PlantService');
             const { items } = types.PlantRequest.decode(bytes);
-            assert.deepEqual(items.map(item => [Number(item.seed_id), item.land_ids.map(Number)]), [[26038, [1]]]);
-            return { body: types.PlantReply.encode({ land: [{ id: 1 }] }).finish() };
+            assert.equal(Number(items[0].seed_id), 26084);
+            return { body: types.PlantReply.encode({ land: items.flatMap(item => item.land_ids.map(id => ({ id }))) }).finish() };
           }
           assert.equal(service, 'gamepb.itempb.ItemService');
           if (method === 'Sell') {
@@ -288,15 +292,13 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
       const detail = await warehouse.getBagDetail();
       const seeds = warehouse.getBagSeedsFromItems(detail.items);
       for (const row of targets) {
-        const mapped = row.id === 26038;
-        const size = mapped ? 1 : 0;
         const item = detail.items.find(item => item.id === row.id);
-        assert.deepEqual([item.name, item.category, item.itemType, item.plantSize, item.price], [row.name, 'seed', 5, size, 2000]);
+        assert.deepEqual([item.name, item.category, item.itemType, item.plantSize, item.price], [row.name, 'seed', 5, 1, 2000]);
         assert.ok(item.image.endsWith(imageFile(row)));
         const seed = seeds.find(seed => seed.seedId === row.id);
-        assert.deepEqual([seed.name, seed.plantSize, seed.mappingStatus], [row.name, size, mapped ? 'mapped' : 'item_only']);
+        assert.deepEqual([seed.name, seed.plantSize, seed.mappingStatus], [row.name, 1, 'mapped']);
         assert.ok(seed.image.endsWith(imageFile(row)));
-        assert.equal(seed.requiredLevel, mapped ? 1 : 0);
+        assert.equal(seed.requiredLevel, 1);
       }
       for (const [id, name, type, priceId, price, image] of [
         [46038, '款冬花', 6, 1001, 280, imageFile(targets[0])],
@@ -315,18 +317,18 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
       const unknown = warehouse.getBagSeedsFromItems([{ id: unknownId, count: 1, showName: '合成未知种子' }])[0];
       assert.equal(unknown.plantSize, 0); assert.equal(unknown.mappingStatus, 'unknown');
       assert.deepEqual(calls, ['Bag']);
-      bagItems = bagItems.filter(item => item.id !== 20040);
+      bagItems = bagItems.filter(item => ![20040, 26038].includes(item.id));
       delete require.cache[plantingPath];
       const planting = require(plantingPath);
-      assert.deepEqual([26038, 26084, unknownId, 29005].map(planting.getPlantSizeBySeedId), [1, 0, 0, 2]);
+      assert.deepEqual([26038, 26084, unknownId, 29005].map(planting.getPlantSizeBySeedId), [1, 1, 0, 2]);
       const planted = await planting.plantFromBagSeeds([1, 2, 3, 4], 'synthetic-calendar-seeds');
-      assert.equal(planted.totalPlanted, 1);
-      assert.equal(planted.occupiedCount, 1);
-      assert.deepEqual(planted.plantedLandIds, [1]);
-      assert.deepEqual(planted.remainingLandIds, [2, 3, 4]);
-      assert.deepEqual(calls, ['Bag', 'Bag', 'Plant']);
+      assert.equal(planted.totalPlanted, 2);
+      assert.equal(planted.occupiedCount, 2);
+      assert.deepEqual(planted.plantedLandIds, [1, 2]);
+      assert.deepEqual(planted.remainingLandIds, [3, 4]);
+      assert.deepEqual(calls, ['Bag', 'Bag', 'Plant', 'Plant']);
       await warehouse.sellAllFruits();
-      assert.deepEqual(calls, ['Bag', 'Bag', 'Plant', 'Bag', 'Sell']);
+      assert.deepEqual(calls, ['Bag', 'Bag', 'Plant', 'Plant', 'Bag', 'Sell']);
       assert.deepEqual(config.getGenericFallbackItemIds(), []);
     });
   } finally {

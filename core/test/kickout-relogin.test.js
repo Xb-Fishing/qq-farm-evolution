@@ -64,11 +64,38 @@ test('store persists and clamps the kickoutRelogin setting', () => {
         { kickoutRelogin: { delayMinutes: 99999, validUntil: ' 2026-08-23T18:00 ' } },
         { accountId: account.id }
     );
-    assert.deepEqual(saved.kickoutRelogin, { delayMinutes: 4320, validUntil: '2026-08-23T18:00' });
-    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 4320, validUntil: '2026-08-23T18:00' });
+    assert.deepEqual(saved.kickoutRelogin, { delayMinutes: 4320, validUntil: '2026-08-23T18:00', maxAttempts: 0 });
+    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 4320, validUntil: '2026-08-23T18:00', maxAttempts: 0 });
 
     store.applyConfigSnapshot({ kickoutRelogin: { delayMinutes: 0 } }, { accountId: account.id });
-    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 0, validUntil: '2026-08-23T18:00' });
+    assert.deepEqual(store.getKickoutRelogin(account.id), { delayMinutes: 0, validUntil: '2026-08-23T18:00', maxAttempts: 0 });
+
+    const raised = store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: 99 } }, { accountId: account.id });
+    assert.equal(raised.kickoutRelogin.maxAttempts, 50);
+    store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: -3 } }, { accountId: account.id });
+    assert.equal(store.getKickoutRelogin(account.id).maxAttempts, 0);
+});
+
+test('a custom daily takeover cap replaces the default five attempts', () => {
+    const account = store.addOrUpdateAccount({
+        username: 'cap_user', name: 'Cap farm', loginBuffer: 'login-buffer',
+    }).accounts.at(-1);
+    const svc = createService();
+    assert.equal(svc.kickoutAttemptLimit(account.id), 5);
+    store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: 8 } }, { accountId: account.id });
+    assert.equal(svc.kickoutAttemptLimit(account.id), 8);
+    store.applyConfigSnapshot({ kickoutRelogin: { maxAttempts: 0 } }, { accountId: account.id });
+    assert.equal(svc.kickoutAttemptLimit(account.id), 5);
+    // 配置读取失败时回到默认上限，不能让异常吞掉接管能力。
+    const broken = createAutoCodeRefreshService({
+        store: { getKickoutRelogin: () => { throw new Error('store offline'); } },
+        getAccounts: () => ({ accounts: [] }),
+        addOrUpdateAccount: () => {},
+        resolveWorkerControls: () => ({}),
+        log: () => {},
+        addAccountLog: () => {},
+    });
+    assert.equal(broken.kickoutAttemptLimit(account.id), 5);
 });
 
 test('被踢等待接管期间继续滚动长凭据但不提前申请 Code 或启动 Worker', async () => {

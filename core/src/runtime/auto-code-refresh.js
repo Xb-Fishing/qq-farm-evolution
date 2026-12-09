@@ -363,7 +363,10 @@ function createAutoCodeRefreshService(deps) {
     if (isCredentialBlocked(accountId)) return false;
 
     const recovery = isRecoveryReason(reason) ? getRecoveryState(accountId) : null;
-    if (recovery && (recovery.attempts >= MAX_DAILY_RECOVERIES
+    const recoveryLimit = String(reason || '').includes('kickout')
+      ? kickoutAttemptLimit(accountId)
+      : MAX_DAILY_RECOVERIES;
+    if (recovery && (recovery.attempts >= recoveryLimit
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES)) {
       addAccountLog('auto_relogin_blocked', '自动重登已熔断，请检查网络或重新扫码',
         account.id, account.name, { reason, ...recovery });
@@ -648,6 +651,14 @@ function createAutoCodeRefreshService(deps) {
       : kickoutBackoffMs(attemptIndex);
   }
 
+  /** 每日自动接管次数上限：账号自定义了正数则用自定义值，否则用默认 5 次 */
+  function kickoutAttemptLimit(accountId) {
+    let cfg = null;
+    try { cfg = typeof store.getKickoutRelogin === 'function' ? store.getKickoutRelogin(accountId) : null; } catch { cfg = null; }
+    const custom = Number.parseInt(String(cfg && cfg.maxAttempts), 10);
+    return Number.isFinite(custom) && custom > 0 ? Math.min(custom, 50) : MAX_DAILY_RECOVERIES;
+  }
+
   function formatBackoff(ms) {
     const min = Math.round(ms / 60000);
     return min >= 60 ? `${Math.round((min / 60) * 10) / 10} 小时` : `${min} 分钟`;
@@ -666,7 +677,7 @@ function createAutoCodeRefreshService(deps) {
     if (store.isAccountAutoLogin && !store.isAccountAutoLogin(account)) return false;
     if (isCredentialBlocked(accountId)) return false;
     const recovery = getRecoveryState(accountId);
-    if (recovery.attempts >= MAX_DAILY_RECOVERIES
+    if (recovery.attempts >= kickoutAttemptLimit(accountId)
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
       return false; // 交给调用方走原 scheduleRelogin（含熔断提示）
     }
@@ -756,6 +767,7 @@ function createAutoCodeRefreshService(deps) {
     scheduleKickoutRelogin,
     isKickoutOverrideActive,
     resolveKickoutDelayMs,
+    kickoutAttemptLimit,
   };
 }
 

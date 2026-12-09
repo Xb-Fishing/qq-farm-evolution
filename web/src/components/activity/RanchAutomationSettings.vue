@@ -241,7 +241,7 @@ const routineActions = [
               <label class="automation-control"><input v-model="draft.placeEnabled" type="checkbox"><span>使用库存自动放养</span></label>
               <label class="automation-field"><span>放养幼崽</span>
                 <select :value="draft.cubId" @change="changeCub(($event.target as HTMLSelectElement).value)">
-                  <option value="">{{ cubChoices.length ? '选择幼崽' : (loading ? '正在读取幼崽…' : state ? '暂无可选幼崽' : '库存尚未读到') }}</option>
+                  <option value="">{{ cubChoices.length ? '选择幼崽' : (loading ? '正在读取幼崽…' : state ? '暂无可选幼崽' : '请刷新库存') }}</option>
                   <option v-if="draft.cubId && !selectedCub" :value="draft.cubId">已保存的幼崽（当前不可用）</option>
                   <option v-for="cub in cubChoices" :key="cub.id" :value="cub.id">{{ cub.name }} · 可用 {{ cub.count }}{{ cub.count === 0n ? '（补货后放养）' : '' }}</option>
                 </select>
@@ -251,7 +251,7 @@ const routineActions = [
               </p>
               <label class="automation-field"><span>栏舍</span>
                 <select v-model="draft.ranchId">
-                  <option value="">{{ rooms.length ? '选择栏舍' : state ? '没有匹配的已启用栏舍' : '栏舍尚未读到' }}</option>
+                  <option value="">{{ rooms.length ? '选择栏舍' : state ? '没有匹配的已启用栏舍' : '请刷新栏舍' }}</option>
                   <option v-if="draft.ranchId && !rooms.some((room: any) => room.id === draft.ranchId)" :value="draft.ranchId">已保存的栏舍（当前不可用）</option>
                   <option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.name }} · {{ room.ranch.count }}/{{ room.ranch.capacity }}{{ room.ranch.count >= room.ranch.capacity ? '（已满）' : '' }}</option>
                 </select>
@@ -263,7 +263,7 @@ const routineActions = [
               <label class="automation-field"><span>商店</span><select :value="draft.shopId" @change="changeShop(($event.target as HTMLSelectElement).value)"><option value="5">幼崽商店</option><option value="6">饲料商店</option></select></label>
               <label class="automation-field"><span>商品</span>
                 <select :value="draft.goodsId" @change="changeGood(($event.target as HTMLSelectElement).value)">
-                  <option value="">{{ goods.length ? '选择商品' : loading ? '正在读取商品…' : catalogue ? '当前没有可购商品' : '商店尚未读到' }}</option>
+                  <option value="">{{ goods.length ? '选择商品' : loading ? '正在读取商品…' : catalogue ? '当前没有可购商品' : '请刷新商店' }}</option>
                   <option v-if="draft.goodsId && !selectedGood" :value="draft.goodsId">已保存的商品（当前不可用）</option>
                   <option v-for="good in goods" :key="good.id" :value="good.id">{{ good.reward.name }} · {{ good.price.name }} × {{ good.price.count }}</option>
                 </select>
@@ -297,7 +297,7 @@ const routineActions = [
                 <label class="automation-field"><span>每种幼崽至少保留</span><input v-model.number="draft.cubReserve" type="number" min="0" max="1000000000" required></label>
               </template>
               <template v-if="manualPurchase || (draft.buyEnabled && feedPurchaseOwned)">
-                <label class="automation-field"><span>允许消耗的货币</span><select v-model="draft.currencyId"><option v-if="!state?.currencies?.length" :value="draft.currencyId">余额尚未读到</option><option v-for="coin in state?.currencies || []" :key="coin.id" :value="coin.id" :disabled="fixedPurchase && !!selectedGood && coin.id !== selectedGood.price.id">{{ coin.name }} · 可用 {{ coin.available }}</option></select></label>
+                <label class="automation-field"><span>允许消耗的货币</span><select v-model="draft.currencyId"><option v-if="!state?.currencies?.length" :value="draft.currencyId">请刷新余额</option><option v-for="coin in state?.currencies || []" :key="coin.id" :value="coin.id" :disabled="fixedPurchase && !!selectedGood && coin.id !== selectedGood.price.id">{{ coin.name }} · 可用 {{ coin.available }}</option></select></label>
                 <label class="automation-field"><span>每日最多花费</span><input v-model.number="draft.currencyDailyLimit" type="number" :min="manualStockBudget && draft.buyMissingCubs ? 1 : 0" max="1000000000" :required="manualPurchase"></label>
                 <label class="automation-field"><span>至少保留货币</span><input v-model.number="draft.currencyReserve" type="number" min="0" max="1000000000" :required="manualPurchase"></label>
               </template>

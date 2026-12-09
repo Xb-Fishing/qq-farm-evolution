@@ -307,6 +307,7 @@ let onDisconnectHandler = null;
 let onClientVersionUpdate = null;
 let wsErrorHandledAt = 0;
 let lastDailyRunDate = '';
+let lastDailyAttemptAt = 0;
 let friendSyncPaused = false;
 
 const workerScheduler = createScheduler('worker');
@@ -388,6 +389,7 @@ function startDailyRoutineTimer() {
     // A paused start is still pending; the interval must catch it up after resume.
     lastDailyRunDate = pauseRemainMsNow() > 0 ? '' : getLocalDateKey();
     // 完成态按账号落盘；worker/主进程重启不再把当天已完成项目强制重查一遍。
+    lastDailyAttemptAt = Date.now();
     runDailyRoutines(false).catch(() => null);
 
     // 每 60 秒检查一次日期是否变化
@@ -2454,15 +2456,27 @@ function onMysteryShopTimer() {
         scheduleMysteryShopCheck(require('../services/mystery-shop').nextAutoBuyCheckDelayMs()));
 }
 
+// 登录瞬间的瞬时错误（分享检查超时、会话尚未就绪）不能让每日奖励整日停在未领取。
+const DAILY_ROUTINE_RETRY_MS = 15 * 60 * 1000;
+const DAILY_ROUTINE_KEYS = ['email_rewards', 'daily_share', 'month_card_gift', 'mall_free_gifts', 'vip_daily_gift'];
+function hasPendingDailyRoutine(accountId) {
+    return DAILY_ROUTINE_KEYS.some(key => !isDailyRoutineDone(accountId, key));
+}
+
 // Named timer bindings are stable across business versions.
 function onTimer_daily_routine_interval() {
         if (!loginReady || pauseRemainMsNow() > 0) return;
         if (!friendSyncPaused) void require('../services/manual-commerce').runDogAutoFeeding().catch(() => null);
         const today = getLocalDateKey();
-        if (today === lastDailyRunDate) return;
+        const isNewDay = today !== lastDailyRunDate;
+        const retryDue = !isNewDay && typeof hasPendingDailyRoutine === 'function'
+            && lastDailyAttemptAt > 0 && Date.now() - lastDailyAttemptAt >= DAILY_ROUTINE_RETRY_MS
+            && hasPendingDailyRoutine(process.env.FARM_ACCOUNT_ID || '');
+        if (!isNewDay && !retryDue) return;
         lastDailyRunDate = today;
+        lastDailyAttemptAt = Date.now();
         return runDailyRoutines(false)
-            .then(() => runBadOnceOnStartup(true))
+            .then(() => isNewDay ? runBadOnceOnStartup(true) : null)
             .catch(() => null);
     }
 

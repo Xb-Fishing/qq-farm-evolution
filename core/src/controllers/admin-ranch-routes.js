@@ -1,6 +1,6 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 const { ranchDay } = require('../services/ranch-model');
-const RANCH_VIEWS = ['animals', 'shop', 'tasks', 'mallGift'];
+const RANCH_VIEWS = ['animals', 'overview', 'shop', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
 const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
@@ -69,7 +69,9 @@ function registerAdminRanchRoutes(context) {
     try {
       const result = await provider.reportRanchFriendPanel(id);
       if (result?.ok && result.data?.completed) {
-        for (const shop of RANCH_SHOPS) activityReader.clear(stateKey(id, scope, 'tasks', shop));
+        for (const view of ['tasks', 'overview']) {
+          for (const shop of RANCH_SHOPS) activityReader.clear(stateKey(id, scope, view, shop));
+        }
       }
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (readScope(id) !== scope) return unavailable(res);
@@ -104,9 +106,11 @@ function registerAdminRanchRoutes(context) {
       readScopes.set(id, entry);
     }
     const key = stateKey(id, scope, view, shop);
-    const giftDay = view === 'mallGift' ? ranchDay(Date.now()) : null;
+    const giftDay = ['overview', 'mallGift'].includes(view) ? ranchDay(Date.now()) : null;
     if (giftDay && entry.mallGiftDay !== giftDay) {
-      for (const shopId of RANCH_SHOPS) activityReader.clear(stateKey(id, scope, view, shopId));
+      for (const giftView of ['overview', 'mallGift']) {
+        for (const shopId of RANCH_SHOPS) activityReader.clear(stateKey(id, scope, giftView, shopId));
+      }
       entry.mallGiftDay = giftDay;
     }
     const currentGiftDay = () => !giftDay || entry.mallGiftDay === giftDay && ranchDay(Date.now()) === giftDay;

@@ -137,7 +137,7 @@ test('真实背包种植与四格优先入口分别消费正确种子，优先�
         return { body: types.PlantReply.encode({ land }).finish() };
       },
     }],
-    ['../src/models/store', { ...store, getBagSeedPriority: () => [], getPrioritize2x2Crops: () => true,
+    ['../src/models/store', { ...store, getBagSeedSkip: () => [], getBagSeedPriority: () => [], getPrioritize2x2Crops: () => true,
       getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
     ['../src/utils/utils', { ...utils, log: () => {}, logWarn: () => {} }],
     ['../src/services/warehouse', { getBagSeeds: async () => seeds }],

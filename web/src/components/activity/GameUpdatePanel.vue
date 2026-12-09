@@ -5,7 +5,7 @@ import { newOperationId } from '@/utils/commerce-quantity'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useActivityStore } from '@/stores/activity'
 
-const props = defineProps<{ accountId: string }>()
+const props = defineProps<{ accountId: string, openGuardDog?: boolean }>()
 const store = useActivityStore()
 const expanded = ref(false)
 const query = ref('')
@@ -23,6 +23,9 @@ async function openDog() {
   dogSection.value?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
   await store.loadUpdate('dog', props.accountId)
 }
+watch(() => [props.openGuardDog, props.accountId] as const, ([open, account]) => {
+  if (open && account) void openDog()
+}, { immediate: true })
 const feeding = ref<{ account: string, itemId: number, name: string, quoteFingerprint: string, operationId: string } | null>(null)
 let feedingTrigger: HTMLElement | null = null
 function prepareFeeding(food: any, event: MouseEvent) {

@@ -180,7 +180,7 @@ require.cache[analyticsPath] = mockModule(analyticsPath, {
 require.cache[storePath] = mockModule(storePath, {
   getPlantingStrategy: () => 'level',
   getPreferredSeed: () => 0,
-  getBagSeedPriority: () => [],
+  getBagSeedSkip: () => [], getBagSeedPriority: () => [],
   getBagSeedFallbackStrategy: () => 'level',
   getPrioritize2x2Crops: () => false,
   getPlantOrderRandom: () => false,

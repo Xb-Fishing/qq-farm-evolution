@@ -154,6 +154,19 @@ test('identity changes, owner transfer and deletion invalidate every affected li
   assert.deepEqual(store.getHarvestLink(alt), { mainAccountId: null, altAccountIds: [], linkId: null });
 });
 
+test('a session-scoped openId refresh keeps harvest links while a real QQ change removes them', () => {
+  const alt = addAccount({ gid: '101', qq: '123456', uin: '123456', openId: 'login-1' });
+  const main = addAccount({ gid: '102', qq: '654321', uin: '654321' });
+  store.setHarvestLink(alt, main);
+  const link = store.getHarvestLink(alt);
+  store.addOrUpdateAccount({ id: alt, openId: 'login-2' });
+  assert.deepEqual(store.getHarvestLink(alt), link);
+  store.addOrUpdateAccount({ id: alt, openId: 'login-3', name: 'renamed' });
+  assert.deepEqual(store.getHarvestLink(alt), link);
+  store.addOrUpdateAccount({ id: alt, qq: '999999', uin: '999999' });
+  assert.equal(store.getHarvestLink(alt).mainAccountId, null);
+});
+
 test('runtime link reads distinguish unavailable or malformed configuration from absence of a link', () => {
   const alt = addAccount();
   assert.equal(store.getHarvestLink(alt).mainAccountId, null);

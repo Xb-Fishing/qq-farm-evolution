@@ -2,6 +2,14 @@ import { defineStore } from 'pinia'
 import { computed, ref, toRaw } from 'vue'
 import api from '@/api'
 
+const mallGiftLabels: Record<string, string> = {
+  ready: '今日可领取',
+  claimed: '今日已领取',
+  unavailable: '今日暂无可领礼包',
+  unknown: '本次领取待核对，今日暂停再次领取',
+  unconfirmed: '礼包状态待确认，请刷新',
+}
+
 export const useRanchStore = defineStore('ranch', () => {
   const accountId = ref('')
   const view = ref('animals')
@@ -52,6 +60,11 @@ export const useRanchStore = defineStore('ranch', () => {
   let optionsSequence = 0
   const uncertain = computed(() => ['pending', 'unknown', 'partial'].includes(result.value?.outcome || '')
     && !(result.value?.action === 'cleanFriend' && result.value?.cleanReview === 'deferred'))
+  const mallGiftLabel = computed(() => {
+    if (loading.value) return '查询中…'
+    if (readError.value) return '重新查询'
+    return mallGiftLabels[state.value?.mallGift?.status] || '查看今日礼包'
+  })
   const blocked = computed(() => !state.value || readError.value || loading.value || preparing.value || operating.value || acknowledging.value || uncertain.value || !!state.value?.sceneRecoveryRequired)
   let generation = 0
   let readSequence = 0
@@ -285,7 +298,7 @@ export const useRanchStore = defineStore('ranch', () => {
           continue
         const state = await readSnapshot(id, token, 'shop', shop)
         if (state.sceneRecoveryRequired || String(state.shop?.shopId) !== shop)
-          throw new Error('该商店尚未读到，请稍后刷新选项')
+          throw new Error('商店暂时不可用，请刷新选项')
       }
     }
     catch (e: any) {
@@ -311,14 +324,14 @@ export const useRanchStore = defineStore('ranch', () => {
     preparing.value = false
     view.value = nextView
     shopId.value = nextShop
-    if (nextView === 'mallGift')
+    if (nextView === 'mallGift' || nextView === 'animals')
       clearMallGift()
     loading.value = true
     error.value = ''
     errorCode.value = ''
     void closeQuote()
     try {
-      const snapshot = await readSnapshot(id, token, nextView, nextShop)
+      const snapshot = await readSnapshot(id, token, nextView === 'animals' ? 'overview' : nextView, nextShop)
       if (generation !== token || sequence !== readSequence)
         return false
       state.value = snapshot
@@ -588,5 +601,5 @@ export const useRanchStore = defineStore('ranch', () => {
       return false
     }
   }
-  return { accountId, view, shopId, state, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
+  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
 })

@@ -25,6 +25,7 @@ interface StrategySettings {
   preferredSeedId: number
   prioritize2x2Crops: boolean
   bagSeedPriority: number[]
+  bagSeedSkip: number[]
   bagSeedFallbackStrategy: string
   stealDelaySeconds: number
   plantOrderRandom: boolean
@@ -84,6 +85,22 @@ const emit = defineEmits<{
 }>()
 
 const settings = defineModel<StrategySettings>('settings', { required: true })
+
+function isSeedSkipped(seedId: number) {
+  return (settings.value.bagSeedSkip || []).includes(Number(seedId))
+}
+function toggleSeedSkip(seedId: number) {
+  const id = Number(seedId)
+  if (!id)
+    return
+  const current = settings.value.bagSeedSkip || []
+  settings.value.bagSeedSkip = current.includes(id)
+    ? current.filter(row => row !== id)
+    : [...current, id]
+}
+function clearSeedSkip() {
+  settings.value.bagSeedSkip = []
+}
 </script>
 
 <template>
@@ -172,6 +189,52 @@ const settings = defineModel<StrategySettings>('settings', { required: true })
           @drop="(seedId, event) => emit('dropBagSeed', seedId, event)"
         />
       </div>
+
+      <section class="rounded-xl border border-gray-200 p-4 dark:border-gray-700">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 class="flex items-center gap-2 font-semibold">
+              <span class="i-fas-ban text-rose-500" />
+              不播种的种子
+              <span v-if="(settings.bagSeedSkip || []).length" class="rounded-full bg-rose-100 px-2 py-0.5 text-xs text-rose-700 dark:bg-rose-900/40 dark:text-rose-300">
+                {{ settings.bagSeedSkip.length }}
+              </span>
+            </h4>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+              勾选的背包种子不会被自动播种，也不会因此转去商店购买。适合暂时不想种的种子。
+            </p>
+          </div>
+          <BaseButton v-if="(settings.bagSeedSkip || []).length" variant="secondary" size="sm" @click="clearSeedSkip">
+            全部恢复
+          </BaseButton>
+        </div>
+        <p v-if="bagSeedsLoading" class="mt-3 text-sm text-gray-500">
+          正在读取背包种子…
+        </p>
+        <p v-else-if="bagSeedsError" role="alert" class="mt-3 text-sm text-amber-700 dark:text-amber-300">
+          {{ bagSeedsError }}
+        </p>
+        <p v-else-if="!bagSeeds.length" class="mt-3 text-sm text-gray-500">
+          背包里暂无可识别的种子。
+        </p>
+        <div v-else class="mt-3 flex flex-wrap gap-2">
+          <button
+            v-for="seed in bagSeeds"
+            :key="seed.seedId"
+            type="button"
+            class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 text-sm transition"
+            :class="isSeedSkipped(seed.seedId)
+              ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-300'
+              : 'border-gray-200 bg-white text-gray-700 hover:border-emerald-300 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-200'"
+            :aria-pressed="isSeedSkipped(seed.seedId)"
+            @click="toggleSeedSkip(seed.seedId)"
+          >
+            <span :class="isSeedSkipped(seed.seedId) ? 'i-fas-check-square' : 'i-fas-square'" />
+            {{ seed.name }} × {{ seed.count }}
+            <span v-if="seed.plantSize === 2" class="rounded bg-amber-100 px-1 text-[10px] text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">2x2</span>
+          </button>
+        </div>
+      </section>
 
       <StrategyTimingPanel :key="String(currentAccountId)" v-model:settings="settings" />
 

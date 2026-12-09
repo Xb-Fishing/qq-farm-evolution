@@ -88,7 +88,7 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   const pasturePlants = new Set([1020040]);
   const oilTeaItems = new Set([20530, 40530, 1040529, 1040530]);
   // Both winter rows are checked with exact values in future-calendar-seed-items.test.js.
-  const winterPlants = new Set([1026038, 1126038]);
+  const winterPlants = new Set([1026038, 1126038, 1026084, 1126084]);
   // Exact red-sweet-potato crop and item rows are exercised by sweet-potato-trade.test.js.
   const sweetPotatoPlants = new Set([1020307, 1120307]);
   const sweetPotatoItems = new Set([20307, 40307, 1040307, 1032, 1033]);
@@ -123,7 +123,7 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   assert.equal(items.filter(row => row.id === 1008).length, 1);
   // Exact calendar seed and winter fruit rows and images: future-calendar-seed-items.test.js.
   const futureCalendarSeeds = new Set([26038, 26084]);
-  const winterFruits = new Set([46038, 1046038]);
+  const winterFruits = new Set([46038, 1046038, 46084, 1046084]);
   const originalItems = items.filter(x => ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
     && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id) && !ranchInventoryItems.has(x.id)
     && !futureCalendarSeeds.has(x.id) && !winterFruits.has(x.id) && !sweetPotatoItems.has(x.id))
@@ -170,7 +170,7 @@ test('real planting selects one plot for the confirmed seed and leaves truly unk
         return { body: types.PlantReply.encode({ land: [{ id: 1, land_size: 1 }] }).finish() }; } }],
     ['../src/services/farm-api', { getShopInfo: async () => { throw new Error('unexpected_shop'); }, buyGoods: async () => { throw new Error('unexpected_buy'); }, getSeedShopId: () => 1, removePlant: async () => ({}) }],
     ['../src/services/farm-fertilizer', { runFertilizerByConfig: async () => ({}) }], ['../src/services/analytics', { getPlantRankings: () => [] }],
-    ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
+    ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedSkip: () => [], getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
     ['../src/utils/behavior', { shuffleInPlace: () => {}, pauseSeconds: async () => {} }],
   ]);
   try {

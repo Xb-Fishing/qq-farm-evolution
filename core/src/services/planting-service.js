@@ -30,6 +30,7 @@ const {
   getPlantingStrategy,
   getPreferredSeed,
   getBagSeedPriority,
+  getBagSeedSkip,
   getBagSeedFallbackStrategy,
   getPrioritize2x2Crops,
   getPlantOrderRandom,
@@ -427,8 +428,21 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
   }
   const userState = getUserState();
   const userLevel = Number(userState && userState.level) || 0;
+  const size2SkipIds = new Set(getBagSeedSkip(accountId).map(Number));
+  const size2BagSeeds = bagSeeds.filter(seed =>
+    Number(seed?.count) > 0 && Number(seed?.plantSize) === 2
+  );
+  const skippedSize2Seeds = size2BagSeeds.filter(seed => size2SkipIds.has(Number(seed.seedId)));
+  if (skippedSize2Seeds.length > 0) {
+    log('种植', `已跳过不播种名单中的四格背包种子: ${skippedSize2Seeds.map(seed => seed.name || seed.seedId).join('，')}`, {
+      module: 'farm',
+      event: '种植2x2作物',
+      result: 'skip_configured',
+      seedIds: skippedSize2Seeds.map(seed => Number(seed.seedId)),
+    });
+  }
   const sortedSize2Seeds = sortBagSeedsForPlanting(
-    bagSeeds.filter(seed => Number(seed?.count) > 0 && Number(seed?.plantSize) === 2),
+    size2BagSeeds.filter(seed => !size2SkipIds.has(Number(seed.seedId))),
     getBagSeedPriority(accountId)
   ).map(seed => ({ ...seed, count: Number(seed.count) || 0 }));
   const lockedByLevelSeeds = sortedSize2Seeds.filter(seed => isSeedLockedByLevel(seed, userLevel));
@@ -679,15 +693,36 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
 
   // 优先列表只决定种植顺序，不是白名单：背包内全部可用 1x1 种子都会被种下，
   // 列表外种子按等级/ID 兜底排序排在列表内种子之后（用户 2026-09-11 指示，废弃旧白名单设计）。
+  // 不播种名单是唯一例外：明确跳过的种子不参与本轮，也不会因为跳过而转去商店补种。
+  const skipIds = new Set(getBagSeedSkip(accountId).map(Number));
   const usableBagSeeds = allSeeds.filter(s =>
     Number(s && s.count) > 0 &&
     Number(s && s.plantSize) === 1
   );
+  const skippedBagSeeds = usableBagSeeds.filter(s => skipIds.has(Number(s.seedId)));
+  const plantableBagSeeds = usableBagSeeds.filter(s => !skipIds.has(Number(s.seedId)));
 
   // 列表内种子按用户顺序排前，列表外种子不丢弃
-  const availableSeeds = sortBagSeedsForPlanting(usableBagSeeds, seedPriority);
+  const availableSeeds = sortBagSeedsForPlanting(plantableBagSeeds, seedPriority);
+
+  if (skippedBagSeeds.length > 0) {
+    log('种植', `已跳过不播种名单中的背包种子: ${skippedBagSeeds.map(s => s.name || s.seedId).join('，')}`, {
+      module: 'farm', event: '种植种子', result: 'skip_configured',
+      seedIds: skippedBagSeeds.map(s => Number(s.seedId)),
+    });
+  }
 
   if (availableSeeds.length === 0) {
+    const stockedSeeds = allSeeds.filter(seed => Number(seed?.count) > 0);
+    if (skippedBagSeeds.length > 0 || (stockedSeeds.length && stockedSeeds.every(seed => skipIds.has(Number(seed.seedId))))) {
+      log('种植', '背包可种种子均在不播种名单中，本轮不补种也不转到商店', {
+        module: 'farm', event: '种植种子', result: 'skip_all', strategy: 'bag_priority'
+      });
+      return {
+        remainingLandIds: landIds, fallbackAllowed: false,
+        plantedLandIds: [], totalPlanted: 0, occupiedCount: 0
+      };
+    }
     const hasAnySeeds = allSeeds.some(s => Number(s && s.count) > 0);
     log('种植', hasAnySeeds
       ? '背包中没有可用的 1x1 种子，准备按第二优先策略补种'

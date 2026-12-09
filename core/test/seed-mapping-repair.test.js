@@ -76,7 +76,7 @@ test('the real planting entry uses the newly mapped seed as one request occupyin
         return { body: types.PlantReply.encode({ land: [{ id: ids[0], land_size: 2, slave_land_ids: ids.slice(1) }, ...ids.slice(1).map(id => ({ id, master_land_id: ids[0] }))] }).finish() }; } }],
     ['../src/services/farm-api', { getShopInfo: async () => { throw new Error('unexpected_shop'); }, buyGoods: async () => { throw new Error('unexpected_buy'); }, getSeedShopId: () => 1, removePlant: async () => ({}) }],
     ['../src/services/farm-fertilizer', { runFertilizerByConfig: async () => ({}) }], ['../src/services/analytics', { getPlantRankings: () => [] }],
-    ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
+    ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedSkip: () => [], getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],
     ['../src/utils/behavior', { shuffleInPlace: () => {}, pauseSeconds: async () => {} }],
   ]);
   try {

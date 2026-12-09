@@ -36,7 +36,7 @@ test('bag seed safety through real DTO, planting entry points and Plant codec', 
     inject('../src/utils/utils', { ...realUtils, log: () => {}, logWarn: () => {} });
     inject('../src/models/store', {
       getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0,
-      getBagSeedPriority: () => [20002], getBagSeedFallbackStrategy: () => 'level',
+      getBagSeedSkip: () => [], getBagSeedPriority: () => [20002], getBagSeedFallbackStrategy: () => 'level',
       getPrioritize2x2Crops: () => false, getPlantOrderRandom: () => false,
       getPlantDelaySeconds: () => 0, isAutomationOn: () => false,
     });

@@ -339,10 +339,11 @@ function parsePauseUntil(raw) {
     return d.getTime() > Date.now() ? d : null;
 }
 
-/** 被顶号后自定义重登延迟；delayMinutes=0 表示按默认递增退避 */
+/** 被顶号后自定义重登延迟；delayMinutes=0 表示按默认递增退避；maxAttempts=0 表示用默认每日上限 */
 const DEFAULT_KICKOUT_RELOGIN = {
     delayMinutes: 0,
-    validUntil: ''
+    validUntil: '',
+    maxAttempts: 0
 };
 
 function normalizeMaxSleepMinutes(raw, fallback = 120) {
@@ -394,9 +395,11 @@ function normalizeKickoutRelogin(input, prev = DEFAULT_KICKOUT_RELOGIN) {
     const src = input && typeof input === 'object' ? input : {};
     const base = prev && typeof prev === 'object' ? prev : DEFAULT_KICKOUT_RELOGIN;
     const delay = Number.parseInt(String(src.delayMinutes !== undefined ? src.delayMinutes : base.delayMinutes), 10);
+    const attempts = Number.parseInt(String(src.maxAttempts !== undefined ? src.maxAttempts : base.maxAttempts), 10);
     return {
         delayMinutes: Number.isFinite(delay) ? Math.max(0, Math.min(4320, delay)) : 0,
-        validUntil: String(src.validUntil !== undefined ? src.validUntil : (base.validUntil || '')).trim()
+        validUntil: String(src.validUntil !== undefined ? src.validUntil : (base.validUntil || '')).trim(),
+        maxAttempts: Number.isFinite(attempts) ? Math.max(0, Math.min(50, attempts)) : 0
     };
 }
 
@@ -434,6 +437,7 @@ const DEFAULT_ACCOUNT_CONFIG = {
     fertilizerBuyCheckIntervalMinutes: 60,
     bagSeedPriority: [],
     bagSeedKnownIds: [],
+    bagSeedSkip: [],
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     goldenBugKeepCount: 0,
@@ -700,6 +704,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(config.goldenBugRoundLimit) || 24)),
         bagSeedPriority: normalizeBagSeedPriority(config.bagSeedPriority),
         bagSeedKnownIds: normalizeBagSeedPriority(config.bagSeedKnownIds),
+        bagSeedSkip: normalizeBagSeedPriority(config.bagSeedSkip),
         bagSeedFallbackStrategy: normalizeBagSeedFallbackStrategy(config.bagSeedFallbackStrategy)
     };
 }
@@ -921,6 +926,9 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.bagSeedKnownIds !== undefined && input.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(input.bagSeedKnownIds);
     }
+    if (input.bagSeedSkip !== undefined && input.bagSeedSkip !== null) {
+        cfg.bagSeedSkip = normalizeBagSeedPriority(input.bagSeedSkip);
+    }
 
     // 背包种子回退策略
     if (input.bagSeedFallbackStrategy !== undefined && input.bagSeedFallbackStrategy !== null) {
@@ -946,7 +954,7 @@ function pickDefaultPlanConfig(raw) {
         intervals: { ...cfg.intervals },
         friendQuietHours: { ...cfg.friendQuietHours },
         ...(relogin && typeof relogin === 'object' && !Array.isArray(relogin)
-            && (Object.hasOwn(relogin, 'delayMinutes') || Object.hasOwn(relogin, 'validUntil'))
+            && (Object.hasOwn(relogin, 'delayMinutes') || Object.hasOwn(relogin, 'validUntil') || Object.hasOwn(relogin, 'maxAttempts'))
             ? { kickoutRelogin: { ...cfg.kickoutRelogin } }
             : {}),
         stealDelaySeconds: cfg.stealDelaySeconds,
@@ -961,6 +969,7 @@ function pickDefaultPlanConfig(raw) {
         goldenBugRoundLimit: cfg.goldenBugRoundLimit,
         autoAcceptFriendMinLevel: cfg.autoAcceptFriendMinLevel,
         bagSeedPriority: [...cfg.bagSeedPriority],
+        bagSeedSkip: [...cfg.bagSeedSkip],
         bagSeedFallbackStrategy: cfg.bagSeedFallbackStrategy
     };
 }
@@ -1343,6 +1352,7 @@ function getConfigSnapshot(accountId) {
         goldenBugKeepCount: Math.max(0, Math.min(9999, Number(cfg.goldenBugKeepCount) || 0)),
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(cfg.goldenBugRoundLimit) || 24)),
         bagSeedKnownIds: [...cfg.bagSeedKnownIds || []],
+        bagSeedSkip: [...cfg.bagSeedSkip || []],
         ui
     };
 }
@@ -1471,6 +1481,9 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.bagSeedKnownIds !== undefined && patch.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(patch.bagSeedKnownIds);
     }
+    if (patch.bagSeedSkip !== undefined && patch.bagSeedSkip !== null) {
+        cfg.bagSeedSkip = normalizeBagSeedPriority(patch.bagSeedSkip);
+    }
     if (patch.bagSeedFallbackStrategy !== undefined && patch.bagSeedFallbackStrategy !== null) {
         cfg.bagSeedFallbackStrategy = normalizeBagSeedFallbackStrategy(patch.bagSeedFallbackStrategy);
     }
@@ -1591,6 +1604,10 @@ function getFriendBadRetryDate(accountId) {
 
 function getBagSeedPriority(accountId) {
     return [...getAccountConfigSnapshot(accountId).bagSeedPriority || []];
+}
+
+function getBagSeedSkip(accountId) {
+    return [...getAccountConfigSnapshot(accountId).bagSeedSkip || []];
 }
 
 function getBagSeedFallbackStrategy(accountId) {
@@ -2509,6 +2526,7 @@ module.exports = {
     getFriendBadRetryDate,
     saveFriendBadRetryDate,
     getBagSeedPriority,
+    getBagSeedSkip,
     getBagSeedFallbackStrategy,
     getIntervals,
     getFriendQuietHours,

@@ -69,6 +69,27 @@ const giftQuote = id => ({ data: { ok: true, data: { id, label: '领取牧场每
   costItems: [], expectedRewards: [giftReward], validForMs: 60000 } } });
 const giftBadge = root => h.findAll(root, node => node.props['aria-label'] === '可领取').length;
 
+test('牧场首页展示服务端礼包状态，查询失败可重试且不发起领取', async () => {
+  const f = fixture(); await h.flush();
+  const views = [];
+  let status = 'claimed';
+  f.read(async (_url, config) => {
+    views.push(config.params.view);
+    if (!status) throw new Error('商城暂时不可用');
+    return { data: { ok: true, data: { ...state(), mallGift: { status } } } };
+  });
+  await f.store.refresh();
+  assert.equal(f.store.mallGiftLabel, '今日已领取');
+  status = '';
+  await f.store.refresh();
+  assert.equal(f.store.mallGiftLabel, '重新查询');
+  status = 'ready';
+  await f.store.refresh();
+  assert.equal(f.store.mallGiftLabel, '今日可领取');
+  assert.deepEqual(views, ['overview', 'overview', 'overview']);
+  assert.deepEqual(f.posts, []);
+});
+
 test('每日礼包入口按账号读取五个罐头，确认后清除红点并显示回执', async () => {
   const f = fixture();
   await h.flush();
@@ -452,7 +473,7 @@ test('automation opens the correct shop itself, joins inventory stacks and keeps
   const select = label => h.findAll(h.findAll(form(), n => n.tag === 'label' && h.textOf(n).trim().startsWith(label))[0], n => n.tag === 'select')[0];
   h.findAll(f.root, n => n.tag === 'details')[0].props.onToggle({ currentTarget: { open: true } });
   await h.flush();
-  assert.deepEqual(calls, [['animals', '5'], ['shop', '5']]); assert.equal(f.store.view, 'animals');
+  assert.deepEqual(calls, [['overview', '5'], ['shop', '5']]); assert.equal(f.store.view, 'animals');
   assert.match(h.textOf(select('放养幼崽')), /鸡幼崽 · 可用 3/);
   assert.match(h.textOf(select('放养幼崽')), /鸭幼崽 · 可用 0（补货后放养）/);
   select('放养幼崽').props.onChange({ target: { value: '60002' } }); await h.flush();

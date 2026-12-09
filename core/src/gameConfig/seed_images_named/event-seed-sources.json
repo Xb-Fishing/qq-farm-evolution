@@ -2469,6 +2469,20 @@
     "sizeRule": "复用既有已核客户端missing/null默认单格规则；本固定新版六个单格锚点逐行size:null，23个非默认四格仍显式size:2；仅为本条已匹配seed/plant/fruit登记size:1，不构成未知种子全局回退。",
     "sellingPolicy": "7001新快照type6/sells1001:5与较早type101无售价有版本差异。保留官方当前元数据，但本地auto_sell=false保护动物口粮；普通果实出售策略不变。"
   },
+  "reviewedCamelliaPlantMapping": {
+    "sourceGrade": "reviewed_public_client_snapshot",
+    "sourceCommit": "5049f69f98cecccd15569b5ff7112b08b1244b1b",
+    "plantGitBlob": "46057ed01131733857292031c0c4ffd2fcde2eeb",
+    "seedId": 26084,
+    "plantId": 1026084,
+    "fruitId": 46084,
+    "mutantPlantId": 1126084,
+    "mutantFruitId": 1046084,
+    "sourceSize": null,
+    "size": 1,
+    "sizeRule": "同一 Plant 快照中六个已核单格锚点均为 null，四格星语铃花显式为 2。背包观测确认 26084 山茶花种子。",
+    "corroboratingPlantGitBlob": "eba12e63c33c97bffbd0bf2bfc8e53fc0dedf14c"
+  },
   "reviewedWinterPlantMapping": {
     "reviewedAt": "2026-11-22",
     "sourceGrade": "reviewed_public_client_snapshot",
@@ -2525,7 +2539,7 @@
       "gitBlob": "de9088303dbd92fa0254931b3c2fb896876b75d6",
       "sha256": "5ea12d657bed9a342650b39d01c64fea38ec1057a94585caf36ba8fc548282de"
     },
-    "note": "404 直领与问答奖励核对种子 ID 26038。自然背包只核对果实 ID 46038 和 1046038，售价与资产身份以固定快照为据。阶段图沿用通用回退，专属阶段图待核。26084 仅登记物品，等待当前背包果实或土地证据。"
+    "note": "404 直领与问答奖励核对种子 ID 26038。自然背包只核对果实 ID 46038 和 1046038，售价与资产身份以固定快照为据。阶段图沿用通用回退，专属阶段图待核。山茶花映射见 reviewedCamelliaPlantMapping。"
   },
   "reviewedRanchPineconeItem": {
     "itemId": 1008,

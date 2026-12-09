@@ -200,7 +200,7 @@ test('the default plan saves a reconnect delay only while opted in', async t => 
   assert.doesNotMatch(textOf(page.root), /重登延迟 \(分钟\)/);
   await setSwitch(page, label, true);
   await setInput(page, '重登延迟 (分钟)', 17);
-  assert.deepEqual((await save(page)).kickoutRelogin, { delayMinutes: 17, validUntil: '' });
+  assert.deepEqual((await save(page)).kickoutRelogin, { delayMinutes: 17, validUntil: '', maxAttempts: 0 });
   await page.reload();
   await section(page, '自动控制');
   assert.equal(input(page.root, label).checked, true);
