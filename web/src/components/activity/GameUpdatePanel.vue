@@ -93,7 +93,7 @@ onBeforeUnmount(() => store.cancelUpdateReads())
         <p>采集：{{ time(store.updateReads.evidence.data?.collectedAt) }}。缓存状态有时效，不代表此刻没有新奖励。</p>
         <ul v-if="store.updateReads.evidence.data">
           <li v-for="(source, key) in store.updateReads.evidence.data.sources" :key="key">
-            {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 已核 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && !source.outdated ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
+            {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 资料参考 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && source.currentVersion === source.latestVersion ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
           </li>
         </ul>
         <p class="update-muted">
