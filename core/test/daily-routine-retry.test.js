@@ -19,7 +19,7 @@ test('a failed daily gift is retried during the day instead of waiting for the n
   let now = Date.parse('2026-12-09T08:00:00Z');
   let day = 'synthetic-day-one';
   let pending = true;
-  let runs = 0;
+  let runs = 0; let inboxChecks = 0;
   let tick;
   class ClockDate extends Date { static now() { return now; } }
   const ctx = {
@@ -29,6 +29,7 @@ test('a failed daily gift is retried during the day instead of waiting for the n
     hasPendingDailyRoutine: () => pending,
     getLocalDateKey: () => day, pauseRemainMsNow: () => 0,
     runDailyRoutines: async () => { runs += 1; },
+    checkAndClaimEmails: async () => { inboxChecks++; },
     runBadOnceOnStartup: async () => {},
     stopDailyRoutineTimer() {},
     require: () => ({ runDogAutoFeeding: async () => {} }),
@@ -58,6 +59,7 @@ test('a failed daily gift is retried during the day instead of waiting for the n
   tick();
   await Promise.resolve();
   assert.equal(runs, 2, 'a fully completed day is not replayed');
+  assert.equal(inboxChecks, 1, 'later arrivals still trigger a mailbox check');
 
   day = 'synthetic-day-two';
   now += 60 * 1000;

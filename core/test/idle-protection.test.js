@@ -176,7 +176,7 @@ for (const pausedAtStartup of [false, true]) test(`daily routines catch up after
   let paused = pausedAtStartup; let day = 'synthetic-day-one'; let tick;
   const runs = [];
   const ctx = {
-    loginReady: true, friendSyncPaused: false, lastDailyRunDate: '', stopDailyRoutineTimer() {},
+    loginReady: true, friendSyncPaused: false, lastDailyRunDate: '', lastDailyAttemptAt: 0, DAILY_ROUTINE_RETRY_MS: 900_000, stopDailyRoutineTimer() {},
     require: name => { assert.equal(name, '../services/manual-commerce'); return { runDogAutoFeeding: async () => {} }; },
     getLocalDateKey: () => day, pauseRemainMsNow: () => paused ? 60_000 : 0,
     runDailyRoutines: async () => { if (!paused) runs.push(day); },

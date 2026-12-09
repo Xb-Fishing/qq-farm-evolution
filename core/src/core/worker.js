@@ -347,7 +347,7 @@ function isDailyRoutineEnabled() { return true; }
 async function runDailyRoutineStep(key, runner, getState, force = false) {
     if (pauseRemainMsNow() > 0) { lastDailyRunDate = ''; return; }
     const accountId = process.env.FARM_ACCOUNT_ID || '';
-    if (!force && isDailyRoutineDone(accountId, key)) return;
+    if (!force && key !== 'email_rewards' && isDailyRoutineDone(accountId, key)) return;
     await runner(force);
     const state = typeof getState === 'function' ? getState() : null;
     if (state && state.doneToday) markDailyRoutineDone(accountId, key);
@@ -2089,9 +2089,7 @@ async function getDailyGiftOverview() {
         ? await getGrowthTaskStateLikeApp()
         : { doneToday: false, completedCount: 0, totalCount: 0, tasks: [] };
 
-    const emailState = withPersistedDone('email_rewards', getEmailDailyState
-        ? getEmailDailyState()
-        : { doneToday: false, lastCheckAt: 0 });
+    const emailState = getEmailDailyState ? getEmailDailyState() : { doneToday: false, lastCheckAt: 0 };
 
     const freeGiftState = withPersistedDone('mall_free_gifts', getFreeGiftDailyState
         ? getFreeGiftDailyState()
@@ -2472,10 +2470,12 @@ function onTimer_daily_routine_interval() {
         if (!friendSyncPaused) void require('../services/manual-commerce').runDogAutoFeeding().catch(() => null);
         const today = getLocalDateKey();
         const isNewDay = today !== lastDailyRunDate;
-        const retryDue = !isNewDay && typeof hasPendingDailyRoutine === 'function'
-            && lastDailyAttemptAt > 0 && Date.now() - lastDailyAttemptAt >= DAILY_ROUTINE_RETRY_MS
-            && hasPendingDailyRoutine(process.env.FARM_ACCOUNT_ID || '');
-        if (!isNewDay && !retryDue) return;
+        if (!isNewDay && !(lastDailyAttemptAt > 0 && Date.now() - lastDailyAttemptAt >= DAILY_ROUTINE_RETRY_MS)) return;
+        if (friendSyncPaused) return;
+        if (!isNewDay && !hasPendingDailyRoutine(process.env.FARM_ACCOUNT_ID || '')) {
+            lastDailyAttemptAt = Date.now();
+            return checkAndClaimEmails().catch(() => null);
+        }
         lastDailyRunDate = today;
         lastDailyAttemptAt = Date.now();
         return runDailyRoutines(false)
