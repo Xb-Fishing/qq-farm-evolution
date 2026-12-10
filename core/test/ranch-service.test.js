@@ -2595,3 +2595,24 @@ test('count-only farm roster evidence wakes a ranch steal before a long patrol, 
   assert.equal((await f.service.automate('help')).data.action, 'cleanFriend');
   assert.equal(f.writes, 2);
 });
+
+test('牧场名单限额只推迟补查，已知好友仍按全局成熟倒计时核对货架', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendHosts.push('74');
+  f.friendRoster.push({ gid: '73' }, { gid: '74' });
+  await setOnlyAutomation(f, { friendSteal: true });
+  const due = f.time() + 4000;
+  f.friendRanches.push({ ranch_inst_id: '51', animals: [{ produce_ready_at_ms: String(due) }] });
+  assert.ok((await f.service.getFriend('73')).ok);
+  f.rosterError = Object.assign(new Error('名单额度已用完'), {
+    governedReason: 'budget_method', isGovernedRejection: true, governedRetryAt: f.time() + 60001,
+  });
+  assert.ok((await f.service.automate('steal')).data.skipped);
+  assert.equal(f.service.schedule().stealAt, due);
+  assert.deepEqual(f.friendVisits, ['73']);
+  f.advance(4000);
+  await f.service.automate('steal');
+  assert.deepEqual(f.friendVisits, ['73', '73']);
+  assert.ok(f.service.schedule().stealAt > f.time(), 'the consumed deadline cannot spin while the roster is held');
+});

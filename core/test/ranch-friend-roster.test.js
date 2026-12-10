@@ -130,3 +130,38 @@ test('500 ranch friends advance one slice per turn, keep the denied page past 90
   await get(false, false, true);
   assert.equal(enumerations, 2, 'a completed roster still expires at 90 seconds');
 });
+
+test('a manual refresh joining an automatic slice returns the full QQ list once, including via SyncAll', async () => {
+  const {types} = proto;
+  const ids = Array.from({length: 180}, (_, i) => String(22000 + i));
+  let release, enumerations = 0, syncs = 0;
+  const batches = [];
+  const waiting = new Promise(resolve => { release = resolve; });
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'fixture', knownFriends: () => [],
+    network: { getUserState: () => ({gid: '1'}), withRanchScene: fn => fn({assertCurrent() {}}),
+      async sendMsgAsync(_, method, body) {
+        let rows = [], reply = types.GetAllFriendsReply;
+        if (method === 'GetAll') { enumerations++; await waiting; }
+        else if (method === 'SyncAll') {
+          assert.equal(types.SyncAllFriendsRequest.decode(body).global_scene_id, 2);
+          syncs++; rows = ids.map(gid => ({gid})); reply = types.SyncAllFriendsReply;
+        } else {
+          const batch = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          batches.push(...batch);
+          rows = batch.map(gid => ({ gid, big_farm_status: { can_help: gid === ids.at(-1) } }));
+        }
+        return { body: reply.encode(reply.fromObject({game_friends: rows})).finish() };
+      } },
+  });
+  const auto = get(false, false, true);
+  const manual = get(false, true);
+  const alsoManual = get(false, true);
+  release();
+  assert.ok((await auto).partial);
+  const full = await manual;
+  assert.equal(full, await alsoManual);
+  assert.equal(full.partial, undefined);
+  assert.equal(full.friends.at(-1).ranchSummary.canHelp, true);
+  assert.deepEqual(batches, ids);
+  assert.deepEqual([enumerations, syncs], [1, 1]);
+});

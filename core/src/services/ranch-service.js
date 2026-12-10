@@ -154,6 +154,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let ownStage = { at: Infinity };
   let friendHintAt = Infinity;
   let friendRetryAt = 0;
+  let rosterRetryAt = 0;
   let friendDiscoveryAt = 0;
   let rosterGids = null;
   let ranchRosterScope;
@@ -192,7 +193,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const ownSlot = Number.isFinite(ownStage.at) && policyTools.SLOTS.find(slot => slot.key === ownStage.key);
     const timedFarm = ownSlot && policyTools.slotEnabled(policy, ownSlot) && !manualReviewOwns(scheduleRecord, ownSlot);
     const timedSteal = steal && !manualReviewOwns(scheduleRecord, policyTools.SLOTS.find(slot => slot.action === 'stealFriend'));
-    const knownStealAt = timedSteal ? Math.min(friendHintAt, patrol.nextStealAt()) : Infinity;
+    const shelfAt = timedSteal ? patrol.nextStealAt() : Infinity;
+    const knownStealAt = timedSteal ? Math.min(friendHintAt, shelfAt) : Infinity;
     const partial = steal && (rosterGids === null || patrol.hasUnknownTimes(rosterGids));
     const discover = timedSteal && (partial || !rosterGids?.length);
     const at = now();
@@ -202,7 +204,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
     const offset = wallNow() - at;
     const pageAt = timedSteal && readRoster.nextPageAt?.();
-    const nextSteal = Math.min(knownStealAt, discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
+    const rosterAt = Math.min(timedSteal ? friendHintAt : Infinity, discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
+    const nextSteal = Math.min(shelfAt, Math.max(rosterRetryAt, rosterAt));
     return { farm, help: policy.friendClean, steal, farmAt: timedFarm ? ownStage.at + offset : Infinity,
       knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
@@ -249,6 +252,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     ownStage = { at: Infinity };
     friendHintAt = Infinity;
     friendRetryAt = 0;
+    rosterRetryAt = 0;
     friendDiscoveryAt = 0;
     rosterGids = null;
     ranchRosterScope = undefined;
@@ -1480,6 +1484,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       // is currently out of quota. visitFriend verifies it before any action.
       if (steal) target = patrol.firstDueTarget(canVisitFriend);
       if (!target) {
+        if (steal && now() < rosterRetryAt) return { skipped: true };
         const pageAt = readRoster.nextPageAt?.();
         if (steal && rosterGids?.length && !patrol.hasUnknownTimes(rosterGids)
           && friendHintAt > now() && (!pageAt || pageAt > wallNow())) return { skipped: true };
@@ -1527,8 +1532,13 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const deferred = ['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason);
       if (deferred) nextCursor = cursor;
       else if (target) patrol.unavailable(target.gid);
-      if (steal && (deferred || !target)) friendRetryAt = now() + randomInterval(3000, 12_000);
       noteAutoStatus(slot, reason, state.revision, { friendName: target?.name, failure });
+      if (steal && failure.ranchStage === 'friendRoster' && failure.isGovernedRejection && failure.governedReason === 'budget_method') {
+        const retry = readRoster.nextPageAt?.() || failure.governedRetryAt;
+        rosterRetryAt = now() + (retry > wallNow() ? retry - wallNow() : randomInterval(2000, 4000));
+        return { skipped: true };
+      }
+      if (steal && (deferred || !target)) friendRetryAt = now() + randomInterval(3000, 12_000);
       if (reason === 'friend_unavailable') return { skipped: true };
       throw failure;
     } finally {

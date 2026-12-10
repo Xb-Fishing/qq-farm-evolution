@@ -546,9 +546,9 @@ function handleFriendEnterError(gid, friendName, error) {
 // ===== 复合读取独立观测（2026-10-13 预算自旋收口）=====
 // 每次 getAllFriends 建立一次性观测闭包：只记录本次复合调用是否遇到
 // 结构化预算拒绝、是否部分结果（QQ 分批有批次被吞错）、内部逻辑尝试
-// 次数，并在唯一出口（成功/失败/编码前失败）恰好报告一次。观察回调
-// 异常不得改变业务结果；返回形状、部分成功、内部尝试顺序与错误文案
-// 全部保持。治理拒绝的识别只认 network.js 唯一构造点的结构化标记，
+// 次数，并在唯一出口（成功/失败/编码前失败）恰好报告一次。分片结果
+// 另带续查时刻，只有整份名册核实后才带 completeGids。观察回调异常
+// 不影响业务结果。治理拒绝只认 network.js 构造的结构化标记，
 // 不做文案匹配。
 function createFriendReadObservation(requestTimeout, paged) {
   const rebuiltErrors = new WeakSet();
@@ -666,8 +666,8 @@ async function fetchQqFriendsByKnownGids(obs = null) {
       }
       obs?.markPartial();
       if (getGovernedRejectionInfo(err)) {
-        if (!obs?.paged) throw err;
         if (scan) scan.nextAt = Math.max(Number(err.governedRetryAt) || 0, nextRosterPageAt(Date.now()));
+        if (!obs?.paged || !allFriends.length) throw err;
         break;
       }
       if (scan && err.isServerBusinessError && /(?:method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口)/i.test(err.message)) {
@@ -813,7 +813,7 @@ function getRosterSnapshot() {
  * { ok, governedRejection, governedReasons, ordinaryFailure, partial, attempts }。
  * 可选 requestTimeout 在每批及备用请求前检查调用方期限。
  * 回调异常不影响业务。
- * 原参数与返回形状不变，既有调用方零变化。
+ * 自动调度传入 paged 后，每次只消费一段新摘要；手动读取会要求整表。
  */
 async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout, { paged = false } = {}) {
   const reqSeq = ++rosterReqSeq; // 本请求序号；仅成功出口可发布快照

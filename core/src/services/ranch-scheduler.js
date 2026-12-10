@@ -50,7 +50,7 @@ function createRanchScheduler(options) {
     const schedule = getRanchSchedule();
     if (options.ready() && schedule.steal) {
       const known = Number.isFinite(schedule.knownStealAt) ? schedule.knownStealAt : 0;
-      if (known !== lastKnownAt) {
+      if (lastKnownAt === undefined || Boolean(known) !== Boolean(lastKnownAt) || Math.abs(known - lastKnownAt) >= 1000) {
         lastKnownAt = known;
         options.onStatus?.(known ? 'maturity' : 'discover', 'steal', known);
       }

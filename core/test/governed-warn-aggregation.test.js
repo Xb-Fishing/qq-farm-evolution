@@ -302,27 +302,27 @@ test('real QQ batch and two summary catch signatures have bounded warnings and i
     await h.orchestrator.refreshFriendRipeSchedule({ force: true }); h.clock.now += 100;
   }
   assert.equal(h.state.composites.length, 5);
-  assert.equal(h.state.attempts.length, 20); assert.equal(h.state.sends.length, 0);
+  assert.equal(h.state.attempts.length, 1); assert.equal(h.state.sends.length, 0);
   assert.deepEqual(h.state.logs.filter(r => r.warn).map(r => r.entry), ['qq_batch', 'summary_refresh']);
   h.clock.now = stateOf(h).gate.blockedUntil;
   await h.orchestrator.checkFriends({ onlySteal: true });
   const warnings = h.state.logs.filter(r => r.warn);
   assert.ok(warnings.some(r => r.entry === 'summary_check'));
-  assert.equal(h.state.composites.length, 6); assert.equal(h.state.attempts.length, 24);
+  assert.equal(h.state.composites.length, 6); assert.equal(h.state.attempts.length, 2);
 });
 
 test('mixed rebuilt QQ errors keep original ordinary warning and independently aggregate actual structured categories', async t => {
   const h = makeHarness(t, { platform: 'qq' });
   h.state.summaryHandler = method => {
-    if (method === 'GetGameFriends') throw governed('budget_total');
-    if (method === 'SyncAll') throw governed('budget_method');
-    throw new Error('ordinary GetAll synthetic');
+    if (method === 'GetGameFriends') throw new Error('ordinary batch failure');
+    if (method === 'SyncAll') throw new Error('ordinary SyncAll synthetic');
+    throw governed('budget_method');
   };
   await h.orchestrator.refreshFriendRipeSchedule({ force: true });
   const warnings = h.state.logs.filter(r => r.warn);
-  assert.ok(warnings.some(r => r.event === 'governed_warn_aggregated' && r.reason === 'budget_total'));
+  assert.ok(warnings.some(r => r.message.includes('ordinary batch failure')));
   assert.ok(warnings.some(r => r.event === 'governed_warn_aggregated' && r.reason === 'budget_method'));
-  assert.ok(warnings.some(r => !r.event && r.message.includes('ordinary GetAll synthetic')));
+  assert.ok(warnings.some(r => !r.event && r.message.includes('ordinary SyncAll synthetic')));
   assert.equal(stateOf(h).gate.level, 1);
   assert.equal(h.state.attempts.length, 3);
 });

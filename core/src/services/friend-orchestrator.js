@@ -143,7 +143,8 @@ const friendSummaryDueByGid = new Map();
 // 分离——读取门只约束两个摘要入口的 getAllFriends；已有可靠到点目标不经此门，
 // 直接经既有 visitFriendForSteal 派发，零新增前置等待。
 //  - 门结算按"本次复合调用"归属：遇到任一结构化预算拒绝（即使部分返回或
-//    兜底成功）只推进一档；无拒绝的部分结果/普通失败中性；干净完整成功复位。
+//    兜底成功）只推进一档；QQ 分片的方法额度单独按可用时刻续查。
+//    无拒绝的部分结果/普通失败中性；干净完整成功复位。
 //  - 阶梯：2-4s / 4-8s / 8-16s / 20-30s 抖动（上限 30 秒）。跳过不延期、
 //    不刷新成功时间。
 //  - 权威代次 friendReadLifecycleSeq：start/stopFriendCheckLoop 各推进一次，
@@ -1894,6 +1895,7 @@ async function refreshFriendRipeSchedule(options = {}) {
     return true;
   } catch (err) {
     wireGovernedSummaryWarn('summary_refresh', err, roundSeq, summaryReadPending ? summaryObservation : null, `刷新成熟时刻失败: ${err.message}`);
+    if (externalSchedulerMode && roundSeq === friendReadLifecycleSeq && summaryObservation?.nextPageAt) armStealWakeForWorker();
     return false;
   } finally {
     if (checkingPlaceholder === placeholderOwner) {

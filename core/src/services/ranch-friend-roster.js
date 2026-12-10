@@ -14,8 +14,8 @@ function gidOf(value) {
   try { return positiveId(typeof value === 'object' && value !== null ? String(value) : value, '好友'); } catch { return ''; }
 }
 
-// Large rosters can exceed a single scene lease. Keep the cursor only
-// after a checked reply, and publish the roster after the last lease restores.
+// Advance only on a checked reply. Automation yields after one lease; manual
+// refresh joins that scan and waits for the remaining pages before returning.
 function createRanchFriendRoster({ network, types, platform, knownFriends, origin, now = Date.now, onRead }) {
   let saved, progress, pending;
   async function request(method, params) {
@@ -134,7 +134,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       if (pending === task) pending = undefined;
     }
   }
-  getFriends.nextPageAt = () => progress?.scope === origin() ? progress.nextAt : 0;
+  getFriends.nextPageAt = () => progress && progress.scope === origin() ? progress.nextAt : 0;
   return getFriends;
 }
 module.exports = { createRanchFriendRoster };
