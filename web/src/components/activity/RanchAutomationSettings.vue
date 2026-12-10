@@ -122,14 +122,9 @@ const routineActions = [
           <input v-model="draft.enabled" class="automation-switch" type="checkbox" role="switch">
           <span>启用牧场自动化</span>
         </label>
-        <label class="automation-interval">
-          <span>常规轮巡参考间隔</span>
-          <input v-model.number="draft.intervalMinutes" type="number" min="2" max="60" required>
-          <span class="automation-unit">分钟</span>
-        </label>
       </div>
       <p class="automation-note">
-        自家项目按随机间隔轮巡，动物生产、成熟或牧草将耗尽时会提前检查。农场收获和请求预算会影响实际时间。
+        自家牧场在「农场」倒计时到点时检查。动物生产、成熟和牧草耗尽时间会提前唤醒这一轮。
       </p>
 
       <div class="automation-cards">
@@ -227,7 +222,7 @@ const routineActions = [
           收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友清理跟随农场帮助时段。偷取按好友产物时间和采摘延迟安排，缺少时间的好友分批探访。两项都遵守好友黑名单和静默时段。
+          好友清理跟随「帮助」倒计时，采摘跟随「偷菜」倒计时。已知产物时间会提前唤醒偷菜检查，缺少时间的好友分批探访。两项都遵守好友黑名单和静默时段。
         </p>
         <details v-if="draft.friendSteal" class="automation-note">
           <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>
@@ -455,17 +450,12 @@ details[open] > summary .automation-chevron {
   border-radius: 12px;
   background: var(--surface-1, #fff);
 }
-.automation-interval,
 .automation-control {
   display: flex;
   min-height: 44px;
   align-items: center;
   gap: 9px;
 }
-.automation-interval input {
-  width: 66px;
-}
-.automation-unit,
 .automation-note {
   color: var(--automation-muted);
 }

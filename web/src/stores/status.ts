@@ -26,6 +26,7 @@ interface DailyGiftsResponse {
 
 export const useStatusStore = defineStore('status', () => {
   const status = ref<any>(null)
+  const statusReceivedAt = ref(0)
   const logs = ref<any[]>([])
   const accountLogs = ref<any[]>([])
   const dailyGifts = ref<DailyGiftsResponse | null>(null)
@@ -60,6 +61,7 @@ export const useStatusStore = defineStore('status', () => {
   })
 
   function normalizeStatusPayload(input: any) {
+    statusReceivedAt.value = Date.now()
     return (input && typeof input === 'object') ? { ...input } : {}
   }
 
@@ -70,6 +72,7 @@ export const useStatusStore = defineStore('status', () => {
     statusScopeEpoch += 1
     fetchStatusSeq = 0
     status.value = null
+    statusReceivedAt.value = 0
     statusAccountId.value = ''
     logs.value = []
     accountLogs.value = []
@@ -400,6 +403,7 @@ export const useStatusStore = defineStore('status', () => {
 
   return {
     status,
+    statusReceivedAt,
     statusAccountId,
     currentStatusReady,
     logs,

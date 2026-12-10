@@ -230,7 +230,7 @@ function workerEntry(h) {
   const sandbox = { ...b, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
     unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false, stealTaskRunning: false,
     nextFarmRunAt: h.clock.now + 1e9, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
-    STEAL_IDLE_MS: 60000, OWN_HARVEST_RESERVE_MS: 10000,
+    STEAL_REDISCOVERY_MAX_MS: 480000, OWN_HARVEST_RESERVE_MS: 10000,
     PRIORITY_SUMMARY_FLOOR_MIN_MS: 60000, PRIORITY_SUMMARY_FLOOR_MAX_MS: 120000,
     getPauseRemainMs: () => h.state.pause, markIdleQuietUntil: () => {}, pauseAceReports: () => {}, resumeAceReports: () => {},
     getIdleProtectionUntil: () => 0,
@@ -244,7 +244,11 @@ function workerEntry(h) {
     isTransientNetworkError: () => false, runOwnHarvestStrike: async () => {},
     runFarmTick: async () => {}, runHelpTick: async () => {},
   };
-  return vm.runInNewContext(`${source.slice(from, to)  }\n;({runUnifiedTick,armStealWake,runStealTick})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
+  const checks = source.slice(source.indexOf('function helpExperienceCapped('), source.indexOf('function nextCheckStatus('));
+  const resolveDue = source.slice(source.indexOf('function resolveStealDueAt('), source.indexOf('function nextScheduledStealAt('));
+  return vm.runInNewContext(`${checks}
+${resolveDue}
+${source.slice(from, to)}\n;({runUnifiedTick,armStealWake,runStealTick})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
 }
 function dueFriend(gid, seconds, extra = {}) {
   return { gid, name: `合成好友${  gid}`, level: 10, plant: { ripe_time_sec: seconds, ...extra } };

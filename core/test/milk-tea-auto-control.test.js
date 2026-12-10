@@ -42,7 +42,7 @@ test('current unified caller ignores every retired activity flag while preservin
     getAutomation: () => auto, ownHarvestDueAt: () => 0, nextScheduledStealAt: () => now + 600000,
     nextFarmRunAt: now + 600000, nextHelpRunAt: now + 600000, nextActivityRewardsAt: () => now,
     nextStealRunAt: now + 600000,
-    stealIsImminent: () => false, stealIsDue: () => false, markStealDueAt() {}, STEAL_IDLE_MS: 86400000,
+    stealIsImminent: () => false, stealIsDue: () => false, markStealDueAt() {}, STEAL_REDISCOVERY_MAX_MS: 480000,
     ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false, OWN_HARVEST_RESERVE_MS: 10000,
     // 真实 runAutomaticMilkTea 依赖注入的真实仓库背包读取在沙箱内的占位（原断言不变）
     getBag: async () => ({}), getBagItems: () => [],
@@ -51,7 +51,8 @@ test('current unified caller ignores every retired activity flag while preservin
       return { runAutomaticMilkTea: async deps => { assert.equal(deps.canRun(), true); calls++; } };
     },
   };
-  vm.createContext(sandbox); vm.runInContext(source.slice(start, end + 2), sandbox);
+  const clocks = source.slice(source.indexOf('function helpExperienceCapped('), source.indexOf('function nextCheckStatus('));
+  vm.createContext(sandbox); vm.runInContext(clocks + '\n' + source.slice(start, end + 2), sandbox);
   await sandbox.runUnifiedTick(); assert.equal(calls, 0);
   auto.task = true; auto.milk_tea_auto_rewards = false;
   await sandbox.runUnifiedTick(); assert.equal(calls, 0);

@@ -3,6 +3,7 @@ import { storeToRefs } from 'pinia'
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import RanchPanel from '@/components/activity/RanchPanel.vue'
+import CheckCountdowns from '@/components/CheckCountdowns.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useAccountStore } from '@/stores/account'
 import { useRanchStore } from '@/stores/ranch'
@@ -74,7 +75,7 @@ function refresh() {
         <div class="flex shrink-0 flex-wrap items-center gap-2">
           <RouterLink
             to="/personal"
-            class="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-white/10 px-3 text-sm text-emerald-50 transition hover:bg-white/20"
+            class="min-h-10 inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3 text-sm text-emerald-50 transition hover:bg-white/20"
           >
             <span class="i-carbon-sprout" />
             返回农场
@@ -105,7 +106,7 @@ function refresh() {
         </article>
       </div>
 
-      <div class="grid gap-2 rounded-xl bg-white p-3 shadow-sm dark:bg-gray-800 sm:grid-cols-3">
+      <div class="grid gap-2 rounded-xl bg-white p-3 shadow-sm sm:grid-cols-3 dark:bg-gray-800">
         <div class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
           <span class="i-fas-horse text-emerald-500" />
           幼崽库存 <strong class="tabular-nums">{{ connected ? cubTotal : '—' }}</strong>
@@ -117,10 +118,13 @@ function refresh() {
         <div class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
           <span class="i-fas-gift text-rose-500" />
           每日礼包
-          <button type="button" class="font-semibold underline" :class="giftReady ? 'text-rose-500' : 'text-gray-500'" :disabled="ranch.loading || ranch.operating || ranch.preparing || ranch.acknowledging" @click="panel?.refresh('mallGift')">{{ ranch.mallGiftLabel }}</button>
+          <button type="button" class="font-semibold underline" :class="giftReady ? 'text-rose-500' : 'text-gray-500'" :disabled="ranch.loading || ranch.operating || ranch.preparing || ranch.acknowledging" @click="panel?.refresh('mallGift')">
+            {{ ranch.mallGiftLabel }}
+          </button>
         </div>
       </div>
 
+      <CheckCountdowns />
       <RanchPanel ref="panel" :account-id="String(currentAccountId)" />
     </template>
   </section>
@@ -162,7 +166,9 @@ function refresh() {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
 }
 .ranch-metric {
-  transition: transform 0.18s ease, box-shadow 0.18s ease;
+  transition:
+    transform 0.18s ease,
+    box-shadow 0.18s ease;
 }
 .ranch-metric:hover {
   transform: translateY(-2px);

@@ -4,6 +4,7 @@ import { storeToRefs } from 'pinia'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
 import AccountModal from '@/components/AccountModal.vue'
+import CheckCountdowns from '@/components/CheckCountdowns.vue'
 import SessionRuntimeStatus from '@/components/SessionRuntimeStatus.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -13,6 +14,7 @@ import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
 import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory } from '@/utils/automation-observability'
+import { formatDuration } from '@/utils/duration'
 import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 
 const statusStore = useStatusStore()
@@ -280,39 +282,11 @@ const fertilizerOrganic = computed(() => dashboardItems.value.find((item: any) =
 const collectionNormal = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 3001))
 const collectionRare = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 3002))
 
-const nextFarmCheck = ref('--:--:--')
-const nextHelpCheck = ref('--:--:--')
-const nextStealCheck = ref('--:--:--')
-const nextStealKnown = ref('')
 const localUptime = ref(0)
-
-let localNextFarmRemainSec = 0
-let localNextHelpRemainSec = 0
-let localNextStealKnownRemainSec = 0
-// 倒计时解耦：服务端的 nextChecks 是调度变量，每次 tick 都会重排（偷菜跑完
-// 重排、降速地板、观察窗切换等十几处赋值点）。本地记绝对到期时刻，服务端
-// 新值只在「更早」或「旧时刻已过期」时接受——显示单调递减，不再来回跳。
-let localFarmDeadlineMs = 0
-let localHelpDeadlineMs = 0
-let localStealDeadlineMs = 0
-function mergeDeadlineMs(prevMs: number, remainSec: number) {
-  if (remainSec <= 0)
-    return 0
-  const nextMs = Date.now() + remainSec * 1000
-  if (prevMs <= Date.now() || nextMs < prevMs)
-    return nextMs
-  return prevMs
-}
-function remainFromDeadlineMs(deadlineMs: number) {
-  return deadlineMs > 0 ? Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000)) : 0
-}
-const helpExpCapped = ref(false)
 const slowdownActive = ref(false)
 const slowdownRemainSec = ref(0)
 const slowdownDelaySec = ref(0)
 const slowdownClearing = ref(false)
-const stealPending = ref(false)
-const stealTimePartial = ref(false)
 
 interface WatchlistRipe {
   gid: number
@@ -379,30 +353,15 @@ async function clearSlowdown() {
     slowdownClearing.value = false
   }
 }
-let localNextStealRemainSec = 0
 
 function resetDashboardState() {
   lastBagFetchAt.value = 0
   localUptime.value = 0
-  localNextFarmRemainSec = 0
-  localNextHelpRemainSec = 0
-  localNextStealRemainSec = 0
-  localNextStealKnownRemainSec = 0
-  localFarmDeadlineMs = 0
-  localHelpDeadlineMs = 0
-  localStealDeadlineMs = 0
   lastRipeAtByGid.clear()
-  stealPending.value = false
-  stealTimePartial.value = false
-  helpExpCapped.value = false
   slowdownActive.value = false
   slowdownRemainSec.value = 0
   slowdownDelaySec.value = 0
   watchlistRipe.value = []
-  nextFarmCheck.value = '--:--:--'
-  nextHelpCheck.value = '--:--:--'
-  nextStealCheck.value = '--:--:--'
-  nextStealKnown.value = ''
 }
 
 const OP_META: Record<string, { label: string, icon: string, color: string }> = {
@@ -449,14 +408,9 @@ function formatBucketTime(item: any) {
   return `${(Number(item.count || 0) / 3600).toFixed(1)}h`
 }
 
-function updateCountdowns() {
-  if (currentAccountDisconnected.value) {
-    nextFarmCheck.value = '账号未登录'
-    nextHelpCheck.value = '账号未登录'
-    nextStealCheck.value = '账号未登录'
+function updateRuntimeCounters() {
+  if (currentAccountDisconnected.value)
     return
-  }
-
   localUptime.value++
 
   if (slowdownActive.value && slowdownRemainSec.value > 0) {
@@ -464,75 +418,10 @@ function updateCountdowns() {
     if (slowdownRemainSec.value <= 0)
       slowdownActive.value = false
   }
-
-  localNextFarmRemainSec = remainFromDeadlineMs(localFarmDeadlineMs)
-  if (localNextFarmRemainSec > 0) {
-    nextFarmCheck.value = formatDuration(localNextFarmRemainSec)
-  }
-  else {
-    nextFarmCheck.value = '检查中...'
-  }
-
-  localNextHelpRemainSec = remainFromDeadlineMs(localHelpDeadlineMs)
-  if (localNextHelpRemainSec > 0) {
-    nextHelpCheck.value = formatDuration(localNextHelpRemainSec)
-  }
-  else {
-    nextHelpCheck.value = '检查中...'
-  }
-
-  localNextStealRemainSec = remainFromDeadlineMs(localStealDeadlineMs)
-  if (stealPending.value && localNextStealRemainSec > 0) {
-    nextStealCheck.value = `抢收重试 ${formatDuration(localNextStealRemainSec)}`
-  }
-  else if (stealPending.value) {
-    nextStealCheck.value = '正在抢收...'
-  }
-  else if (localNextStealRemainSec > 0) {
-    nextStealCheck.value = formatDuration(localNextStealRemainSec)
-  }
-  else {
-    nextStealCheck.value = '检查中...'
-  }
-
-  if (localNextStealKnownRemainSec > 0)
-    localNextStealKnownRemainSec--
-
-  const knownIsScheduledCheck = localNextStealRemainSec > 0
-    && Math.abs(localNextStealKnownRemainSec - localNextStealRemainSec) <= 2
-  if (!stealPending.value && localNextStealKnownRemainSec > 0 && !knownIsScheduledCheck) {
-    nextStealKnown.value = `全局已知最早成熟 ${formatDuration(localNextStealKnownRemainSec)}`
-  }
-  else if (!stealPending.value && stealTimePartial.value) {
-    nextStealKnown.value = '部分好友成熟时刻不可见'
-  }
-  else {
-    nextStealKnown.value = ''
-  }
 }
 
 watch(status, (newVal) => {
   if (newVal?.nextChecks) {
-    stealTimePartial.value = String((newVal as any).status?.platform || '').toLowerCase() === 'wx'
-    // stealPending 语义切换（正常 <-> 抢收重试）时重置到期时刻，其余情况单调合并
-    const pendingSwitched = stealPending.value !== (newVal.nextChecks.stealPending === true)
-    stealPending.value = newVal.nextChecks.stealPending === true
-    if (pendingSwitched)
-      localStealDeadlineMs = 0
-    localFarmDeadlineMs = mergeDeadlineMs(localFarmDeadlineMs, newVal.nextChecks.farmRemainSec || 0)
-    localHelpDeadlineMs = mergeDeadlineMs(localHelpDeadlineMs, newVal.nextChecks.helpRemainSec || 0)
-    localNextFarmRemainSec = remainFromDeadlineMs(localFarmDeadlineMs)
-    localNextHelpRemainSec = remainFromDeadlineMs(localHelpDeadlineMs)
-    localStealDeadlineMs = mergeDeadlineMs(
-      localStealDeadlineMs,
-      stealPending.value
-        ? (newVal.nextChecks.stealRetryRemainSec || 0)
-        : (newVal.nextChecks.stealRemainSec || 0),
-    )
-    localNextStealRemainSec = remainFromDeadlineMs(localStealDeadlineMs)
-    // 全局已知最早成熟是信息参考（非调度承诺），照单更新
-    localNextStealKnownRemainSec = newVal.nextChecks.stealKnownRemainSec || 0
-    helpExpCapped.value = newVal.nextChecks.helpExpCapped === true
     slowdownActive.value = newVal.slowdown?.active === true
     slowdownRemainSec.value = newVal.slowdown?.remainSec || 0
     slowdownDelaySec.value = newVal.slowdown?.recommendedDelaySec || 0
@@ -541,27 +430,12 @@ watch(status, (newVal) => {
       watchlistWindowMinutes.value = wakeMin
     if (Array.isArray(newVal.watchlistRipe))
       watchlistRipe.value = newVal.watchlistRipe
-    updateCountdowns()
+    updateRuntimeCounters()
   }
 
   if (newVal?.uptime !== undefined)
     localUptime.value = newVal.uptime
 }, { deep: true })
-
-function formatDuration(seconds: number) {
-  if (seconds <= 0)
-    return '00:00:00'
-
-  const days = Math.floor(seconds / 86400)
-  const hours = Math.floor((seconds % 86400) / 3600)
-  const minutes = Math.floor((seconds % 3600) / 60)
-  const remainSeconds = Math.floor(seconds % 60)
-  const pad = (value: number) => value.toString().padStart(2, '0')
-
-  if (days > 0)
-    return `${days}天 ${pad(hours)}:${pad(minutes)}:${pad(remainSeconds)}`
-  return `${pad(hours)}:${pad(minutes)}:${pad(remainSeconds)}`
-}
 
 function getLogTagClass(tag: string) {
   if (tag === '错误')
@@ -874,7 +748,7 @@ onMounted(async () => {
 // Auto refresh fallback every 10s (WS 断开或启用筛选时回退 HTTP)
 useIntervalFn(refresh, 10000)
 // Countdown timer (every 1s)
-useIntervalFn(updateCountdowns, 1000)
+useIntervalFn(updateRuntimeCounters, 1000)
 </script>
 
 <template>
@@ -1181,55 +1055,7 @@ useIntervalFn(updateCountdowns, 1000)
       </div>
 
       <div class="min-w-0 flex flex-col gap-5">
-        <div class="ui-card flex flex-col rounded-lg p-5">
-          <h3 class="mb-4 flex items-center gap-2 text-lg font-medium">
-            <div class="i-carbon-hourglass" />
-            <span>下次检查倒计时</span>
-          </h3>
-          <div class="flex flex-col justify-center gap-4">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-                <div class="i-carbon-sprout text-lg text-green-500" />
-                <span>农场</span>
-              </div>
-              <div class="text-lg font-bold font-mono">
-                {{ nextFarmCheck }}
-              </div>
-            </div>
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-                <div class="i-carbon-user-multiple text-lg text-blue-500" />
-                <span>帮助</span>
-                <span
-                  v-if="helpExpCapped"
-                  class="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
-                  title="今日帮助经验已达上限，帮忙全停，跨日（北京时间 0 点）自动恢复"
-                >经验上限</span>
-              </div>
-              <div class="text-lg font-bold font-mono" :class="helpExpCapped ? 'text-amber-500' : ''">
-                {{ nextHelpCheck }}
-              </div>
-            </div>
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-                <div class="i-carbon-run text-lg text-orange-500" />
-                <span>偷菜</span>
-              </div>
-              <div class="flex flex-col items-end">
-                <div class="text-lg font-bold font-mono">
-                  {{ nextStealCheck }}
-                </div>
-                <div
-                  v-if="nextStealKnown"
-                  class="max-w-36 text-right text-[11px] text-gray-400"
-                  title="这是所有已获取好友中的最早成熟墙钟，不代表刚刚偷取的好友，也不是下次检查时间"
-                >
-                  {{ nextStealKnown }}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <CheckCountdowns />
 
         <div class="ui-card flex-1 rounded-lg p-5">
           <h3 class="mb-3 flex items-center gap-2 text-lg font-medium">

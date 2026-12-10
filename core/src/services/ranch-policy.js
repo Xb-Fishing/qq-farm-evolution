@@ -1,8 +1,9 @@
 'use strict';
 const model = require('./ranch-model');
+const { CONFIG } = require('../config/config');
 
 const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: true, clean: true, tasks: true,
-  intervalMinutes: 5, smartFeed: false, grassEnabled: false, grassDailyLimit: 0, grassReserve: 0,
+  smartFeed: false, grassEnabled: false, grassDailyLimit: 0, grassReserve: 0,
   placeEnabled: false, cubId: '', ranchId: '', cubDailyLimit: 0, cubReserve: 0,
   buyEnabled: false, shopId: '5', goodsId: '', purchaseCount: 1, currencyId: '1007', currencyDailyLimit: 0, currencyReserve: 0,
   stockCoop: false, stockShed: false, buyMissingCubs: true, stockBudgetMode: 'live', eggSale: false,
@@ -84,8 +85,8 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
   }
-  if (result.intervalMinutes < 2 || result.intervalMinutes > 60 || result.purchaseCount < 1 || result.purchaseCount > 99)
-    throw new Error('巡检间隔应为2至60分钟，购买数量应为1至99');
+  if (result.purchaseCount < 1 || result.purchaseCount > 99)
+    throw new Error('购买数量应为1至99');
   if (!['5', '6'].includes(result.shopId) || !['1007', '1002', '1005', '1008', '7002'].includes(result.currencyId))
     throw new Error('牧场商店或货币无效');
   const parkedGrass = previous?.grassEnabled && !previous.grassDailyLimit;
@@ -267,7 +268,7 @@ function chooseStock(policy, state, type, usage) {
   return { reason };
 }
 
-function feedDemand(state, intervalMinutes) {
+function feedDemand(state) {
   const rooms = state.facilities.filter(row => row.moduleType === 6 || row.moduleType === 7);
   const machines = state.facilities.filter(row => row.moduleType === 8);
   if (new Set([...rooms, ...machines].map(row => row.id)).size !== rooms.length + machines.length)
@@ -291,6 +292,7 @@ function feedDemand(state, intervalMinutes) {
   }
   if (!animals) return { reason: 'no_animals' };
 
+  const farmTurnSeconds = BigInt(Math.ceil((CONFIG.farmCheckIntervalMax || CONFIG.farmCheckInterval || 12000) / 1000));
   const deficits = [];
   let ready = false;
   for (const machine of machines) {
@@ -308,7 +310,7 @@ function feedDemand(state, intervalMinutes) {
     if (deficit <= 0n) continue;
     const remaining = /^\d+$/.test(String(feed.remainingSec)) ? BigInt(feed.remainingSec) : null;
     const urgent = blocked || feed.count === 0
-      || (remaining !== null && remaining > 0n && remaining <= BigInt(intervalMinutes * 60));
+      || (remaining !== null && remaining > 0n && remaining <= farmTurnSeconds);
     deficits.push({ machine, deficit, remaining, urgent });
   }
   if (!deficits.length) return { reason: ready ? 'grass_sufficient' : 'no_facility' };
@@ -327,7 +329,7 @@ function feedDemand(state, intervalMinutes) {
 
 function chooseSmartFeed(policy, state) {
   if (!policy.smartFeed) return {};
-  const { deficits, reason } = feedDemand(state, policy.intervalMinutes);
+  const { deficits, reason } = feedDemand(state);
   if (reason) return { reason };
   if (!/^\d+$/.test(String(state.grass))) return { reason: 'facility_unconfirmed' };
   const inventory = BigInt(state.grass);

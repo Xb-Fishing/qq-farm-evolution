@@ -248,12 +248,17 @@ test('the steal dashboard clock does not masquerade own-crop maturity as friend 
 });
 
 test('dashboard exposes the next real steal check separately from known maturity', () => {
-  const start = src.indexOf('const stealDue = resolveStealDueAt(now)');
-  const end = src.indexOf('const slowdownNow', start);
-  const body = src.slice(start, end);
-  assert.match(body, /const stealKnownRemainSec = stealDue > now/);
-  assert.match(body, /const stealCheckAt = nextScheduledStealAt\(\)/);
-  assert.match(body, /const stealRemainSec = !stealPending && stealCheckAt > now/);
+  const status = src.slice(src.indexOf('function nextCheckStatus('), src.indexOf('function onRanchScheduleChanged'));
+  const render = vm.runInNewContext(`${status}
+nextCheckStatus`);
+  const checks = { farmAt: 33000, helpAt: 411000, stealAt: 267000, knownStealAt: 3601000, stealEnabled: true };
+  const normal = render(1000, checks, 0);
+  assert.deepEqual([normal.farmRemainSec, normal.helpRemainSec, normal.stealRemainSec, normal.stealKnownRemainSec], [32, 410, 266, 3600]);
+  const retry = render(1000, { ...checks, knownStealAt: 500 }, 300000);
+  assert.deepEqual([retry.stealPending, retry.stealRemainSec, retry.stealRetryRemainSec], [true, 0, 300]);
+  const sync = src.slice(src.indexOf('function syncStatus()'), src.indexOf('stats.automation = getAutomation()', src.indexOf('function syncStatus()')));
+  assert.match(sync, /sharedCheckTimes\(now,/);
+  assert.match(sync, /stats\.nextChecks = nextCheckStatus\(/);
 });
 
 test('existing manual and detail friend entries feed clocks and immediately re-arm scheduling', () => {
@@ -424,6 +429,7 @@ function extractRevenueEntrySource() {
   take('function clearSentinel()', '// 偷菜 due 连续', 'sentinel block');
   take('function scheduleSentinelTimer(', 'async function onSentinelPreEnterTimer', 'sentinel timer bridge');
   take('async function onSentinelPreEnterTimer', '// Persistent-session data capsule.', 'sentinel pre-entry callback');
+  take('function helpExperienceCapped(', 'function nextCheckStatus(', 'shared clocks');
   take('async function runStealTick', '// ==================== 统一调度器', 'runStealTick');
   take('async function runUnifiedTick', 'function scheduleUnifiedNextTick', 'runUnifiedTick');
   return `${slices.join('\n')}\n;({ handleApiCall, runOwnHarvestStrike, runStealTick, runUnifiedTick, runSentinelStrike, armMaturitySentinel, clearSentinel })`;
@@ -491,7 +497,7 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       nextFarmRunAt: Date.now() + 60_000,
       nextHelpRunAt: Date.now() + 60_000,
       STEAL_IDLE_MS: 24 * 60 * 60_000,
-      nextScheduledStealAt: () => Date.now() - 1000,
+      nextScheduledStealAt: () => Date.now() - 1000, resolveStealDueAt: () => Date.now() - 1000,
       stealIsDue: () => true,
       stealIsImminent: () => false,
       runFarmTick: async () => { throw new Error('farm tick must not run in this test'); },

@@ -92,7 +92,7 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
   }
 
   function retain(candidates) {
-    const gids = new Set(candidates.map(row => row.gid));
+    const gids = new Set(candidates);
     for (const gid of visits.keys()) if (!gids.has(gid)) visits.delete(gid);
   }
 
@@ -111,7 +111,7 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
     return due;
   }
 
-  function select(candidates, cursor, { steal, help, discover }, revisitMs) {
+  function select(candidates, cursor, { steal, help, discover }) {
     const at = now();
     const local = wallNow();
     const delay = steal ? stealDelay() : 0;
@@ -127,7 +127,7 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
       const due = stealAt(visit, delay);
       const signaled = (help && (visit?.canHelp || (fresh && hint.canHelp)))
         || (steal && fresh && hint.canSteal && !visit?.shelves.size);
-      const scout = discover && (!visit || (at - visit.checkedAt >= revisitMs && !(steal && Number.isFinite(due))));
+      const scout = discover && (!visit || (at > visit.checkedAt && !(steal && Number.isFinite(due))));
       let rank;
       if (steal && due <= at) rank = 0;
       else if (signaled) rank = targetedTurns < 3 ? 1 : 2;
@@ -140,6 +140,13 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
       }
     }
     return selected || { target: null, nextCursor: cursor };
+  }
+
+  function hasUnknownTimes(gids) {
+    return gids.some(gid => {
+      const visit = visits.get(gid);
+      return !visit || (!Number.isFinite(visit.maturesAt) && !visit.shelves.size);
+    });
   }
 
   function upcoming() {
@@ -167,7 +174,7 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
         wallAt: 0, shelves: new Map(), canHelp: false });
     }
   }
-  return { observe, consume, unavailable, retain, select, finishTurn, nextStealAt, upcoming, eligibleShelf, transitions, reset };
+  return { observe, consume, unavailable, retain, select, finishTurn, nextStealAt, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
 }
 
 module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, createFriendPatrol };

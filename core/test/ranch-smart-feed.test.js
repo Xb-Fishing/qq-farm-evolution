@@ -67,7 +67,7 @@ test('uses complete active-room occupancy to set the target, never guessing a co
 });
 
 test('prefers verified urgent machines and buys a single shared shortfall within exact shop and wallet bounds', () => {
-  const facilities = [room('11', 4), machine('22', 97), machine('23', 90, 100, '30')];
+  const facilities = [room('11', 4), machine('22', 97), machine('23', 90, 100, '2')];
   const existing = chooseSmartFeed(smart, state({ facilities, grass: '7', goods: null }));
   assert.deepEqual(existing, { selected: add('23', 7), urgent: true });
   assert.deepEqual(chooseSmartFeed(smart, state({ facilities, goods: null })), { needsShop: true });
@@ -194,7 +194,8 @@ test('scheduler buys only the deficit and uses a later fresh inventory snapshot 
   assert.equal(usage['smartFeed:buy:1007'], '900');
   assert.equal(usage['buy:1007'], undefined);
   const reads = f.reads.length;
-  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal((await f.service.automate('help')).data.skipped, true);
+  assert.equal(f.reads.length, reads);
   f.advance(30000);
   const fed = await f.service.automate();
   assert.equal(fed.data.outcome, 'confirmed', JSON.stringify(fed));
