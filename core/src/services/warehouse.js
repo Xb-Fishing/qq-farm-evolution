@@ -566,7 +566,7 @@ async function getBagDetail() {
     const count = toNum(item.count);
     const uid = toNum(item.uid);
     const countDec = String(item.count ?? '');
-    const uidDec = String(item.uid ?? '');
+    const uidDec = String(item.uid ?? 0);
     if (id <= 0 || count <= 0) continue;
     originalItems.push({ id, count, uid, countDec, uidDec, mutantTypes: (item.mutant_types || []).map(String), locked: item.locked === true || item.is_locked === true });
   }

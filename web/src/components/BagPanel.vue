@@ -133,6 +133,12 @@ function handleSellClick(item: any) {
   const stock = saleStock.value.get(Number(item.id))!.toString()
   saleSelection.value = { item: { ...item }, account: String(currentAccountId.value), generation, stock, operationId: newOperationId() }
 }
+async function showSaleError(error: any) {
+  const detail = error?.response?.data
+  toastStore.error(detail?.error || error?.message || '出售未确认，请刷新背包核对')
+  if (detail?.code === 'COMMERCE_QUOTE_CHANGED' || detail?.code === 'COMMERCE_STALE')
+    await loadBag()
+}
 async function confirmSale(count: string) {
   const saved = saleSelection.value
   if (!saved || saleBusy.value || saved.generation !== generation || saved.account !== String(currentAccountId.value))
@@ -158,7 +164,7 @@ async function confirmSale(count: string) {
   catch (error: any) {
     if (mounted && saved.generation === generation) {
       saleSelection.value = null
-      toastStore.error(error.message || '出售未确认')
+      await showSaleError(error)
     }
   }
   finally {
@@ -214,8 +220,12 @@ async function handleConfirm() {
     }
   }
   catch (error: any) {
-    if (mounted && seq === generation)
-      toastStore.error(error.message || '操作未确认')
+    if (mounted && seq === generation) {
+      if (modal.action === 'batchSell')
+        await showSaleError(error)
+      else
+        toastStore.error(error.message || '操作未确认')
+    }
   }
   finally {
     modal.loading = false

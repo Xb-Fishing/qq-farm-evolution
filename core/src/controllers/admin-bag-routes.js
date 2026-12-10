@@ -1,4 +1,5 @@
 const { getItemById } = require("../config/gameConfig");
+const { bagSaleErrorStatus } = require("../services/operation-error-meta");
 const { toNum } = require("../utils/utils");
 const {
   buildShareableDailyEventLog,
@@ -218,6 +219,9 @@ function registerAdminBagRoutes({
       res.json({ ok: true, data: result });
     }
     catch (error) {
+      const status = bagSaleErrorStatus(error?.code);
+      if (status)
+        return res.status(status).json({ ok: false, code: error.code, error: error.message });
       sendProviderError(res, error);
     }
   });

@@ -44,18 +44,6 @@ function fixture(t, bag) {
   const state = { bag, ws: {}, epoch: 1, loginEpoch: 1, now: 100_000, wallet: { gid: 91, gold: 100 }, enabled: true, calls: [], sells: [], logs: [], saleEvents: [], saleScopes: [] };
   const bridge = { __farmSessionBridge: { readFacts: () => ({ game: { connectionEpoch: state.epoch, loginEpoch: state.loginEpoch } }) } };
   const clock = class extends Date { static now() { return state.now; } };
-  const bagReply = Object.create(types.BagReply);
-  bagReply.decode = (body) => {
-    const reply = types.BagReply.decode(body);
-    // These flags are injected at the decoded boundary. They say nothing about
-    // the fields present on the legacy Bag wire.
-    if (reply.item_bag) reply.item_bag.items.forEach((row, index) => {
-      for (const field of ['locked', 'is_locked']) {
-        if (Object.hasOwn(state.decodedBag[index], field)) row[field] = state.decodedBag[index][field];
-      }
-    });
-    return reply;
-  };
   const network = {
     getWs: () => state.ws, isConnected: () => Boolean(state.ws), getUserState: () => state.wallet,
     networkEvents: new EventEmitter(),
@@ -64,8 +52,8 @@ function fixture(t, bag) {
       state.calls.push(method);
       if (method === 'Bag') {
         if (state.readGate) await state.readGate;
-        state.decodedBag = state.bag;
-        return { body: types.BagReply.encode({ item_bag: { items: state.bag } }).finish() };
+        const items = state.bag.map(row => Object.hasOwn(row, 'locked') ? { ...row, is_locked: row.locked } : row);
+        return { body: types.BagReply.encode({ item_bag: { items } }).finish() };
       }
       assert.equal(method, 'Sell');
       state.saleScopes.push(options?.automaticFruitSaleScope);
@@ -103,7 +91,7 @@ function fixture(t, bag) {
   };
   const mocks = {
     'node:fs': journalFs,
-    '../utils/network': network, '../utils/proto': { types: { ...types, BagReply: bagReply } },
+    '../utils/network': network, '../utils/proto': proto,
     '../config/gameConfig': gameConfig, '../config/runtime-paths': { getDataDir: () => dir },
     '../models/store': {
       isAutomationOn: flag => flag === 'sell' && state.enabled,
@@ -136,6 +124,70 @@ function fixture(t, bag) {
 }
 
 test.before(() => proto.loadProto());
+
+test('the game wire lock flag survives Bag decoding, including explicit false and absence', () => {
+  const decode = (flag) => {
+    const item = Buffer.from([8, 194, 184, 2, 16, 5, 48, 42, ...flag]);
+    return types.BagReply.decode(Buffer.concat([Buffer.from([10, item.length + 2, 10, item.length]), item])).item_bag.items[0];
+  };
+  const { bagItemQuote } = require('../src/services/manual-commerce');
+  assert.equal(bagItemQuote(40002, [decode([72, 1])]).stacks[0].locked, true);
+  assert.equal(Object.hasOwn(decode([]), 'is_locked'), false);
+  const open = decode([72, 0]);
+  assert.equal(Object.hasOwn(open, 'is_locked'), true);
+  assert.equal(open.is_locked, false);
+});
+
+test('ordinary fruit sales skip a locked stack and confirm every eligible stack of the same fruit', async t => {
+  const f = fixture(t, [stock(40002, uidA, '5', { is_locked: true }), stock(40002, uidB), stock(40002, uidC, '8')]);
+  const detail = await f.warehouse.getBagDetail();
+  assert.equal(detail.originalItems.find(row => row.uidDec === uidA).locked, true);
+  await assert.rejects(f.manual.guardedBagSale({
+    items: [stock(40002, uidA)], operationId: 'synthetic_manual_locked',
+    quotes: { 40002: detail.items.find(row => row.id === 40002).saleQuoteFingerprint },
+  }), { code: 'COMMERCE_STALE' });
+  assert.equal(f.state.sells.length, 0);
+  f.state.sellReplyUid = '0';
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(40002, uidB)], [stock(40002, uidC, '8')]]);
+  assert.deepEqual(f.claims(), {});
+});
+
+test('a proven unsent manual sale releases the stack for a new manual confirmation', async t => {
+  const f = fixture(t, [stock(40002, uidA)]);
+  const detail = await f.warehouse.getBagDetail();
+  const request = { items: [stock(40002, uidA)], operationId: 'synthetic_unsent_sale',
+    quotes: { 40002: detail.items[0].saleQuoteFingerprint } };
+  f.state.onSell = () => { throw Object.assign(new Error('fixture'), { isSessionAuthorityRejection: true }); };
+  await assert.rejects(f.manual.guardedBagSale(request), { code: 'COMMERCE_PAUSED' });
+  assert.deepEqual(f.claims(), {});
+  f.state.onSell = null;
+  await f.manual.guardedBagSale(request);
+  assert.deepEqual(f.state.sells.at(-1), [stock(40002, uidA)]);
+});
+
+test('the bag sale route returns the worker rejection reason and leaves unexpected exceptions as server errors', async () => {
+  const { registerAdminBagRoutes } = require('../src/controllers/admin-bag-routes');
+  const { applyOperationErrorMeta } = require('../src/services/operation-error-meta');
+  const handlers = {};
+  let failure;
+  registerAdminBagRoutes({ app: { get() {}, post(path, handler) { handlers[path] = handler; } },
+    getAccountIdFromRequest: () => 'fixture', canAccessAccount: () => true,
+    provider: { sellItems: async () => { throw failure; } },
+    sendProviderError: (res, error) => res.status(500).json({ ok: false, error: error.message }),
+  });
+  for (const [meta, expected] of [[{ bagSaleCode: 'COMMERCE_QUOTE_CHANGED' }, 409],
+    [{ bagSaleCode: 'COMMERCE_NOT_SELLABLE' }, 422], [{ bagSaleCode: 'COMMERCE_PERSIST' }, 503],
+    [{ bagSaleCode: 'arbitrary' }, 500], [{ bagSaleCode: 'COMMERCE_BUSY', unknown: true }, 500]]) {
+    failure = new Error('fixture sale reason');
+    applyOperationErrorMeta(failure, meta);
+    const res = { status(code) { this.code = code; return this; }, json(value) { this.body = value; } };
+    await handlers['/api/bag/sell']({ body: { items: [stock(40002, uidA)] } }, res);
+    assert.equal(res.code, expected);
+    assert.equal(res.body.error, failure.message);
+    assert.equal(res.body.code, expected === 500 ? undefined : meta.bagSaleCode);
+  }
+});
 
 test('mixed exact lock rejection sends one batch and reuses the latest lock cooldown across fresh triggers', async (t) => {
   const f = fixture(t, [stock(40001, uidA), stock(40002, uidB)]);

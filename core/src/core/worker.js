@@ -2099,7 +2099,8 @@ async function handleApiCall(msg) {
         error = err.message;
         // 业务码元数据优先；否则尝试严格预算拒绝元数据（governed/stage，
         // 2026-10-30 奶茶 502 定位修复），二者按白名单互斥、附加属性不回传。
-        errorMeta = collectPetDiaryErrorMeta(err);
+        errorMeta = method === 'sellItems' && require('../services/operation-error-meta').bagSaleErrorStatus(err.code)
+            ? { bagSaleCode: err.code } : collectPetDiaryErrorMeta(err);
     }
 
     if (isFriendSync) {

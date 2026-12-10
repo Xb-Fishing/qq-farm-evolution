@@ -75,6 +75,7 @@ export const useBagStore = defineStore('bag', () => {
     uid?: number | string
   }>, options: Record<string, any> = {}) {
     const res = await api.post('/api/bag/sell', { items, ...options }, {
+      errorFeedback: 'consumer',
       headers: { 'x-account-id': accountId },
     })
     return res.data

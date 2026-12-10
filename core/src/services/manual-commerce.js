@@ -164,7 +164,7 @@ function autoSalePaused(error) {
   return error?.code === 'LOCAL_BUSINESS_PAUSED' && Number.isFinite(error.pauseRemainMs) && error.pauseRemainMs > 0
     && error.business !== true && error.isServerBusinessError !== true && error.serverErrorCode == null && error.unknown !== true;
 }
-function automaticSaleNotSent(error) {
+function bagSaleNotSent(error) {
   return autoSalePaused(error) || ((error?.isLocalRequestRejection === true || error?.isSessionAuthorityRejection === true) && error.business !== true
     && error.isServerBusinessError !== true && error.serverErrorCode == null && error.unknown !== true);
 }
@@ -206,9 +206,10 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
       try { writeJournal(owner.account, journal); } catch { /* retain the original conservative declaration */ }
       if (!options.automaticSale || owner.valid()) invalidate?.();
       if (options.automaticSale) throw Object.assign(fail('服务端拒绝了自动出售', 'COMMERCE_REJECTED'), { serverErrorCode: serverCode });
+      if (options.manualBagSale && serverCode === AUTO_SALE_LOCK_CODE) throw fail('游戏提示所选物品已锁定，请解锁后刷新背包', 'COMMERCE_REJECTED');
       throw fail('服务端拒绝了交易；已暂停该目标，待新鲜价格或额度变化后重新确认', 'COMMERCE_REJECTED');
     }
-    const unsent = definitelyUnsent(error) || (options.automaticSale && automaticSaleNotSent(error));
+    const unsent = definitelyUnsent(error) || ((options.automaticSale || options.manualBagSale) && bagSaleNotSent(error));
     if (unsent) {
       for (const key of keys) {
         if (priorLockClaims.has(key)) journal.targets[key] = priorLockClaims.get(key);
@@ -218,6 +219,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
     }
     if (!options.automaticSale || owner.valid()) invalidate?.();
     if (options.automaticSale && unsent) throw error;
+    if (options.manualBagSale && unsent) throw fail('本次出售尚未发送，请稍后刷新背包再试', 'COMMERCE_PAUSED');
     throw fail('交易结果未确认，已停止；请刷新或在游戏内核对，不会自动重试', 'COMMERCE_UNKNOWN');
   }
   if ((options.automaticSale && !owner.valid()) || !confirmed(reply)) {
@@ -316,9 +318,15 @@ async function guardedBagSale(request) {
     for (const item of items) {
       const quote = bagItemQuote(item.id, stacks);
       if (!quote.sellable || !quote.price || !quote.priceId || BigInt(quote.price) <= 0n) throw fail('该物品不具备已确认的出售资格', 'COMMERCE_NOT_SELLABLE');
-      if (request.quotes?.[item.id] !== digest(quote)) throw fail('背包库存或售价已变化，请重新确认', 'COMMERCE_QUOTE_CHANGED');
+      if (request.quotes?.[item.id] !== digest(quote)) {
+        warehouse.invalidatePanelBagCache();
+        throw fail('背包库存或售价已变化，请重新确认', 'COMMERCE_QUOTE_CHANGED');
+      }
       const matches = quote.stacks.filter(row => row.uid === item.uid);
-      if (matches.length !== 1 || matches[0].locked || !matches[0].count || BigInt(matches[0].count) < BigInt(item.count)) throw fail('堆栈已变化、锁定或数量不足', 'COMMERCE_STALE');
+      if (matches.length !== 1 || matches[0].locked || !matches[0].count || BigInt(matches[0].count) < BigInt(item.count)) {
+        warehouse.invalidatePanelBagCache();
+        throw fail('所选果实已锁定、数量不足或堆栈已变化，请刷新背包', 'COMMERCE_STALE');
+      }
     }
     const groups = [];
     for (const item of items) {
@@ -346,10 +354,10 @@ async function guardedBagSale(request) {
       const quotes = Object.fromEntries(group.map(row => [row.id, request.quotes[row.id]]));
       const reply = await guardedWrite(owner, group.map(bagTarget), { items: group, quotes }, `${request.operationId}_${index}`,
         () => warehouse.sellItems(group, send => {
-          if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');
+          if (!owner.valid()) throw Object.assign(fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER'), { isLocalRequestRejection: true });
           return send();
         }),
-        result => confirmsBagSale(result, group), invalidate);
+        result => confirmsBagSale(result, group), invalidate, { manualBagSale: true });
       if (owner.valid() && reply?.replayed !== true) {
         const total = group.reduce((sum, item) => sum + BigInt(item.count), 0n);
         if (total <= BigInt(Number.MAX_SAFE_INTEGER)) require('./stats').recordOperation('sell', Number(total));
@@ -413,7 +421,7 @@ async function withAutomaticBagSale(task) {
       }
       if (batch.length) batches.push(batch);
       if (deferredStack) batches.push([deferredStack]);
-      return batches.slice(0, Math.ceil(stacks.length / batchSize));
+      return batches;
     },
     sell(stacks, send, invalidate) {
       if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');

@@ -18,6 +18,18 @@
 const BUDGET_REASONS = new Set(['budget_total', 'budget_method', 'budget_friend']);
 const BUDGET_STAGES = new Set(['list', 'group', 'precondition', 'write']);
 
+// 只允许背包出售的已知业务错误穿过 Worker 边界。
+const BAG_SALE_STATUS = Object.freeze({
+  COMMERCE_ARGS: 400,
+  COMMERCE_OWNER: 409, COMMERCE_BUSY: 409, COMMERCE_PENDING: 409, COMMERCE_STALE: 409,
+  COMMERCE_QUOTE_CHANGED: 409, COMMERCE_PAUSED: 409, COMMERCE_REJECTED: 409, COMMERCE_UNKNOWN: 409,
+  COMMERCE_NOT_SELLABLE: 422,
+  COMMERCE_JOURNAL: 503, COMMERCE_PERSIST: 503,
+});
+function bagSaleErrorStatus(code) {
+  return typeof code === 'string' && Object.hasOwn(BAG_SALE_STATUS, code) ? BAG_SALE_STATUS[code] : null;
+}
+
 /** 严格本地预算拒绝：null = 不是（含任何冲突标记的普通/业务/未知错误）。 */
 function strictBudgetRejection(error) {
   if (!error || typeof error !== 'object') return null;
@@ -39,6 +51,9 @@ function collectOperationErrorMeta(error) {
 /** manager 还原侧：IPC 值原样来自不可信通道，逐字段重新白名单校验。 */
 function normalizeOperationErrorMeta(meta) {
   if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+  if (Object.hasOwn(meta, 'bagSaleCode')) {
+    return Object.keys(meta).length === 1 && bagSaleErrorStatus(meta.bagSaleCode) ? { bagSaleCode: meta.bagSaleCode } : null;
+  }
   if (meta.governed === undefined && meta.reason === undefined) {
     return BUDGET_STAGES.has(meta.stage) ? { stage: meta.stage } : null;
   }
@@ -52,6 +67,7 @@ function normalizeOperationErrorMeta(meta) {
 function applyOperationErrorMeta(error, meta) {
   const normalized = normalizeOperationErrorMeta(meta);
   if (!normalized || !error || typeof error !== 'object') return null;
+  if (normalized.bagSaleCode) error.code = normalized.bagSaleCode;
   if (normalized.governed === true) {
     error.isGovernedRejection = true;
     error.governedReason = normalized.reason;
@@ -74,6 +90,7 @@ function strictServerBusinessError(error) {
 }
 
 module.exports = {
+  bagSaleErrorStatus,
   strictBudgetRejection,
   collectOperationErrorMeta,
   normalizeOperationErrorMeta,

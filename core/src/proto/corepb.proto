@@ -12,6 +12,7 @@ message Item {
     int64 uid = 6;          // UID
     bool is_new = 7;        // 是否新获得
     repeated int64 mutant_types = 8; // 变异类型
+    bool is_locked = 9;     // 已锁定物品不可出售
     // ItemShow show = 100;  // 展示信息 (略)
 }
 
