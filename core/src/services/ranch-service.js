@@ -6,6 +6,8 @@ const codec = require('./ranch-codec');
 const model = require('./ranch-model');
 const feedAudit = require('./ranch-feed-reconciliation');
 const friends = require('./ranch-friend');
+const stealAudit = require('./ranch-steal-reconciliation');
+const ownAudit = require('./ranch-own-operation-review');
 const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
@@ -22,6 +24,8 @@ const EXPIRED_MESSAGE = '本次确认已到期，请重新核对数量和费用'
 // Scene entry, possible AllCells fallback, view reads, and two restoration attempts.
 const READ_CALLS = { animals: 5, overview: 7, tasks: 6, shop: 7, mallGift: 6 };
 const RECEIPT_RECHECK_MS = 30000;
+// Scene entry, friend entry/detail, steal, receipt readback, friend leave, two reserved restoration calls.
+const STEAL_VISIT_CALLS = 8;
 const CLEAN_CHECK_LIMIT = 4;
 const FRIEND_PANEL_TASK_ID = '300008';
 const FRIEND_PANEL_TASK_RECHECK_MS = 30000;
@@ -49,7 +53,7 @@ const AUTO_STATUS = {
   friend_unavailable: '该好友的牧场尚未开放或无法访问',
   friend_quiet: '好友静默时段',
   manual_review: '等待手动确认',
-  result_unconfirmed: '上一笔牧场操作待核对',
+  result_unconfirmed: '程序正在核验上一笔牧场操作',
   scene_busy: '场景正在处理其他操作',
   mall_gift_claimed: '牧场每日礼包已领取', mall_gift_unavailable: '今日暂不可领取牧场礼包',
   mall_gift_unconfirmed: '牧场礼包资格待确认',
@@ -64,8 +68,8 @@ const readStage = failure => Object.hasOwn(READ_STAGES, failure?.ranchStage) ? f
 const readKind = failure => ['encode', 'request', 'decode', 'normalize'].includes(failure?.ranchFailureKind) ? failure.ranchFailureKind : 'unknown';
 const AUTOMATION_NOT_SENT = new Set(['RANCH_AUTOMATION_PAUSED', 'RANCH_STATE_CHANGED', 'RANCH_QUOTE_EXPIRED',
   'RANCH_RESULT_UNCONFIRMED', 'RANCH_FARM_PRIORITY', 'RANCH_BUDGET_BUSY', 'RANCH_MANUAL_REVIEW', 'RANCH_NO_ELIGIBLE_TARGET']);
-const AUTOMATION_RESULT_LABELS = { confirmed: '已确认', partial: '部分确认，已暂停并等待人工核对',
-  unknown: '结果未知，已暂停并等待人工核对', not_sent: '请求未发出', error: '操作预检失败' };
+const AUTOMATION_RESULT_LABELS = { confirmed: '已确认', reconciled: '已自动核验', partial: '部分确认，程序将自动复查',
+  unknown: '回执未确认，程序将自动复查', not_sent: '请求未发出', error: '操作预检失败' };
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const planIdentity = plan => digest({ action: plan.action, route: plan.route, payload: plan.payload,
   costs: plan.costItems, rewards: plan.expectedRewards, targets: plan.resultKeys || null,
@@ -137,10 +141,10 @@ function logAutomationResult(context, operation, fallback = 'error') {
   const format = items => items.map(item => `${item.name}×${item.count}`).join('、');
   if (costs.length) details.push(`消耗 ${format(costs)}`);
   if (rewards.length) details.push(`获得 ${format(rewards)}`);
-  if (operation?.reconciliation) details.push(operation.message);
+  if (operation?.reconciliation || operation?.shelfReview) details.push(operation.message);
   automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
     { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards },
-    outcome !== 'confirmed');
+    outcome !== 'confirmed' && outcome !== 'reconciled');
 }
 
 /** Intents are persisted before writes; a late response or process replacement never replays them. */
@@ -186,8 +190,17 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   function schedule() {
     scheduleRecord ??= read();
     const state = scheduleRecord.automation;
-    if (unresolved(scheduleRecord)) return { farm: true };
-    if (!state?.policy.enabled) return {};
+    const review = nextStealReview(scheduleRecord);
+    const reviewAt = review ? wallNow() + Math.max(0, review.review.nextAt - quoteNow()) : Infinity;
+    if (unresolved(scheduleRecord)) {
+      const op = scheduleRecord.lastOperation;
+      const quote = scheduleRecord.quotes.find(row => row.id === op.id);
+      let due = reviewAt;
+      if (!inFlight.has(op.id) && network.isConnected() && stealAudit.ownerOf(quote) === String(network.getUserState().gid)
+        && ownAudit.create(quote, op)) due = Math.min(due, wallNow() + Math.max(0, (quote.autoCheckedAt ?? quote.at) + RECEIPT_RECHECK_MS - quoteNow()));
+      return Number.isFinite(due) ? { farm: true, farmAt: due } : { farm: true };
+    }
+    if (!state?.policy.enabled) return review ? { farm: true, farmAt: reviewAt } : {};
     updateOwner();
     const { policy } = state;
     const farm = policyTools.SLOTS.some(slot => !slot.friend && policyTools.slotEnabled(policy, slot));
@@ -214,7 +227,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const pageAt = timedSteal && readRoster.nextPageAt?.();
     const rosterAt = Math.min(timedSteal ? friendHintAt : Infinity, discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
     const nextSteal = Math.min(shelfAt, Math.max(rosterRetryAt, rosterAt));
-    return { farm, help: policy.friendClean, steal, farmAt: timedFarm ? ownStage.at + offset : Infinity,
+    return { farm: farm || !!review, help: policy.friendClean, steal, farmAt: Math.min(reviewAt, timedFarm ? ownStage.at + offset : Infinity),
       knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
   function observeRoster(snapshot) {
@@ -384,6 +397,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     try {
       const data = JSON.parse(fs.readFileSync(file(), 'utf8'));
       if (data.version !== 1 || !Array.isArray(data.quotes) || data.quotes.length > 30) throw new Error('invalid');
+      if (stealAudit.migrate(data)) save(data);
       return data;
     } catch (failure) {
       if (failure.code === 'ENOENT') return { version: 1, quotes: [], lastOperation: null, lastObservedAt: 0 };
@@ -410,14 +424,23 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       ...(value.friendGid && { friendGid: value.friendGid }),
       ...(value.reconciliation && { reconciliation: value.reconciliation }),
       ...(value.taskSaleReceipt && { taskSaleReceipt: true }),
+      ...(value.action === 'stealFriend' && stealAudit.unsettled(outcome) && quote?.status !== 'prepared' && { stealReview: 'checking' }),
+      ...(value.shelfReview && { shelfReview: value.shelfReview }),
+      ...((value.automatic || quote?.autoRevision !== undefined) && { automatic: true }),
       ...(value.cleanHeld === true && { cleanHeld: true }),
       ...(cleanReviewStatus && { cleanReview: cleanReviewStatus }),
       message: cleanReviewStatus === 'deferred' ? '程序将在后续正常访问时核对原目标，期间暂停清理这位好友的牧场'
         : cleanReviewStatus === 'checking' ? '程序将读取好友牧场自动核对，原请求保持单次执行'
-          : value.message || (outcome === 'unknown' ? '上一笔操作结果尚未确认，请刷新核对后再操作' : ''), at: value.at };
+          : stealAudit.unsettled(outcome) && value.action === 'stealFriend' ? '程序将自动读取原好友的货架，核验本次采摘'
+            : (value.automatic || quote?.autoRevision !== undefined) && stealAudit.unsettled(outcome) && !value.reconciliation
+              ? '程序将自动复查本次操作的目标与回执' : value.message || (outcome === 'unknown' ? '上一笔操作结果尚未确认，请刷新核对后再操作' : ''), at: value.at };
   }
   function unresolved(data) {
     const op = data.lastOperation;
+    if (op?.action === 'stealFriend' && !inFlight.has(op.id)) {
+      const group = Object.values(data.friendStealChecks || {}).find(row => row.review?.id === op.id);
+      if (group) return false;
+    }
     return op && !(op.action === 'cleanFriend' && op.cleanHeld === true)
       && ['pending', 'unknown', 'partial'].includes(visibleOperation(op).outcome);
   }
@@ -463,6 +486,24 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     return visibleOperation({ id, action: quote.action, label: quote.plan.label, friendGid: quote.input.hostGid,
       outcome: expired ? 'not_sent' : 'unknown',
       message: expired ? '确认单已过期，本次清理未发出' : '尚未发出清理，可取消本次确认单', at: quote.at }, quote);
+  }
+  function getOperation(id) {
+    const owner = origin().split(':')[0];
+    const data = read();
+    const quote = data.quotes.find(row => row.id === id);
+    if (stealAudit.ownerOf(quote) === owner && (quote.action === 'stealFriend' || quote.autoRevision !== undefined)) {
+      if (quote.result) return visibleOperation({ ...quote.result, friendGid: quote.result.friendGid || quote.input?.hostGid }, quote);
+      if (quote.status === 'prepared') {
+        const expired = quote.expiresAt <= quoteNow();
+        return { id, action: quote.action, friendGid: quote.input.hostGid, label: quote.plan.label,
+          outcome: expired ? 'not_sent' : 'pending', ...(expired ? {} : { stealReview: 'checking' }),
+          message: expired ? '确认单已过期，采摘未发出' : '正在等待本次操作的接收记录' };
+      }
+    }
+    for (const group of Object.values(data.friendStealChecks || {})) {
+      if (group.owner === owner && group.review?.id === id) return visibleOperation(group.review.operation);
+    }
+    throw error('RANCH_CONFIRMATION_MISSING', '操作记录暂不可用');
   }
   async function stage(name, kind, callback) {
     try { return await callback(); }
@@ -527,7 +568,24 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   async function inActionScene(action, input, callback, maxCalls, activeScene) {
     if (activeScene) return callback(activeScene);
     if (!friends.actions.has(action)) return withScene(callback, maxCalls);
-    return visitFriend(input.hostGid, callback);
+    return visitFriend(input.hostGid, callback, action === 'stealFriend' && maxCalls === undefined ? STEAL_VISIT_CALLS : 7);
+  }
+  function nextStealReview(data) {
+    if (!data.friendStealChecks || !network.isConnected()) return;
+    return stealAudit.nextReview(data, String(network.getUserState().gid), canVisitFriend, inFlight);
+  }
+  function observeFriendShelves(entry, detail, host, self, finishingId) {
+    const friend = friends.describe(entry, detail, host, self);
+    const data = read();
+    const { result, changed } = stealAudit.observe(data, self, friend, inFlight, finishingId);
+    if (changed) save(data);
+    if (result) friend.stealOperation = visibleOperation(result);
+    if (result && !finishingId) automationLog(result.message, { event: 'ranch_steal_reconciled', logKind: 'status',
+      action: 'stealFriend', result: result.outcome, completed: result.completed, requested: result.requested,
+      shelfReview: result.shelfReview });
+    updateOwner();
+    friend.stealable = patrol.observe({ ...friend, detail });
+    return { friend, result };
   }
   async function visitFriend(hostGid, callback, maxCalls = 7, beforeEnter) {
     const host = model.positiveId(hostGid, '好友');
@@ -546,9 +604,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         friends.verifyEntry(entry, host);
         const detail = await rpc('friendDetail', { host_gid: host });
         context.assertCurrent();
-        const friend = await stage('friendDetail', 'normalize', () => friends.describe(entry, detail, host, self));
-        updateOwner();
-        friend.stealable = patrol.observe({ ...friend, detail });
+        if (visitOrigin !== origin()) throw error('RANCH_SESSION_CHANGED', '账号连接已变化');
+        const { friend } = await stage('friendDetail', 'normalize', () => observeFriendShelves(entry, detail, host, self));
         observedFriend = { ...friend, self };
         observedHoldId = read().friendCleanHolds?.[cleanHoldKey(self, host)]?.result.id;
         return await callback({ ...context, friend: { ...friend, entry, detail, self } });
@@ -628,6 +685,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const snapshot = await visitFriend(hostGid, ({ friend }) => {
       goalMet = ownsCleanQuote(quote, currentOrigin) && friends.cleaningGoalMet(quote.plan, friend);
       return { name: friend.name, host: friend.host, stealCount: friend.stealable.length, cleanCount: friend.hazards.length,
+        ...(friend.stealOperation && { stealOperation: friend.stealOperation }),
         ...(friendCleanHeld(friend) && { cleanHeld: true }) };
     }, 7, checkLookup);
     if (op?.friendGid === snapshot.host && !snapshot.sceneRecoveryRequired && currentOrigin === origin()) {
@@ -758,6 +816,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       observeOwn(snapshot, data);
       const reconciled = reconcileObserved(data, raw, observedId);
       const giftReconciled = reconcileMallGift(data, raw, observedId);
+      reconcileAutomaticTargets(data, observedId, raw, snapshot);
       // An upgrade receipt may be lost on the same connection. Use the current
       // facility for subsequent husbandry without replaying or inferring a debit.
       const upgradeQuote = data.quotes.find(row => row.id === observedId && row.plan?.upgradeTarget);
@@ -775,9 +834,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         }
       }
       const pending = data.lastOperation;
-      if (pending && pending.id === observedId && pending.action !== 'cleanFriend' && !inFlight.has(pending.id) && unresolved(data)) {
+      if (pending && pending.id === observedId && !friends.actions.has(pending.action) && !inFlight.has(pending.id) && unresolved(data)) {
         const pendingQuote = data.quotes.find(row => row.id === pending.id);
-        if (dispatchConnectionReplaced(pendingQuote)) {
+        if (pendingQuote?.autoRevision === undefined && dispatchConnectionReplaced(pendingQuote)) {
           const reconnectSettled = { ...pending, outcome: 'connection_closed', completed: pending.completed || 0,
             message: '连接已更新，已按新连接重新读取牧场；上一笔操作结果未知但不会重放' };
           data.lastOperation = reconnectSettled;
@@ -794,8 +853,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         action: 'claimMallGift', result: giftReconciled.outcome });
       const operation = data.lastOperation;
       const quote = data.quotes.find(row => row.id === operation?.id);
-      const playerOrigin = operation?.action === 'cleanFriend' ? origin() : null;
-      const visible = !playerOrigin || ownsCleanQuote(quote, playerOrigin) || storedCleanReceipt(data, operation.id, playerOrigin);
+      const playerOrigin = friends.actions.has(operation?.action) ? origin() : null;
+      const visible = playerOrigin ? (operation.action === 'stealFriend'
+        ? stealAudit.ownerOf(quote) === playerOrigin.split(':')[0] : ownsCleanQuote(quote, playerOrigin) || storedCleanReceipt(data, operation.id, playerOrigin))
+        : !(quote?.autoRevision !== undefined || operation?.automatic) || stealAudit.ownerOf(quote) === String(network.getUserState().gid);
       return { ...snapshot, view, lastOperation: visible ? visibleOperation(operation, quote) : null };
     }, READ_CALLS[scan ? 'shop' : view]);
     if (state.mallGift && model.ranchDay(state.serverTime) !== model.ranchDay(now()))
@@ -817,6 +878,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (autoRevision !== undefined) checkAutomaticAction(previous, action, autoRevision, autoSlot, input);
     const prepared = await inActionScene(action, input, async ({ initial, assertCurrent, friend }) => {
       const { raw, plan } = await loadAction(initial, action, input, assertCurrent, false, autoSlot, autoRevision, friend, activeScene);
+      if (ownAudit.blocks(read().autoOperationHolds, accountOrigin.split(':')[0], plan))
+        throw error('RANCH_TARGET_HELD', '程序已核验原目标，等待目标状态变化后再安排同一操作');
       if (origin() !== accountOrigin) throw error('RANCH_SESSION_CHANGED', '账号连接已变化，请重新确认');
       if (plan.count > 50 && ['place', 'produce', 'harvest', 'clean', 'claimTasks'].includes(action))
         throw error('RANCH_INVALID_ARGUMENT', '本次目标数量过多，请分次操作');
@@ -842,7 +905,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   function verifyReply(plan, reply, before, after, afterFriend) {
     if (Object.hasOwn(cans.ROUTES, plan.action)) return cans.verifyStep(plan, before, reply, after);
     const unknown = message => { throw error('RANCH_RESULT_UNKNOWN', message); };
-    let rewards = []; let costs = plan.costItems; let completed = plan.count;
+    let rewards = []; let costs = plan.costItems; let completed = plan.count; let stealReceipt;
     if (plan.action === 'claimMallGift') {
       if (reply.success !== true || reply.goods_id !== plan.payload.goods_id
         || !model.dailyMallLimit(reply.purchase_limit, '1') || !model.mallGiftReward(reply.reward_items, plan.expectedRewards[0]))
@@ -861,7 +924,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     } else if (social.ACTIONS.has(plan.action)) {
       ({ rewards, completed } = social.verify(plan, reply, afterFriend));
     } else if (friends.actions.has(plan.action)) {
-      ({ rewards, completed } = friends.verify(plan, reply));
+      ({ rewards, completed, stealReceipt } = friends.verify(plan, reply));
     } else if (plan.action === 'claimTasks') {
       rewards = reply.items || [];
       if (!sameItems(rewards, plan.expectedRewards)) unknown('任务奖励回执未完全匹配，请核对领取状态');
@@ -925,13 +988,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         unknown('库存变化与本次费用未匹配，请核对结果');
     }
     const success = { upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
-    const partial = completed < plan.count && plan.action !== 'cleanFriend';
-    return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count,
+    const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;
+    return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count, ...(stealReceipt && { stealReceipt }),
+      ...(partial && ['harvest', 'produce', 'clean'].includes(plan.action) && { verifiedKeys: reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`) }),
       rewards: sumItems(rewards), costs, message: partial ? `已确认 ${completed} 项，其余状态发生变化，请刷新核对` : success[plan.action] || '操作已确认' };
   }
   function checkQuote(data, quote, id) {
     if (!quote) {
-      if (data.lastOperation?.id === id && data.lastOperation.action !== 'cleanFriend')
+      if (data.lastOperation?.id === id && !friends.actions.has(data.lastOperation.action))
         return { ...visibleOperation(data.lastOperation), replayed: true };
       if ((data.friendCleanHolds || data.lastCleanOwner?.id === id) && network.isConnected()) {
         const stored = storedCleanReceipt(data, id, origin());
@@ -940,6 +1004,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw error('RANCH_CONFIRMATION_MISSING', '确认记录已失效，请刷新牧场核对结果');
     }
     if (quote.status !== 'prepared') {
+      if (quote.action === 'stealFriend' && (!network.isConnected() || stealAudit.ownerOf(quote) !== String(network.getUserState().gid)))
+        throw error('RANCH_CONFIRMATION_MISSING', '采摘记录暂不可用');
       if (quote.action === 'cleanFriend' && (!network.isConnected() || !ownsCleanQuote(quote, origin())))
         throw error('RANCH_CONFIRMATION_MISSING', '清理记录暂不可用');
       const result = quote.result || (data.lastOperation?.id === id && data.lastOperation);
@@ -970,6 +1036,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       data = read(); quote = data.quotes.find(row => row.id === id);
       const settled = checkQuote(data, quote, id);
       if (settled) return settled;
+      if (ownAudit.blocks(data.autoOperationHolds, stealAudit.ownerOf(quote), plan))
+        throw error('RANCH_TARGET_HELD', '原目标仍在自动防重期间');
       if (planIdentity(plan) !== quote.fingerprint) throw error('RANCH_STATE_CHANGED', '数量、费用或目标状态已变化，请重新核对');
       if (quote.autoRevision !== undefined) {
         const state = checkAutomaticAction(data, quote.action, quote.autoRevision, quote.autoSlot, quote.input);
@@ -987,11 +1055,17 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         throw error('RANCH_STATE_CHANGED', '牧场礼包领取状态或日期已变化，请刷新后再核对');
       assertCurrent();
       const baseline = feedAudit.capture(plan, before, quoteNow());
+      if (quote.autoRevision !== undefined && !baseline && !friend) quote.reviewLimits = ownAudit.capture(plan, before);
       if (!baseline && plan.action === 'addGrass') throw error('RANCH_STATE_CHANGED', '牧草机数据尚未完整，待刷新后再投喂');
       if (baseline) quote.feedBefore = { ...baseline, owner: String(network.getUserState().gid) };
       const pending = { id, action: quote.action, label: plan.label, outcome: 'pending', at: now(), requested: plan.count,
+        ...(quote.autoRevision !== undefined && { automatic: true }),
         ...(friend && { friendGid: friend.host }) };
       quote.status = 'pending'; quote.result = pending; data.lastOperation = pending;
+      if (quote.action === 'stealFriend') {
+        pending.stealReview = 'checking';
+        stealAudit.record(data, quote, pending, quoteNow());
+      }
       if (quote.action === 'cleanFriend') data.lastCleanOwner = { id, owner: friend.self };
       if (plan.mallGiftDay) data.mallGiftAttempt = { id, owner: String(network.getUserState().gid), day: plan.mallGiftDay, outcome: 'unknown' };
       save(data); inFlight.add(id);
@@ -1023,6 +1097,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
             assertCurrent();
             operationAttempted = true;
           });
+          if (plan.action === 'stealFriend' && quote.origin !== origin()) {
+            reply = null;
+            throw error('RANCH_SESSION_CHANGED', '好友采摘期间账号连接发生变化');
+          }
         }
         catch (failure) {
           const local = expiredBeforeDispatch || failure.isLocalRequestRejection === true || failure.isGovernedRejection === true
@@ -1072,7 +1150,23 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         try { if (after) snapshot = model.normalizeState(after, now()); } catch { /* Preserve a confirmed write when the refreshed DTO is invalid. */ }
 
         // Read the latest ledger after refresh so a policy saved while awaiting it survives.
-        data = read(); quote = data.quotes.find(row => row.id === id);
+        data = read();
+        const admittedQuote = quote;
+        quote = data.quotes.find(row => row.id === id);
+        if (plan.action === 'stealFriend') {
+          const late = stealAudit.lateReceipt(data, quote, result);
+          if (late) {
+            if (!late.replayed) save(data);
+            return late;
+          }
+          if (!quote) {
+            const group = data.friendStealChecks?.[`${friend.self}:${friend.host}`];
+            if (group?.review?.id !== id) return { ...result, replayed: true };
+            data.quotes = data.quotes.slice(-19);
+            data.quotes.push(admittedQuote);
+            quote = admittedQuote;
+          }
+        }
         if (result.outcome === 'not_sent' && quote?.autoReservation && data.automation?.day === quote.autoReservation.day) {
           for (const cost of quote.autoReservation.costs) {
             const key = `${policyTools.SLOTS[quote.autoSlot]?.feed ? 'smartFeed:' : ''}${quote.action}:${cost.id}`;
@@ -1080,23 +1174,41 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
             data.automation.usage[key] = (remaining > 0n ? remaining : 0n).toString();
           }
         }
+        if (quote?.action === 'stealFriend') {
+          if (stealAudit.unsettled(result.outcome)) {
+            result.stealReview = 'checking';
+            result.message = '已保存本次回执，程序将自动读取原好友货架核验';
+          } else delete result.stealReview;
+          stealAudit.record(data, quote, result, quoteNow());
+        }
         if (quote) {
           quote.status = result.outcome; quote.result = result;
           if (receiptProof) quote.feedReceipt = receiptProof;
         }
-        data.lastOperation = result;
+        if (plan.action !== 'stealFriend' || data.lastOperation?.id === id) data.lastOperation = result;
         if (plan.mallGiftDay && data.mallGiftAttempt?.id === id) {
           if (result.outcome === 'not_sent') delete data.mallGiftAttempt;
           else if (result.outcome === 'confirmed') data.mallGiftAttempt.outcome = 'confirmed';
         }
         if (snapshot) observeOwn(snapshot, data);
         if (friend && plan.action === 'stealFriend' && ['confirmed', 'partial'].includes(result.outcome)) {
-          const taken = new Set(reply.op_results.map(row => `${row.facility_inst_id}:${row.target_id}`));
+          const taken = new Set(result.stealReceipt?.keys || []);
           patrol.consume(friend.host, plan.action, plan.friendOffers.filter(row => taken.has(`${row.ranchId}:${row.slot}`)));
         }
         if (friend && plan.action === 'cleanFriend' && result.outcome !== 'not_sent') patrol.consume(friend.host, plan.action);
         if (snapshot && !plan.mallGiftDay) { data.lastObservedAt = now(); data.lastObservedOperationId = id; }
         try { save(data); } catch { result.storageWarning = true; }
+        // Persist the verified reward rows before the follow-up read. A failed read is resumable without another write.
+        if (result.stealReview && !result.storageWarning && canVisitFriend(friend.host)) {
+          try {
+            const detail = await rpc('friendDetail', { host_gid: friend.host });
+            assertCurrent();
+            if (quote.origin === origin()) {
+              const checked = observeFriendShelves(friend.entry, detail, friend.host, friend.self, id);
+              if (checked.result?.id === id) result = checked.result;
+            }
+          } catch { /* The per-friend verification deadline survives restoration and restart. */ }
+        }
         if (plan.action === 'sell' && result.outcome === 'confirmed') {
           try {
             const { log } = require('../utils/utils');
@@ -1153,6 +1265,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const quote = data.quotes.find(row => row.id === id);
     // A lost HTTP admission can leave only an unconsumed quote. Explicitly
     // cancel it so an older preflight can never dispatch after this response.
+    if (quote && (quote.action === 'stealFriend' || quote.autoRevision !== undefined) && !['prepared', 'cancelled'].includes(quote.status)) {
+      if (!network.isConnected() || stealAudit.ownerOf(quote) !== String(network.getUserState().gid))
+        throw error('RANCH_CONFIRMATION_MISSING', '操作记录暂不可用');
+      throw error('RANCH_AUTO_RECONCILING', '程序自动核验此操作');
+    }
     if (!unresolved(data) && !inFlight.has(id)) {
       if (quote?.action === 'cleanFriend' && !ownsCleanQuote(quote, origin()))
         throw error('RANCH_CONFIRMATION_MISSING', '清理记录暂不可用');
@@ -1186,14 +1303,46 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     return task?.total === plan.taskSale.total && (task.claimed || BigInt(task.progress) >= BigInt(plan.taskSale.expected));
   }
 
+  function reconcileAutomaticTargets(data, observedId, raw, snapshot) {
+    const owner = String(network.getUserState().gid);
+    for (const [id, guard] of Object.entries(data.autoOperationHolds || {})) {
+      if (guard.owner !== owner) continue;
+      const keys = ownAudit.outstanding(guard, snapshot, raw);
+      if (keys?.length === 0) delete data.autoOperationHolds[id];
+      else if (keys) guard.keys = keys;
+    }
+    const op = data.lastOperation;
+    if (!op || op.id !== observedId || inFlight.has(observedId) || !unresolved(data)) return;
+    const quote = data.quotes.find(row => row.id === observedId);
+    if (quote?.autoRevision === undefined || stealAudit.ownerOf(quote) !== owner || feedAudit.legacyFeed(quote, owner)) return;
+    const guard = ownAudit.create(quote, op);
+    if (!guard) return;
+    if (guard.action === 'buy' && !guard.limits) guard.limits = ownAudit.capture(quote.plan, raw);
+    const keys = ownAudit.outstanding(guard, snapshot, raw);
+    if (!keys) return;
+    if (keys.length) (data.autoOperationHolds ||= {})[op.id] = { ...guard, keys };
+    const result = { ...op, automatic: true, outcome: 'replanned', message: keys.length
+      ? '已自动核验当前目标，原目标继续防重，其他操作恢复巡查'
+      : '已自动核验当前目标，按最新状态恢复巡查' };
+    quote.status = result.outcome;
+    data.lastOperation = quote.result = result;
+  }
   function reconcileMallGift(data, raw, observedId) {
     if (!raw.mallGiftDay || raw.mallGiftDay !== model.ranchDay(now())) return null;
     const entry = data.lastOperation;
+    const quote = data.quotes.find(row => row.id === observedId);
+    if (quote?.plan?.mallGiftDay && quote.autoRevision !== undefined && quote.plan.mallGiftDay < raw.mallGiftDay
+      && stealAudit.ownerOf(quote) === String(network.getUserState().gid) && entry?.id === observedId
+      && !inFlight.has(observedId) && unresolved(data)) {
+      const result = { ...entry, automatic: true, outcome: 'replanned', message: '已读取新一天的礼包，昨日原单结束，按实际回执保留收益' };
+      quote.status = result.outcome;
+      data.lastOperation = quote.result = result;
+      return result;
+    }
     const attempt = mallGiftAttempt(data, raw.mallGiftDay);
     if (!attempt || attempt.id !== observedId || entry?.id !== observedId || inFlight.has(observedId)
       || !unresolved(data) || model.mallGiftOffer(raw.mallGift, raw.mallGiftDay).status !== 'claimed') return null;
     const result = { ...entry, outcome: 'acknowledged', message: '商城限购显示今日礼包已领取，到账回执待核实' };
-    const quote = data.quotes.find(row => row.id === observedId);
     if (quote) { quote.status = result.outcome; quote.result = result; }
     attempt.outcome = 'confirmed';
     data.lastOperation = result;
@@ -1268,7 +1417,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   async function recheckUnknownOperation(data) {
     const quote = data.quotes.find(row => row.id === data.lastOperation?.id);
     if (!quote || inFlight.has(quote.id)) return { skipped: true };
-    if (quote.action !== 'cleanFriend' && dispatchConnectionReplaced(quote)) {
+    if (quote.autoRevision === undefined && !friends.actions.has(quote.action) && dispatchConnectionReplaced(quote)) {
       const view = quote.plan?.mallGiftDay ? 'mallGift' : quote.plan?.taskSale ? 'tasks' : 'animals';
       await getState(view);
       return { skipped: true };
@@ -1307,7 +1456,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (quote.plan?.mallGiftDay && mallGiftAttempt(data, model.ranchDay(now()))?.id === quote.id) {
       const at = quoteNow();
       const checks = quote.mallGiftChecks || 0;
-      if (checks >= 3 || at - (quote.mallGiftCheckedAt ?? quote.at) < RECEIPT_RECHECK_MS) return { skipped: true };
+      if ((checks >= 3 && quote.autoRevision === undefined)
+        || at - (quote.mallGiftCheckedAt ?? quote.at) < (checks < 3 ? RECEIPT_RECHECK_MS : 600000)) return { skipped: true };
       quote.mallGiftChecks = checks + 1;
       quote.mallGiftCheckedAt = at;
       save(data);
@@ -1323,6 +1473,12 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const at = quoteNow();
     const gid = String(network.getUserState().gid);
     const legacy = feedAudit.legacyFeed(quote, gid);
+    if (!legacy && !quote.feedBefore && quote.autoRevision !== undefined && stealAudit.ownerOf(quote) === gid) {
+      if (at - (quote.autoCheckedAt ?? quote.at) < RECEIPT_RECHECK_MS) return { skipped: true };
+      quote.autoCheckedAt = at; save(data);
+      await getState(viewFor(quote.action, quote.input), quote.input.shopId);
+      return { skipped: true };
+    }
     if (!legacy && (!quote.feedBefore || quote.feedBefore.owner !== gid)) return { skipped: true };
     const expired = !legacy && (at < quote.feedBefore.at || at - quote.feedBefore.at > feedAudit.OBSERVATION_WINDOW_MS);
     const interval = expired || (quote.feedChecks || 0) >= 3 ? 10 * 60000 : feedAudit.RECHECK_INTERVAL_MS;
@@ -1460,7 +1616,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }, 9);
   }
   function scheduleProductSale(revision, result) {
-    if (result.outcome !== 'confirmed' || result.replayed || result.sceneRecoveryRequired) return;
+    if (!(result.outcome === 'confirmed' || result.outcome === 'reconciled' && result.completed > 0)
+      || result.replayed || result.sceneRecoveryRequired) return;
     try {
       const data = read();
       const state = autoState(data);
@@ -1483,6 +1640,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       logAutomationResult(context, result);
       return result;
     } catch (failure) {
+      if (failure.code === 'RANCH_TARGET_HELD') return { skipped: true };
       let recorded;
       try {
         const last = quoteId && read().lastOperation;
@@ -1545,7 +1703,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           state.revision, index, friendName, markOperationNotSent, scene);
         noteAutoStatus(slot, undefined, state.revision);
         return { operation };
-      });
+      }, steal ? STEAL_VISIT_CALLS : 7);
       patrol.finishTurn(scouting);
       const next = steal && patrol.firstDueTarget(canVisitFriend);
       const anotherFriendDue = !!next && next.gid !== target.gid && !scan.sceneRecoveryRequired;
@@ -1586,6 +1744,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (autoRunning || !canAutomate()) return { skipped: true, deferred: true };
     updateOwner();
     const data = read(); const state = autoState(data);
+    const review = lane === 'farm' && nextStealReview(data);
+    if (review && review.review.nextAt <= quoteNow()) {
+      stealAudit.postpone(review.review, quoteNow());
+      save(data);
+      autoRunning = true;
+      try { await getFriend(review.host, true); return { skipped: true }; }
+      finally { autoRunning = false; }
+    }
     if (unresolved(data)) {
       if (lane !== 'farm') return { skipped: true };
       for (const slot of FRIEND_SLOTS) {
@@ -1690,7 +1856,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   }
   return { schedule, observeRoster, getFriends: () => safe(getFriends, true, true), getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)),
     getFriend: (host, lookup) => safe(() => getFriend(host, lookup), true, lookup === true),
-    getCleanOperation: id => safe(() => getCleanOperation(id), false),
+    getCleanOperation: id => safe(() => getCleanOperation(id), false), getOperation: id => safe(() => getOperation(id), false),
     reportFriendPanel: () => safe(reportFriendPanel),
     runFriendTask: (...args) => safe(() => runFriendTask(...args), false),
     runOwnTask: (...args) => safe(() => runOwnTask(...args), false),
@@ -1735,10 +1901,11 @@ module.exports = { createRanchService, planIdentity, sumItems,
   setRanchAutomation: value => service().setAutomation(value),
   getRanchState: (...args) => service().getState(...args), getRanchFriends: () => service().getFriends(), getRanchFriend: (...args) => service().getFriend(...args), prepareRanchAction: (...args) => service().prepare(...args),
   getRanchCleanOperation: id => service().getCleanOperation(id),
+  getRanchOperation: id => service().getOperation(id),
   reportRanchFriendPanel: () => service().reportFriendPanel(),
   operateRanch: id => service().execute(id), cancelRanchAction: id => service().cancel(id), acknowledgeRanch: id => service().acknowledge(id) };
 if (process.env.FARM_SESSION_BUSINESS === '1') {
   const { wrapBusinessFunction } = require('./business-state');
-  for (const name of ['runRanchAutomation', 'runRanchFriendTask', 'runRanchOwnTask', 'getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch', 'setRanchAutomation'])
+  for (const name of ['runRanchAutomation', 'runRanchFriendTask', 'runRanchOwnTask', 'getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch', 'setRanchAutomation'])
     module.exports[name] = wrapBusinessFunction(`ranch:${name}`, module.exports[name]);
 }

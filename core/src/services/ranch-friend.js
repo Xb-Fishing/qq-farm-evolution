@@ -15,6 +15,7 @@ function verifyEntry(entry, host) {
 function describe(entry, detail, host, self) {
   const facilities = new Set(entry.homestead_cells.facilities.map(row => row.instance_id));
   const seen = new Set();
+  const shelfKeys = new Set();
   const hazardKeys = new Set();
   const stealable = [];
   const hazards = [];
@@ -24,12 +25,17 @@ function describe(entry, detail, host, self) {
       fail('RANCH_RESPONSE_MISMATCH', '好友牧场详情与进入时的栏舍不匹配');
     seen.add(ranchId);
     for (const shelf of ranch.shelves) {
-      if (shelf.can_steal !== true || !Number.isSafeInteger(shelf.slot_index) || shelf.slot_index < 0) continue;
+      const shelfKey = `${ranchId}:${shelf.slot_index}`;
+      if (!Number.isSafeInteger(shelf.slot_index) || shelf.slot_index < 0 || shelfKeys.has(shelfKey))
+        fail('RANCH_RESPONSE_MISMATCH', '好友货架编号无效或重复');
+      shelfKeys.add(shelfKey);
+      if (shelf.can_steal !== true) continue;
       const lots = shelf.lots.filter(lot => lot.can_steal && BigInt(model.decimal(lot.remain_num)) > 0n
         && !lot.stealers.some(gid => String(gid) === self));
       if (lots.length) stealable.push({ ranchId, slot: shelf.slot_index,
         items: [...new Set(lots.map(lot => model.positiveId(lot.item_id)))].sort(),
         batch: lots.map(lot => [lot.item_id, lot.animal_id, lot.base_num].join(':')).sort().join(','),
+        stolen: lots.reduce((sum, lot) => sum + BigInt(model.decimal(lot.stolen_num ?? 0)), 0n).toString(),
         remaining: lots.reduce((sum, lot) => sum + BigInt(lot.remain_num), 0n).toString() });
     }
     for (const hazard of ranch.hazards) {
@@ -43,7 +49,9 @@ function describe(entry, detail, host, self) {
   }
   stealable.sort((a, b) => `${a.ranchId}:${a.slot}`.localeCompare(`${b.ranchId}:${b.slot}`));
   hazards.sort((a, b) => `${a.ranchId}:${a.hazardId}`.localeCompare(`${b.ranchId}:${b.hazardId}`));
-  return { host, name: entry.basic.name, stealable, hazards, ranchIds: seen, hazardKeys };
+  const cells = entry.homestead_cells;
+  const removedRoom = id => cells.grid_width > 0 && cells.grid_height > 0 && !facilities.has(id);
+  return { host, name: entry.basic.name, stealable, hazards, ranchIds: seen, hazardKeys, removedRoom };
 }
 
 function plan(action, data) {
@@ -58,7 +66,7 @@ function plan(action, data) {
     ? { host_gid: data.host, targets: targets.map(row => ({ ranch_inst_id: row.ranchId, slot_index: row.slot })) }
     : { host_gid: data.host, ranch_inst_ids: [...new Set(targets.map(row => row.ranchId))] };
   return { action, label, route: steal ? 'stealFriend' : 'clean', payload, count: targets.length,
-    resultKeys, friendOffers: steal ? targets.map(({ ranchId, slot, items }) => ({ ranchId, slot, items })) : targets, costItems: [], expectedRewards: [] };
+    resultKeys, friendOffers: steal ? targets.map(({ ranchId, slot, items, batch, remaining, stolen }) => ({ ranchId, slot, items, batch, remaining, stolen })) : targets, costItems: [], expectedRewards: [] };
 }
 
 function verify(plan, reply) {
@@ -83,16 +91,20 @@ function verify(plan, reply) {
     }
     return { completed: rows.length, rewards };
   }
+  const counts = new Map();
+  const valid = new Map();
   for (const row of rows) {
     const key = `${row.facility_inst_id}:${row.target_id}`;
+    counts.set(key, (counts.get(key) || 0) + 1);
     const index = plan.resultKeys.indexOf(key);
-    if (index < 0 || seen.has(key) || row.kind !== 2 || row.costs.length
-      || !row.rewards.length || row.rewards.some(item => BigInt(model.decimal(item.count)) <= 0n
-        || !plan.friendOffers[index].items.includes(String(item.id))))
-      fail('RANCH_RESULT_UNKNOWN', '好友牧场回执与确认范围不匹配，请刷新核对');
-    seen.add(key);
+    if (index >= 0 && row.kind === 2 && !row.costs.length && row.rewards.length
+      && row.rewards.every(item => plan.friendOffers[index].items.includes(String(item.id))
+        && /^\d+$/.test(String(item.count)) && BigInt(item.count) > 0n)) valid.set(key, row.rewards);
   }
-  return { completed: rows.length, rewards: rows.flatMap(row => row.rewards) };
+  for (const [key, count] of counts) if (count !== 1) valid.delete(key);
+  if (!valid.size) fail('RANCH_RESULT_UNKNOWN', '好友采摘回执无法对应原货架');
+  return { completed: valid.size, rewards: [...valid.values()].flat(),
+    stealReceipt: { keys: [...valid.keys()], valid: valid.size === rows.length } };
 }
 
 function cleaningGoalMet(plan, friend) {

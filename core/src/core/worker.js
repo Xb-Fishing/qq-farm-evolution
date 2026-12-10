@@ -1734,7 +1734,7 @@ async function handleApiCall(msg) {
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || method === 'getSweetPotatoActivity'
         || method === 'getSweetPotatoReadScope' || method === 'runSweetPotatoTrade'
-        || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
+        || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
             sendToMaster({
@@ -2005,6 +2005,7 @@ async function handleApiCall(msg) {
             case 'getRanchFriends':
             case 'getRanchFriend':
             case 'getRanchCleanOperation':
+            case 'getRanchOperation':
             case 'reportRanchFriendPanel':
             case 'getRanchState':
             case 'prepareRanchAction':
@@ -2019,6 +2020,7 @@ async function handleApiCall(msg) {
                 else if (method === 'getRanchFriends') result = await ranch.getRanchFriends();
                 else if (method === 'getRanchFriend') result = await ranch.getRanchFriend(args[0], args[1] === true);
                 else if (method === 'getRanchCleanOperation') result = await ranch.getRanchCleanOperation(args[0]);
+                else if (method === 'getRanchOperation') result = await ranch.getRanchOperation(args[0]);
                 else if (method === 'getRanchState') result = await ranch.getRanchState(args[0], args[1]);
                 else if (method === 'reportRanchFriendPanel') result = await ranch.reportRanchFriendPanel();
                 else if (method === 'prepareRanchAction') result = await ranch.prepareRanchAction(args[0], args[1]);

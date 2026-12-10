@@ -167,6 +167,20 @@ const cleanDeferred = computed(() => cleanReview.value && ranch.result?.cleanRev
 const cleanNotAdmitted = computed(() => cleanReview.value && ranch.result?.cleanReview === 'not_admitted')
 const eggReview = computed(() => ranch.result?.taskSaleReceipt === true)
 const giftReview = computed(() => ranch.result?.action === 'claimMallGift')
+const resultHeading = computed(() => {
+  const result = ranch.result
+  if (!result) return ''
+  const terminal: Record<string, string> = { confirmed: '操作已确认', reconciled: '好友货架已自动核验',
+    replanned: '已按最新状态恢复巡检', connection_closed: '旧连接已结束，未收到操作回执',
+    acknowledged: '已核对结果', not_sent: '操作未发出' }
+  if (terminal[result.outcome]) return terminal[result.outcome]
+  if (result.stealReview) return '程序正在自动核验好友货架'
+  if (cleanDeferred.value) return '清理结果仍未知'
+  if (cleanNotAdmitted.value) return '清理确认单待处理'
+  if (cleanReview.value && ranch.uncertain) return '程序正在核对清理结果'
+  if (feedReview.value && ranch.uncertain) return '程序正在自动核账'
+  return result.automatic ? '程序正在自动核验' : '操作结果待核对'
+})
 const mallGift = computed(() => ranch.state?.mallGift)
 async function refreshForReview() {
   if (cleanReview.value) {
@@ -184,9 +198,9 @@ async function refreshForReview() {
     await refresh(eggReview.value ? 'tasks' : giftReview.value ? 'mallGift' : ranch.view)
   }
 }
-watch([() => props.accountId, () => ranch.result?.id, () => ranch.uncertain && (
-  cleanReview.value ? !cleanNotAdmitted.value && 'clean' : feedReview.value && 'feed'
-)] as const, ([id, operation, mode], _, onCleanup) => {
+watch([() => props.accountId, () => ranch.result?.id, () => ranch.result?.stealReview === 'checking' ? 'receipt'
+  : ranch.uncertain && (cleanReview.value ? !cleanNotAdmitted.value && 'clean' : feedReview.value ? 'feed' : ranch.result?.automatic && 'receipt')
+] as const, ([id, operation, mode], _, onCleanup) => {
   if (!id || !operation || !mode)
     return
   let closed = false
@@ -198,10 +212,12 @@ watch([() => props.accountId, () => ranch.result?.id, () => ranch.uncertain && (
         return
       if (mode === 'clean')
         await ranch.refreshCleanOperation()
+      else if (mode === 'receipt')
+        await ranch.refreshAutomaticReceipt()
       else if (!ranch.operating && !ranch.loading && !ranch.quote)
         await ranch.refresh()
-      if (!closed && index + 1 < delays.length)
-        schedule(index + 1)
+      if (!closed && (mode === 'receipt' || index + 1 < delays.length))
+        schedule(Math.min(index + 1, delays.length - 1))
     }, delays[index])
   }
   schedule(0)
@@ -405,7 +421,7 @@ defineExpose({ refresh })
       正在读取牧场状态…
     </p>
     <div v-if="ranch.result" role="status" class="mb-3 rounded-lg bg-slate-100 p-3 text-sm dark:bg-slate-900">
-      <strong>{{ ranch.result.outcome === 'confirmed' ? '操作已确认' : cleanDeferred ? '清理结果仍未知' : cleanNotAdmitted ? '清理确认单待处理' : cleanReview && ranch.uncertain ? '程序正在核对清理结果' : feedReview && ranch.uncertain ? '程序正在自动核账' : ranch.result.outcome === 'replanned' ? '已按最新库存恢复巡检' : ranch.result.outcome === 'connection_closed' ? '旧连接已结束，未收到操作回执' : ranch.result.outcome === 'acknowledged' ? '已核对结果' : ranch.result.outcome === 'not_sent' ? '操作未发出' : '操作结果待核对' }}</strong>
+      <strong>{{ resultHeading }}</strong>
       <p>{{ ranch.result.label }} · {{ ranch.result.message }}</p>
       <p v-if="ranch.cleanOperationError && (ranch.uncertain || cleanDeferred)" role="alert" class="mt-2 text-sm text-amber-700 dark:text-amber-300">
         {{ ranch.cleanOperationError }}
@@ -430,9 +446,9 @@ defineExpose({ refresh })
       </p>
       <div v-if="ranch.uncertain || cleanDeferred" class="mt-2 flex flex-wrap gap-2">
         <BaseButton v-if="!cleanNotAdmitted" :disabled="ranch.operating || ranch.loading || ranch.acknowledging || ranch.readingCleanOperation || friendBusy" @click="refreshForReview">
-          {{ cleanReview ? '检查清理状态' : ranch.result.friendGid ? '刷新好友牧场' : eggReview ? '查看任务进度' : giftReview ? '刷新礼包状态' : feedReview ? '查看最新数量' : '刷新并核对' }}
+          {{ cleanReview ? '检查清理状态' : ranch.result.friendGid ? '刷新好友牧场' : eggReview ? '查看任务进度' : giftReview ? '刷新礼包状态' : feedReview ? '查看最新数量' : ranch.result.automatic ? '查看最新状态' : '刷新并核对' }}
         </BaseButton>
-        <BaseButton v-if="!feedReview && !eggReview && (!cleanReview || cleanNotAdmitted)" :loading="ranch.acknowledging" :disabled="ranch.operating || ranch.loading || ranch.acknowledging || friendBusy || ranch.readingCleanOperation" @click="ranch.acknowledge()">
+        <BaseButton v-if="!ranch.result.automatic && !ranch.result.stealReview && !feedReview && !eggReview && (!cleanReview || cleanNotAdmitted)" :loading="ranch.acknowledging" :disabled="ranch.operating || ranch.loading || ranch.acknowledging || friendBusy || ranch.readingCleanOperation" @click="ranch.acknowledge()">
           {{ cleanNotAdmitted ? '取消未发送的确认单' : '已核对，允许继续' }}
         </BaseButton>
       </div>

@@ -59,6 +59,7 @@ export const useRanchStore = defineStore('ranch', () => {
   const reads = new Map<string, Promise<any>>()
   let optionsSequence = 0
   const uncertain = computed(() => ['pending', 'unknown', 'partial'].includes(result.value?.outcome || '')
+    && result.value?.stealReview !== 'checking'
     && !(result.value?.action === 'cleanFriend' && result.value?.cleanReview === 'deferred'))
   const mallGiftLabel = computed(() => {
     if (loading.value) return '查询中…'
@@ -180,6 +181,12 @@ export const useRanchStore = defineStore('ranch', () => {
             response: { data: data?.data?.sceneRecoveryRequired ? { code: 'RANCH_SCENE_RECOVERING', error: '正在恢复农场场景' } : data },
           })
         const receipt = data.data?.cleanOperation
+        const steal = data.data?.stealOperation
+        if (steal?.outcome === 'reconciled' && steal.id === result.value?.id && data.data?.host === gid
+          && steal.friendGid === gid && result.value?.friendGid === gid && steal.action === 'stealFriend') {
+          result.value = steal
+          outcomes.set(id, steal)
+        }
         if (manual && data.data?.host === gid && result.value?.outcome === 'unknown' && result.value?.friendGid === gid
           && receipt?.id === result.value?.id && receipt?.action === 'cleanFriend' && receipt.friendGid === gid && receipt.outcome === 'acknowledged') {
           result.value = receipt
@@ -192,6 +199,22 @@ export const useRanchStore = defineStore('ranch', () => {
         controllers.delete(request.controller)
       }
     }
+  }
+  async function refreshAutomaticReceipt() {
+    const id = accountId.value
+    const operation = result.value
+    if (!id || !operation?.id || !(operation.automatic || operation.stealReview)) return
+    const token = generation
+    const request = requestConfig(id, token)
+    try {
+      const { data } = await api.get('/api/ranch/operation', { ...request.config, params: { operationId: operation.id } })
+      if (token !== generation || result.value !== operation || !data?.ok || data.data?.id !== operation.id
+        || data.data.action !== operation.action || data.data.friendGid !== operation.friendGid) return
+      result.value = data.data
+      outcomes.set(id, data.data)
+    }
+    catch { /* The worker continues the readback after a panel disconnect. */ }
+    finally { controllers.delete(request.controller) }
   }
   async function reportFriendPanel() {
     const id = accountId.value
@@ -374,9 +397,11 @@ export const useRanchStore = defineStore('ranch', () => {
           controllers.delete(request.controller)
         }
       }
-      else if (!(previous?.action === 'cleanFriend' && (['acknowledged', 'not_sent'].includes(previous.outcome) || previous.cleanReview === 'deferred')
+      else if (!(previous?.id && (['reconciled', 'replanned'].includes(previous.outcome)
+        || previous.action === 'cleanFriend' && (['acknowledged', 'not_sent'].includes(previous.outcome) || previous.cleanReview === 'deferred'))
         && observed?.id === previous.id && ['pending', 'unknown', 'partial'].includes(observed.outcome))) {
-        result.value = previous?.outcome === 'unknown' && previous.cleanReview !== 'deferred' && observed?.id !== previous.id ? previous : observed || null
+        result.value = previous?.outcome === 'unknown' && !previous.automatic && !previous.stealReview
+          && previous.cleanReview !== 'deferred' && observed?.id !== previous.id ? previous : observed || null
       }
       outcomes.set(id, result.value)
       return true
@@ -484,7 +509,7 @@ export const useRanchStore = defineStore('ranch', () => {
       else if (data.data.refreshRequired) {
         readError.value = true
       }
-      return data.data.outcome === 'confirmed'
+      return ['confirmed', 'reconciled'].includes(data.data.outcome)
     }
     catch (e: any) {
       if (!ownsOutcome())
@@ -520,8 +545,10 @@ export const useRanchStore = defineStore('ranch', () => {
       const action = selected.intent?.action
       const feedOperation = action === 'addGrass' || (action === 'buy' && String(selected.intent?.input?.goodsId) === '10001' && String(selected.intent?.input?.shopId) === '6')
       const message = action === 'cleanFriend' ? '程序将自动核对清理结果'
+        : action === 'stealFriend' ? '程序将自动核验好友货架'
         : feedOperation ? '牧草操作状态暂未确认，程序会自动读取库存，不会重发原单' : '请求状态暂未确认，请刷新核对；不会自动重试'
-      const uncertain = { id: selected.id, action, feedOperation, friendGid: selected.intent?.input?.hostGid, outcome: 'unknown', label: selected.label, message }
+      const uncertain = { id: selected.id, action, feedOperation, ...(action === 'stealFriend' && { stealReview: 'checking' }),
+        friendGid: selected.intent?.input?.hostGid, outcome: 'unknown', label: selected.label, message }
       outcomes.set(id, uncertain)
       if (generation === token) {
         if (e?.code !== 'ERR_CANCELED')
@@ -542,7 +569,7 @@ export const useRanchStore = defineStore('ranch', () => {
     const id = accountId.value
     if (!selected || typeof operationId !== 'string' || !operationId || !uncertain.value || operating.value || loading.value || acknowledging.value)
       return false
-    if (selected.action === 'cleanFriend' && (selected.cleanReview !== 'not_admitted' || readingCleanOperation.value))
+    if (selected.automatic || selected.stealReview || selected.action === 'cleanFriend' && (selected.cleanReview !== 'not_admitted' || readingCleanOperation.value))
       return false
     const token = generation
     const request = requestConfig(id, token)
@@ -622,5 +649,5 @@ export const useRanchStore = defineStore('ranch', () => {
       return false
     }
   }
-  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
+  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, refreshAutomaticReceipt, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
 })

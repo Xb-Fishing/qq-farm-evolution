@@ -317,6 +317,39 @@ const cleanReceipt = (cleanReview = 'checking') => ({
   label: '帮好友清理牧场', rewards: [], completed: 0,
 });
 
+test('#80 panel reads the bound local receipt until all five shelves are checked without an acknowledgement', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  await h.flush();
+  const partial = { id: 'yak-wool', action: 'stealFriend', label: '偷取好友牧场产物', friendGid: '73',
+    outcome: 'partial', automatic: true, stealReview: 'checking', completed: 1, requested: 5,
+    rewards: [{ id: '1070008', name: '牦牛毛', count: '1' }] };
+  const final = { ...partial, outcome: 'reconciled', stealReview: undefined, message: '已自动核验 5 个货架，回执确认 1 项' };
+  const reads = [];
+  f.read(async (url, config) => {
+    if (url.endsWith('/operation')) {
+      reads.push([url, config.params.operationId, config.headers['x-account-id']]);
+      return { data: { ok: true, data: final } };
+    }
+    return { data: { ok: true, data: { ...state(), lastOperation: partial } } };
+  });
+  await f.store.refresh();
+  await h.flush();
+  assert.match(h.textOf(f.root), /程序正在自动核验好友货架/);
+  assert.equal(f.store.blocked, false);
+  assert.equal(button(f.root, '已核对，允许继续'), undefined);
+  assert.equal(await f.store.acknowledge(), false);
+  t.mock.timers.tick(15000);
+  await h.flush();
+  assert.match(h.textOf(f.root), /好友货架已自动核验.*回执确认 1 项.*牦牛毛 × 1/s);
+  await f.store.refresh(); // A cached older state must not undo the terminal local receipt.
+  t.mock.timers.tick(600000);
+  await h.flush();
+  assert.equal(f.store.result.outcome, 'reconciled');
+  assert.deepEqual(reads, [['/api/ranch/operation', 'yak-wool', 'account-a']]);
+  assert.equal(f.posts.length, 0);
+});
+
 test('clean review polls only the local receipt a bounded number of times and can explicitly retry', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture();
