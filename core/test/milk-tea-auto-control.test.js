@@ -40,7 +40,7 @@ test('current unified caller ignores every retired activity flag while preservin
     Date, unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false,
     armOwnHarvestGuard() { guardCalls++; }, runFarmTick: async () => { farmCalls++; }, runHelpTick: async () => { helpCalls++; }, pauseRemainMsNow: () => 0, resumeAceReports() {}, markIdleQuietUntil() {},
     getAutomation: () => auto, ownHarvestDueAt: () => 0, nextScheduledStealAt: () => now + 600000,
-    nextFarmRunAt: now + 600000, nextHelpRunAt: now + 600000, nextActivityRewardsAt: () => now,
+    nextFarmRunAt: now + 600000, helpRetryAt: 0, nextHelpRunAt: now + 600000, nextActivityRewardsAt: () => now,
     nextStealRunAt: now + 600000,
     stealIsImminent: () => false, stealIsDue: () => false, markStealDueAt() {}, STEAL_REDISCOVERY_MAX_MS: 480000,
     ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false, OWN_HARVEST_RESERVE_MS: 10000,
@@ -245,12 +245,13 @@ test('warm startup retires the old ranch interval and preserves sweet potato aut
   const timers = new Map([['ranch_automation', () => assert.fail()]]);
   let admit;
   const sandbox = {
-    isRunning: true, loginReady: true, friendSyncPaused: false,
+    unifiedSchedulerRunning: true, isRunning: true, loginReady: true, friendSyncPaused: false,
     pauseRemainMsNow: () => 0,
     workerScheduler: { clear: name => timers.delete(name), has: name => timers.has(name), setIntervalTask: (name, _interval, callback) => timers.set(name, callback) },
     require: spec => {
+      if (spec === '../services/ranch-scheduler') return require('../src/services/ranch-scheduler');
       assert.equal(spec, '../services/ranch-service');
-      return { bindRanchAutomation: allowed => { admit = allowed; } };
+      return { getRanchSchedule: () => ({}), bindRanchAutomation: allowed => { admit = allowed; } };
     },
   };
   vm.runInNewContext(code.slice(start, end + 2), sandbox);

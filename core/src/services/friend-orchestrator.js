@@ -131,6 +131,7 @@ let dogInfoBootstrapReadyAt = 0;
 // 上一轮好友摘要看到的最近成熟时刻（Date.now 基准）。化肥状态机的
 // nextVisitAt 动态合并，不能写进这个基线，否则快路径访问后会残留过期 due。
 let nextFriendStealDueAtMs = 0;
+let friendStealTimesPartial = false;
 // 单个好友维度保存摘要成熟点；成功进门后只清该好友，避免一个旧的全局最小值
 // 在目标已经处理后继续把面板和统一调度器卡在“到期”。
 const friendSummaryDueByGid = new Map();
@@ -197,6 +198,7 @@ function settleSummaryReadGate(seq, observation) {
 /** 权威生命周期推进：复位读取门、阶梯、动作缓存与警告聚合（不自增聚合内部代次）。 */
 function advanceFriendReadLifecycle() {
   friendReadLifecycleSeq += 1;
+  friendStealTimesPartial = false;
   summaryReadGate.level = 0;
   summaryReadGate.blockedUntil = 0;
   summaryReadGate.lastCleanSuccessAt = 0;
@@ -893,6 +895,7 @@ async function checkFriends(options = {}) {
   if (!isAutomationOn('friend') || !isConnected()) return false;
 
   const onlyHelp = options.onlyHelp || false;
+  const defer = until => { options.onDeferred?.(until); return false; };
   const onlySteal = options.onlySteal || false;
   const onlyBad = options.onlyBad || false;
   const ignoreExpLimit = options.ignoreExpLimit || false;
@@ -908,9 +911,10 @@ async function checkFriends(options = {}) {
       }
     : null;
 
-  if (ownHarvestIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return false;
+  if (ownHarvestIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return defer();
   await bootstrapFriendDogInfoCacheIfNeeded();
-  if (roundSeq !== friendReadLifecycleSeq || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return false;
+  if (roundSeq !== friendReadLifecycleSeq) return false;
+  if (ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return defer();
   if (getPauseRemainMs(accountId) > 0) return false;
 
   const helpEnabled = !!isAutomationOn('friend_help');
@@ -925,8 +929,9 @@ async function checkFriends(options = {}) {
 
   // 与在线捣乱调度互斥：对方在途进门时全量巡查让出（防同时 Enter 串农场）。
   // 惰性 require 规避循环依赖，但不吞异常——函数缺失必须当场暴露。
-  if (isCheckingFriends || !userState.gid || !shouldRun) return false;
-  if (require('./friend-auto-bad').isAutoBadRunning()) return false;
+  if (!userState.gid || !shouldRun) return false;
+  if (isCheckingFriends) return defer();
+  if (require('./friend-auto-bad').isAutoBadRunning()) return defer();
   // 每日静默已由入口的统一暂停门覆盖；此处保持帮助/捣乱的独立复查。
   if (inFriendQuietHours() && !doSteal) return false;
 
@@ -1014,6 +1019,7 @@ async function checkFriends(options = {}) {
     if (checkingPlaceholder === placeholderOwner) placeholderOwner.phase = 'summary';
 
     // ---- 摘要读取（两个入口共享读取门；跳过不延期、不刷新成功时间）----
+    if (isSummaryReadBlocked() && onlyHelp) return defer(summaryReadGate.blockedUntil);
     if (getPauseRemainMs(accountId) > 0 || isSummaryReadBlocked()) {
       return dispatchedGids.size > 0;
     }
@@ -1065,7 +1071,8 @@ async function checkFriends(options = {}) {
       lifecycleSeq: roundSeq,
     });
     const currentStealDueAt = getNextStealDueAtMs();
-    if (doHelp && !doSteal && currentStealDueAt > 0 && currentStealDueAt <= Date.now()) {
+    if (doHelp && !doSteal && stealEnabled && currentStealDueAt > 0 && currentStealDueAt <= Date.now() && stealIsDue()) {
+      defer();
       return true;
     }
 
@@ -1192,7 +1199,8 @@ async function checkFriends(options = {}) {
     // Help
     if (helpTargets.length > 0 && doHelp) {
       for (const target of helpTargets) {
-        if (roundSeq !== friendReadLifecycleSeq || stealIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+        if (roundSeq !== friendReadLifecycleSeq) return false;
+        if ((stealEnabled && stealIsDue()) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) { defer(); break; }
         if (getPauseRemainMs(accountId) > 0) break;
         try {
           visited++;
@@ -1205,7 +1213,7 @@ async function checkFriends(options = {}) {
           // Skip individual failures
         }
         if (roundSeq !== friendReadLifecycleSeq) return false;
-        if (stealIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+        if ((stealEnabled && stealIsDue()) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) { defer(); break; }
         await randomDelay(
           helpExpReached ? 300 : 500,
           helpExpReached ? 700 : 1000
@@ -1320,6 +1328,7 @@ async function checkFriends(options = {}) {
   } catch (err) {
     // 治理拦截走固定入口聚合；重组 Error 丢失标记时按本次复合读取的结构化观测归属
     wireGovernedSummaryWarn('summary_check', err, roundSeq, summaryReadPending ? summaryObservation : null, `巡查异常: ${err.message}`);
+    if (onlyHelp && roundSeq === friendReadLifecycleSeq && isSummaryReadBlocked()) return defer(summaryReadGate.blockedUntil);
     return false;
   } finally {
     // 只释放自己所有的占位：停止期间被释放（摘要阶段）或已有新读取时不重复清理
@@ -2238,6 +2247,7 @@ function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial =
   // 完整快照全量重建；部分快照只对已返回目标逐个权威（遗漏目标保留既有
   // due 证据，不再被 clear() 一刀切丢——90s 宽限负责最终收敛）。
   if (!partial) friendSummaryDueByGid.clear();
+  friendStealTimesPartial = partial;
   for (const friend of Array.isArray(rawFriends) ? rawFriends : []) {
     const gid = toNum(friend && friend.gid);
     if (!gid || gid === myGid || blacklist.has(gid)) continue;
@@ -2248,7 +2258,10 @@ function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial =
       ownRipeAtMs: 0,
     });
     if (dueAt > 0) friendSummaryDueByGid.set(gid, dueAt);
-    else if (partial) friendSummaryDueByGid.delete(gid);
+    else {
+      friendStealTimesPartial = true;
+      if (partial) friendSummaryDueByGid.delete(gid);
+    }
   }
   // 目标动作缓存与 due map 同规则写入（守卫仅覆盖本轮新增状态；
   // 外部直调（无 lifecycleSeq）按当前代处理）
@@ -2258,7 +2271,9 @@ function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial =
   }
   recomputeFriendSummaryClocks(now);
   const combinedDueAt = getNextStealDueAtMs(now);
-  if (combinedDueAt > 0) {
+  if (externalSchedulerMode && isAutomationOn('friend_steal')) {
+    armStealWakeForWorker();
+  } else if (combinedDueAt > 0 && isAutomationOn('friend_steal')) {
     markStealDueAt(combinedDueAt <= now ? now : combinedDueAt);
   } else {
     markStealDueAt(0);
@@ -2409,6 +2424,7 @@ module.exports = {
   syncFriendsFromGids,
   getNextStealMatureInMs,
   getNextStealDueAtMs,
+  hasPartialFriendStealTimes: () => friendStealTimesPartial,
   getNextWatchlistStealDueAtMs,
   getWatchlistRipeSnapshots,
   pullWatchlistPollToNow,
@@ -2446,7 +2462,7 @@ function bindFriendSessionState() {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
-  registerDataState('services/friend-orchestrator.js', () => ({ isCheckingFriends, watchlistVisitInFlight, friendLoopRunning, externalSchedulerMode, badExecutedOnStartup, consecutiveBadFailureCount, dogInfoBootstrapAttempted, dogInfoBootstrapReadyAt, nextFriendStealDueAtMs, friendSummaryDueByGid, friendReadLifecycleSeq, summaryReadGate, summaryDueActionCache, nextWatchlistStealDueAtMs, lastWatchlistKey, watchlistWindowAnnounced, watchlistPollNextAt, watchlistPollRipeAt, watchlistNames, watchlistPollLoopArmed, lastRipeRefreshAt, watchlistPauseRows, watchlistEntryEpochs, watchlistConsumedOpSeq, watchlistStateSeeded, lastWatchlistStatePush, lastInteractActivityAt, presencePollArmed, presenceBaselineLogged }), value => {
+  registerDataState('services/friend-orchestrator.js', () => ({ isCheckingFriends, watchlistVisitInFlight, friendLoopRunning, externalSchedulerMode, badExecutedOnStartup, consecutiveBadFailureCount, dogInfoBootstrapAttempted, dogInfoBootstrapReadyAt, nextFriendStealDueAtMs, friendStealTimesPartial, friendSummaryDueByGid, friendReadLifecycleSeq, summaryReadGate, summaryDueActionCache, nextWatchlistStealDueAtMs, lastWatchlistKey, watchlistWindowAnnounced, watchlistPollNextAt, watchlistPollRipeAt, watchlistNames, watchlistPollLoopArmed, lastRipeRefreshAt, watchlistPauseRows, watchlistEntryEpochs, watchlistConsumedOpSeq, watchlistStateSeeded, lastWatchlistStatePush, lastInteractActivityAt, presencePollArmed, presenceBaselineLogged }), value => {
       isCheckingFriends = value.isCheckingFriends;
       watchlistVisitInFlight = value.watchlistVisitInFlight;
       friendLoopRunning = value.friendLoopRunning;
@@ -2456,6 +2472,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       dogInfoBootstrapAttempted = value.dogInfoBootstrapAttempted;
       dogInfoBootstrapReadyAt = value.dogInfoBootstrapReadyAt;
       nextFriendStealDueAtMs = value.nextFriendStealDueAtMs;
+      friendStealTimesPartial = !!value.friendStealTimesPartial;
       restoreContainer(friendSummaryDueByGid, value.friendSummaryDueByGid);
       friendReadLifecycleSeq = value.friendReadLifecycleSeq;
       restoreContainer(summaryReadGate, value.summaryReadGate);

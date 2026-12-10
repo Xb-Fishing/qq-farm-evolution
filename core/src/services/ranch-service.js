@@ -11,7 +11,7 @@ const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
 const policyTools = require('./ranch-policy');
 const { SUMMARY_MAX_AGE_MS, createFriendPatrol, ownDeadline } = require('./ranch-patrol');
-const { gaussianInt } = require('../utils/behavior');
+const { gaussianInt, stealRediscoveryDelayMs } = require('../utils/behavior');
 const LOCAL_CODES = new Set(['INVALID_ARGUMENT', 'GOODS_UNAVAILABLE', 'PURCHASE_LIMIT_EXCEEDED', 'INSUFFICIENT_BALANCE']);
 const error = (code, message) => Object.assign(new Error(message), { code });
 const QUOTE_TTL_MS = 60000;
@@ -193,7 +193,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const at = now();
     if (discover && !friendDiscoveryAt) {
       const cold = rosterGids === null && !Number.isFinite(knownStealAt);
-      friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : randomInterval(5 * 60_000, 8 * 60_000));
+      friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : stealRediscoveryDelayMs(randomInterval));
     }
     const nextSteal = Math.min(knownStealAt, discover ? friendDiscoveryAt : Infinity);
     const offset = wallNow() - at;
@@ -1318,6 +1318,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       }
       return { ok: false, failureStage, failureKind, code: known ? (failure.code.startsWith('RANCH_') ? failure.code : `RANCH_${failure.code}`) : 'RANCH_READ_FAILED',
         error: known ? failure.message : `牧场${READ_STAGES[failureStage] || '读取'}失败，请稍后重试`, sceneRecoveryRequired: failure.sceneRecoveryRequired === true,
+        ...(!logReadFailure && failure.isGovernedRejection === true && { deferred: true }),
         ...(quoteId && { operationNotSent: true, quoteId }) };
     }
   }
@@ -1513,7 +1514,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (latest.automation?.revision === state.revision) {
         // Only the ranch steal turn consumes its own discovery deadline.
         if (steal && friendRetryAt <= now() && friendDiscoveryAt <= now())
-          friendDiscoveryAt = now() + randomInterval(5 * 60_000, 8 * 60_000);
+          friendDiscoveryAt = now() + stealRediscoveryDelayMs(randomInterval);
         latest.automation.friendCursors = { ...state.friendCursors, [action]: nextCursor };
         latest.automation.friendCursor = nextCursor;
         latest.automation.friendRotationPending = false;
@@ -1524,7 +1525,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
   }
   async function automate(markOperationNotSent, lane = 'farm') {
-    if (autoRunning || !canAutomate()) return { skipped: true };
+    if (autoRunning || !canAutomate()) return { skipped: true, deferred: true };
     updateOwner();
     const data = read(); const state = autoState(data);
     if (unresolved(data)) {
@@ -1575,7 +1576,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (!canAutomate() || fresh.revision !== state.revision) return { skipped: true };
       if (snapshot.sceneRecoveryRequired) {
         noteAutoStatus(viewedSlot, 'scene_recovery', state.revision);
-        return { skipped: true };
+        return { skipped: true, deferred: true };
       }
       const feedSlot = eligibleSlots.find(i => SLOTS[i].feed);
       const urgentFeed = feedSlot !== undefined && cursor !== feedSlot && data.lastOperation?.action !== 'addGrass'

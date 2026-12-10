@@ -217,7 +217,7 @@ function buildWorkerEntry({ chain, isRunning, loginReady, ws, source = extractWo
     getWs: () => ws,
     sendToMaster: message => responses.push(message),
     log: (scope, message, meta) => logs.push({ scope, message, meta }),
-    friendSyncPaused: false,
+    friendSyncPaused: false, onRanchScheduleChanged() {},
     getFriendsList: chain.analyzer.getFriendsList,
     fetchFriendsDogInfo: chain.analyzer.fetchFriendsDogInfo,
     syncFriendsFromGids: chain.orchestrator.syncFriendsFromGids,

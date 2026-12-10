@@ -229,7 +229,7 @@ function workerEntry(h) {
   const b = h.behavior;
   const sandbox = { ...b, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
     unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false, stealTaskRunning: false,
-    nextFarmRunAt: h.clock.now + 1e9, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
+    nextFarmRunAt: h.clock.now + 1e9, helpRetryAt: 0, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
     STEAL_REDISCOVERY_MAX_MS: 480000, OWN_HARVEST_RESERVE_MS: 10000,
     PRIORITY_SUMMARY_FLOOR_MIN_MS: 60000, PRIORITY_SUMMARY_FLOOR_MAX_MS: 120000,
     getPauseRemainMs: () => h.state.pause, markIdleQuietUntil: () => {}, pauseAceReports: () => {}, resumeAceReports: () => {},
@@ -237,6 +237,7 @@ function workerEntry(h) {
     formatIdleRemain: String, log: () => {}, getAutomation: () => h.state.automation,
     ownHarvestDueAt: () => h.state.ownDue, armOwnHarvestGuard: () => {},
     nextScheduledStealAt: () => sandbox.nextStealRunAt,
+    hasPartialFriendStealTimes: h.orchestrator.hasPartialFriendStealTimes,
     getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
     getNextWatchDueAt: h.watch.getNextWatchDueAt, getNextWatchlistStealDueAtMs: h.orchestrator.getNextWatchlistStealDueAtMs,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel: () => {},
@@ -248,7 +249,7 @@ function workerEntry(h) {
   const resolveDue = source.slice(source.indexOf('function resolveStealDueAt('), source.indexOf('function nextScheduledStealAt('));
   return vm.runInNewContext(`${checks}
 ${resolveDue}
-${source.slice(from, to)}\n;({runUnifiedTick,armStealWake,runStealTick})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
+${source.slice(from, to)}\n;({runUnifiedTick,armStealWake,runStealTick,nextStealAt: () => nextStealRunAt})`, sandbox, { filename: 'worker.js#real-unified-scheduler' });
 }
 function dueFriend(gid, seconds, extra = {}) {
   return { gid, name: `合成好友${  gid}`, level: 10, plant: { ripe_time_sec: seconds, ...extra } };
@@ -805,4 +806,41 @@ test('retired fertilizer HOT cannot dispatch an extra visit during a summary ref
   assert.equal(h.watch.watchFriend(81001, '合成好友', { now: h.clock.now, ripeAt: h.clock.now + 1000, mode: 'hot', reason: 'fertilizer_count_decreased' }), false);
   assert.equal(h.watch.getNextWatchDueAt(), 0); await h.orchestrator.checkFriends({ onlySteal: true });
   assert.equal(h.state.visits.length, 0); assert.equal(h.state.composites.length, 1); assert.deepEqual(stateOf(h).gate, before);
+});
+
+test('a due crop defers farm help only while automatic crop stealing is enabled', async t => {
+  const h = makeHarness(t);
+  h.state.automation.friend_help = true;
+  h.state.summaryMode = 'success';
+  h.state.friends = [dueFriend(81001, 0, { steal_plant_num: 1, weed_num: 2 })];
+  let deferred = 0;
+  const help = () => h.orchestrator.checkFriends({ onlyHelp: true, onDeferred: () => { deferred++; } });
+  await help();
+  assert.equal(deferred, 1);
+  assert.deepEqual(h.state.visits, []);
+  h.state.automation.friend_steal = false;
+  await help();
+  assert.equal(deferred, 1);
+  assert.deepEqual(h.state.visits.map(visit => visit.gid), [81001]);
+  assert.deepEqual(h.state.harvests, []);
+});
+
+test('a partial roster keeps discovery alongside known farm maturity', async t => {
+  const h = makeHarness(t);
+  const worker = workerEntry(h);
+  const known = dueFriend(81001, 1800);
+  seed(h, [known, { gid: 81002, plant: {} }]);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), true);
+  worker.armStealWake(h.clock.now);
+  const first = worker.nextStealAt();
+  assert.equal(first, h.clock.now + 60_000);
+  h.clock.now += 30_000;
+  worker.armStealWake(h.clock.now, true);
+  assert.equal(worker.nextStealAt(), first, 'an unrelated known target cannot postpone discovery');
+  seed(h, [known]);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
+  worker.armStealWake(h.clock.now);
+  assert.ok(worker.nextStealAt() >= h.clock.now + 1_800_000);
+  seed(h, [known], true);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), true);
 });

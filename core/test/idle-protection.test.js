@@ -124,9 +124,10 @@ test('real unified scheduling converts a long nap to protection and resumes at i
   let now = Date.now(); let scheduled; let ran = 0; let protectedUntil = 0;
   const ctx = {
     unifiedSchedulerRunning: true, loginReady: true, Date: { now: () => now },
-    nextFarmRunAt: now + 180_000, nextHelpRunAt: now + 240_000,
+    nextFarmRunAt: now + 180_000, helpRetryAt: 0, nextHelpRunAt: now + 240_000,
     nextActivityRewardsAt: () => now + 86400_000, getAutomation: () => ({ friend_steal: true }), stealIsImminent: () => false,
-    unifiedTickActive: false, require: () => ({}),
+    unifiedTickActive: false, hasPartialFriendStealTimes: () => false,
+    ranchScheduler: { getRanchSchedule: () => ({ farmAt: Infinity, helpAt: Infinity, stealAt: Infinity }), farmTurnEnded() {} },
     pauseRemainMsNow: () => Math.max(0, protectedUntil - now),
     getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
     setIdleProtectionUntil: n => { protectedUntil = n; }, planIdleProtection: protection.planIdleProtection,
@@ -137,7 +138,7 @@ test('real unified scheduling converts a long nap to protection and resumes at i
     nextScheduledStealAt: () => now + 30_000,
     runUnifiedTick: async () => { ran++; ctx.nextFarmRunAt = now + 8000; ctx.nextHelpRunAt = now + 30_000; },
   };
-  vm.createContext(ctx); vm.runInContext(['helpExperienceCapped', 'sharedCheckTimes', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'].map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+  vm.createContext(ctx); vm.runInContext(['helpExperienceCapped', 'farmCheckTimes', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'].map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
   ctx.scheduleUnifiedNextTick();
   assert.equal(scheduled.delay, 180_000); assert.equal(protectedUntil, now + 180_000);
   assert.equal(ran, 0); now += 180_000;
@@ -148,7 +149,7 @@ test('farm and help rearming cannot postpone the shared unknown-maturity discove
   let now = 100000;
   let marked = 0;
   const ctx = {
-    Date: { now: () => now }, nextStealRunAt: 0, stealOverdueStrikes: 0, STEAL_REDISCOVERY_MAX_MS: 480000,
+    Date: { now: () => now }, nextStealRunAt: 0, stealOverdueStrikes: 0, farmStealRetryAt: 0, farmDiscoveryAt: 0, hasPartialFriendStealTimes: () => false,
     getNextStealDueAtMs: () => 0, getNextWatchDueAt: () => 0, getNextWatchlistStealDueAtMs: () => 0,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel() {},
     getStealDueAt: () => marked, markStealDueAt: value => { marked = value; }, stealRediscoveryDelayMs: () => 350000,
@@ -171,32 +172,39 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   let now = Date.UTC(2026, 11, 10, 14);
   const start = now;
   const calls = [];
-  let scheduled;
+  const timers = new Map();
+  let holdRanch;
+  let holdFarm;
+  let deferHelp = false;
   let capped = false;
   let farmMaturity = now + 32000;
   let friendMaturity = now + 266000;
+  let cropMaturity = 0;
   const automation = { farm: true, friend: true, friend_steal: true, friend_help: true, friend_help_exp_limit: true };
   const ranch = {
     getRanchSchedule: () => ({ farm: true, help: true, steal: true, farmAt: farmMaturity, stealAt: friendMaturity, knownStealAt: friendMaturity, partial: true }),
     async runRanchAutomation(lane) {
       calls.push('ranch-' + lane);
       if (lane === 'farm') farmMaturity = Infinity;
-      if (lane === 'steal') friendMaturity = Infinity;
+      if (lane === 'steal') { friendMaturity = Infinity; await holdRanch; }
     },
   };
   const limits = { checkDailyReset() { if (now >= start + 7200000) capped = false; }, getCanGetHelpExp: () => !capped };
   const ctx = {
-    require: name => name.endsWith('ranch-service') ? ranch : name.endsWith('friend-operation-limits') ? limits
+    require: name => name.endsWith('ranch-scheduler') ? {
+      createRanchScheduler: options => require('../src/services/ranch-scheduler').createRanchScheduler({ ...options, now: () => now }),
+    } : name.endsWith('ranch-service') ? ranch : name.endsWith('friend-operation-limits') ? limits
       : { getServerTimeSec: () => now / 1000 },
     Date: { now: () => now }, CONFIG: { farmCheckIntervalMin: 550000, farmCheckIntervalMax: 650000,
       helpCheckIntervalMin: 400000, helpCheckIntervalMax: 500000 },
-    nextFarmRunAt: now + 430000, nextHelpRunAt: now + 410000, nextStealRunAt: now + 450000,
-    nextScheduledStealAt: () => ctx.nextStealRunAt, resolveStealDueAt: () => 0, STEAL_REDISCOVERY_MAX_MS: 480000,
-    unifiedSchedulerRunning: true, loginReady: true, isRunning: true, unifiedTickActive: false,
+    nextFarmRunAt: now + 430000, helpRetryAt: 0, nextHelpRunAt: now + 410000, nextStealRunAt: now + 450000,
+    nextScheduledStealAt: () => ctx.nextStealRunAt, resolveStealDueAt: () => cropMaturity, getStealDueAt: () => cropMaturity,
+    unifiedSchedulerRunning: true, loginReady: true, isRunning: true, unifiedTickActive: false, ownHarvestStrikeRunning: false,
+    hasPartialFriendStealTimes: () => false, randInt: min => min, getIdleProtectionUntil: () => 0,
     farmTaskRunning: false, helpTaskRunning: false, stealTaskRunning: false, friendSyncPaused: false,
     getAutomation: () => automation, nextActivityRewardsAt: () => Infinity, pauseRemainMsNow: () => 0,
     getFriendQuietHours: () => ({}), planIdleProtection: protection.planIdleProtection,
-    workerScheduler: { clear() {}, setTimeoutTask(key, delay, fn) { assert.equal(key, 'unified_next_tick'); scheduled = { delay, fn }; } },
+    workerScheduler: { clear(key) { timers.delete(key); }, setTimeoutTask(key, delay, fn) { timers.set(key, { at: now + delay, fn }); } },
     ownHarvestDueAt: () => 0, ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false,
     stealIsDue: () => false, stealIsImminent: () => false, armOwnHarvestGuard() {}, markStealDueAt() {},
     markIdleQuietUntil() {}, pauseAceReports() {}, resumeAceReports() {}, getNextMatureInMs: () => 0,
@@ -205,21 +213,35 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
     capDelayByMatureInMs: value => value, maybeStretchDelay: value => value, logIdleSleep() {},
     randomIntervalMs: (min, max) => (min + max) / 2, stealRediscoveryDelayMs: () => 400000, isTransientNetworkError: () => false,
     checkFarm() { calls.push('farm'); }, flushOwnPriorityDeferred() {},
-    checkFriends({ onlyHelp }) { calls.push(onlyHelp ? 'help' : 'steal'); },
-    armStealWake(_now, checked) { if (checked) ctx.nextStealRunAt = now + 400000; },
+    async checkFriends({ onlyHelp, onDeferred }) {
+      calls.push(onlyHelp ? 'help' : 'steal');
+      if (onlyHelp && deferHelp) onDeferred();
+      if (!onlyHelp) await holdFarm;
+    },
+    armStealWake(_now, checked) { if (checked) { ctx.nextStealRunAt = now + 400000; cropMaturity = 0; } },
   };
   vm.createContext(ctx);
-  const names = ['canRunRanchAutomation', 'helpExperienceCapped', 'sharedCheckTimes', 'nextCheckStatus', 'runRanchTurn',
+  const source = fs.readFileSync(path.join(sourceRoot, 'core/worker.js'), 'utf8');
+  vm.runInContext(source.slice(source.indexOf('const ranchScheduler ='), source.indexOf('function helpExperienceCapped')), ctx);
+  const scheduler = vm.runInContext('ranchScheduler', ctx);
+  const names = ['onTimer_ranch_next_tick', 'onRanchScheduleChanged', 'helpExperienceCapped', 'farmCheckTimes', 'sharedCheckTimes', 'nextCheckStatus',
     'runUnifiedTick', 'runFarmTick', 'runHelpTick', 'runStealTick', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'];
   vm.runInContext(names.map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
   const status = (page = 'farm') => {
-    const checks = ctx.sharedCheckTimes(now, ranch);
+    const checks = ctx.sharedCheckTimes(now, scheduler);
     return ctx.nextCheckStatus(now, page === 'ranch' ? checks.ranch : checks, 0);
   };
-  async function step(at, expected) {
-    assert.equal(now + scheduled.delay, start + at);
-    now += scheduled.delay;
-    await scheduled.fn();
+  const farmKey = 'unified_next_tick', ranchKey = 'ranch_next_tick';
+  function fire(key, at) {
+    const task = timers.get(key);
+    assert.equal(task?.at, at, key);
+    assert.ok(at >= now);
+    now = at;
+    timers.delete(key);
+    return task.fn();
+  }
+  async function step(key, at, expected) {
+    await fire(key, start + at);
     assert.deepEqual(calls.splice(0), expected);
   }
   const summary = page => {
@@ -228,42 +250,110 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   };
   assert.deepEqual(summary('farm'), [430, 410, 450, 0, false]);
   assert.deepEqual(summary('ranch'), [32, 410, 266, 266, true]);
+  scheduler.start();
   ctx.scheduleUnifiedNextTick();
-  await step(32000, ['ranch-farm']);
-  await step(266000, ['ranch-steal']);
-  await step(410000, ['help', 'ranch-help']);
-  await step(430000, ['farm', 'ranch-farm']);
-  await step(450000, ['steal']);
+  const originalFarmTimer = timers.get(farmKey);
+  await step(ranchKey, 32000, ['ranch-farm']);
+  assert.equal(timers.get(farmKey), originalFarmTimer);
+  await step(ranchKey, 266000, ['ranch-steal']);
+  await step(farmKey, 410000, ['help']);
+  await step(ranchKey, 410001, ['ranch-help']);
+  await step(farmKey, 430000, ['farm']);
+  await step(ranchKey, 430001, ['ranch-farm']);
+  await step(farmKey, 450000, ['steal']);
+
   automation.friend_steal = false;
   friendMaturity = now + 3000;
-  ctx.scheduleUnifiedNextTick();
+  ctx.onRanchScheduleChanged();
   assert.equal(status().stealEnabled, false);
   assert.equal(status('ranch').stealEnabled, true);
-  await step(453000, ['ranch-steal']);
+  await step(ranchKey, 453000, ['ranch-steal']);
   automation.friend_steal = true;
   capped = true;
   ctx.nextHelpRunAt = now;
   assert.equal(status().helpExpCapped, true);
   assert.equal(status('ranch').helpRemainSec, status().helpRemainSec);
   assert.equal(status().helpRemainSec, (start + 7200000 - now) / 1000);
-  await ctx.runUnifiedTick(ranch);
+  await ctx.runUnifiedTick(scheduler.offer);
   assert.deepEqual(calls, []);
   now = start + 7200000;
   ctx.nextStealRunAt = now + 400000;
   ctx.nextFarmRunAt = now + 32000;
   assert.equal(status().helpExpCapped, false);
-  await ctx.runUnifiedTick(ranch);
-  assert.deepEqual(calls.splice(0), ['help', 'ranch-help']);
+  await ctx.runUnifiedTick(scheduler.offer);
+  assert.deepEqual(calls.splice(0), ['help']);
+  await step(ranchKey, 7200001, ['ranch-help']);
+
   const tiedAt = now + 2000;
-  ctx.nextStealRunAt = friendMaturity = tiedAt;
+  ctx.nextStealRunAt = cropMaturity = friendMaturity = tiedAt;
+  ctx.onRanchScheduleChanged();
   ctx.scheduleUnifiedNextTick();
-  await step(tiedAt - start, ['steal']);
-  await step(tiedAt - start + 100, ['ranch-steal']);
+  await fire(ranchKey, tiedAt); // Both are due, even if the ranch callback wins the event loop.
+  assert.deepEqual(calls, []);
+  await fire(farmKey, tiedAt);
+  assert.deepEqual(calls.splice(0), ['steal']);
+  await fire(ranchKey, tiedAt + 1);
+  assert.deepEqual(calls.splice(0), ['ranch-steal']);
   assert.equal(status('ranch').stealScheduled, false);
   assert.equal(status().stealScheduled, true);
+
+  // An already-running ranch turn cannot own the farm timer or prevent its dispatch.
+  let releaseRanch;
+  holdRanch = new Promise(resolve => { releaseRanch = resolve; });
+  friendMaturity = now + 1000;
+  ctx.nextStealRunAt = now + 1500;
+  ctx.onRanchScheduleChanged();
+  ctx.scheduleUnifiedNextTick();
+  const farmAt = ctx.nextStealRunAt;
+  const pendingRanch = fire(ranchKey, friendMaturity);
+  await fire(farmKey, farmAt);
+  assert.deepEqual(calls.splice(0), ['ranch-steal', 'steal']);
+  releaseRanch();
+  await pendingRanch;
+
+  // Farm I/O may still be in progress. Ranch keeps its maturity and resumes on release.
+  let releaseFarm;
+  holdFarm = new Promise(resolve => { releaseFarm = resolve; });
+  ctx.nextStealRunAt = cropMaturity = now + 1000;
+  friendMaturity = now + 1500;
+  ctx.scheduleUnifiedNextTick();
+  ctx.onRanchScheduleChanged();
+  const held = fire(farmKey, ctx.nextStealRunAt);
+  await fire(ranchKey, friendMaturity);
+  assert.deepEqual(calls.splice(0), ['steal']);
+  assert.equal(status('ranch').stealPending, true);
+  releaseFarm();
+  await held;
+  await fire(ranchKey, now + 1);
+  assert.deepEqual(calls.splice(0), ['ranch-steal']);
+
+  // A slow crop discovery has no known maturity to reserve the scene for.
+  holdFarm = new Promise(resolve => { releaseFarm = resolve; });
+  ctx.nextStealRunAt = now + 1000;
+  friendMaturity = now + 1500;
+  ctx.scheduleUnifiedNextTick();
+  ctx.onRanchScheduleChanged();
+  const discovery = fire(farmKey, ctx.nextStealRunAt);
+  await fire(ranchKey, friendMaturity);
+  assert.deepEqual(calls.splice(0), ['steal', 'ranch-steal']);
+  releaseFarm();
+  await discovery;
+
+  // A deferred farm help opportunity does not duplicate the shared ranch cleaning turn.
+  ctx.nextHelpRunAt = now + 1000;
+  deferHelp = true;
+  ctx.scheduleUnifiedNextTick();
+  await fire(farmKey, ctx.nextHelpRunAt);
+  await fire(ranchKey, now + 1);
+  assert.deepEqual(calls.splice(0), ['help', 'ranch-help']);
+  deferHelp = false;
+  assert.ok(status('ranch').helpRemainSec > status().helpRemainSec);
+  await fire(farmKey, ctx.helpRetryAt);
+  assert.deepEqual(calls.splice(0), ['help']);
+  assert.equal(timers.has(ranchKey), false);
   ctx.nextFarmRunAt = 0;
   ctx.nextHelpRunAt = 0;
-  const restored = ctx.sharedCheckTimes(now, ranch);
+  const restored = ctx.sharedCheckTimes(now, scheduler);
   assert.deepEqual([restored.farmAt, restored.helpAt], [now, now], 'missing warm clocks recover on the next turn');
 });
 
@@ -317,4 +407,51 @@ for (const pausedAtStartup of [false, true]) test(`daily routines catch up after
   assert.equal(runs.at(-1), day);
   tick(); await Promise.resolve();
   assert.equal(runs.length, pausedAtStartup ? 1 : 2, 'same-day completion is not replayed');
+});
+
+test('ranch retries retain an interrupted help turn across a warm reload and discard old-session completions', async () => {
+  let now = 1000; let pause = 0; let armed = 0; let execute;
+  const calls = [];
+  const opts = {
+    now: () => now, ready: () => true, pauseMs: () => pause, farmStrikeDue: () => false,
+    read: () => ({ help: true }), helpCapped: () => false, retryMs: () => 4000,
+    arm: delay => { armed = now + delay; }, cancel: () => { armed = 0; },
+    run: async lane => { calls.push(lane); return execute(); }, onError: assert.fail,
+  };
+  const { createRanchScheduler } = require('../src/services/ranch-scheduler');
+  const clock = createRanchScheduler(opts);
+  clock.start();
+  clock.offer('help');
+  execute = () => ({ ok: false, code: 'RANCH_FARM_BUSY' });
+  now = armed;
+  await clock.tick();
+  assert.equal(armed, now + 4000);
+  const saved = clock.snapshot();
+  clock.stop();
+  assert.equal(armed, 0);
+  pause = 9000;
+  const resumed = createRanchScheduler(opts);
+  resumed.restore(saved);
+  resumed.start();
+  assert.equal(armed, now + 9000);
+  now = armed;
+  pause = 0;
+  let finishOld;
+  execute = () => new Promise(resolve => { finishOld = resolve; });
+  const old = resumed.tick();
+  resumed.stop();
+  resumed.start();
+  resumed.offer('help');
+  let finishNew;
+  execute = () => new Promise(resolve => { finishNew = resolve; });
+  now = armed;
+  const current = resumed.tick();
+  finishOld({ ok: false, code: 'RANCH_BUDGET_BUSY' });
+  await old;
+  assert.equal(resumed.isRunning(), true);
+  assert.equal(resumed.snapshot().retryAt.help, 0);
+  finishNew({ ok: true, data: { skipped: true } });
+  await current;
+  assert.equal(resumed.isRunning(), false);
+  assert.deepEqual(calls, ['help', 'help', 'help']);
 });

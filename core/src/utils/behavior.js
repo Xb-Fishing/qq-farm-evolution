@@ -26,6 +26,11 @@ function gaussianInt(min, max) {
   return Math.min(hi, Math.max(lo, val));
 }
 
+// Farm and ranch keep separate deadlines; only the fallback interval is shared.
+function stealRediscoveryDelayMs(randomInterval = gaussianInt) {
+  return randomInterval(5 * 60_000, 8 * 60_000);
+}
+
 function shuffleInPlace(arr) {
   const list = Array.isArray(arr) ? arr : [];
   for (let i = list.length - 1; i > 0; i--) {
@@ -148,6 +153,7 @@ function isIdleQuiet(now = Date.now()) {
 module.exports = {
   randInt,
   gaussianInt,
+  stealRediscoveryDelayMs,
   shuffleInPlace,
   delayMsFromSeconds,
   humanPause,

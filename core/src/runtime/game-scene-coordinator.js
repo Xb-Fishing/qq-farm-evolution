@@ -18,6 +18,7 @@ function createGameSceneCoordinator(options) {
   const totalMs = options.totalMs || 12000;
   const rpcMs = options.rpcMs || 2500;
   let lease = null;
+  let waitingFarm = 0;
   let scene = 1;
   let recovery = null;
   let recoveryAttempts = 0;
@@ -101,12 +102,15 @@ function createGameSceneCoordinator(options) {
     if (lease) {
       if (priorityMethod(service, method)) lease.yieldRequested = true;
       const active = lease;
+      waitingFarm++;
       let timer;
       try {
         await Promise.race([active.released, new Promise((_, reject) => {
           timer = setTimeout(() => reject(sceneError('LOCAL_REQUEST_TIMEOUT', '请求等待牧场场景恢复已超时，未发送')), timeout > 0 ? timeout : 20000);
         })]);
-      } finally { clearTimeout(timer); }
+      } finally { clearTimeout(timer); waitingFarm--; }
+      if (syncIdentity().key !== active.identity.key)
+        throw sceneError('RANCH_SESSION_CHANGED', '账号连接已变化，未发送排队的农场请求');
     }
     syncIdentity();
     if (scene !== 1) { scheduleRecovery(); throw localError(); }
@@ -117,6 +121,7 @@ function createGameSceneCoordinator(options) {
     try { return await pending; } finally { ordinary.delete(pending); }
   }
   async function run(callback, config = {}) {
+    if (waitingFarm) throw sceneError('RANCH_FARM_BUSY', '农场请求正在等待恢复，请稍后重试');
     if (lease) throw sceneError('RANCH_BUSY', '牧场正在处理另一项操作，请稍候');
     const current = syncIdentity();
     if (!current.connected) throw sceneError('RANCH_OFFLINE', '账号尚未连接');

@@ -135,3 +135,17 @@ test('stale steal due yields only while stealing can actually run', () => {
   const ownDue = { ...behavior, ownHarvestIsDue: () => true };
   assert.deepEqual(ranchPriorityReasons({ behavior: ownDue, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_due']);
 });
+
+test('farm work waiting for a ranch lease cannot cross into a replacement connection', async () => {
+  const f = fixture();
+  const gate = deferred();
+  const active = f.scene.run(() => gate.promise);
+  await tick();
+  const farm = f.scene.send('gamepb.plantpb.PlantService', 'Harvest', Buffer.alloc(0), 1000);
+  await assert.rejects(f.scene.run(async () => ({})), { code: 'RANCH_FARM_BUSY' });
+  f.identity.key = 'replacement';
+  gate.resolve({});
+  await active;
+  await assert.rejects(farm, { code: 'RANCH_SESSION_CHANGED' });
+  assert.equal(f.calls.filter(call => call.method === 'Harvest').length, 0);
+});

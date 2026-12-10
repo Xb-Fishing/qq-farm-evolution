@@ -228,14 +228,11 @@ test('no dedicated fertilizer summary floor remains', () => {
 });
 
 test('unknown friend maturity uses only a five-to-eight-minute rediscovery fallback', () => {
-  assert.match(src, /STEAL_REDISCOVERY_MIN_MS = 5 \* 60_000/);
-  assert.match(src, /STEAL_REDISCOVERY_MAX_MS = 8 \* 60_000/);
-  const start = src.indexOf('function stealRediscoveryDelayMs');
-  const end = src.indexOf('function idleMaxSleepMs', start);
-  assert.match(
-    src.slice(start, end),
-    /gaussianInt\(STEAL_REDISCOVERY_MIN_MS, STEAL_REDISCOVERY_MAX_MS\)/
-  );
+  const { stealRediscoveryDelayMs } = require('../src/utils/behavior');
+  assert.equal(stealRediscoveryDelayMs(min => min), 300000);
+  assert.equal(stealRediscoveryDelayMs((_min, max) => max), 480000);
+  const delay = stealRediscoveryDelayMs();
+  assert.ok(delay >= 300000 && delay <= 480000);
 });
 
 test('the steal dashboard clock does not masquerade own-crop maturity as friend maturity', () => {
@@ -279,7 +276,7 @@ test('existing manual and detail friend entries feed clocks and immediately re-a
   const apiCases = src.slice(apiStart, apiEnd);
   assert.match(apiCases, /getFriendLandsDetail/);
   assert.match(apiCases, /doFriendOperation/);
-  assert.ok((apiCases.match(/armStealWake\(\)/g) || []).length >= 4);
+  assert.ok((apiCases.match(/onFarmStealEvidence\(\)/g) || []).length >= 4);
 });
 
 test('ordinary slowdown still cannot block priority HOT or PREARM entry', () => {
@@ -495,7 +492,7 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       formatIdleRemain: ms => `${Math.round(ms / 60000)}分钟`,
       lastPauseAnnounceAt: 0,
       nextFarmRunAt: Date.now() + 60_000,
-      nextHelpRunAt: Date.now() + 60_000,
+      helpRetryAt: 0, nextHelpRunAt: Date.now() + 60_000,
       STEAL_IDLE_MS: 24 * 60 * 60_000,
       nextScheduledStealAt: () => Date.now() - 1000, resolveStealDueAt: () => Date.now() - 1000,
       stealIsDue: () => true,
@@ -515,7 +512,7 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       sentinelPreEnterTimer: null, sentinelPendingPreEnter: null, sentinelEntrySeq: 0,
       getDueWatchFriends: () => [],
       __setUrgentStrikeMode: () => {},
-      getNextStealDueAtMs: () => 0,
+      hasPartialFriendStealTimes: () => false, getNextStealDueAtMs: () => 0,
       getNextWatchDueAt: () => Date.now() + 20,
       getNextWatchlistStealDueAtMs: () => 0,
       mergeDueAt,

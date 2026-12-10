@@ -999,7 +999,7 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
  * Honors experience limit. Guard dog friends bypass the limit.
  */
 async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimit = false, expLimitMode = false) {
-  if (stealIsDue()) return { acted: false, entered: false };
+  if (isAutomationOn('friend_steal') && stealIsDue()) return { acted: false, entered: false };
   const { gid, name } = friend;
   let stopVisit = false;
   const govWarnSeq = captureGovernedWarnSeq();
