@@ -210,7 +210,7 @@ export const useSettingStore = defineStore('setting', () => {
     bagSeedPriority: [],
     bagSeedKnownIds: [],
     bagSeedSkip: [],
-    shopWhenBagSeedsSkipped: false,
+    shopWhenBagSeedsSkipped: true,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     intervals: {},
@@ -249,7 +249,7 @@ export const useSettingStore = defineStore('setting', () => {
       bagSeedPriority: [],
       bagSeedKnownIds: [],
       bagSeedSkip: [],
-      shopWhenBagSeedsSkipped: false,
+      shopWhenBagSeedsSkipped: true,
       bagSeedFallbackStrategy: 'level',
       autoAcceptFriendMinLevel: 0,
       intervals: {},
@@ -330,7 +330,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.bagSeedPriority = d.bagSeedPriority ?? []
         settings.value.bagSeedKnownIds = d.bagSeedKnownIds ?? []
         settings.value.bagSeedSkip = d.bagSeedSkip ?? []
-        settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? false
+        settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? true
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
       }
     }
@@ -364,11 +364,11 @@ export const useSettingStore = defineStore('setting', () => {
         plantingStrategy: settingsSnapshot.plantingStrategy,
         preferredSeedId: settingsSnapshot.preferredSeedId,
         prioritize2x2Crops: settingsSnapshot.prioritize2x2Crops === true,
-        bagSeedPriority: settingsSnapshot.bagSeedPriority ?? [],
-        bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds ?? [],
-        bagSeedSkip: settingsSnapshot.bagSeedSkip ?? [],
-        shopWhenBagSeedsSkipped: settingsSnapshot.shopWhenBagSeedsSkipped ?? false,
-        bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy ?? 'level',
+        bagSeedPriority: settingsSnapshot.bagSeedPriority,
+        bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds,
+        bagSeedSkip: settingsSnapshot.bagSeedSkip,
+        shopWhenBagSeedsSkipped: settingsSnapshot.shopWhenBagSeedsSkipped,
+        bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy,
         autoAcceptFriendMinLevel: settingsSnapshot.autoAcceptFriendMinLevel ?? 0,
         autoCodeRefresh: settingsSnapshot.autoCodeRefresh,
         requestPolicy: settingsSnapshot.requestPolicy,
@@ -387,7 +387,10 @@ export const useSettingStore = defineStore('setting', () => {
         goldenBugRoundLimit: settingsSnapshot.goldenBugRoundLimit ?? 24,
       }
 
-      const settingsResult = await api.post('/api/settings/save', settingsPayload, accountRequest)
+      // Each settings tab owns its fields. An older automation draft must not overwrite
+      // a planting policy saved in another tab or by the default plan.
+      const patch = Object.fromEntries(Object.entries(settingsPayload).filter(([key]) => settingsSnapshot[key] !== undefined))
+      const settingsResult = await api.post('/api/settings/save', patch, accountRequest)
 
       if (settingsResult.data?.ok !== true)
         return { ok: false, error: settingsResult.data?.error || '设置保存失败' }

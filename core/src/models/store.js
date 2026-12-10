@@ -439,7 +439,7 @@ const DEFAULT_ACCOUNT_CONFIG = {
     bagSeedPriority: [],
     bagSeedKnownIds: [],
     bagSeedSkip: [],
-    shopWhenBagSeedsSkipped: false,
+    shopWhenBagSeedsSkipped: true,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     goldenBugKeepCount: 0,
@@ -707,7 +707,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         bagSeedPriority: normalizeBagSeedPriority(config.bagSeedPriority),
         bagSeedKnownIds: normalizeBagSeedPriority(config.bagSeedKnownIds),
         bagSeedSkip: normalizeBagSeedPriority(config.bagSeedSkip),
-        shopWhenBagSeedsSkipped: config.shopWhenBagSeedsSkipped === true,
+        shopWhenBagSeedsSkipped: config.shopWhenBagSeedsSkipped === undefined || config.shopWhenBagSeedsSkipped === true,
         bagSeedFallbackStrategy: normalizeBagSeedFallbackStrategy(config.bagSeedFallbackStrategy)
     };
 }
@@ -929,7 +929,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.bagSeedKnownIds !== undefined && input.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(input.bagSeedKnownIds);
     }
-    if (typeof input.shopWhenBagSeedsSkipped === 'boolean') cfg.shopWhenBagSeedsSkipped = input.shopWhenBagSeedsSkipped;
+    if (input.shopWhenBagSeedsSkipped !== undefined) cfg.shopWhenBagSeedsSkipped = input.shopWhenBagSeedsSkipped === true;
     if (input.bagSeedSkip !== undefined && input.bagSeedSkip !== null) {
         cfg.bagSeedSkip = normalizeBagSeedPriority(input.bagSeedSkip);
     }
@@ -1356,6 +1356,8 @@ function getConfigSnapshot(accountId) {
         fertilizerBuyCheckIntervalMinutes: Math.max(1, Math.min(1440, Number(cfg.fertilizerBuyCheckIntervalMinutes) || 60)),
         goldenBugKeepCount: Math.max(0, Math.min(9999, Number(cfg.goldenBugKeepCount) || 0)),
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(cfg.goldenBugRoundLimit) || 24)),
+        bagSeedPriority: [...cfg.bagSeedPriority],
+        bagSeedFallbackStrategy: cfg.bagSeedFallbackStrategy,
         bagSeedKnownIds: [...cfg.bagSeedKnownIds || []],
         bagSeedSkip: [...cfg.bagSeedSkip || []],
         shopWhenBagSeedsSkipped: cfg.shopWhenBagSeedsSkipped === true,

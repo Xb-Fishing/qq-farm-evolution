@@ -557,7 +557,7 @@ test('the real sale controls show the three choices only when enabled and recove
 test('the account sale controls publish the switch and scope together and retry a failed disk save', async t => {
   const backend = require('../src/models/store');
   const id = 'synthetic-sale-settings';
-  backend.applyConfigSnapshot({ automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
+  backend.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false, automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
   const broadcasts = [];
   let revision = 0;
   const provider = require('../src/runtime/data-provider').createDataProvider({
@@ -608,6 +608,8 @@ test('the account sale controls publish the switch and scope together and retry 
       settings: form.localAutomationSettings.value, autoCodeRefresh: form.localAutoCodeRefresh.value,
       fertilizerOptions: [], fertilizerLandTypeOptions: [], onSave: form.saveAutomationSettings });
   } }), page.root);
+  // Another settings page saves a planting strategy after this automation form loaded.
+  backend.applyConfigSnapshot({ bagSeedSkip: [20533], shopWhenBagSeedsSkipped: true }, { accountId: id });
   await setSwitch(page, '自动卖果实', true);
   const control = findAll(page.root, node => node.tag === 'select' && node.props['aria-describedby'] === 'fruit-sale-scope-help')[0];
   control.props['onUpdate:modelValue']('normal');
@@ -632,4 +634,6 @@ test('the account sale controls publish the switch and scope together and retry 
   assert.deepEqual(notifications.at(-1), ['自动控制设置已保存', 'primary']);
   assert.deepEqual(broadcasts.filter(([sell]) => sell), [[true, 'normal']]);
   assert.equal(backend.getSellFruitScope(id), 'normal');
+  assert.equal(backend.getShopWhenBagSeedsSkipped(id), true, 'saving automation must preserve a newer planting choice');
+  assert.deepEqual(backend.getBagSeedSkip(id), [20533]);
 });

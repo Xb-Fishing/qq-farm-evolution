@@ -207,8 +207,7 @@ export function useAutomationSettings({
     automationSaving.value = true
     try {
       localAutoCodeRefresh.value.intervalMinutes = normalizeAutoCodeRefreshInterval(localAutoCodeRefresh.value.intervalMinutes)
-      const fullSettings = {
-        ...settings.value,
+      const automationSettings = {
         automation: localAutomationSettings.value.automation,
         autoCodeRefresh: localAutoCodeRefresh.value,
         autoAcceptFriendMinLevel: localAutomationSettings.value.autoAcceptFriendMinLevel,
@@ -221,7 +220,7 @@ export function useAutomationSettings({
         goldenBugKeepCount: localAutomationSettings.value.goldenBugKeepCount,
         goldenBugRoundLimit: localAutomationSettings.value.goldenBugRoundLimit,
       }
-      const res = await settingStore.saveSettings(accountId, fullSettings, active)
+      const res = await settingStore.saveSettings(accountId, automationSettings, active)
       if (!active())
         return
       if (res.ok) {

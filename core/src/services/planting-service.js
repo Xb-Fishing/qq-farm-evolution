@@ -697,12 +697,10 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
   // 列表外种子按等级/ID 兜底排序排在列表内种子之后（用户 2026-09-11 指示，废弃旧白名单设计）。
   // 不播种名单是唯一例外：明确跳过的种子不参与本轮，商店补种同样排除这些种子。
   const skipIds = new Set(getBagSeedSkip(accountId).map(Number));
-  const usableBagSeeds = allSeeds.filter(s =>
-    Number(s && s.count) > 0 &&
-    Number(s && s.plantSize) === 1
-  );
-  const skippedBagSeeds = usableBagSeeds.filter(s => skipIds.has(Number(s.seedId)));
-  const plantableBagSeeds = usableBagSeeds.filter(s => !skipIds.has(Number(s.seedId)));
+  const stockedSeeds = allSeeds.filter(seed => Number(seed?.count) > 0);
+  const skippedBagSeeds = stockedSeeds.filter(seed => skipIds.has(Number(seed.seedId)));
+  const allowedSeeds = stockedSeeds.filter(seed => !skipIds.has(Number(seed.seedId)));
+  const plantableBagSeeds = allowedSeeds.filter(seed => Number(seed.plantSize) === 1);
 
   // 列表内种子按用户顺序排前，列表外种子不丢弃
   const availableSeeds = sortBagSeedsForPlanting(plantableBagSeeds, seedPriority);
@@ -712,30 +710,6 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
       module: 'farm', event: '种植种子', result: 'skip_configured',
       seedIds: skippedBagSeeds.map(s => Number(s.seedId)),
     });
-  }
-
-  if (availableSeeds.length === 0) {
-    const stockedSeeds = allSeeds.filter(seed => Number(seed?.count) > 0);
-    if (skippedBagSeeds.length > 0 || (stockedSeeds.length && stockedSeeds.every(seed => skipIds.has(Number(seed.seedId))))) {
-      const fallbackAllowed = getShopWhenBagSeedsSkipped(accountId);
-      log('种植', fallbackAllowed ? '背包种子均已跳过，准备按第二优先策略补种' : '背包种子均已跳过，本轮留空', {
-        module: 'farm', event: '种植种子', result: 'skip_all', strategy: 'bag_priority'
-      });
-      return {
-        remainingLandIds: landIds, fallbackAllowed,
-        plantedLandIds: [], totalPlanted: 0, occupiedCount: 0
-      };
-    }
-    const hasAnySeeds = allSeeds.some(s => Number(s && s.count) > 0);
-    log('种植', hasAnySeeds
-      ? '背包中没有可用的 1x1 种子，准备按第二优先策略补种'
-      : '背包种子已用完，准备按第二优先策略补种', {
-      module: 'farm', event: '种植种子', result: 'fallback_ready', strategy: 'bag_priority'
-    });
-    return {
-      remainingLandIds: landIds, fallbackAllowed: true,
-      plantedLandIds: [], totalPlanted: 0, occupiedCount: 0
-    };
   }
 
   let remainingIds = [...landIds];
@@ -790,6 +764,24 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
         .map(seed => Number(seed.seedId))
         .filter(seedId => seedId > 0 && !seedPriority.includes(seedId)))],
     });
+  }
+
+  if (fallbackAllowed && remainingIds.length > 0) {
+    // Every allowed single-plot stack has now been used. A different footprint
+    // or an unmapped seed is still in the bag and is not in the user's skip list.
+    const onlySkippedRemain = skippedBagSeeds.length > 0 && allowedSeeds.length === plantableBagSeeds.length;
+    if (onlySkippedRemain) {
+      fallbackAllowed = getShopWhenBagSeedsSkipped(accountId);
+      const decision = fallbackAllowed ? '按第二优先策略补种' : '已关闭「只剩跳过的种子时，到商店补种」，本轮留空';
+      log('种植', `背包只剩不播种名单中的种子，${remainingIds.length} 块空地${decision}`, {
+        module: 'farm', event: '种植种子', result: 'skip_all', remainingCount: remainingIds.length, fallbackAllowed,
+      });
+    } else if (availableSeeds.length === 0) {
+      log('种植', allowedSeeds.length ? '其余背包种子不适用于单格空地，准备按第二优先策略补种'
+        : '背包种子已用完，准备按第二优先策略补种', {
+        module: 'farm', event: '种植种子', result: 'fallback_ready', strategy: 'bag_priority',
+      });
+    }
   }
 
   return {

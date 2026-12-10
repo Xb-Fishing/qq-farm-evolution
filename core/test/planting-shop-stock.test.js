@@ -681,3 +681,38 @@ test('bag priority fills the remaining lands from the shop without using skipped
     assert.equal(result.plantedLands.length, 24);
   }
 });
+
+test('a skipped gold cube cannot mask an unlisted four-plot seed when filling single plots', async () => {
+  resetAll();
+  const service = await loadService();
+  state.strategy = 'bag_priority';
+  state.skip = [20533];
+  state.fallback = false;
+  state.gold = 100;
+  state.bag.set(20533, 8);
+  state.bag.set(TWO_BY_TWO_SEED_ID, 1);
+  state.bagSeedsOverride = [
+    { seedId: 20533, count: 8, plantSize: 1 },
+    { seedId: TWO_BY_TWO_SEED_ID, count: 1, plantSize: 2 },
+  ];
+  const result = await service.autoPlantEmptyLands([], [1, 2]);
+  assert.equal(result.plantedCount, 2);
+  assert.deepEqual(state.buyCalls, [{ goodsId: GOODS_ID, num: 2, price: PRICE }]);
+  assert.equal(state.bag.get(20533), 8);
+  assert.equal(state.bag.get(TWO_BY_TWO_SEED_ID), 1);
+});
+
+test('an explicit leave-empty choice also applies after the last six permitted seeds are planted', async () => {
+  resetAll();
+  const service = await loadService();
+  state.strategy = 'bag_priority';
+  state.skip = [20533];
+  state.fallback = false;
+  state.gold = 1000;
+  state.bag.set(20533, 8);
+  state.bag.set(20001, 6);
+  const result = await service.autoPlantEmptyLands([], Array.from({ length: 24 }, (_, i) => i + 1));
+  assert.deepEqual(state.buyCalls, []);
+  assert.equal(result.plantedCount, 6);
+  assert.equal(state.bag.get(20533), 8);
+});

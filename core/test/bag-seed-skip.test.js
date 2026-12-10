@@ -133,3 +133,22 @@ test('skipped bag seeds are not planted and never trigger a shop fallback', asyn
     }
   }
 });
+
+test('legacy accounts default to shop fallback and a saved opt-out and fallback strategy survive snapshots', () => {
+  const id = 'fixture-seed-fallback-policy';
+  const legacy = { plantingStrategy: 'bag_priority', bagSeedSkip: [20533], bagSeedPriority: [20002], bagSeedFallbackStrategy: 'preferred' };
+  fs.writeFileSync(path.join(fixtureDataDir, 'store.json'), JSON.stringify({ accountConfigs: { [id]: legacy } }));
+  const modulePath = require.resolve('../src/models/store');
+  delete require.cache[modulePath];
+  const store = require(modulePath);
+  assert.equal(store.getDefaultAccountConfig().shopWhenBagSeedsSkipped, true);
+  assert.equal(store.getShopWhenBagSeedsSkipped(id), true);
+  store.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false }, { accountId: id });
+  store.applyConfigSnapshot({ preferredSeedId: 20002 }, { accountId: id });
+  delete require.cache[modulePath];
+  const snap = require(modulePath).getConfigSnapshot(id);
+  assert.equal(snap.shopWhenBagSeedsSkipped, false);
+  assert.deepEqual(snap.bagSeedSkip, [20533]);
+  assert.deepEqual(snap.bagSeedPriority, [20002]);
+  assert.equal(snap.bagSeedFallbackStrategy, 'preferred');
+});
