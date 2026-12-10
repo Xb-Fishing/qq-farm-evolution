@@ -536,7 +536,7 @@ useIntervalFn(loadBag, 60000)
       :message="confirmModal.message"
       :type="confirmModal.type"
       :loading="confirmModal.loading"
-      :confirm-text="confirmModal.action === 'sell' ? '确认出售' : confirmModal.action === 'batchSell' ? '确认出售' : '确认使用'"
+      :confirm-text="confirmModal.action === 'reviewSale' ? '已核对库存' : confirmModal.action === 'use' ? '确认使用' : '确认出售'"
       @confirm="handleConfirm"
       @close="handleCancel"
       @cancel="handleCancel"

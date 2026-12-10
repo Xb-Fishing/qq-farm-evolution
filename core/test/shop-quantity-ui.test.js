@@ -139,3 +139,24 @@ test('fulfilled malformed rows keep the last usable Shop and Bag snapshots inste
   bag.api.setGet(async () => ({ data: { ok: true, data: { items: [null], originalItems: [] } } }));
   await bag.bagStore.fetchBag('synthetic-a'); await flush(); assert.equal(bag.bagStore.items.length, 1); assert.ok(bag.bagStore.error);
 });
+test('Bag separates a held stack from sellable stock and explicitly reviews it without submitting a sale', async () => {
+  const f = setup('bag'); await flush();
+  const original = f.state.bag.items[0];
+  const hold = { uid: f.state.bag.originalItems[0].uidDec, status: 'declared', token: 'a'.repeat(64) };
+  const item = { ...original, saleHolds: [hold] };
+  f.state.bag = { ...f.state.bag, items: [item] };
+  await f.bagStore.fetchBag('synthetic-a'); await flush();
+  const clickItemAction = node => node.props.onClick({stopPropagation() {}});
+  clickItemAction(buttonsOf(f.root).find(node => node.props['aria-label'] === '出售 示例果实')); await flush();
+  click(button(f.root, '最大')); await flush();
+  assert.equal(String(quantity(f.root).value ?? quantity(f.root).props.value), '3');
+  click(button(f.root, '取消')); await flush();
+  const review = () => buttonsOf(f.root).find(node => textOf(node).includes('核对出售记录'));
+  clickItemAction(review()); await flush(); assert.match(textOf(f.root), /官方游戏确认.*7/);
+  click(button(f.root,'取消')); await flush(); assert.equal(f.api.calls.post.length,0);
+  f.api.setPost(async () => { f.state.bag = { ...f.state.bag, items: [original] }; return {data:{ok:true,data:{reviewed:1}}}; });
+  clickItemAction(review()); await flush(); click(button(f.root,'已核对库存')); await flush();
+  assert.deepEqual(f.api.calls.post.map(row => [row.url,row.accountId]), [['/api/bag/sell/review','synthetic-a']]);
+  assert.deepEqual(f.api.calls.post[0].body, {id:item.id,quote:item.saleQuoteFingerprint,holds:[hold.token],confirmed:true});
+  assert.equal(review(), undefined);
+});
