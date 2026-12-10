@@ -270,3 +270,23 @@ test('an internal published handoff releases only its own pending transaction an
         if(scenario==='own'){assert.equal(updater.begin(args).phase,'queued');assert.equal(spawns,1);}else{assert.throws(()=>updater.begin(args),/evolution_busy/);assert.equal(spawns,0);assert.equal(updater.lockHeld(dir),false);}
     }
 });
+test('equivalent official Git URLs install, while mirrors and archives only read the fixed official release', async () => {
+    const root = fs.mkdtempSync(path.join(temp, 'update-source-'));
+    const dataDir = path.join(root, 'data');
+    fs.mkdirSync(path.join(root, 'core'));
+    fs.writeFileSync(path.join(root, 'core/package.json'), JSON.stringify({ version: '2.3.65' }));
+    cp.execFileSync('git', ['init', '-q', root]);
+    const checkRelease = () => updater.check({ root, dataDir, readPublishedVersion: async () => '2.3.66',
+        readRemoteHead: () => assert.fail('a third-party origin must not be contacted') });
+    const result = await checkRelease();
+    assert.equal(updater.publicState({ root, state: result }).updateAvailable, false);
+    assert.equal(result.latestVersion, '2.3.66');
+    const ssh = require('node:url').format({ protocol: 'ssh:', slashes: true, hostname: 'github.com', port: 22, auth: 'git', pathname: '/xb-fishing/QQ-FARM-EVOLUTION.git/' });
+    cp.execFileSync('git', ['remote', 'add', 'origin', ssh], { cwd: root });
+    updater.assertTrustedOrigin(root);
+    cp.execFileSync('git', ['remote', 'set-url', 'origin', '../mirror.git'], { cwd: root });
+    assert.equal((await checkRelease()).phase, 'manual');
+    assert.throws(() => updater.begin({ root, dataDir }), /untrusted_update_source/);
+    assert.equal(fs.existsSync(dataDir), false);
+    fs.rmSync(root, { recursive: true, force: true });
+});

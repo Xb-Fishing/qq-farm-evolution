@@ -1671,7 +1671,7 @@ async function handleApiCall(msg) {
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || method === 'getSweetPotatoActivity'
         || method === 'getSweetPotatoReadScope' || method === 'runSweetPotatoTrade'
-        || ['getRanchState', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
+        || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
             sendToMaster({
@@ -1809,6 +1809,9 @@ async function handleApiCall(msg) {
                 result = await useItem(itemId, count, uid);
                 break;
             }
+            case 'reviewBagSale':
+                result = await require('../services/manual-commerce').reviewBagSale(args[0]);
+                break;
             case 'sellItems': {
                 // 面板手动出售（对象载荷）走唯一写守护；旧数组载荷保持原行为
                 // （自动出售链路不经此 case）。
@@ -1936,6 +1939,7 @@ async function handleApiCall(msg) {
                 result = await getEmailSnapshot(args[0] || {});
                 break;
             }
+            case 'getRanchFriends':
             case 'getRanchFriend':
             case 'getRanchCleanOperation':
             case 'reportRanchFriendPanel':
@@ -1949,6 +1953,7 @@ async function handleApiCall(msg) {
                 const ranch = require('../services/ranch-service');
                 if (method === 'getRanchAutomation') result = await ranch.getRanchAutomation();
                 else if (method === 'setRanchAutomation') result = await ranch.setRanchAutomation(args[0]);
+                else if (method === 'getRanchFriends') result = await ranch.getRanchFriends();
                 else if (method === 'getRanchFriend') result = await ranch.getRanchFriend(args[0]);
                 else if (method === 'getRanchCleanOperation') result = await ranch.getRanchCleanOperation(args[0]);
                 else if (method === 'getRanchState') result = await ranch.getRanchState(args[0], args[1]);
@@ -2100,7 +2105,7 @@ async function handleApiCall(msg) {
         error = err.message;
         // 业务码元数据优先；否则尝试严格预算拒绝元数据（governed/stage，
         // 2026-10-30 奶茶 502 定位修复），二者按白名单互斥、附加属性不回传。
-        errorMeta = method === 'sellItems' && require('../services/operation-error-meta').bagSaleErrorStatus(err.code)
+        errorMeta = ['sellItems', 'reviewBagSale'].includes(method) && require('../services/operation-error-meta').bagSaleErrorStatus(err.code)
             ? { bagSaleCode: err.code } : collectPetDiaryErrorMeta(err);
     }
 

@@ -14,7 +14,7 @@ let retries = 0
 let viewGeneration = 0
 let friendSequence = 0
 let friendPanelReportGeneration: number | null = null
-const friendOptions = ref<Array<{ gid: string, name: string, canSteal: boolean, canHelp: boolean }>>([])
+const friendOptions = ref<Array<{ gid: string, name: string, canSteal: boolean | null, canHelp: boolean | null }>>([])
 const friendPanel = ref<HTMLDetailsElement | null>(null)
 const selectedFriend = ref('')
 const friendLoaded = ref(false)
@@ -24,6 +24,7 @@ const friendState = ref<{ name: string, host: string, stealCount: number, cleanC
 const friendSummary = computed(() => ({
   steal: friendOptions.value.filter(row => row.canSteal).length,
   clean: friendOptions.value.filter(row => row.canHelp).length,
+  unknown: friendOptions.value.filter(row => row.canSteal === null || row.canHelp === null).length,
 }))
 async function readFriend(gid?: string) {
   const attempt = ++friendSequence
@@ -34,11 +35,19 @@ async function readFriend(gid?: string) {
     if (attempt !== friendSequence || !snapshot)
       return
     if (gid) {
-      if (String(snapshot.host) === gid)
+      if (String(snapshot.host) === gid) {
         friendState.value = snapshot
+        const row = friendOptions.value.find(row => row.gid === gid)
+        if (row) {
+          row.canSteal = snapshot.stealCount > 0
+          row.canHelp = snapshot.cleanCount > 0
+        }
+      }
     }
     else {
-      friendOptions.value = (Array.isArray(snapshot) ? snapshot : []).flatMap((row) => {
+      if (!Array.isArray(snapshot))
+        throw new Error('好友名单读取不完整，请重新刷新')
+      friendOptions.value = snapshot.flatMap((row) => {
         const id = String(row?.gid || '')
         if (!/^[1-9]\d*$/.test(id) || (typeof row.gid === 'number' && !Number.isSafeInteger(row.gid)))
           return []
@@ -47,8 +56,8 @@ async function readFriend(gid?: string) {
         return [{
           gid: id,
           name: String(row.remark || row.name || id),
-          canSteal: summary?.canSteal === true,
-          canHelp: summary?.canHelp === true,
+          canSteal: summary?.canSteal ?? null,
+          canHelp: summary?.canHelp ?? null,
         }]
       }).sort((a, b) => Number(b.canSteal || b.canHelp) - Number(a.canSteal || a.canHelp)
         || a.name.localeCompare(b.name, 'zh-CN'))
@@ -369,7 +378,7 @@ defineExpose({ refresh })
             选择好友
           </option>
           <option v-for="row in friendOptions" :key="row.gid" :value="row.gid">
-            {{ row.name }}{{ row.canSteal ? ' · 可偷' : '' }}{{ row.canHelp ? ' · 可清理' : '' }}
+            {{ row.name }}{{ row.canSteal ? ' · 可偷' : '' }}{{ row.canHelp ? ' · 可清理' : '' }}{{ row.canSteal === null || row.canHelp === null ? ' · 待核实' : '' }}
           </option>
         </select>
         <BaseButton variant="secondary" :disabled="friendBusy || ranch.operating || ranch.preparing || !!ranch.quote" @click="readFriend(selectedFriend || undefined)">
@@ -385,8 +394,8 @@ defineExpose({ refresh })
       <p v-else-if="friendLoaded && !friendOptions.length" class="mt-2 text-sm text-gray-500">
         当前账号没有好友。
       </p>
-      <p v-if="friendLoaded && friendOptions.length" class="mt-2 text-sm text-gray-500">
-        可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。巡查优先处理已到点或有提示的好友，其余好友轮流查看。
+      <p v-if="friendLoaded && friendOptions.length && !friendError && !friendBusy" class="mt-2 text-sm text-gray-500">
+        已确认可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。<template v-if="friendSummary.unknown">另有 {{ friendSummary.unknown }} 人的牧场状态待核实，可选择好友查看。</template>
       </p>
       <div v-if="friendState" class="mt-2 flex flex-wrap gap-2">
         <BaseButton :disabled="ranch.blocked || friendBusy || !friendState.stealCount" @click="ranch.prepare('stealFriend', { hostGid: friendState.host })">

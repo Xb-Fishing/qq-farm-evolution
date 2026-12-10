@@ -40,7 +40,7 @@ function fixture() {
       if (state.badReply) return { body: Buffer.alloc(0) };
       if (method === 'Purchase') { const request = types.PurchaseRequest.decode(body); return encode(types.PurchaseResponse, { goods_id: request.goods_id, count: request.count }); }
       if (method === 'BuyGoods') { const request = types.BuyGoodsRequest.decode(body); return encode(types.BuyGoodsReply, { get_items: [{ id: state.shopGoods.item_id, count: String(BigInt(request.num.toString()) * BigInt(state.shopGoods.item_count)) }] }); }
-      if (method === 'Sell') { const request = types.SellRequest.decode(body); return encode(types.SellReply, { sell_items: request.items, get_items: [{ id: '1001', count: '30' }] }); }
+      if (method === 'Sell') { const request = types.SellRequest.decode(body); if (state.saleReply) return encode(types.SellReply, state.saleReply(request)); return encode(types.SellReply, { sell_items: request.items, get_items: [{ id: '1001', count: '30' }] }); }
       throw new Error('Unexpected synthetic method');
     } };
   const gameConfig = { ...config, getItemById(id) {
@@ -229,5 +229,40 @@ test('manual sale statistics exclude unsent budgets, unknown results, server ref
         : kind === 'server-rejection' ? { isServerBusinessError: true, serverErrorCode: 71 } : {});
     await assert.rejects(f.manual.guardedBagSale(f.saleRequest()));
     assert.equal(f.state.soldStats || 0, 0, kind);
+  }
+});
+test('old uncertain sales can be explicitly reviewed, other stacks remain sellable and stale confirmations cannot sell again', async () => {
+  const f = fixture(); const old = f.saleRequest();
+  f.state.bag.push({ id: '40001', uid: '78', count: '12' });
+  old.quotes = f.saleRequest().quotes;
+  f.state.badReply = true;
+  await assert.rejects(f.manual.guardedBagSale(old), { code: 'COMMERCE_UNKNOWN' });
+  f.state.badReply = false;
+  const readItem = async () => (await f.warehouse.getBagDetail()).items.find(row => row.id === 40001);
+  const item = await readItem();
+  const review = { id: 40001, confirmed: true, quote: item.saleQuoteFingerprint, holds: item.saleHolds.map(hold => hold.token) };
+  assert.deepEqual(item.saleHolds.map(hold => hold.uid), ['9007199254740993']);
+  await assert.rejects(f.manual.reviewBagSale({ ...review, confirmed: false }), { code: 'COMMERCE_ARGS' });
+  await assert.rejects(f.manual.reviewBagSale({ ...review, holds: ['obsolete'] }), { code: 'COMMERCE_STALE' });
+  await f.manual.guardedBagSale({ ...old, items: [{ id: 40001, uid: '78', count: '1' }], operationId: 'other_stack_12345' });
+  const restarted = f.reload();
+  assert.equal((await restarted.reviewBagSale(review)).reviewed, 1);
+  assert.equal(f.writes().length, 2);
+  await assert.rejects(restarted.reviewBagSale(review), { code: 'COMMERCE_STALE' });
+  await assert.rejects(restarted.guardedBagSale(old), { code: 'COMMERCE_QUOTE_CHANGED' });
+  const fresh = await readItem();
+  assert.equal(fresh.saleHolds, undefined);
+  assert.notEqual(fresh.saleQuoteFingerprint, old.quotes[40001]);
+  await restarted.guardedBagSale({ ...old, operationId: 'new_confirmation_12345', quotes: { 40001: fresh.saleQuoteFingerprint } });
+  assert.equal(f.writes().length, 3);
+});
+test('a currency-only sale needs matching proceeds and the exact fresh stack reduction', async () => {
+  for (const [credit, remaining, ok] of [['9','7',true], ['9','8',false], ['8','7',false]]) {
+    const f = fixture(); const request = f.saleRequest();
+    f.state.saleReply = () => { f.state.bag[0].count = remaining; return { get_items: [{ id: '1001', count: credit }] }; };
+    if (ok) await f.manual.guardedBagSale(request);
+    else await assert.rejects(f.manual.guardedBagSale(request), { code: 'COMMERCE_UNKNOWN' });
+    assert.equal(f.writes().length, 1); assert.equal(f.state.soldStats || 0, ok ? 3 : 0);
+    assert.equal((await f.warehouse.getBagDetail()).items[0].saleHolds?.length || 0, ok ? 0 : 1);
   }
 });

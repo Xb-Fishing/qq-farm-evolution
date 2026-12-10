@@ -64,7 +64,7 @@ const confirmModal = ref({
   message: '',
   type: 'primary' as 'primary' | 'danger',
   loading: false,
-  action: '' as 'sell' | 'use' | 'batchSell',
+  action: '' as 'sell' | 'use' | 'batchSell' | 'reviewSale',
   item: null as any,
   selectedItems: [] as any[],
   quotes: {} as Record<number, string>,
@@ -81,6 +81,7 @@ onUnmounted(() => {
 const batchMode = ref(false)
 const selectedForBatch = ref<Set<number>>(new Set())
 const saleStacks = computed(() => {
+  const held = new Set(items.value.flatMap(item => (item.saleHolds || []).map((hold: any) => `${item.id}:${hold.uid}`)))
   const targets = new Map<string, number>()
   const stacks = originalItems.value.flatMap((row) => {
     const uid = exactDecimal(row.uidDec ?? row.uid ?? 0)
@@ -89,7 +90,7 @@ const saleStacks = computed(() => {
     const key = `${row.id}:${uid}`
     targets.set(key, (targets.get(key) || 0) + 1)
     const count = exactDecimal(row.countDec ?? row.count)
-    if (!count || count === '0' || row.locked === true || row.is_locked === true)
+    if (held.has(key) || !count || count === '0' || row.locked === true || row.is_locked === true)
       return []
     return [{ id: Number(row.id), count, uid, key }]
   })
@@ -136,7 +137,7 @@ function handleSellClick(item: any) {
 async function showSaleError(error: any) {
   const detail = error?.response?.data
   toastStore.error(detail?.error || error?.message || '出售未确认，请刷新背包核对')
-  if (detail?.code === 'COMMERCE_QUOTE_CHANGED' || detail?.code === 'COMMERCE_STALE')
+  if (['COMMERCE_QUOTE_CHANGED', 'COMMERCE_STALE', 'COMMERCE_PENDING', 'COMMERCE_UNKNOWN', 'COMMERCE_REJECTED'].includes(detail?.code))
     await loadBag()
 }
 async function confirmSale(count: string) {
@@ -171,6 +172,14 @@ async function confirmSale(count: string) {
     saleBusy.value = false
   }
 }
+function reviewSale(item: any) {
+  const quantity = exactText(item.countDec ?? item.count)
+  confirmModal.value = {
+    show: true, title: '核对出售记录', type: 'primary', loading: false, action: 'reviewSale',
+    item, selectedItems: [], quotes: {},
+    message: `请在官方游戏确认「${item.name}」的实际库存与面板显示的 ${quantity} 一致，再确认这 ${item.saleHolds.length} 条记录。确认只解除这些堆栈的暂停；之后可重新出售，已开启的自动出售也会恢复。`,
+  }
+}
 function handleUseClick(item: any) {
   confirmModal.value = {
     show: true,
@@ -193,7 +202,10 @@ async function handleConfirm() {
   modal.loading = true
   try {
     let result
-    if (modal.action === 'batchSell') {
+    if (modal.action === 'reviewSale') {
+      result = await bagStore.reviewBagSale(account, modal.item)
+    }
+    else if (modal.action === 'batchSell') {
       result = await bagStore.sellItems(account, modal.selectedItems, { quotes: modal.quotes, explicitBatch: true, operationId: newOperationId() })
     }
     else if (modal.action === 'use' && modal.item) {
@@ -210,7 +222,7 @@ async function handleConfirm() {
     if (!mounted || seq !== generation || account !== String(currentAccountId.value) || confirmModal.value !== modal)
       return
     if (result?.ok === true) {
-      toastStore.success(modal.action === 'use' ? '物品使用已确认' : '所选物品出售已确认')
+      toastStore.success(modal.action === 'reviewSale' ? '已核对出售记录，本次未提交出售' : modal.action === 'use' ? '物品使用已确认' : '所选物品出售已确认')
       selectedForBatch.value.clear()
       batchMode.value = false
       await loadBag()
@@ -221,7 +233,7 @@ async function handleConfirm() {
   }
   catch (error: any) {
     if (mounted && seq === generation) {
-      if (modal.action === 'batchSell')
+      if (modal.action === 'batchSell' || modal.action === 'reviewSale')
         await showSaleError(error)
       else
         toastStore.error(error.message || '操作未确认')
@@ -495,6 +507,9 @@ useIntervalFn(loadBag, 60000)
             </span>
           </div>
 
+          <button v-if="item.saleHolds?.length" type="button" class="my-1 rounded px-2 py-1 text-sm text-amber-700 underline dark:text-amber-300" @click.stop="reviewSale(item)">
+            核对出售记录（{{ item.saleHolds.length }}）
+          </button>
           <div class="mb-2 flex flex-col items-center gap-0.5 text-xs text-gray-400">
             <span v-if="item.uid">UID: {{ item.uid }}</span>
             <span>

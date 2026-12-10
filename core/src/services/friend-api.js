@@ -1135,6 +1135,7 @@ function clearAllInvalidKnownFriendGidCooldown() {
 
 // ===== Exports =====
 module.exports = {
+  QQ_FRIEND_LIST_BATCH_SIZE,
   batchGetBasicInfo,
   briefGetBasicInfo,
   DOG_NAMES,

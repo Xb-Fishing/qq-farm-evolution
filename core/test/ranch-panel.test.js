@@ -296,7 +296,7 @@ test('friend ranch reads the selected account and uses the existing preview and 
   section.props.onToggle({ currentTarget: { open: true } }); await h.flush();
   const select = h.findAll(section, node => node.props['aria-label'] === '选择好友牧场')[0];
   select.props.onChange({ target: { value: '73' } }); await h.flush();
-  assert.deepEqual(reads, [['/api/friends', 'account-a', undefined], ['/api/ranch/friend', 'account-a', '73']]);
+  assert.deepEqual(reads, [['/api/ranch/friends', 'account-a', undefined], ['/api/ranch/friend', 'account-a', '73']]);
   assert.deepEqual(f.posts.map(({ url, config }) => [url, config.headers['x-account-id']]), [
     ['/api/ranch/friend-panel/open', 'account-a'],
   ]);

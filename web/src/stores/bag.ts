@@ -80,5 +80,11 @@ export const useBagStore = defineStore('bag', () => {
     })
     return res.data
   }
-  return { error, items, allItems, originalItems, dashboardItems, loading, fetchBag, clearBag, useItem, sellItems }
+  async function reviewBagSale(accountId: string, item: any) {
+    const { data } = await api.post('/api/bag/sell/review', {
+      id: item.id, quote: item.saleQuoteFingerprint, holds: item.saleHolds.map((hold: any) => hold.token), confirmed: true,
+    }, { errorFeedback: 'consumer', headers: { 'x-account-id': accountId } })
+    return data
+  }
+  return { reviewBagSale, error, items, allItems, originalItems, dashboardItems, loading, fetchBag, clearBag, useItem, sellItems }
 })

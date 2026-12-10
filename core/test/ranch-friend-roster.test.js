@@ -1,0 +1,63 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createRanchFriendRoster } = require('../src/services/ranch-friend-roster');
+const proto = require('../src/utils/proto');
+test.before(() => proto.loadProto());
+test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and replaces stale status', async () => {
+  const ids = Array.from({length: 149}, (_, index) => String(9007199254740993n + BigInt(index)));
+  let scope = 'first', scene = 1, failed = false, steal = true, leases = 0, calls = [];
+  const failAt = ids[70];
+  const types = proto.types;
+  const network = {
+    getUserState: () => ({gid: 42}),
+    async withRanchScene(fn) {
+      assert.equal(scene, 1); scene = 2; leases++;
+      try { return await fn({ assertCurrent: () => assert.equal(scene, 2) }); } finally { scene = 1; }
+    },
+    async sendMsgAsync(service, method, body) {
+      assert.equal(service, 'gamepb.friendpb.FriendService'); assert.equal(scene, 2);
+      const request = (method === 'GetAll' ? types.GetAllFriendsRequest : types.GetGameFriendsRequest).decode(body);
+      assert.equal(request.global_scene_id, 2);
+      const idsInRequest = (request.gids || []).map(String);
+      calls.push([method, idsInRequest]);
+      if (!failed && idsInRequest[0] === failAt) { failed = true; throw new Error('interrupted'); }
+      const rows = method === 'GetAll' ? [{gid: ids.at(-1)}, {gid: '42'}] : idsInRequest.map(gid => ({
+        gid, name: '好友' + ids.indexOf(gid),
+        ...(gid !== ids[10] && { big_farm_status: {steal_lot_count: Number(steal && [0,55,148].includes(ids.indexOf(gid))),
+          help_count: Number([4,7,88,91,130].includes(ids.indexOf(gid))) } }),
+      }));
+      return {body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({game_friends: rows})).finish()};
+    },
+  };
+  const get = createRanchFriendRoster({network, types, platform: () => 'qq',
+    origin: () => scope, knownFriends: () => ids.slice(0,-1).map(gid => ({gid})) });
+  await assert.rejects(get(false,true), /interrupted/);
+  const rows = await get(false,true);
+  assert.equal(scene,1); assert.ok(leases >= 2);
+  assert.equal(rows.length, 149); assert.equal(rows.filter(row => row.ranchSummary?.canSteal).length, 3);
+  assert.equal(rows.filter(row => row.ranchSummary?.canHelp).length, 5);
+  assert.equal(rows.find(row => row.gid === ids[10]).ranchSummary, undefined);
+  assert.equal(rows.find(row => row.gid === ids[6]).ranchSummary.canHelp, false);
+  assert.equal(calls.filter(([method]) => method === 'GetAll').length, 1);
+  assert.ok(calls.every(([, batch]) => batch.length <= 35));
+  assert.equal(calls.filter(([, batch]) => batch[0] === failAt).length, 2);
+  steal = false; assert.equal(await get(), rows);
+  const refreshed = await Promise.all([get(false,true), get(false,true)]);
+  assert.equal(refreshed[0],refreshed[1]); assert.equal(refreshed[0].filter(row => row.ranchSummary?.canSteal).length, 0);
+  scope = 'second'; assert.notEqual(await get(true),refreshed[0]);
+});
+test('WeChat obtains a fresh full roster in the ranch scene without per-friend reads', async () => {
+  const {types} = proto;
+  const get = createRanchFriendRoster({types, platform: () => 'wx', origin: () => 'wx', knownFriends: () => [],
+    network: {getUserState: () => ({gid: '10'}), withRanchScene: fn => fn({assertCurrent() {}}),
+      async sendMsgAsync(_, method, body) {
+        assert.equal(method, 'GetAll'); assert.equal(types.GetAllFriendsRequest.decode(body).global_scene_id, 2);
+        return {body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({game_friends: [
+          {gid:'10'}, {gid:'22', name:'小小农夫',level:1}, {gid:'33',big_farm_status:{can_help:true}}, {gid:'44'},
+        ]})).finish()};
+      }}});
+  const rows = await get(false,true);
+  assert.deepEqual(rows.map(row => row.gid), ['33','44']);
+  assert.equal(rows[0].ranchSummary.canHelp,true); assert.equal(rows[1].ranchSummary,undefined);
+});

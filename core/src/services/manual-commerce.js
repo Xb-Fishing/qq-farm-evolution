@@ -52,13 +52,56 @@ function getSaleQualification(itemId) {
   return { sellable, priceId: direct ? Number(direct[1]) : Number(info?.price_id || 0),
     price: decimalOf(direct ? direct[2] : info?.price) };
 }
-function bagItemQuote(id, stacks) {
+function bagItemQuote(id, stacks, reviewStamp) {
   const qualification = getSaleQualification(id);
-  return { id: String(id), ...qualification, stacks: stacks.filter(row => String(row.id) === String(id)).map(row => ({
+  return { id: String(id), ...qualification, ...(reviewStamp && { reviewStamp }), stacks: stacks.filter(row => String(row.id) === String(id)).map(row => ({
     uid: decimalOf(row.uidDec ?? row.uid) || '0', count: decimalOf(row.countDec ?? row.count),
     locked: row.locked === true || row.is_locked === true,
     mutants: (row.mutantTypes || row.mutant_types || []).map(decimalOf).sort(),
   })).sort((a, b) => a.uid.localeCompare(b.uid)) };
+}
+function bagSalePanelState() {
+  // Inventory can also be described offline, before it has a player identity.
+  if (!require('../utils/network').getUserState?.()?.gid) return { targets: {}, unavailable: true };
+  try { return readJournal(commerceAccountKey()); }
+  catch (error) {
+    if (error.code !== 'COMMERCE_JOURNAL') throw error;
+    return { targets: {}, unavailable: true };
+  }
+}
+function saleHolds(id, journal) {
+  const prefix = `bag:${id}:`;
+  return Object.entries(journal.targets).filter(([key]) => key.startsWith(prefix)).map(([key, entry]) => ({
+    uid: key.slice(prefix.length), status: entry.status, at: entry.at,
+    token: digest([journal.owner, key, entry.digest, entry.basis, entry.status, entry.at]),
+  }));
+}
+// Acknowledgement retires exactly the reviewed claims. It sends no Sell RPC,
+// and rotates this item's quote so an old browser request cannot be replayed.
+async function reviewBagSale(request) {
+  const id = assertPositiveInt(request?.id, '物品ID', 0x7FFFFFFF);
+  if (request?.confirmed !== true || !Array.isArray(request.holds) || !request.holds.length || request.holds.length > MAX_JOURNAL_TARGETS)
+    throw fail('请先核对游戏内库存，再确认这笔记录', 'COMMERCE_ARGS');
+  const owner = ownership();
+  return exclusive(async () => {
+    const warehouse = require('./warehouse');
+    const bag = await warehouse.getBag();
+    if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+    if (!Array.isArray(bag?.item_bag?.items)) throw fail('无法核实当前库存，请刷新背包', 'COMMERCE_STALE');
+    const journal = readJournal(owner.account);
+    const quote = bagItemQuote(id, warehouse.getBagItems(bag), journal.saleReviews?.[id]);
+    const holds = saleHolds(id, journal);
+    if (digest(quote) !== request.quote || !holds.length || holds.length !== request.holds.length
+      || !holds.every(hold => request.holds.includes(hold.token))) {
+      warehouse.invalidatePanelBagCache();
+      throw fail('库存或待核对的记录已变化，请重新打开背包', 'COMMERCE_STALE');
+    }
+    for (const hold of holds) delete journal.targets[bagTarget({ id, uid: hold.uid })];
+    (journal.saleReviews ??= {})[id] = crypto.randomUUID();
+    try { writeJournal(owner.account, journal); } catch { throw fail('核对记录保存失败，请刷新后核实', 'COMMERCE_PERSIST'); }
+    warehouse.invalidatePanelBagCache();
+    return { reviewed: holds.length };
+  });
 }
 function bagSaleQuote(items, prices) { return { items, prices }; }
 function bagTarget({ id, uid }) { return `bag:${id}:${uid}`; }
@@ -69,6 +112,35 @@ function confirmsBagSale(result, group) {
       return decimalOf(sold?.id) === row.id && decimalOf(sold?.count) === row.count
         && (sold?.uid == null || uid === '0' || uid === row.uid);
     }));
+}
+// Some successful replies contain the proceeds but omit the sold rows. Require
+// both the quoted currency amounts and an exact drop of each selected stack.
+async function verifyBagSale(result, group, before, owner) {
+  if (confirmsBagSale(result, group)) return true;
+  if (!owner.valid()) return false;
+  if (!Array.isArray(result?.sell_items) || result.sell_items.length || !result.get_items?.length) return false;
+  const proceeds = new Map();
+  for (const row of group) {
+    const { priceId, price } = getSaleQualification(row.id);
+    if (!priceId || !price || price === '0') return false;
+    proceeds.set(String(priceId), (proceeds.get(String(priceId)) || 0n) + BigInt(price) * BigInt(row.count));
+  }
+  for (const credit of result.get_items) {
+    const id = decimalOf(credit.id), count = decimalOf(credit.count);
+    if (!proceeds.has(id) || !count || count === '0') return false;
+    proceeds.set(id, proceeds.get(id) - BigInt(count));
+  }
+  if ([...proceeds.values()].some(value => value !== 0n)) return false;
+  try {
+    const bag = await require('./warehouse').getBag();
+    if (!owner.valid() || !Array.isArray(bag?.item_bag?.items)) return false;
+    return group.every(row => {
+      const matches = bag.item_bag.items.filter(item => decimalOf(item.id) === row.id && decimalOf(item.uid ?? 0) === row.uid);
+      const left = matches.length ? decimalOf(matches[0].count) : '0';
+      const count = before.get(bagTarget(row));
+      return matches.length <= 1 && !!left && !!count && BigInt(count) - BigInt(left) === BigInt(row.count);
+    });
+  } catch { return false; }
 }
 function walletBalance(currencyId, state = require('../utils/network').getUserState()) {
   const key = { 1001: 'gold', 1002: 'coupon', 1004: 'diamond', 1005: 'goldBean' }[currencyId];
@@ -138,6 +210,9 @@ function readJournal(owner) {
         || !['mixed', 'single', 'explicit_open'].includes(entry.autoSaleLock)))) {
     throw fail('交易记录格式异常，已暂停提交', 'COMMERCE_JOURNAL');
   }
+  if (value.saleReviews !== undefined && (!value.saleReviews || typeof value.saleReviews !== 'object' || Array.isArray(value.saleReviews)
+    || Object.entries(value.saleReviews).some(([id, stamp]) => !/^[1-9]\d{0,9}$/.test(id) || typeof stamp !== 'string' || !/^[a-f0-9-]{36}$/.test(stamp))))
+    throw fail('交易核对记录格式异常', 'COMMERCE_JOURNAL');
   if (value.receipts.some(row => !row || !/^[\w-]{16,82}$/.test(String(row.id)) || !/^[a-f0-9]{64}$/.test(String(row.digest)))) throw fail('交易回执格式异常', 'COMMERCE_JOURNAL');
   return value;
 }
@@ -224,7 +299,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
     if (options.manualBagSale && unsent) throw fail('本次出售尚未发送，请稍后刷新背包再试', 'COMMERCE_PAUSED');
     throw fail('交易结果未确认，已停止；请刷新或在游戏内核对，不会自动重试', 'COMMERCE_UNKNOWN');
   }
-  if ((options.automaticSale && !owner.valid()) || !confirmed(reply)) {
+  if ((options.automaticSale && !owner.valid()) || !await confirmed(reply)) {
     if (!options.automaticSale || owner.valid()) invalidate?.();
     throw fail('回复未确认交易结果，已保留声明阻止重复发送', 'COMMERCE_UNKNOWN');
   }
@@ -316,9 +391,11 @@ async function guardedBagSale(request) {
     const warehouse = require('./warehouse');
     const bag = await warehouse.getBag();
     if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+    const journal = readJournal(owner.account);
     const stacks = warehouse.getBagItems(bag);
+    const before = new Map();
     for (const item of items) {
-      const quote = bagItemQuote(item.id, stacks);
+      const quote = bagItemQuote(item.id, stacks, journal.saleReviews?.[item.id]);
       if (!quote.sellable || !quote.price || !quote.priceId || BigInt(quote.price) <= 0n) throw fail('该物品不具备已确认的出售资格', 'COMMERCE_NOT_SELLABLE');
       if (request.quotes?.[item.id] !== digest(quote)) {
         warehouse.invalidatePanelBagCache();
@@ -329,6 +406,7 @@ async function guardedBagSale(request) {
         warehouse.invalidatePanelBagCache();
         throw fail('所选果实已锁定、数量不足或堆栈已变化，请刷新背包', 'COMMERCE_STALE');
       }
+      before.set(bagTarget(item), matches[0].count);
     }
     const groups = [];
     for (const item of items) {
@@ -337,14 +415,13 @@ async function guardedBagSale(request) {
       group.push(item);
     }
     if (groups.length > 1 && request.explicitBatch !== true) throw fail('跨堆栈出售须明确确认', 'COMMERCE_ARGS');
-    const journal = readJournal(owner.account);
     for (const group of groups) {
       const quotes = Object.fromEntries(group.map(row => [row.id, request.quotes[row.id]]));
       const basis = digest(quotes);
       if (group.some(row => {
         const old = journal.targets[bagTarget(row)];
         return old && (old.status !== 'rejected' || old.basis === basis);
-      })) throw fail('所选堆栈有暂停或未确认交易，已取消整批提交', 'COMMERCE_PENDING');
+      })) throw fail('所选果实有一笔交易待核对，请刷新背包，点击该果实的「核对出售记录」', 'COMMERCE_PENDING');
     }
     const replies = [];
     const invalidate = () => {
@@ -359,7 +436,7 @@ async function guardedBagSale(request) {
           if (!owner.valid()) throw Object.assign(fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER'), { isLocalRequestRejection: true });
           return send();
         }),
-        result => confirmsBagSale(result, group), invalidate, { manualBagSale: true });
+        result => verifyBagSale(result, group, before, owner), invalidate, { manualBagSale: true });
       if (owner.valid() && reply?.replayed !== true) {
         const total = group.reduce((sum, item) => sum + BigInt(item.count), 0n);
         if (total <= BigInt(Number.MAX_SAFE_INTEGER)) require('./stats').recordOperation('sell', Number(total));
@@ -428,8 +505,9 @@ async function withAutomaticBagSale(task) {
     sell(stacks, send, invalidate) {
       if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');
       const group = stacks.map(({ id, uid, count }) => ({ id, uid, count }));
+      const before = new Map(group.map(row => [bagTarget(row), row.count]));
       return guardedWrite(owner, group.map(bagTarget), { items: group }, crypto.randomUUID(),
-        send, result => confirmsBagSale(result, group), invalidate,
+        send, result => verifyBagSale(result, group, before, owner), invalidate,
         { automaticSale: true, explicitlyOpen: stacks[0].explicitlyOpen });
     },
   }));
@@ -502,8 +580,9 @@ if (process.env.FARM_SESSION_BUSINESS === '1') {
   guardedDogFeeding = wrapBusinessFunction('commerce:dog', guardedDogFeeding); // eslint-disable-line no-func-assign
   guardedMallPurchase = wrapBusinessFunction('commerce:mall', guardedMallPurchase); // eslint-disable-line no-func-assign
   guardedShopPurchase = wrapBusinessFunction('commerce:shop', guardedShopPurchase); // eslint-disable-line no-func-assign
+  reviewBagSale = wrapBusinessFunction('commerce:review-sale', reviewBagSale); // eslint-disable-line no-func-assign
   guardedBagSale = wrapBusinessFunction('commerce:sale', guardedBagSale); // eslint-disable-line no-func-assign
 }
-module.exports = { runDogAutoFeeding, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
+module.exports = { bagSalePanelState, saleHolds, reviewBagSale, runDogAutoFeeding, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
   quoteFingerprint, shopGoodsQuote, shopPanelFields, getSaleQualification, bagItemQuote, bagSaleQuote,
   walletBalance, commerceAccountKey, ownership, MAX_COUNT_PER_ORDER };

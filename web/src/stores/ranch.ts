@@ -152,9 +152,9 @@ export const useRanchStore = defineStore('ranch', () => {
     const sequence = gid ? ++friendReadSequence : friendReadSequence
     const request = requestConfig(id, token)
     try {
-      const { data } = await api.get(gid ? '/api/ranch/friend' : '/api/friends', {
+      const { data } = await api.get(gid ? '/api/ranch/friend' : '/api/ranch/friends', {
         ...request.config,
-        ...(gid && { params: { gid } }),
+        ...(gid ? { params: { gid } } : { timeout: 65000 }),
       })
       if (generation !== token || (gid && sequence !== friendReadSequence))
         return null

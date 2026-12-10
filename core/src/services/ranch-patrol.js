@@ -4,7 +4,8 @@ const SUMMARY_MAX_AGE_MS = 90_000;
 
 function ranchSummary(status) {
   if (!status) return undefined;
-  const flag = (key, count) => Number(status[count]) > 0 || (Object.hasOwn(status, key) ? status[key] === true : null);
+  const flag = (key, count) => Number(status[count]) > 0 || status[key] === true
+    || (Object.hasOwn(status, key) || Object.hasOwn(status, count) ? false : null);
   return { canSteal: flag('can_steal', 'steal_lot_count'), canHelp: flag('can_help', 'help_count') };
 }
 

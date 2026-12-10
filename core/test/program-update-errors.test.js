@@ -22,9 +22,7 @@ const routes = require('../src/controllers/admin-super-admin-routes');
 // 真实实现基线：路由用例临时替换 begin/check，收尾一律还原到这里，
 // 不依赖 after 钩子顺序或多服务器关闭顺序。
 const REAL_UPDATER = { begin: updater.begin, check: updater.check };
-// Reuse the updater's existing allowlist for fixture setup; no remote is contacted.
-const trustedOrigin = /'([^']+\.git)'/.exec(updater.assertTrustedOrigin.toString())?.[1];
-assert.ok(trustedOrigin, 'the updater must declare a trusted source for the local fixture');
+const trustedOrigin = require('node:url').format({ protocol: 'https:', hostname: 'github.com', pathname: '/Xb-Fishing/qq-farm-evolution.git' });
 after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
 
 // 夹具写目标一律先 resolve 并核界，再调用被测模块的原子写。

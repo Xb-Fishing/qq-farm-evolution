@@ -235,6 +235,7 @@ function createDataProvider(deps) {
         useItem: (ref, itemId, count, uid) => callWorkerApi(resolveAccountId(ref), 'useItem', itemId, count, uid),
         // 面板手动出售（对象载荷 {items, prices, quoteFingerprint, explicitBatch}）
         // 走唯一写守护；旧数组载荷继续原样透传。
+        reviewBagSale: (ref, request) => callWorkerApi(resolveAccountId(ref), 'reviewBagSale', request),
         sellItems: (ref, items) => {
             if (items && !Array.isArray(items) && typeof items === 'object') {
                 return callWorkerApi(resolveAccountId(ref), 'sellItems', items);
@@ -259,6 +260,7 @@ function createDataProvider(deps) {
         buyMysteryShopGoods: (ref, npcId) => callWorkerApi(resolveAccountId(ref), 'buyMysteryShopGoods', npcId),
         abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),
 
+        getRanchFriends: ref => callWorkerApi(resolveAccountId(ref), 'getRanchFriends', { _timeoutMs: 60000 }),
         getRanchFriend: (ref, host) => callWorkerApi(resolveAccountId(ref), 'getRanchFriend', host, { _timeoutMs: 25000 }),
         getRanchCleanOperation: (ref, id) => callWorkerApi(resolveAccountId(ref), 'getRanchCleanOperation', id),
         reportRanchFriendPanel: ref => callWorkerApi(resolveAccountId(ref), 'reportRanchFriendPanel', { _timeoutMs: 25000 }),

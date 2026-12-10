@@ -789,6 +789,7 @@ test('legacy and non-boolean friend rotation state still allow a priority visit'
     const f = friendRotationFixture();
     await setOnlyAutomation(f, { friendSteal: true });
     const record = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+    delete record.automation.friendCursors; // stored by the previous single-cursor version
     record.automation.friendCursor = 1;
     record.automation.friendRotationPending = value;
     fs.writeFileSync(f.file, JSON.stringify(record));
@@ -804,6 +805,7 @@ test('friend rotation ignores obsolete pending visits and preserves newer policy
   const f = friendRotationFixture();
   await setOnlyAutomation(f, { friendSteal: true, intervalMinutes: 2 });
   const record = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  delete record.automation.friendCursors;
   record.automation.friendCursor = 1;
   record.automation.friendRotationPending = true;
   fs.writeFileSync(f.file, JSON.stringify(record));

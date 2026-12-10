@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 
-interface UpdateState { phase: string, currentVersion: string | null, latestVersion: string | null, updateAvailable: boolean, message: string }
+interface UpdateState { releasePage?: string, phase: string, currentVersion: string | null, latestVersion: string | null, updateAvailable: boolean, message: string }
 const props = withDefaults(defineProps<{ canUpdate?: boolean }>(), { canUpdate: false })
 const allowed = ref(false)
 const canUpdate = computed(() => props.canUpdate && allowed.value)
@@ -14,7 +14,7 @@ const error = ref('')
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let revision = 0
-const labels: Record<string, string> = { idle: '尚未检查', current: '已是最新版本', available: '发现新版本', queued: '准备更新', fetching: '下载更新', dependencies: '准备更新', validating: '检查更新', overlay: '准备更新', preparing: '准备更新', applying: '正在应用，页面可能短暂重连', applied: '更新完成', failed: '更新未完成', interrupted: '准备已中断', unavailable: '当前部署方式不可更新' }
+const labels: Record<string, string> = { idle: '尚未检查', manual: '已查询官方发布版本', current: '已是最新版本', available: '发现新版本', queued: '准备更新', fetching: '下载更新', dependencies: '准备更新', validating: '检查更新', overlay: '准备更新', preparing: '准备更新', applying: '正在应用，页面可能短暂重连', applied: '更新完成', failed: '更新未完成', interrupted: '准备已中断', unavailable: '当前部署方式不可更新' }
 const busy = computed(() => !!update.value && ['queued', 'fetching', 'dependencies', 'validating', 'overlay', 'preparing', 'applying'].includes(update.value.phase))
 function scheduleRefresh() {
   clearTimeout(timer)
@@ -48,7 +48,7 @@ async function refresh() {
   }
 }
 async function run(action: 'check' | 'install') {
-  if (!canUpdate.value || pending.value || busy.value || update.value?.phase === 'unavailable')
+  if (!canUpdate.value || pending.value || busy.value || (action === 'install' && !update.value?.updateAvailable))
     return
   pending.value = true
   const ticket = ++revision
@@ -113,9 +113,10 @@ onUnmounted(() => {
       <BaseButton variant="secondary" :loading="refreshing" @click="refresh">
         刷新状态
       </BaseButton>
-      <BaseButton v-if="canUpdate" variant="secondary" :loading="pending" :disabled="busy || update?.phase === 'unavailable'" @click="run('check')">
+      <BaseButton v-if="canUpdate" variant="secondary" :loading="pending" :disabled="busy" @click="run('check')">
         检查新版本
       </BaseButton>
+      <a v-if="update?.releasePage" class="self-center underline" :href="update.releasePage" target="_blank" rel="noopener noreferrer">官方发布页</a>
       <BaseButton v-if="canUpdate && update?.updateAvailable" :disabled="pending || busy" @click="run('install')">
         更新到 {{ update.latestVersion ? `v${update.latestVersion}` : '最新版本' }}
       </BaseButton>

@@ -6,6 +6,8 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const cp = require('node:child_process');
+const { format: formatUrl } = require('node:url');
+const OFFICIAL_PROJECT = 'Xb-Fishing/qq-farm-evolution';
 const { getDataDir } = require('../config/runtime-paths');
 const pub = require('./evolution-publish');
 const { resolveKnowledgeDir } = require('./evolution-knowledge');
@@ -48,9 +50,13 @@ function release(dataDir, runId) {
     fs.unlinkSync(path.join(lock, 'owner.json')); fs.rmdirSync(lock);
 }
 function assertTrustedOrigin(root) {
-    const origin = cp.execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-    if (!['git@github.com:Xb-Fishing/qq-farm-evolution.git', 'https://github.com/Xb-Fishing/qq-farm-evolution.git',
-        'https://github.com/Xb-Fishing/qq-farm-evolution'].includes(origin)) throw new Error('untrusted_update_source');
+    let origin;
+    try { origin = cp.execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+    catch { throw new Error('no_git_update_source'); }
+    // Compare the effective fetch URL after Git's insteadOf rules. Only the
+    // official host/repository may supply an install, including SSH URL syntax.
+    const match = /^(?:https:\/\/github\.com(?::443)?\/|ssh:\/\/git@github\.com(?::22)?\/|git@github\.com:)([a-z0-9-]+\/[a-z0-9-]+)(?:\.git)?\/?$/i.exec(origin);
+    if (match?.[1].toLowerCase() !== OFFICIAL_PROJECT.toLowerCase()) throw new Error('untrusted_update_source');
 }
 function busyEvolution(dataDir, sourceCommit = '') {
     try { const s = read(path.join(dataDir, 'activity-evolve-state.json'));
@@ -122,8 +128,23 @@ function remoteHeadAsync(root) {
             else resolve(commit);
         }));
 }
-async function check({ root = ROOT, dataDir = getDataDir(), readRemoteHead = remoteHeadAsync, readTargetVersion = versions.targetVersion } = {}) {
-    assertTrustedOrigin(root);
+async function publishedRelease() {
+    try {
+        const endpoint = formatUrl({ protocol: 'https:', hostname: 'api.github.com', pathname: `/repos/${OFFICIAL_PROJECT}/releases/latest` });
+        const response = await fetch(endpoint,
+            { redirect: 'error', signal: AbortSignal.timeout(10000), headers: { Accept: 'application/vnd.github+json' } });
+        if (!response.ok) throw new Error();
+        const release = await response.json();
+        if (release.draft || release.prerelease || !/^v\d/.test(release.tag_name)) throw new Error();
+        return versions.parseVersion(JSON.stringify({ version: release.tag_name.slice(1) }));
+    } catch { throw new Error('remote_unreadable'); }
+}
+async function check({ root = ROOT, dataDir = getDataDir(), readRemoteHead = remoteHeadAsync, readTargetVersion = versions.targetVersion,
+    readPublishedVersion = publishedRelease } = {}) {
+    try { assertTrustedOrigin(root); } catch (error) {
+        if (!['untrusted_update_source', 'no_git_update_source'].includes(error.message)) throw error;
+        return { phase: 'manual', latestVersion: await readPublishedVersion() };
+    }
     const status = safeState(dataDir, root);
     if (ACTIVE.has(status.phase)) return status;
     const key = path.resolve(dataDir);
@@ -147,10 +168,11 @@ function publicState({ dataDir = getDataDir(), root = ROOT, state } = {}) {
     const currentVersion = versions.installedVersion(root);
     let latestVersion = null;
     try { latestVersion = versions.parseVersion(JSON.stringify({ version: status.latestVersion })); } catch {}
-    const messages = { current: '已是最新版本', applied: '更新完成', failed: '更新未完成，请查看运行日志后重试。',
+    const messages = { manual: currentVersion === latestVersion ? '本机版本与官方发布版一致。' : '本部署可查看官方发布版本，请按原安装方式更新。', current: '已是最新版本', applied: '更新完成', failed: '更新未完成，请查看运行日志后重试。',
         interrupted: '更新已中断，请重新检查。', unavailable: '当前部署方式不支持后台更新，请按原部署方式更新。' };
     return { phase: currentVersion ? status.phase : 'unavailable', currentVersion,
         latestVersion,
+        ...(status.phase === 'manual' && { releasePage: formatUrl({protocol: 'https:', hostname: 'github.com', pathname: `/${OFFICIAL_PROJECT}/releases/latest`}) }),
         updateAvailable: !!currentVersion && !!latestVersion && status.phase === 'available' && !!status.targetCommit && status.targetCommit !== status.currentCommit,
         updatedAt: status.updatedAt || 0, message: currentVersion ? messages[status.phase] || '' : messages.unavailable };
 }

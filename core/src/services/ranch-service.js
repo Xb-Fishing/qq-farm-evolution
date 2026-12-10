@@ -145,7 +145,7 @@ function logAutomationResult(context, operation, fallback = 'error') {
 
 /** Intents are persisted before writes; a late response or process replacement never replays them. */
 function createRanchService({ network, file, now = Date.now, quoteNow = now, canAutomate = () => false,
-  getFriendTargets = () => [], canVisitFriend = () => true, wallNow = Date.now, stealDelay = () => 0,
+  getFriendTargets, canVisitFriend = () => true, wallNow = Date.now, stealDelay = () => 0,
   randomInterval = gaussianInt, scheduleChanged: notifyScheduler = () => {} }) {
   const sockets = new WeakMap();
   const inFlight = new Set();
@@ -156,6 +156,18 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let friendRetryAt = 0;
   let friendDiscoveryAt = 0;
   let rosterGids = null;
+  let ranchRosterScope;
+  const readRoster = getFriendTargets || require('./ranch-friend-roster').createRanchFriendRoster({
+    network, origin, now: wallNow, types: require('../utils/proto').types,
+    platform: () => require('../config/config').CONFIG.platform,
+    knownFriends: () => {
+      const api = require('./friend-api');
+      const snapshot = api.getRosterSnapshot();
+      const ids = new Set([...api.getEffectiveKnownQqFriendGids(), ...(snapshot?.gids || [])]);
+      const excluded = new Set(snapshot?.ranchExcluded);
+      return [...ids].filter(gid => !excluded.has(gid)).map(gid => ({ gid, name: snapshot?.names?.[gid] }));
+    },
+  });
   let scheduleRecord;
   let patrolOwner;
 
@@ -191,6 +203,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const data = scheduleRecord ??= read();
     if (!data.automation?.policy.enabled || !data.automation.policy.friendSteal || !canVisitFriend()) return;
     updateOwner();
+    // Farm roster replies may omit ranch friends and have no ranch status.
+    if (ranchRosterScope && ranchRosterScope === origin()) return;
     const self = patrolOwner;
     const excluded = new Set(snapshot.ranchExcluded);
     rosterGids = (snapshot.gids || []).map(String).filter(gid => gid !== self && !excluded.has(Number(gid)) && canVisitFriend(gid));
@@ -218,6 +232,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     friendRetryAt = 0;
     friendDiscoveryAt = 0;
     rosterGids = null;
+    ranchRosterScope = undefined;
   }
 
   function noteAutoStatus(slot, reason, revision, { friendName, failure } = {}) {
@@ -225,7 +240,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const failureStage = readStage(failure);
     const failureKind = readKind(failure);
     const serverErrorCode = Number.isSafeInteger(failure?.serverErrorCode) ? failure.serverErrorCode : undefined;
-    const status = reason === 'read_failed' ? [reason, failureStage, failureKind, serverErrorCode].join(':') : reason;
+    const status = reason === 'read_failed' ? [reason, failureStage, failureKind, serverErrorCode].join(':') : reason && friendName ? [reason, friendName].join(':') : reason;
     try {
       const data = read();
       if (data.automation?.revision !== revision) return;
@@ -254,7 +269,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       delete state.nextAt;
       delete state.friendNextAt;
       state.friendCursor ??= state.friendCursors?.stealFriend ?? state.friendCursors?.cleanFriend ?? 0;
-      if (!Number.isSafeInteger(state.revision) || state.revision < 0
+      state.friendCursors = { stealFriend: state.friendCursors?.stealFriend ?? state.friendCursor,
+        cleanFriend: state.friendCursors?.cleanFriend ?? state.friendCursor };
+      if (Object.values(state.friendCursors).some(value => !Number.isSafeInteger(value) || value < 0)
+        || !Number.isSafeInteger(state.revision) || state.revision < 0
         || !Number.isSafeInteger(state.cursor) || state.cursor < 0 || !state.usage || typeof state.usage !== 'object' || Array.isArray(state.usage)
         || Object.entries(state.usage).some(([key, value]) => !/^(?:(?:buy|place|addGrass|sell):[1-9]\d*|smartFeed:(?:buy:1007|addGrass:7001))$/.test(key) || !/^\d{1,19}$/.test(String(value)))
         || !Number.isSafeInteger(state.friendCursor) || state.friendCursor < 0)
@@ -1290,10 +1308,25 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ...(quoteId && { operationNotSent: true, quoteId }) };
     }
   }
+  async function getFriends() {
+    const scope = origin();
+    const rows = await stage('friendRoster', 'request', () => readRoster(false, true));
+    if (scope !== origin()) throw error('RANCH_SESSION_CHANGED', '同步好友名单时连接已变化，请重新刷新');
+    updateOwner();
+    ranchRosterScope = scope;
+    if (canVisitFriend()) {
+      const candidates = rows.filter(row => canVisitFriend(row.gid));
+      rosterGids = candidates.map(row => row.gid);
+      patrol.retain(rosterGids);
+      friendHintAt = patrol.select(candidates, 0, { steal: true }).target ? now() : Infinity;
+      scheduleChanged();
+    }
+    return rows;
+  }
   async function friendCandidates(useKnownRoster = false) {
     const self = String(network.getUserState().gid);
-    const roster = await stage('friendRoster', 'request', () => getFriendTargets(useKnownRoster));
-    if (!Array.isArray(roster)) return [];
+    const roster = await stage('friendRoster', 'request', () => readRoster(useKnownRoster));
+    ranchRosterScope = origin();
     const targets = new Map();
     for (const row of roster) {
       let gid;
@@ -1406,7 +1439,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const steal = action === 'stealFriend';
     let target;
     let candidates;
-    let nextCursor = state.friendCursor;
+    const cursor = state.friendCursors[action];
+    let nextCursor = cursor;
     let scouting = false;
     try {
       candidates = await friendCandidates(steal && patrol.nextStealAt() <= now());
@@ -1415,7 +1449,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         return { skipped: true };
       rosterGids = candidates.map(row => row.gid);
       patrol.retain(rosterGids);
-      ({ target, nextCursor, scouting } = patrol.select(candidates, state.friendCursor, { steal, help: !steal, discover: true }));
+      ({ target, nextCursor, scouting } = patrol.select(candidates, cursor, { steal, help: !steal, discover: true }));
       if (!target) {
         noteAutoStatus(slot, candidates.length ? 'no_friend_targets' : 'no_ranch_friends', state.revision);
         return { skipped: true };
@@ -1448,7 +1482,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const reason = failure.code === 'RANCH_FRIEND_UNAVAILABLE' ? 'friend_unavailable' : AUTO_SCAN_REASONS[failure.code]
         || (failure.isGovernedRejection ? 'request_budget' : 'read_failed');
       const deferred = ['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason);
-      if (deferred) nextCursor = state.friendCursor;
+      if (deferred) nextCursor = cursor;
       else if (target) patrol.unavailable(target.gid);
       if (steal && (deferred || !target)) friendRetryAt = now() + randomInterval(3000, 12_000);
       noteAutoStatus(slot, reason, state.revision, { friendName: target?.name, failure });
@@ -1460,6 +1494,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         // Only the ranch steal turn consumes its own discovery deadline.
         if (steal && friendRetryAt <= now() && friendDiscoveryAt <= now())
           friendDiscoveryAt = now() + randomInterval(5 * 60_000, 8 * 60_000);
+        latest.automation.friendCursors = { ...state.friendCursors, [action]: nextCursor };
         latest.automation.friendCursor = nextCursor;
         latest.automation.friendRotationPending = false;
         if (candidates && state.policy.friendSteal)
@@ -1574,7 +1609,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw failure;
     } finally { autoRunning = false; }
   }
-  return { schedule, observeRoster, getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)), getFriend: host => safe(() => getFriend(host)),
+  return { schedule, observeRoster, getFriends: () => safe(getFriends), getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)), getFriend: host => safe(() => getFriend(host)),
     getCleanOperation: id => safe(() => getCleanOperation(id), false),
     reportFriendPanel: () => safe(reportFriendPanel),
     runFriendTask: (...args) => safe(() => runFriendTask(...args), false),
@@ -1584,14 +1619,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     execute: id => safe(markOperationNotSent => execute(id, markOperationNotSent)),
     cancel: (...args) => safe(() => cancel(...args)), acknowledge: (...args) => safe(() => acknowledge(...args)) };
 }
-function rosterTargets(snapshot) {
-  if (!snapshot) return [];
-  const excluded = new Set(snapshot.ranchExcluded);
-  return snapshot.gids.filter(gid => !excluded.has(gid)).map(gid => {
-    const hint = snapshot.ranchSummaries?.[gid];
-    return { gid: String(gid), name: snapshot.names?.[gid], ranchSummary: hint && { ...hint, observedAt: snapshot.at } };
-  });
-}
 let instance;
 function service() {
   if (!instance) {
@@ -1600,16 +1627,6 @@ function service() {
     const suffix = crypto.createHash('sha256').update(account).digest('hex').slice(0, 24);
     instance = createRanchService({ network: require('../utils/network'),
       canAutomate: () => typeof automationAdmission === 'function' && automationAdmission(),
-      getFriendTargets: async useKnownRoster => {
-        const { getRosterSnapshot } = require('./friend-api');
-        let roster = getRosterSnapshot();
-        const age = Date.now() - roster?.at;
-        if (!roster || (!useKnownRoster && !(age >= 0 && age <= SUMMARY_MAX_AGE_MS))) {
-          await require('./friend-land-analyzer').getFriendsList(true, { throwOnError: true });
-          roster = getRosterSnapshot();
-        }
-        return rosterTargets(roster);
-      },
       canVisitFriend: gid => !require('./friend-api').inFriendQuietHours()
         && (gid === undefined || !require('../models/store').getFriendBlacklist(account).some(value => String(value) === gid)),
       file: () => require('../config/runtime-paths').getDataFile(`ranch-operations-${suffix}.json`),
@@ -1634,12 +1651,12 @@ module.exports = { createRanchService, planIdentity, sumItems,
   getRanchSchedule: () => service().schedule(),
   runRanchAutomation: lane => service().automate(lane), getRanchAutomation: () => service().getAutomation(),
   setRanchAutomation: value => service().setAutomation(value),
-  getRanchState: (...args) => service().getState(...args), getRanchFriend: host => service().getFriend(host), prepareRanchAction: (...args) => service().prepare(...args),
+  getRanchState: (...args) => service().getState(...args), getRanchFriends: () => service().getFriends(), getRanchFriend: host => service().getFriend(host), prepareRanchAction: (...args) => service().prepare(...args),
   getRanchCleanOperation: id => service().getCleanOperation(id),
   reportRanchFriendPanel: () => service().reportFriendPanel(),
   operateRanch: id => service().execute(id), cancelRanchAction: id => service().cancel(id), acknowledgeRanch: id => service().acknowledge(id) };
 if (process.env.FARM_SESSION_BUSINESS === '1') {
   const { wrapBusinessFunction } = require('./business-state');
-  for (const name of ['runRanchAutomation', 'runRanchFriendTask', 'runRanchOwnTask', 'getRanchState', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch', 'setRanchAutomation'])
+  for (const name of ['runRanchAutomation', 'runRanchFriendTask', 'runRanchOwnTask', 'getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch', 'setRanchAutomation'])
     module.exports[name] = wrapBusinessFunction(`ranch:${name}`, module.exports[name]);
 }
