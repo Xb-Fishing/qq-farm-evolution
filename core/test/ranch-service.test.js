@@ -551,11 +551,34 @@ test('automatic ranch sale keeps the egg task gap and skips locked or conditiona
   assert.equal(f.writes, 1);
 });
 
+test('automatic sale uses each giant product stack and its current pinecone price while keeping breeding cubs', async () => {
+  const f = fixture();
+  const quoted = (uid, id, count, price, extra = {}) => saleStack(uid, id, count, {
+    show: { sells: [{ id: '1008', count: price }] }, ...extra,
+  });
+  f.products.push(
+    quoted('9007199254740993', '1065002', 2, '11'),
+    quoted('9007199254740994', '1065002', 3, '17', { item_detail: { ranch_product: { src_item_id: '1060002', weight_x10: 24 } } }),
+    quoted('9007199254740995', '2065002', 1, '84'), quoted('9007199254740996', '1065010', 4, '9'),
+    quoted('97', '65002', 1, '5'), quoted('98', '2065002', 2, '84', { is_locked: true }),
+  );
+  await setOnlyAutomation(f, { sellProducts: true });
+  const result = await f.service.automate();
+  assert.equal(result.data.outcome, 'confirmed', JSON.stringify(result));
+  assert.equal(result.data.completed, 4);
+  assert.deepEqual(result.data.rewards.map(row => [row.id, row.count]), [['1008', '193']]);
+  assert.deepEqual(f.products.map(row => row.count), ['0', '0', '0', '0', '1', '2']);
+  assert.equal((await f.make().execute(result.data.id)).data.replayed, true);
+  f.advance(300001);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.writes, 1);
+});
+
 test('manual confirmation owns sales and a confirmed harvest schedules an earlier product sale', async () => {
   const f = fixture();
   await setOnlyAutomation(f, { harvest: true, sellProducts: true });
   f.beforeWrite(() => {
-    if (f.writes === 0) f.products.push(saleStack('101', '1060002', 3));
+    if (f.writes === 0) f.products.push(saleStack('101', '1065002', 3));
   });
   assert.equal((await f.service.automate()).data.action, 'harvest');
   const manual = await f.service.prepare('sell', { all: true });

@@ -219,7 +219,7 @@ const routineActions = [
           </label>
         </div>
         <p v-if="draft.sellProducts" class="automation-note">
-          收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
+          收获后优先出售普通和巨大化产物，按每批未锁定库存的当前报价结算。可放养的幼崽和鸡蛋任务所需的数量会保留。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
           好友清理与农场共用「帮助」时段。开启「经验满只帮护主犬」后，当天帮助经验满时会暂停牧场清理。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会择时分批探访。两项都遵守好友黑名单和静默时段。

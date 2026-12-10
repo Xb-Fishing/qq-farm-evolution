@@ -9,7 +9,10 @@ function freezeFacts(value) {
     return value;
 }
 const metadata = freezeFacts(manual);
-const items = new Map(manual.items.map(row => [String(row.id), row]));
+// ItemInfo also lists giant harvests. The current bag stack supplies its own sale price.
+const isRanchProduct = item => item?.type === 106 || item?.type === 107;
+const catalogProducts = require('../gameConfig/ItemInfo.json').filter(isRanchProduct);
+const items = new Map([...catalogProducts, ...manual.items].map(row => [String(row.id), row]));
 const animals = new Map(manual.animals.map(row => [String(row.id), row]));
 const cubs = new Map(manual.animals.map(row => [String(row.cub_item_id), row]));
 const goods = new Map(manual.goods.map(row => [String(row.id), row]));
@@ -300,7 +303,7 @@ function normalizeState(raw, nowMs = Date.now()) {
 }
 
 function salePrices(item) {
-    if (![106, 107].includes(items.get(String(item.id))?.type) || item.is_locked || item.locked
+    if (!isRanchProduct(items.get(String(item.id))) || item.is_locked || item.locked
         || item.show?.sell_cond?.length || item.show?.cond_sells?.length || !item.show?.sells?.length
         || !/^\d+$/.test(String(item.uid)) || BigInt(item.uid) <= 0n || BigInt(item.count) <= 0n) return [];
     if (!item.show.sells.every(price => BigInt(decimal(price.id)) > 0n && BigInt(decimal(price.count)) > 0n)) return [];

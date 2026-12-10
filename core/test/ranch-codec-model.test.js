@@ -116,6 +116,29 @@ test('numeric validation and balance distinguish known zero, locked and unavaila
     assert.throws(() => model.normalizeState(raw, NOW), /场景/);
 });
 
+test('ranch inventory recognizes every catalogued giant harvest while requiring a physical stack and a live offer', () => {
+    const giants = require('../src/gameConfig/ItemInfo.json').filter(item => item.name.startsWith('巨大') && [106, 107].includes(item.type));
+    assert.ok(giants.length >= 56);
+    const quoted = (id, uid) => ({ id, uid, count: '1', show: { sells: [{ id: '1008', count: '7' }] } });
+    const stacks = giants.map((item, i) => quoted(item.id, String(BigInt(HUGE) + BigInt(i))));
+    const raw = fixture();
+    raw.bag = dto('GetBagReply', { global_scene_id: 2,
+        physical_items: [...stacks, quoted(65002, '1'), { id: 1065001, count: '1', uid: '2' },
+            { ...quoted(2065002, '3'), is_locked: true }, { ...quoted(1065002, '4'), show: { cond_sells: [{ id: '1008', count: '5' }] } }],
+        virtual_items: [quoted(1065002, '5')],
+    });
+    const { inventory } = model.normalizeState(raw, NOW);
+    assert.deepEqual(inventory.filter(row => row.canSell).map(row => [row.id, row.type, row.uid]),
+        giants.map((item, i) => [String(item.id), item.type, stacks[i].uid]));
+    const batch = model.planAction('sell', { all: true }, raw, NOW);
+    assert.deepEqual(batch.payload.items.map(row => row.uid), stacks.map(row => row.uid));
+    const auto = () => model.planAction('sell', { autoProducts: true }, raw, NOW).payload.items.map(row => row.uid);
+    const first = new Set(auto());
+    assert.equal(first.size, 50);
+    raw.bag.physical_items = raw.bag.physical_items.filter(item => !first.has(item.uid));
+    assert.deepEqual([...first, ...auto()], stacks.map(row => row.uid));
+});
+
 test('facility upgrade routes and independent wire fixtures preserve target, costs and int64 identifiers', () => {
     const routeTriples = [
         ['facilityDetail', 'GetFacilityDetail', false],
