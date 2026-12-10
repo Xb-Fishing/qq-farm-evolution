@@ -30,7 +30,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       if (origin() !== scope) throw Object.assign(new Error('同步好友名单时连接已变化，请重新刷新'), { code: 'RANCH_SESSION_CHANGED' });
     }
     if (!progress || progress.scope !== scope || now() - progress.at > SUMMARY_MAX_AGE_MS) {
-      progress = { scope, at: now(), rows: new Map(), listed: false, ids: [], offset: 0 };
+      progress = { scope, at: now(), rows: new Map(), listed: false, knownOnly: false, ids: [], offset: 0 };
     }
     const work = progress;
     const qq = platform() === 'qq';
@@ -55,12 +55,15 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           try { rows = await request('GetAll', {}); }
           catch (failure) {
             // Some QQ gateways only implement the newer per-GID request.
-            if (!qq || !(failure.isServerBusinessError === true && /(?:method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口)/i.test(failure.message))) throw failure;
+            if (!qq || failure.isServerBusinessError !== true || (!seeds.length
+              && !/(?:method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口)/i.test(failure.message))) throw failure;
             rows = [];
           }
           calls++;
           if (qq && !rows.length && !seeds.length) { rows = await request('SyncAll', { open_ids: [] }); calls++; }
           assertCurrent(); check();
+          const listedIds = new Set(rows.map(friend => gidOf(friend.gid)));
+          work.knownOnly = qq && (!listedIds.size || seeds.some(row => !listedIds.has(gidOf(row.gid))));
           merge(seeds);
           merge(rows);
           if (qq) work.ids = [...work.rows.keys()];
@@ -80,14 +83,14 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       check();
       if (result.sceneRecoveryRequired) throw Object.assign(new Error('正在恢复农场场景，请稍后刷新好友列表'), { code: 'RANCH_SCENE_RECOVERING' });
     } while (work.offset < work.ids.length);
-    saved = { scope, rows: [...work.rows.values()], at: now() };
+    saved = { scope, roster: { friends: [...work.rows.values()], knownOnly: work.knownOnly }, at: now() };
     progress = undefined;
-    return saved.rows;
+    return saved.roster;
   }
   return async function getFriends(useKnown = false, force = false) {
     const scope = origin();
     if (pending?.scope === scope) return pending.promise;
-    if (!force && saved?.scope === scope && (useKnown || now() - saved.at < SUMMARY_MAX_AGE_MS)) return saved.rows;
+    if (!force && saved?.scope === scope && (useKnown || now() - saved.at < SUMMARY_MAX_AGE_MS)) return saved.roster;
     const task = { scope, promise: load(scope) };
     pending = task;
     try { return await task.promise; } finally { if (pending === task) pending = undefined; }

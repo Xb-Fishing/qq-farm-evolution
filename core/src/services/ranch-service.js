@@ -157,6 +157,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let friendDiscoveryAt = 0;
   let rosterGids = null;
   let ranchRosterScope;
+  let farmHints;
   const readRoster = getFriendTargets || require('./ranch-friend-roster').createRanchFriendRoster({
     network, origin, now: wallNow, types: require('../utils/proto').types,
     platform: () => require('../config/config').CONFIG.platform,
@@ -203,17 +204,28 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const data = scheduleRecord ??= read();
     if (!data.automation?.policy.enabled || !data.automation.policy.friendSteal || !canVisitFriend()) return;
     updateOwner();
-    // Farm roster replies may omit ranch friends and have no ranch status.
-    if (ranchRosterScope && ranchRosterScope === origin()) return;
-    const self = patrolOwner;
+    const scope = origin();
+    const verified = ranchRosterScope === scope;
     const excluded = new Set(snapshot.ranchExcluded);
-    rosterGids = (snapshot.gids || []).map(String).filter(gid => gid !== self && !excluded.has(Number(gid)) && canVisitFriend(gid));
-    patrol.retain(rosterGids);
-    const rows = Object.entries(snapshot.ranchSummaries || {}).filter(([gid, hint]) =>
-      hint.canSteal && gid !== self && !excluded.has(Number(gid)) && canVisitFriend(gid))
-      .map(([gid, hint]) => ({ gid, ranchSummary: { ...hint, observedAt: snapshot.at } }));
+    if (!verified) {
+      rosterGids = (snapshot.gids || []).map(String).filter(gid => gid !== patrolOwner && !excluded.has(Number(gid)) && canVisitFriend(gid));
+      patrol.retain(rosterGids);
+    }
+    // Farm replies may omit ranch friends. Keep only fresh, positive signals
+    // for members of the current roster and recheck the shelf before writing.
+    const members = new Set(rosterGids);
+    if (farmHints?.scope !== scope) farmHints = { scope, rows: new Map() };
+    for (const [gid, hint] of farmHints.rows) {
+      if (!members.has(gid) || wallNow() - hint.observedAt > SUMMARY_MAX_AGE_MS) farmHints.rows.delete(gid);
+    }
+    for (const [gid, hint] of Object.entries(snapshot.ranchSummaries || {})) {
+      if (members.has(gid) && (hint.canSteal || hint.canHelp) && canVisitFriend(gid))
+        farmHints.rows.set(gid, { ...hint, observedAt: snapshot.at });
+    }
+    const rows = Array.from(farmHints.rows, ([gid, ranchSummary]) => ({ gid, ranchSummary }));
     const { target } = patrol.select(rows, 0, { steal: true });
-    friendHintAt = target ? now() : Infinity;
+    if (target) friendHintAt = now();
+    else if (!verified) friendHintAt = Infinity;
     if (target && !autoRunning) scheduleChanged();
   }
   function observeOwn(snapshot, data) {
@@ -233,6 +245,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     friendDiscoveryAt = 0;
     rosterGids = null;
     ranchRosterScope = undefined;
+    farmHints = undefined;
   }
 
   function noteAutoStatus(slot, reason, revision, { friendName, failure } = {}) {
@@ -1308,9 +1321,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ...(quoteId && { operationNotSent: true, quoteId }) };
     }
   }
+  async function loadFriendRoster(useKnown, force = false) {
+    const roster = await stage('friendRoster', 'request', () => readRoster(useKnown, force));
+    return Array.isArray(roster) ? { friends: roster, knownOnly: false } : roster;
+  }
   async function getFriends() {
     const scope = origin();
-    const rows = await stage('friendRoster', 'request', () => readRoster(false, true));
+    const roster = await loadFriendRoster(false, true);
+    const rows = roster.friends;
     if (scope !== origin()) throw error('RANCH_SESSION_CHANGED', '同步好友名单时连接已变化，请重新刷新');
     updateOwner();
     ranchRosterScope = scope;
@@ -1321,20 +1339,22 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       friendHintAt = patrol.select(candidates, 0, { steal: true }).target ? now() : Infinity;
       scheduleChanged();
     }
-    return rows;
+    return roster;
   }
   async function friendCandidates(useKnownRoster = false) {
     const self = String(network.getUserState().gid);
-    const roster = await stage('friendRoster', 'request', () => readRoster(useKnownRoster));
+    const { friends: roster } = await loadFriendRoster(useKnownRoster);
     ranchRosterScope = origin();
     const targets = new Map();
     for (const row of roster) {
       let gid;
       try { gid = model.positiveId(row?.gid, '好友'); }
       catch { continue; }
-      if (gid !== self && canVisitFriend(gid)) targets.set(gid, {
-        gid, name: String(row.name || '').slice(0, 42), ranchSummary: row.ranchSummary,
-      });
+      if (gid === self || !canVisitFriend(gid)) continue;
+      const signal = farmHints?.scope === ranchRosterScope ? farmHints.rows.get(gid) : null;
+      const ranchSummary = signal && signal.observedAt > (row.ranchSummary?.observedAt ?? 0)
+        ? signal : row.ranchSummary;
+      targets.set(gid, { gid, name: String(row.name || '').slice(0, 42), ranchSummary });
     }
     return [...targets.values()].sort((a, b) => a.gid.length - b.gid.length || a.gid.localeCompare(b.gid));
   }

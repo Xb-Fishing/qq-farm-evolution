@@ -2579,8 +2579,10 @@ test('count-only farm roster evidence wakes a ranch steal before a long patrol, 
   const roster = recordRosterReply([{gid:73}, {gid:74, big_farm_status:{steal_lot_count:1,help_count:2}}]);
   const hint = roster.ranchSummaries[74];
   assert.deepEqual(hint, {canSteal:true,canHelp:true});
-  f.friendRoster[1].ranchSummary = {...hint, observedAt:roster.at};
   f.service.observeRoster(roster);
+  assert.ok(Number.isFinite(f.service.schedule().knownStealAt));
+  f.service.observeRoster({gids:[73],ranchSummaries:{},at:roster.at});
+  assert.ok(Number.isFinite(f.service.schedule().knownStealAt));
   f.advance(1000);
   f.friendRanches.push({ ranch_inst_id:'51', hazards:[{hazard_id:'2', owner:'50', hazard_type:1}],
     shelves:[{slot_index:0,can_steal:true,lots:[{item_id:'1060001',can_steal:true,remain_num:'2'}]}] });

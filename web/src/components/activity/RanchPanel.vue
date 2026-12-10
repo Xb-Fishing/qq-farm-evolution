@@ -18,6 +18,7 @@ const friendOptions = ref<Array<{ gid: string, name: string, canSteal: boolean |
 const friendPanel = ref<HTMLDetailsElement | null>(null)
 const selectedFriend = ref('')
 const friendLoaded = ref(false)
+const knownFriendsOnly = ref(false)
 const friendBusy = ref(false)
 const friendError = ref('')
 const friendState = ref<{ name: string, host: string, stealCount: number, cleanCount: number, cleanHeld?: boolean } | null>(null)
@@ -45,9 +46,11 @@ async function readFriend(gid?: string) {
       }
     }
     else {
-      if (!Array.isArray(snapshot))
+      const rows = Array.isArray(snapshot) ? snapshot : snapshot.friends
+      if (!Array.isArray(rows))
         throw new Error('好友名单读取不完整，请重新刷新')
-      friendOptions.value = snapshot.flatMap((row) => {
+      knownFriendsOnly.value = snapshot.knownOnly === true
+      friendOptions.value = rows.flatMap((row) => {
         const id = String(row?.gid || '')
         if (!/^[1-9]\d*$/.test(id) || (typeof row.gid === 'number' && !Number.isSafeInteger(row.gid)))
           return []
@@ -154,6 +157,7 @@ watch(() => props.accountId, (id) => {
   selectedFriend.value = ''
   friendState.value = null
   friendLoaded.value = false
+  knownFriendsOnly.value = false
   friendBusy.value = false
   friendError.value = ''
   for (const key of Object.keys(quantities)) delete quantities[key]
@@ -392,10 +396,10 @@ defineExpose({ refresh })
         正在读取好友牧场…
       </p>
       <p v-else-if="friendLoaded && !friendOptions.length" class="mt-2 text-sm text-gray-500">
-        当前账号没有好友。
+        {{ knownFriendsOnly ? '游戏暂未返回完整好友名单，可在好友页核对已知好友后刷新。' : '当前账号没有好友。' }}
       </p>
       <p v-if="friendLoaded && friendOptions.length && !friendError && !friendBusy" class="mt-2 text-sm text-gray-500">
-        已确认可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。<template v-if="friendSummary.unknown">另有 {{ friendSummary.unknown }} 人的牧场状态待核实，可选择好友查看。</template>
+        <template v-if="knownFriendsOnly">已读取 {{ friendOptions.length }} 名已知好友，游戏未返回完整名单。</template>已确认可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。<template v-if="friendSummary.unknown">另有 {{ friendSummary.unknown }} 人的牧场状态待核实，可选择好友查看。</template>
       </p>
       <div v-if="friendState" class="mt-2 flex flex-wrap gap-2">
         <BaseButton :disabled="ranch.blocked || friendBusy || !friendState.stealCount" @click="ranch.prepare('stealFriend', { hostGid: friendState.host })">

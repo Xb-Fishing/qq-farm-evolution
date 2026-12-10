@@ -33,7 +33,8 @@ test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and re
   const get = createRanchFriendRoster({network, types, platform: () => 'qq',
     origin: () => scope, knownFriends: () => ids.slice(0,-1).map(gid => ({gid})) });
   await assert.rejects(get(false,true), /interrupted/);
-  const rows = await get(false,true);
+  const roster = await get(false,true);
+  const rows = roster.friends;
   assert.equal(scene,1); assert.ok(leases >= 2);
   assert.equal(rows.length, 149); assert.equal(rows.filter(row => row.ranchSummary?.canSteal).length, 3);
   assert.equal(rows.filter(row => row.ranchSummary?.canHelp).length, 5);
@@ -42,9 +43,10 @@ test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and re
   assert.equal(calls.filter(([method]) => method === 'GetAll').length, 1);
   assert.ok(calls.every(([, batch]) => batch.length <= 35));
   assert.equal(calls.filter(([, batch]) => batch[0] === failAt).length, 2);
-  steal = false; assert.equal(await get(), rows);
+  assert.equal(roster.knownOnly, true);
+  steal = false; assert.equal(await get(), roster);
   const refreshed = await Promise.all([get(false,true), get(false,true)]);
-  assert.equal(refreshed[0],refreshed[1]); assert.equal(refreshed[0].filter(row => row.ranchSummary?.canSteal).length, 0);
+  assert.equal(refreshed[0],refreshed[1]); assert.equal(refreshed[0].friends.filter(row => row.ranchSummary?.canSteal).length, 0);
   scope = 'second'; assert.notEqual(await get(true),refreshed[0]);
 });
 test('WeChat obtains a fresh full roster in the ranch scene without per-friend reads', async () => {
@@ -57,7 +59,25 @@ test('WeChat obtains a fresh full roster in the ranch scene without per-friend r
           {gid:'10'}, {gid:'22', name:'小小农夫',level:1}, {gid:'33',big_farm_status:{can_help:true}}, {gid:'44'},
         ]})).finish()};
       }}});
-  const rows = await get(false,true);
+  const { friends: rows, knownOnly } = await get(false,true);
+  assert.equal(knownOnly,false);
   assert.deepEqual(rows.map(row => row.gid), ['33','44']);
   assert.equal(rows[0].ranchSummary.canHelp,true); assert.equal(rows[1].ranchSummary,undefined);
+});
+test('QQ still checks authorized known friends when full enumeration is unavailable', async () => {
+  const {types} = proto;
+  const methods = [];
+  const get = createRanchFriendRoster({types, platform: () => 'qq', origin: () => 'qq', knownFriends: () => [{gid:'73'}],
+    network: {getUserState: () => ({gid:'1'}), withRanchScene: fn => fn({assertCurrent() {}}),
+      async sendMsgAsync(_, method, body) {
+        methods.push(method);
+        if (method === 'GetAll') throw Object.assign(new Error('服务端未提供完整好友列表'), {isServerBusinessError: true});
+        assert.deepEqual(types.GetGameFriendsRequest.decode(body).gids.map(String), ['73']);
+        return {body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({game_friends: [
+          {gid:'73',big_farm_status:{can_steal:true}},
+        ]})).finish()};
+      }}});
+  const roster = await get(false,true);
+  assert.equal(roster.knownOnly,true); assert.equal(roster.friends[0].ranchSummary.canSteal,true);
+  assert.deepEqual(methods,['GetAll','GetGameFriends']);
 });

@@ -287,7 +287,7 @@ test('friend ranch reads the selected account and uses the existing preview and 
   const reads = [];
   f.read(async (url, config) => {
     reads.push([url, config.headers['x-account-id'], config.params?.gid]);
-    const data = url === '/api/friends' ? [{ gid: 73, name: '测试好友' }]
+    const data = url === '/api/ranch/friends' ? { friends: [{ gid: '73', name: '测试好友' }], knownOnly: false }
       : { host: '73', name: '测试好友', stealCount: 1, cleanCount: 1 };
     return { data: { ok: true, data } };
   });
@@ -1405,4 +1405,23 @@ test('牧场批量出售和推荐补草从同页打开确认，确认前均不�
   h.click(button(f.root, '补草 10 份')); await h.flush();
   assert.deepEqual(f.posts.at(-1).body, { action: 'addGrass', input: { facilityId: '22', count: 10 } });
   assert.equal(f.posts.filter(post => post.url.endsWith('/operate')).length, 0);
+});
+
+test('the mounted ranch panel counts all returned friends, distinguishes unknown entries and updates from friend detail', async () => {
+  const f = fixture(); await h.flush();
+  const friends = Array.from({length: 149}, (_, i) => ({gid: String(9007199254740993n + BigInt(i)),
+    name: '测试好友' + i, ...(i !== 10 && {ranchSummary: { canSteal: [0,55,148].includes(i), canHelp: [4,7,88,91,130].includes(i) }})}));
+  f.read(async (url, config) => ({data: {ok: true, data: url === '/api/ranch/friends' ? {friends,knownOnly:true} :
+    {host: config.params.gid, name: '测试好友10', stealCount:1, cleanCount:1}}}));
+  const section = h.findAll(f.root, node => node.tag === 'details'
+    && h.findAll(node, child => child.tag === 'summary' && h.textOf(child).trim() === '好友牧场').length)[0];
+  await section.props.onToggle({currentTarget:{open:true}}); await h.flush();
+  const select = h.findAll(section, node => node.props['aria-label'] === '选择好友牧场')[0];
+  assert.equal(h.findAll(select, node => node.tag === 'option').length,150);
+  assert.match(h.textOf(section), /已读取 149 名已知好友/);
+  assert.match(h.textOf(section), /已确认可偷 3 人 · 可清理 5 人/);
+  assert.match(h.textOf(section), /另有 1 人的牧场状态待核实/);
+  select.props.onChange({target:{value:friends[10].gid}}); await h.flush();
+  assert.match(h.textOf(section), /已确认可偷 4 人 · 可清理 6 人/);
+  assert.doesNotMatch(h.textOf(section), /状态待核实/);
 });
