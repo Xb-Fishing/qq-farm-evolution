@@ -47,7 +47,9 @@ test('real manager snapshot includes configured version bound to the account; no
 
 test('version rejection and platform-specific defaults are kept distinct', () => {
  const { configuredClientVersion, isVersionKickout } = require('../src/runtime/client-runtime-version');
- assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.0.7');
+ assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.0.6_20261201');
+ // 微信界面显示 1.18.0.7，连接参数必须换成带构建日期的协议串。
+ assert.equal(configuredClientVersion('wx', {platform:'wx',clientVersion:'1.18.0.7'}), '1.18.0.6_20261201');
  assert.equal(configuredClientVersion('qq', {platform:'wx',clientVersion:'1.18.0.7'}), platformVersion('qq'));
  assert.equal(isVersionKickout(10,''), true);
  assert.equal(isVersionKickout(undefined,'客户端版本过低，请升级到最新版本。'), true);

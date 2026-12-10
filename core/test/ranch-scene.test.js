@@ -122,3 +122,15 @@ test('disabled communication budgets permit ranch admission but preserve harvest
   await assert.rejects(f.scene.run(async () => {}), { code: 'RANCH_FARM_PRIORITY' });
   assert.equal(f.calls.length, before);
 });
+
+test('stale steal due yields only while stealing can actually run', () => {
+  const { ranchPriorityReasons } = require('../src/runtime/ranch-scene-binding');
+  const behavior = { ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false,
+    stealIsDue: () => true, stealIsImminent: () => true };
+  assert.deepEqual(ranchPriorityReasons({ behavior, ownQuietActive: false, paused: false, urgent: false, withinMs: 22000 }), ['steal_due']);
+  // 免打扰/待机保护期间偷菜调度暂停，牧场不应整夜让位。
+  assert.deepEqual(ranchPriorityReasons({ behavior, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), []);
+  // 自己的成熟收获在暂停期间仍然受保护。
+  const ownDue = { ...behavior, ownHarvestIsDue: () => true };
+  assert.deepEqual(ranchPriorityReasons({ behavior: ownDue, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_due']);
+});

@@ -2,6 +2,11 @@ const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-act
 const { ranchDay } = require('../services/ranch-model');
 const RANCH_VIEWS = ['animals', 'overview', 'shop', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
+// 这些失败发生在发送前的本地闸门（农场收获优先、请求预算、场景占用/恢复中），
+// 没有上游读。面板按 5s 重试时若复用 60s 片段缓存，会一直返回同一条错误，
+// 牧场页表现为"不能用"——因此它们只返回本次结果，不进入负缓存。
+const TRANSIENT_READ_CODES = new Set(['RANCH_FARM_PRIORITY', 'RANCH_BUDGET_BUSY', 'RANCH_BUSY',
+  'RANCH_FARM_BUSY', 'RANCH_SCENE_RECOVERING']);
 const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
 function registerAdminRanchRoutes(context) {
@@ -133,6 +138,7 @@ function registerAdminRanchRoutes(context) {
         try { return await provider.getRanchState(id, view, shop); }
         finally { currentScope(); }
       });
+      if (result.value?.ok === false && TRANSIENT_READ_CODES.has(result.value.code)) activityReader.clear(key);
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (!currentScope()) return unavailable(res);
       if (!currentGiftDay()) return giftDayChanged();

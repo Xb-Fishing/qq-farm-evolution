@@ -18,6 +18,9 @@ const NETWORK_READ_METHODS = new Set(['getWsErrorState', 'getAceStatus', 'getReq
 const STATS_READ_METHODS = new Set(['getTongQiGiftCount', 'getTongQiGiftLimit', 'getStats', 'getTodayKey', 'loadPersistedStats']);
 const GOVERNOR_READ_METHODS = new Set(['getRequestProfile', 'getBreakerState', 'urgentModeActive']);
 const MAINTENANCE = new Set(['gamepb.userpb.UserService.Login', 'gamepb.userpb.UserService.Heartbeat',
+  // 1.15+ 两段式登录：PlayerLogin 拿到账号信息后立即用 PlayerSceneLogin 进入农场场景，
+  // 两者都发生在业务就绪之前，必须与旧 Login 一样按连接维护放行。
+  'gamepb.userpb.UserService.PlayerLogin', 'gamepb.globalscenepb.GlobalSceneService.PlayerSceneLogin',
   'gamepb.acepb.AceService.AntiData']);
 
 async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaster = () => {} }) {

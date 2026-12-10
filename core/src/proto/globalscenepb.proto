@@ -1,0 +1,18 @@
+syntax = "proto3";
+package gamepb.globalscenepb;
+
+// 登录第二阶段：PlayerLogin 成功后必须登录场景（1=农场，2=牧场），
+// 场景登录完成前的业务请求会被服务端拒绝。牧场切换复用同一组消息
+// （ranch-codec 维护独立的场景编解码根）。
+message PlayerSceneLoginRequest {
+    int32 global_scene_id = 1;
+    repeated string experiment_keys = 2;
+}
+
+message PlayerSceneLoginReply {
+    int32 global_scene_id = 1;
+    int64 server_time = 2;
+    // 场景初始快照，后续由各业务接口刷新。
+    bytes farm_scene_ext_data = 10;
+    bytes big_farm_scene_ext_data = 11;
+}

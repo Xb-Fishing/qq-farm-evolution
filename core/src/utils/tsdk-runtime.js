@@ -8,11 +8,28 @@ const { performance } = require('node:perf_hooks');
 
 const { ensureDataDir } = require('../config/runtime-paths');
 
-const OFFICIAL_VERSION = 'v3.9.0.1787057219';
-const OFFICIAL_SHA256 = '98cc5301cff10f5b87a014d0a4af92630e4a6e91292cc7de5eb86422275f0070';
-const DEFAULT_APP_ID = '1112386029';
+// QQ 与微信各自下发独立的 TSDK 构建，二进制和版本号必须成对使用：版本字符串由
+// host import 写进 wasm 内部并随 ACE 数据上报，只换其一会让初始化失败或版本不符。
+const TSDK_BUILDS = Object.freeze({
+    qq: {
+        file: 'tsdk-v3.9.0.wasm',
+        version: 'v3.9.0.1787057219',
+        sha256: '98cc5301cff10f5b87a014d0a4af92630e4a6e91292cc7de5eb86422275f0070',
+    },
+    wx: {
+        file: 'tsdk-wx.wasm',
+        version: 'v3.9.0.1796372452',
+        sha256: '90bc7cad94e5e59c576d2eef0efeb582824ab696002c96f7f42164ddb2df7e64',
+    },
+});
+const DEFAULT_APP_IDS = Object.freeze({ qq: '1112386029', wx: 'wx5306c5978fdb76e4' });
+const DEFAULT_APP_ID = DEFAULT_APP_IDS.qq;
+// 兼容导出：默认（QQ）构建。
+const OFFICIAL_VERSION = TSDK_BUILDS.qq.version;
+const OFFICIAL_SHA256 = TSDK_BUILDS.qq.sha256;
 const DEFAULT_GAME_ID = 3167;
 const DEFAULT_APP_KEY = '0';
+const WX_MERGED_DATA_METADATA = [67371008, 404];
 const OFFICIAL_EXPORTS = {
     memory: 'w',
     createStats: 'y',
@@ -66,6 +83,11 @@ const OFFICIAL_RUNTIME_TABLE = Buffer.from([
     209, 117, 218, 8, 107, 241, 32, 62, 53, 200, 238,
 ]);
 
+function resolveTsdkPlatform(value) {
+    const normalized = String(value || '').trim().toLowerCase();
+    return normalized === 'wx' || normalized === 'wechat' ? 'wx' : 'qq';
+}
+
 function sha256(buffer) {
     return crypto.createHash('sha256').update(buffer).digest('hex');
 }
@@ -80,10 +102,13 @@ function asBuffer(value) {
 class TsdkRuntime {
     constructor(options = {}) {
         this.accountId = String(options.accountId || process.env.FARM_ACCOUNT_ID || 'unknown');
-        this.appId = String(options.appId || DEFAULT_APP_ID);
+        this.platform = resolveTsdkPlatform(options.platform);
+        this.build = TSDK_BUILDS[this.platform];
+        this.version = this.build.version;
+        this.appId = String(options.appId || DEFAULT_APP_IDS[this.platform]);
         this.gameId = Number(options.gameId || process.env.FARM_TSDK_GAME_ID || DEFAULT_GAME_ID);
         this.appKey = String(options.appKey ?? process.env.FARM_TSDK_APP_KEY ?? DEFAULT_APP_KEY);
-        this.wasmPath = options.wasmPath || path.join(__dirname, 'tsdk-v3.9.0.wasm');
+        this.wasmPath = options.wasmPath || path.join(__dirname, this.build.file);
         this.dataDir = options.dataDir || path.join(ensureDataDir(), 'tsdk', this.accountId);
         this.deviceInfo = options.deviceInfo || {};
         this.logger = typeof options.logger === 'function' ? options.logger : () => {};
@@ -210,7 +235,7 @@ class TsdkRuntime {
                     return runtime.writeCString(stack, ptr, capacity)
                         ? Buffer.byteLength(stack, 'utf8') + 1 : 0;
                 },
-                d: stringProvider(() => OFFICIAL_VERSION),
+                d: stringProvider(() => runtime.version),
                 e: () => {
                     runtime.warnOnce('acevm', 'TSDK JS integrity VM is unavailable in Node.js; using the official empty-result downgrade.');
                     return 0;
@@ -241,7 +266,7 @@ class TsdkRuntime {
                 k: (ptr, capacity) => runtime.writeBytes(OFFICIAL_RUNTIME_TABLE, ptr, capacity),
                 l: () => 2,
                 m: stringProvider(() => runtime.appId),
-                n: stringProvider(() => DEFAULT_APP_ID),
+                n: stringProvider(() => runtime.appId),
                 o: () => runtime.warnOnce('integrity-functions', 'TSDK mini-program function integrity checks are unavailable in Node.js.'),
                 p: (filePtr) => {
                     try {
@@ -334,8 +359,8 @@ class TsdkRuntime {
             const startedAt = performance.now();
             const wasm = fs.readFileSync(this.wasmPath);
             const actualHash = sha256(wasm);
-            if (actualHash !== OFFICIAL_SHA256) {
-                throw new Error(`TSDK WASM checksum mismatch: expected ${OFFICIAL_SHA256}, got ${actualHash}`);
+            if (actualHash !== this.build.sha256) {
+                throw new Error(`TSDK WASM checksum mismatch: expected ${this.build.sha256}, got ${actualHash}`);
             }
             fs.mkdirSync(this.dataDir, { recursive: true });
             const { instance } = await WebAssembly.instantiate(wasm, this.createImports());
@@ -350,9 +375,22 @@ class TsdkRuntime {
             // The official mergewasm loader decrypts every active data segment
             // before running constructors. These values are verified against the
             // v3.9.0 WASM data section and decrypt_all_data function body.
-            for (const [ptr, length] of MERGED_DATA_SEGMENTS) {
+            if (this.platform === 'wx') {
+                // 微信构建的段布局与 QQ 不同，按官方 mergewasm 装载方式：先解密
+                // 元数据段，再让二进制整体解密其余数据段。
+                const [ptr, length] = WX_MERGED_DATA_METADATA;
                 this.ensureBounds(ptr, length);
                 decryptSegment(ptr, length, MERGED_DATA_KEY);
+                const decryptAll = instance.exports.decrypt_all_data;
+                if (typeof decryptAll !== 'function') {
+                    throw new TypeError('TSDK merged-data bulk decryptor is missing');
+                }
+                decryptAll();
+            } else {
+                for (const [ptr, length] of MERGED_DATA_SEGMENTS) {
+                    this.ensureBounds(ptr, length);
+                    decryptSegment(ptr, length, MERGED_DATA_KEY);
+                }
             }
             if (typeof instance.exports.__wasm_call_ctors === 'function') {
                 instance.exports.__wasm_call_ctors();
@@ -366,7 +404,7 @@ class TsdkRuntime {
             }
             this.ready = true;
             this.metrics.initializedAt = Date.now();
-            this.logger('info', `ACE 初始化成功：${OFFICIAL_VERSION}，耗时 ${Math.round(performance.now() - startedAt)}ms`);
+            this.logger('info', `ACE 初始化成功：${this.version}（${this.platform}），耗时 ${Math.round(performance.now() - startedAt)}ms`);
             return this;
         })().catch((error) => {
             this.metrics.lastError = error.message;
@@ -571,8 +609,9 @@ class TsdkRuntime {
     getStatus() {
         return {
             accountId: this.accountId,
-            version: OFFICIAL_VERSION,
-            wasmSha256: OFFICIAL_SHA256,
+            platform: this.platform,
+            version: this.version,
+            wasmSha256: this.build.sha256,
             ready: this.ready,
             destroyed: this.destroyed,
             ...this.metrics,
@@ -594,6 +633,9 @@ class TsdkRuntime {
 
 module.exports = {
     TsdkRuntime,
+    TSDK_BUILDS,
+    DEFAULT_APP_IDS,
+    resolveTsdkPlatform,
     OFFICIAL_VERSION,
     OFFICIAL_SHA256,
     OFFICIAL_EXPORTS,

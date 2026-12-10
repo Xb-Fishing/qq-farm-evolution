@@ -164,6 +164,24 @@ test('three ordinary failures share one read until the 60-second TTL permits rec
   assert.equal(f.reads.length, 2);
 });
 
+test('transient scene deferrals are never reused from the fragment cache', async t => {
+  // 农场到点收获/预算/场景占用都只在发送前本地拒绝，没有上游读——
+  // 面板 5s 重试若命中 60s 缓存会一直看到同一条错误，牧场页表现为不可用。
+  let upstream = { ok: false, code: 'RANCH_FARM_PRIORITY', error: '农场收获或好友抢收优先，请稍后重试',
+    failureStage: 'scene', failureKind: 'request', sceneRecoveryRequired: false };
+  const f = registerFixture(t, () => upstream);
+  expectFailure(await f.state(), false, upstream, 409);
+  expectFailure(await f.state(), false, upstream, 409);
+  assert.equal(f.reads.length, 2);
+  upstream = { ok: false, code: 'RANCH_BUDGET_BUSY', error: '本轮请求预算不足，已为农场与场景恢复保留额度', sceneRecoveryRequired: false };
+  expectFailure(await f.state(), false, upstream, 409);
+  assert.equal(f.reads.length, 3);
+  upstream = success;
+  assert.deepEqual(await f.state(), { status: 200, body: { ...success, upstreamCached: false } });
+  assert.deepEqual(await f.state(), { status: 200, body: { ...success, upstreamCached: true } });
+  assert.equal(f.reads.length, 4);
+});
+
 test('concurrent ordinary failures coalesce and later reads reuse the settled result', async t => {
   const failure = { ok: false, code: 'RANCH_OFFLINE', error: '账号尚未连接' };
   let release;

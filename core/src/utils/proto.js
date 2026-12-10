@@ -53,6 +53,8 @@ async function performLoad() {
     await newRoot.load([
         getResourcePath('proto', 'game.proto'),
         getResourcePath('proto', 'userpb.proto'),
+        getResourcePath('proto', 'player-login.proto'),
+        getResourcePath('proto', 'globalscenepb.proto'),
         getResourcePath('proto', 'plantpb.proto'),
         getResourcePath('proto', 'corepb.proto'),
         getResourcePath('proto', 'shoppb.proto'),
@@ -87,6 +89,10 @@ async function performLoad() {
     // 用户
     resolved.LoginRequest = newRoot.lookupType('gamepb.userpb.LoginRequest');
     resolved.LoginReply = newRoot.lookupType('gamepb.userpb.LoginReply');
+    resolved.PlayerLoginRequest = newRoot.lookupType('gamepb.userpb.PlayerLoginRequest');
+    resolved.PlayerLoginReply = newRoot.lookupType('gamepb.userpb.PlayerLoginReply');
+    resolved.PlayerSceneLoginRequest = newRoot.lookupType('gamepb.globalscenepb.PlayerSceneLoginRequest');
+    resolved.PlayerSceneLoginReply = newRoot.lookupType('gamepb.globalscenepb.PlayerSceneLoginReply');
     resolved.HeartbeatRequest = newRoot.lookupType('gamepb.userpb.HeartbeatRequest');
     resolved.HeartbeatReply = newRoot.lookupType('gamepb.userpb.HeartbeatReply');
     resolved.BatchBasicInfoRequest = newRoot.lookupType('gamepb.userpb.BatchBasicInfoRequest');

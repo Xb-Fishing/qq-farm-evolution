@@ -283,7 +283,9 @@ function encodeMsg(serviceName, methodName, finalBody, clientSeqValue) {
 function businessPauseError(serviceName, methodName) {
     // Exact connection-maintenance methods only; no method-name-only exemption.
     if (serviceName === 'gamepb.userpb.UserService'
-        && (methodName === 'Heartbeat' || methodName === 'Login')) return null;
+        && (methodName === 'Heartbeat' || methodName === 'Login' || methodName === 'PlayerLogin')) return null;
+    if (serviceName === 'gamepb.globalscenepb.GlobalSceneService'
+        && methodName === 'PlayerSceneLogin') return null;
     const remain = getStoreModule().getWirePauseRemainMs(process.env.FARM_ACCOUNT_ID || '');
     if (!(remain > 0)) return null;
     const error = new Error('当前处于重点防护，业务请求已暂停，请到点后重试');
@@ -812,8 +814,39 @@ function buildLoginDeviceInfo(deviceProtocol) {
     };
 }
 
-async function sendLogin(onLoginSuccess, deviceProtocol) {
-    const body = types.LoginRequest.encode(types.LoginRequest.create({
+// 客户端 1.15 起登录拆成两段：先用 PlayerLogin 取账号信息，再用 PlayerSceneLogin
+// 进入农场场景。1.18 客户端继续发旧版 Login 会被网关按过期客户端踢下线
+// （KickoutNotify code=10「客户端版本过低」），所以按客户端版本二选一。
+function usesPlayerSceneLogin(clientVersion = CONFIG.clientVersion) {
+    const match = /^(\d+)\.(\d+)/.exec(String(clientVersion || '').trim());
+    if (!match) return false;
+    const major = Number(match[1]); const minor = Number(match[2]);
+    return major > 1 || (major === 1 && minor >= 15);
+}
+
+function isWechatPlatform() {
+    return ['wx', 'wechat'].includes(String(CONFIG.platform || '').toLowerCase());
+}
+
+function buildLoginBody(deviceProtocol, modern) {
+    const deviceInfo = buildLoginDeviceInfo(deviceProtocol);
+    if (modern) {
+        return types.PlayerLoginRequest.encode(types.PlayerLoginRequest.create({
+            sharer_id: toLong(0),
+            sharer_open_id: '',
+            device_info: deviceInfo,
+            share_cfg_id: toLong(0),
+            // 微信独立 Code 不提供入口场景；QQ 保留原入口场景值。
+            scene_id: isWechatPlatform() ? undefined : '1234567',
+            report_data: {
+                minigame_channel: isWechatPlatform() ? 'other' : 'other-qq',
+                minigame_platid: 2,
+            },
+            share_key: '',
+            game_scene_id: 1,
+        })).finish();
+    }
+    return types.LoginRequest.encode(types.LoginRequest.create({
         sharer_id: toLong(0),
         sharer_open_id: '',
         device_info: buildLoginDeviceInfo(deviceProtocol),
@@ -824,8 +857,31 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             minigame_channel: 'other', minigame_platid: 2, req_id: '', trackid: '',
         },
     })).finish();
+}
 
-    await sendMsg('gamepb.userpb.UserService', 'Login', body, (err, bodyBytes, _meta) => {
+// 登录第二阶段：进入农场场景。场景登录完成前业务请求会被服务端拒绝。
+async function loginGameScene(globalSceneId = 1) {
+    const sceneId = Number(globalSceneId) || 1;
+    const body = types.PlayerSceneLoginRequest.encode(
+        types.PlayerSceneLoginRequest.create({ global_scene_id: sceneId })
+    ).finish();
+    const { body: replyBody } = await sendMsgAsync(
+        'gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', body, 10000
+    );
+    const reply = types.PlayerSceneLoginReply.decode(replyBody);
+    if (toNum(reply.global_scene_id) !== sceneId) {
+        throw new Error(`场景登录回包异常: global_scene_id=${toNum(reply.global_scene_id)}`);
+    }
+    const serverTime = toNum(reply.server_time);
+    if (serverTime > 0) syncServerTime(serverTime > 1e12 ? serverTime : serverTime * 1000);
+    return reply;
+}
+
+async function sendLogin(onLoginSuccess, deviceProtocol) {
+    const modern = usesPlayerSceneLogin();
+    const body = buildLoginBody(deviceProtocol, modern);
+
+    await sendMsg('gamepb.userpb.UserService', modern ? 'PlayerLogin' : 'Login', body, async (err, bodyBytes, _meta) => {
         if (err) {
             log('登录', `失败: ${err.message}`);
             // 如果是验证失败，直接退出进程
@@ -837,7 +893,7 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
         }
         let stage = '解码登录回包';
         try {
-            const reply = types.LoginReply.decode(bodyBytes);
+            const reply = (modern ? types.PlayerLoginReply : types.LoginReply).decode(bodyBytes);
             stage = '初始化登录会话';
             applyServerVersionInfo(reply.version_info);
             if (reply.basic) {
@@ -876,6 +932,19 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
                     syncServerTime(loginTimeMs);
                 }
                 logLoginSummary(loginTimeMs);
+
+                // 两段式登录必须先把农场场景登录完成，业务请求才能下发。
+                if (modern) {
+                    stage = '农场场景登录';
+                    try {
+                        await loginGameScene(1);
+                        log('登录', '农场场景登录完成');
+                    } catch (sceneError) {
+                        log('登录', `农场场景登录失败: ${sceneError.message}`, {
+                            module: 'system', event: 'login_scene_error', stage: 'scene',
+                        });
+                    }
+                }
 
                 // 登录后主动获取背包中的金豆豆数量
                 fetchGoldBeanFromBag();
