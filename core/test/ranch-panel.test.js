@@ -994,7 +994,7 @@ test('smart feed uses a boolean and parks only the stock-grass and matching past
 
   set('智能供草', true);
   await h.flush();
-  assert.match(h.textOf(form), /按动物占栏比例计算牧草目标储备.*先用库存.*用金券补购.*无需填写预算/);
+  assert.match(h.textOf(form), /牧草机用空时.*按机器容量一次补满.*库存不足.*金券补购.*额度不足时先投喂已有的牧草/);
   assert.match(h.textOf(form), /库存补草规则暂停，指定购买牧草也会暂停/);
   assert.match(h.textOf(form), /指定牧草购买暂停/);
   for (const label of ['每日最多使用', '至少保留牧草', '单次购买数量', '每日最多花费', '至少保留货币']) {

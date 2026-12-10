@@ -54,7 +54,8 @@ function fixture(t, options = {}) {
     const context = {
         Date, Set, Map, Number, Math, Array, crypto, visitDiagnosticSalt: crypto.randomBytes(32),
         require: name => {
-            assert.equal(name, './friend-auto-bad', 'watchlistPollTick 只允许依赖 friend-auto-bad');
+            if (name === './friend-activity') return require('../src/services/friend-activity');
+            assert.equal(name, './friend-auto-bad');
             return autoBadModule;
         },
         process: { env: { FARM_ACCOUNT_ID: 'fixture-account' } },

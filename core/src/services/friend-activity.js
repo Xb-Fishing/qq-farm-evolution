@@ -122,7 +122,9 @@ function rememberTime(gid, key, at) {
 }
 
 function noteRosterLogin(gid, value, now = Date.now()) {
-  rememberTime(toNum(gid), 'lastLoginAt', gameTimeMs(value, now));
+  const at = gameTimeMs(value, now);
+  rememberTime(toNum(gid), 'lastLoginAt', at);
+  return at;
 }
 
 function getFriendTimes(gid) {

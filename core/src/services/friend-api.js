@@ -1015,7 +1015,9 @@ async function enterFriendFarm(gid) {
   );
   const reply = types.VisitEnterReply.decode(body);
   // Manual visits and automated visits observe the same server response. Consume its edge once.
-  reply.__friendPresence = require('./friend-activity').noteEnterPresence(gid, reply);
+  try {
+    reply.__friendPresence = require('./friend-activity').noteEnterPresence(gid, reply);
+  } catch { /* An observation failure must still allow the caller to finish and leave the farm. */ }
 
   // Extract dog info (try both parsed field and raw bytes)
   const dogInfo = parseBriefDogInfoBytes(reply.brief_dog_info) ||

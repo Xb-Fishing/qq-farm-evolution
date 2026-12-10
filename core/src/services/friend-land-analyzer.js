@@ -417,13 +417,14 @@ async function fetchFriendsListOnce(forceRefresh) {
       const gid = toNum(friend.gid);
       const cachedDog = dogInfoCache && dogInfoCache[gid] ? dogInfoCache[gid] : null;
       const ranch = friend.big_farm_status;
-      require('./friend-activity').noteRosterLogin(gid, friend.last_login, now);
+      const lastLoginAt = require('./friend-activity').noteRosterLogin(gid, friend.last_login, now);
       return {
         gid,
         name: friend.remark || friend.name || `GID:${gid}`,
         avatarUrl: String(friend.avatar_url || '').trim(),
         level: toNum(friend.level),
         gold: toNum(friend.gold),
+        lastLoginAt,
         ...(ranch && {
           ranchSummary: require('./ranch-patrol').ranchSummary(ranch),
         }),
