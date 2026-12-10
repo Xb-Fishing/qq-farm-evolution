@@ -4,6 +4,31 @@ const assert = require('node:assert/strict');
 const { createRanchFriendRoster } = require('../src/services/ranch-friend-roster');
 const proto = require('../src/utils/proto');
 test.before(() => proto.loadProto());
+test('500 QQ friends with sparse proto3 counters resolve to 13 cleanable friends without individual visits', async () => {
+  const ids = Array.from({ length: 500 }, (_, i) => String(11000 + i));
+  const { types } = proto;
+  const pages = [];
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', knownFriends: () => [], origin: () => 'account',
+    network: { getUserState: () => ({ gid: '10' }), withRanchScene: fn => fn({ assertCurrent() {} }),
+      async sendMsgAsync(_, method, body) {
+        let rows;
+        if (method === 'GetAll') rows = ids.map(gid => ({ gid }));
+        else {
+          assert.equal(method, 'GetGameFriends');
+          const page = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          pages.push(...page);
+          rows = page.map(gid => ({ gid, big_farm_status: Number(gid) >= 11487 ? { help_count: 1 } : {} }));
+        }
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({ game_friends: rows })).finish() };
+      } },
+  });
+  const { friends } = await get(false, true);
+  assert.deepEqual(pages, ids);
+  assert.equal(friends.length, 500);
+  assert.equal(friends.filter(row => row.ranchSummary.canSteal === false).length, 500);
+  assert.equal(friends.filter(row => row.ranchSummary.canHelp === false).length, 487);
+  assert.equal(friends.filter(row => row.ranchSummary.canHelp === true).length, 13);
+});
 test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and replaces stale status', async () => {
   const ids = Array.from({length: 149}, (_, index) => String(9007199254740993n + BigInt(index)));
   let scope = 'first', scene = 1, failed = false, steal = true, leases = 0, calls = [];
@@ -131,6 +156,7 @@ test('500 ranch friends advance one slice per turn, keep the denied page past 90
   assert.deepEqual(attempts.slice(4, 6), [ids[140], ids[140]]);
   assert.deepEqual(seen, ids);
   assert.equal(tail.friends[0].ranchSummary, undefined);
+  assert.equal(tail.friends[0].scannedRanchSummary.canSteal, true);
   assert.equal(tail.friends.at(-1).ranchSummary.canHelp, true);
   assert.equal(reports.at(-1).checked, 500);
   now += 90001;

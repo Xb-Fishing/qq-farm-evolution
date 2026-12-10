@@ -71,6 +71,10 @@ function registerFixture(t, load) {
       getStatus: () => ({ connection: { connected: status.connected } }),
       isAccountRunning: () => status.running,
       getGamePanelReadScope: id => resolveScope(id),
+      getRanchFriend: (...args) => {
+        reads.push(args);
+        return load(...args);
+      },
       getRanchState: (...args) => {
         reads.push(args);
         return load(...args);
@@ -104,10 +108,30 @@ function registerFixture(t, load) {
     cancelAction: fn => { cancelAction = fn; },
     advance: ms => { time += ms; },
     state: (accountId = 'fixture-a', query) => call('GET /api/ranch/state', { accountId, query }),
+    friend: (accountId, query) => call('GET /api/ranch/friend', { accountId, query }),
     operate: (accountId, quoteId) => call('POST /api/ranch/operate', { accountId, body: { quoteId } }),
     cancel: (accountId, quoteId) => call('POST /api/ranch/cancel', { accountId, body: { quoteId } }),
   };
 }
+
+test('automatic detail lookup carries the exact friend ID and checks the account through completion', async t => {
+  const pending = deferred(), started = deferred();
+  const gid = '9007199254740999';
+  const f = registerFixture(t, (_account, _gid, lookup) => {
+    if (!lookup) return success;
+    started.resolve();
+    return pending.promise;
+  });
+  assert.equal((await f.friend('fixture-a', { gid })).status, 200);
+  const result = f.friend('fixture-a', { gid, lookup: '1' });
+  await started.promise;
+  f.status.authorized = false;
+  pending.resolve(success);
+  assert.equal((await result).status, 403);
+  assert.deepEqual(f.reads, [['fixture-a', gid, false], ['fixture-a', gid, true]]);
+  assert.equal((await f.friend('fixture-a', { gid, lookup: '1' })).status, 403);
+  assert.equal(f.reads.length, 2);
+});
 
 function expectFailure(response, cached, failure = ordinaryFailure, status = 502) {
   assert.deepEqual(response, { status, body: { ...failure, upstreamCached: cached } });

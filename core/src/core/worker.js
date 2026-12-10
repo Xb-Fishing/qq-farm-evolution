@@ -2010,7 +2010,7 @@ async function handleApiCall(msg) {
                 if (method === 'getRanchAutomation') result = await ranch.getRanchAutomation();
                 else if (method === 'setRanchAutomation') result = await ranch.setRanchAutomation(args[0]);
                 else if (method === 'getRanchFriends') result = await ranch.getRanchFriends();
-                else if (method === 'getRanchFriend') result = await ranch.getRanchFriend(args[0]);
+                else if (method === 'getRanchFriend') result = await ranch.getRanchFriend(args[0], args[1] === true);
                 else if (method === 'getRanchCleanOperation') result = await ranch.getRanchCleanOperation(args[0]);
                 else if (method === 'getRanchState') result = await ranch.getRanchState(args[0], args[1]);
                 else if (method === 'reportRanchFriendPanel') result = await ranch.reportRanchFriendPanel();

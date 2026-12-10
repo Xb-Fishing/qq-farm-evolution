@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import RanchAutomationSettings from '@/components/activity/RanchAutomationSettings.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import { useRanchFriendRoster } from '@/composables/useRanchFriendRoster'
 import { useRanchStore } from '@/stores/ranch'
 
 const props = defineProps<{ accountId: string }>()
@@ -14,81 +15,59 @@ let retries = 0
 let viewGeneration = 0
 let friendSequence = 0
 let friendPanelReportGeneration: number | null = null
-const friendOptions = ref<Array<{ gid: string, name: string, canSteal: boolean | null, canHelp: boolean | null }>>([])
+const roster = useRanchFriendRoster(ranch.readFriend)
+const { friends: friendOptions, loaded: friendLoaded, knownOnly: knownFriendsOnly, listing,
+  progress, pause, errors: detailErrors, listError } = roster
 const friendPanel = ref<HTMLDetailsElement | null>(null)
 const selectedFriend = ref('')
-const friendLoaded = ref(false)
-const knownFriendsOnly = ref(false)
-const friendBusy = ref(false)
+const selectedBusy = ref(false)
+const friendBusy = computed(() => selectedBusy.value || listing.value)
 const friendError = ref('')
 const friendState = ref<{ name: string, host: string, stealCount: number, cleanCount: number, cleanHeld?: boolean } | null>(null)
 const friendSummary = computed(() => ({
   steal: friendOptions.value.filter(row => row.canSteal).length,
   clean: friendOptions.value.filter(row => row.canHelp).length,
-  unknown: friendOptions.value.filter(row => row.canSteal === null || row.canHelp === null).length,
 }))
 async function readFriend(gid?: string) {
-  const attempt = ++friendSequence
-  friendBusy.value = true
   friendError.value = ''
+  if (!gid) return roster.load()
+  const attempt = ++friendSequence
+  selectedBusy.value = true
   try {
     const snapshot = await ranch.readFriend(gid)
-    if (attempt !== friendSequence || !snapshot)
-      return
-    if (gid) {
-      if (String(snapshot.host) === gid) {
-        friendState.value = snapshot
-        const row = friendOptions.value.find(row => row.gid === gid)
-        if (row) {
-          row.canSteal = snapshot.stealCount > 0
-          row.canHelp = snapshot.cleanCount > 0
-        }
-      }
-    }
-    else {
-      const rows = Array.isArray(snapshot) ? snapshot : snapshot.friends
-      if (!Array.isArray(rows))
-        throw new Error('好友名单读取不完整，请重新刷新')
-      knownFriendsOnly.value = snapshot.knownOnly === true
-      friendOptions.value = rows.flatMap((row) => {
-        const id = String(row?.gid || '')
-        if (!/^[1-9]\d*$/.test(id) || (typeof row.gid === 'number' && !Number.isSafeInteger(row.gid)))
-          return []
-        // 好友列表保留全部候选，带牧场操作提示的好友排在前面。
-        const summary = row?.ranchSummary
-        return [{
-          gid: id,
-          name: String(row.remark || row.name || id),
-          canSteal: summary?.canSteal ?? null,
-          canHelp: summary?.canHelp ?? null,
-        }]
-      }).sort((a, b) => Number(b.canSteal || b.canHelp) - Number(a.canSteal || a.canHelp)
-        || a.name.localeCompare(b.name, 'zh-CN'))
-      friendLoaded.value = true
+    if (attempt !== friendSequence || snapshot?.host !== gid) return
+    friendState.value = snapshot
+    const row = friendOptions.value.find(row => row.gid === gid)
+    if (row) {
+      row.canSteal = snapshot.stealCount > 0
+      row.canHelp = snapshot.cleanCount > 0
+      row.error = undefined
     }
   }
   catch (cause: any) {
     if (attempt === friendSequence) {
-      if (gid)
-        friendState.value = null
+      friendState.value = null
       friendError.value = cause?.response?.data?.error || cause?.message || '好友牧场暂不可用'
     }
   }
   finally {
-    if (attempt === friendSequence)
-      friendBusy.value = false
+    if (attempt === friendSequence) selectedBusy.value = false
   }
 }
 async function onFriendPanelToggle(event: Event) {
   const panel = event.currentTarget as HTMLDetailsElement
   const generation = viewGeneration
-  if (!panel.open || !props.accountId || friendPanelReportGeneration === generation)
+  if (!panel.open) {
+    roster.stop()
+    return
+  }
+  if (!props.accountId) return
+  await roster.load(!roster.hasGaps.value)
+  if (!panel.open || generation !== viewGeneration || friendPanelReportGeneration === generation)
     return
   friendPanelReportGeneration = generation
   const stillOpen = () => generation === viewGeneration && panel.open
   try {
-    if (!selectedFriend.value && !friendLoaded.value && !friendBusy.value)
-      await readFriend()
     for (let attempt = 0; attempt < 4 && stillOpen(); attempt++) {
       try {
         const completed = await ranch.reportFriendPanel()
@@ -113,12 +92,13 @@ async function onFriendPanelToggle(event: Event) {
 function selectFriend(gid: string) {
   selectedFriend.value = gid
   friendState.value = null
+  friendError.value = ''
   if (gid) {
     void readFriend(gid)
   }
   else {
     friendSequence++
-    friendBusy.value = false
+    selectedBusy.value = false
   }
 }
 async function executeQuote() {
@@ -153,12 +133,10 @@ watch(() => props.accountId, (id) => {
   if (friendPanel.value)
     friendPanel.value.open = false
   friendSequence++
-  friendOptions.value = []
+  roster.reset()
   selectedFriend.value = ''
   friendState.value = null
-  friendLoaded.value = false
-  knownFriendsOnly.value = false
-  friendBusy.value = false
+  selectedBusy.value = false
   friendError.value = ''
   for (const key of Object.keys(quantities)) delete quantities[key]
   for (const key of Object.keys(selectedRanch)) delete selectedRanch[key]
@@ -170,6 +148,7 @@ watch(() => props.accountId, (id) => {
 onBeforeUnmount(() => {
   viewGeneration++
   friendSequence++
+  roster.stop()
   clearRetry()
   ranch.cancel()
 })
@@ -382,15 +361,15 @@ defineExpose({ refresh })
             选择好友
           </option>
           <option v-for="row in friendOptions" :key="row.gid" :value="row.gid">
-            {{ row.name }}{{ row.canSteal ? ' · 可偷' : '' }}{{ row.canHelp ? ' · 可清理' : '' }}{{ row.canSteal === null || row.canHelp === null ? ' · 待核实' : '' }}
+            {{ row.name }}{{ row.canSteal ? ' · 可偷' : '' }}{{ row.canHelp ? ' · 可清理' : '' }}
           </option>
         </select>
         <BaseButton variant="secondary" :disabled="friendBusy || ranch.operating || ranch.preparing || !!ranch.quote" @click="readFriend(selectedFriend || undefined)">
           {{ selectedFriend ? '刷新好友牧场' : '刷新好友列表' }}
         </BaseButton>
       </div>
-      <p v-if="friendError" role="alert" class="mt-2 text-sm text-amber-700 dark:text-amber-300">
-        {{ friendError }}
+      <p v-if="friendError || listError" role="alert" class="mt-2 text-sm text-amber-700 dark:text-amber-300">
+        {{ friendError || listError }}
       </p>
       <p v-else-if="friendBusy" role="status" class="mt-2 text-sm text-gray-500">
         正在读取好友牧场…
@@ -398,8 +377,14 @@ defineExpose({ refresh })
       <p v-else-if="friendLoaded && !friendOptions.length" class="mt-2 text-sm text-gray-500">
         {{ knownFriendsOnly ? '游戏暂未返回完整好友名单，可在好友页核对已知好友后刷新。' : '当前账号没有好友。' }}
       </p>
-      <p v-if="friendLoaded && friendOptions.length && !friendError && !friendBusy" class="mt-2 text-sm text-gray-500">
-        <template v-if="knownFriendsOnly">已读取 {{ friendOptions.length }} 名已知好友，游戏未返回完整名单。</template>已确认可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。<template v-if="friendSummary.unknown">另有 {{ friendSummary.unknown }} 人的牧场状态待核实，可选择好友查看。</template>
+      <p v-if="friendLoaded && friendOptions.length && !listError && !listing" class="mt-2 text-sm text-gray-500">
+        <template v-if="knownFriendsOnly">已读取 {{ friendOptions.length }} 名已知好友，游戏未返回完整名单。</template>本轮可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。
+      </p>
+      <p v-if="progress || pause" role="status" class="mt-2 text-sm text-gray-500">
+        {{ progress }} {{ pause }}
+      </p>
+      <p v-if="detailErrors" role="status" class="mt-2 text-sm text-amber-700 dark:text-amber-300">
+        未能读取 {{ detailErrors }}
       </p>
       <div v-if="friendState" class="mt-2 flex flex-wrap gap-2">
         <BaseButton :disabled="ranch.blocked || friendBusy || !friendState.stealCount" @click="ranch.prepare('stealFriend', { hostGid: friendState.host })">

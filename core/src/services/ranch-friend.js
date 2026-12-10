@@ -9,7 +9,7 @@ function fail(code, message) {
 
 function verifyEntry(entry, host) {
   if (entry.basic?.gid !== host || entry.is_tourist === true || !entry.homestead_cells)
-    fail('RANCH_FRIEND_UNAVAILABLE', '好友牧场身份或访问资格未确认');
+    fail('RANCH_FRIEND_UNAVAILABLE', '游戏未返回可访问的好友牧场');
 }
 
 function describe(entry, detail, host, self) {

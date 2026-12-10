@@ -48,7 +48,7 @@ const {
 } = require('./governed-warn-aggregation');
 
 // ===== Constants =====
-const { QQ_FRIEND_LIST_BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt } = require('./friend-roster-pages');
+const { QQ_FRIEND_LIST_BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt, extractReplyFriends, readGameFriendsBatch } = require('./friend-roster-pages');
 let farmSummaryScan;
 let farmScanGeneration = 0;
 function resetFarmSummaryScan() {
@@ -260,13 +260,6 @@ function normalizeFriendGids(rawGids) {
     result.push(num);
   }
   return result;
-}
-
-/** Extract game_friends array from the reply object (supports both snake_case and camelCase). */
-function extractReplyFriends(reply) {
-  if (Array.isArray(reply && reply.game_friends)) return reply.game_friends;
-  if (Array.isArray(reply && reply.gameFriends)) return reply.gameFriends;
-  return [];
 }
 
 /** Deduplicate friend list by GID, keeping first occurrence. */
@@ -645,14 +638,10 @@ async function fetchQqFriendsByKnownGids(obs = null) {
     const page = gids.slice(i, next);
     const batch = scan ? page.filter(gid => eligible.has(gid)) : page;
     if (!batch.length) { scan.offset = next; continue; }
-    const payload = types.GetGameFriendsRequest.encode(
-      types.GetGameFriendsRequest.create({ gids: batch.map(g => toLong(g)) })
-    ).finish();
     if (scan && scan !== farmSummaryScan) break;
     try {
       obs?.noteTry();
-      const { body } = await sendMsgAsync('gamepb.friendpb.FriendService', 'GetGameFriends', payload, timeout);
-      const reply = extractReplyFriends(types.GetAllFriendsReply.decode(body));
+      const reply = await readGameFriendsBatch(types, sendMsgAsync, batch, { timeout });
       const rows = scan ? reply.filter(row => batch.includes(toNum(row.gid))) : reply;
       allFriends.push(...rows);
       // Only membership survives a turn. Relative maturity times and current
@@ -789,7 +778,7 @@ function recordRosterReply(reply, reqSeq) {
     const gid = toNum(friend?.gid);
     if (toNum(friend?.level) === 1 && (friend.name === '小小农夫' || friend.remark === '小小农夫')) ranchExcluded.push(gid);
     const summary = require('./ranch-patrol').ranchSummary(friend?.big_farm_status);
-    if (gid && summary && (summary.canSteal !== null || summary.canHelp !== null)) ranchSummaries[gid] = summary;
+    if (gid && summary) ranchSummaries[gid] = summary;
   }
   rosterSnapshot = {
     gids: normalizeFriendGids(friends.map(f => f && f.gid)).sort((a, b) => a - b),

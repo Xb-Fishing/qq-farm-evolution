@@ -70,11 +70,13 @@ export const useRanchStore = defineStore('ranch', () => {
   let readSequence = 0
   let confirmationSequence = 0
   let friendReadSequence = 0
+  let friendDetailFlight: Promise<any> | undefined
   const controllers = new Set<AbortController>()
   const outcomes = new Map<string, any>()
   function cancel() {
     void closeQuote()
     generation++
+    friendDetailFlight = undefined
     optionsSequence++
     reads.clear()
     loadingOptions.value = false
@@ -144,32 +146,51 @@ export const useRanchStore = defineStore('ranch', () => {
     error.value = body?.error || e?.message || '牧场请求暂时失败，请稍后重试'
     errorCode.value = body?.code || ''
   }
-  async function readFriend(gid?: string) {
+  async function readFriend(gid?: string, lookupSignal?: AbortSignal) {
     const id = accountId.value
-    if (!id || (gid && acknowledging.value))
+    if (!id || lookupSignal?.aborted || (gid && !lookupSignal && acknowledging.value))
       return null
     const token = generation
-    const sequence = gid ? ++friendReadSequence : friendReadSequence
-    const request = requestConfig(id, token)
-    try {
-      const { data } = await api.get(gid ? '/api/ranch/friend' : '/api/ranch/friends', {
-        ...request.config,
-        ...(gid ? { params: { gid } } : { timeout: 65000 }),
-      })
-      if (generation !== token || (gid && sequence !== friendReadSequence))
-        return null
-      if (data?.ok !== true || data.data?.sceneRecoveryRequired)
-        throw new Error(data?.error || '好友牧场暂不可用，请稍后刷新')
-      const receipt = data.data?.cleanOperation
-      if (gid && data.data?.host === gid && result.value?.outcome === 'unknown' && result.value?.friendGid === gid
-        && receipt?.id === result.value?.id && receipt?.action === 'cleanFriend' && receipt.friendGid === gid && receipt.outcome === 'acknowledged') {
-        result.value = receipt
-        outcomes.set(id, receipt)
+    const manual = gid && !lookupSignal
+    const sequence = manual ? ++friendReadSequence : friendReadSequence
+    if (!gid) return requestFriend()
+    // Manual selection and the roster reader share one friend scene per account.
+    const prior = friendDetailFlight
+    const flight = (prior || Promise.resolve()).catch(() => {}).then(() => {
+      if (generation !== token || lookupSignal?.aborted || (manual && sequence !== friendReadSequence)) return null
+      return requestFriend()
+    })
+    friendDetailFlight = flight
+    try { return await flight }
+    finally { if (friendDetailFlight === flight) friendDetailFlight = undefined }
+
+    async function requestFriend() {
+      const request = requestConfig(id, token)
+      const abort = () => request.controller.abort()
+      lookupSignal?.addEventListener('abort', abort, { once: true })
+      try {
+        const { data } = await api.get(gid ? '/api/ranch/friend' : '/api/ranch/friends', {
+          ...request.config,
+          ...(gid ? { params: { gid, ...(lookupSignal && { lookup: '1' }) } } : { timeout: 65000 }),
+        })
+        if (generation !== token || lookupSignal?.aborted || (manual && sequence !== friendReadSequence))
+          return null
+        if (data?.ok !== true || data.data?.sceneRecoveryRequired)
+          throw Object.assign(new Error(data?.error || '好友牧场暂不可用，请稍后刷新'), {
+            response: { data: data?.data?.sceneRecoveryRequired ? { code: 'RANCH_SCENE_RECOVERING', error: '正在恢复农场场景' } : data },
+          })
+        const receipt = data.data?.cleanOperation
+        if (manual && data.data?.host === gid && result.value?.outcome === 'unknown' && result.value?.friendGid === gid
+          && receipt?.id === result.value?.id && receipt?.action === 'cleanFriend' && receipt.friendGid === gid && receipt.outcome === 'acknowledged') {
+          result.value = receipt
+          outcomes.set(id, receipt)
+        }
+        return data.data
       }
-      return data.data
-    }
-    finally {
-      controllers.delete(request.controller)
+      finally {
+        lookupSignal?.removeEventListener('abort', abort)
+        controllers.delete(request.controller)
+      }
     }
   }
   async function reportFriendPanel() {

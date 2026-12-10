@@ -3,11 +3,10 @@
 const { positiveId } = require('./ranch-model');
 const { ranchSummary, SUMMARY_MAX_AGE_MS } = require('./ranch-patrol');
 const FRIEND_SERVICE = 'gamepb.friendpb.FriendService';
-const { QQ_FRIEND_LIST_BATCH_SIZE: BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt } = require('./friend-roster-pages');
+const { QQ_FRIEND_LIST_BATCH_SIZE: BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt, extractReplyFriends, readGameFriendsBatch } = require('./friend-roster-pages');
 const METHODS = {
   GetAll: ['GetAllFriendsRequest', 'GetAllFriendsReply'],
   SyncAll: ['SyncAllFriendsRequest', 'SyncAllFriendsReply'],
-  GetGameFriends: ['GetGameFriendsRequest', 'GetAllFriendsReply'],
 };
 
 function gidOf(value) {
@@ -22,19 +21,21 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     const [req, rep] = METHODS[method].map(name => types[name]);
     const payload = req.fromObject({ ...params, global_scene_id: 2 });
     const { body } = await network.sendMsgAsync(FRIEND_SERVICE, method, req.encode(payload).finish(), 2500);
-    return rep.decode(body).game_friends;
+    return extractReplyFriends(rep.decode(body));
   }
   function result(work, partial) {
     const stamp = now();
+    // A long scan can outlive its first action hints. Keep those observations
+    // in the displayed scan results without offering stale targets to patrol.
     const friends = Array.from(work.rows.values(), row => row.ranchSummary && stamp - row.ranchSummary.observedAt > SUMMARY_MAX_AGE_MS
-      ? { gid: row.gid, name: row.name } : row);
+      ? { gid: row.gid, name: row.name, scannedRanchSummary: row.ranchSummary } : row);
     return { friends, knownOnly: work.knownOnly || partial, ...(partial && { partial: true }) };
   }
   function report(work, roster) {
     try {
       onRead?.({ checked: work.ids.length ? work.offset : roster.friends.length, total: work.ids.length || roster.friends.length,
-        canSteal: roster.friends.filter(row => row.ranchSummary?.canSteal).length,
-        canHelp: roster.friends.filter(row => row.ranchSummary?.canHelp).length, complete: !roster.partial });
+        canSteal: roster.friends.filter(row => (row.ranchSummary || row.scannedRanchSummary)?.canSteal).length,
+        canHelp: roster.friends.filter(row => (row.ranchSummary || row.scannedRanchSummary)?.canHelp).length, complete: !roster.partial });
     } catch { /* Logging does not change scan progress. */ }
     return roster;
   }
@@ -87,7 +88,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
         let pages = 0;
         while (work.offset < work.ids.length && calls < 4 && pages < AUTO_BATCHES_PER_TURN) {
           const gids = work.ids.slice(work.offset, work.offset + BATCH_SIZE);
-          const rows = await request('GetGameFriends', { gids });
+          const rows = await readGameFriendsBatch(types, network.sendMsgAsync, gids, { timeout: 2500, sceneId: 2 });
           assertCurrent(); check();
           merge(rows, new Set(gids));
           work.offset += gids.length;

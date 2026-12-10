@@ -56,7 +56,7 @@ function registerAdminRanchRoutes(context) {
     const scope = readScope(id);
     if (!scope) return unavailable(res);
     try {
-      const result = list ? await provider.getRanchFriends(id) : await provider.getRanchFriend(id, gid);
+      const result = list ? await provider.getRanchFriends(id) : await provider.getRanchFriend(id, gid, req.query.lookup === '1');
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (readScope(id) !== scope) return unavailable(res);
       return respond(res, result);

@@ -261,7 +261,7 @@ function createDataProvider(deps) {
         abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),
 
         getRanchFriends: ref => callWorkerApi(resolveAccountId(ref), 'getRanchFriends', { _timeoutMs: 60000 }),
-        getRanchFriend: (ref, host) => callWorkerApi(resolveAccountId(ref), 'getRanchFriend', host, { _timeoutMs: 25000 }),
+        getRanchFriend: (ref, host, lookup = false) => callWorkerApi(resolveAccountId(ref), 'getRanchFriend', host, lookup, { _timeoutMs: 25000 }),
         getRanchCleanOperation: (ref, id) => callWorkerApi(resolveAccountId(ref), 'getRanchCleanOperation', id),
         reportRanchFriendPanel: ref => callWorkerApi(resolveAccountId(ref), 'reportRanchFriendPanel', { _timeoutMs: 25000 }),
         getRanchState: (ref, view, shopId) => callWorkerApi(resolveAccountId(ref), 'getRanchState', view, shopId, { _timeoutMs: 25000 }),

@@ -291,7 +291,7 @@ test('friend ranch reads the selected account and uses the existing preview and 
   const reads = [];
   f.read(async (url, config) => {
     reads.push([url, config.headers['x-account-id'], config.params?.gid]);
-    const data = url === '/api/ranch/friends' ? { friends: [{ gid: '73', name: '测试好友' }], knownOnly: false }
+    const data = url === '/api/ranch/friends' ? { friends: [{ gid: '73', name: '测试好友', ranchSummary: { canHelp: true, canSteal: true } }], knownOnly: false }
       : { host: '73', name: '测试好友', stealCount: 1, cleanCount: 1 };
     return { data: { ok: true, data } };
   });
@@ -1411,23 +1411,87 @@ test('牧场批量出售和推荐补草从同页打开确认，确认前均不�
   assert.equal(f.posts.filter(post => post.url.endsWith('/operate')).length, 0);
 });
 
-test('the mounted ranch panel counts all returned friends, distinguishes unknown entries and updates from friend detail', async () => {
+test('the mounted ranch panel reads the one missing detail automatically and counts every returned friend', async () => {
   const f = fixture(); await h.flush();
   const friends = Array.from({length: 149}, (_, i) => ({gid: String(9007199254740993n + BigInt(i)),
     name: '测试好友' + i, ...(i !== 10 && {ranchSummary: { canSteal: [0,55,148].includes(i), canHelp: [4,7,88,91,130].includes(i) }})}));
-  f.read(async (url, config) => ({data: {ok: true, data: url === '/api/ranch/friends' ? {friends,knownOnly:true} :
-    {host: config.params.gid, name: '测试好友10', stealCount:1, cleanCount:1}}}));
+  const detail = h.deferred();
+  const requests = [];
+  f.read(async (url, config) => {
+    if (url === '/api/ranch/friends') return { data: { ok: true, data: { friends, knownOnly: true } } };
+    requests.push(config.params);
+    return detail.promise;
+  });
   const section = h.findAll(f.root, node => node.tag === 'details'
     && h.findAll(node, child => child.tag === 'summary' && h.textOf(child).trim() === '好友牧场').length)[0];
   await section.props.onToggle({currentTarget:{open:true}}); await h.flush();
   const select = h.findAll(section, node => node.props['aria-label'] === '选择好友牧场')[0];
   assert.equal(h.findAll(select, node => node.tag === 'option').length,150);
   assert.match(h.textOf(section), /已读取 149 名已知好友/);
-  assert.match(h.textOf(section), /已确认可偷 3 人 · 可清理 5 人/);
-  assert.match(h.textOf(section), /另有 1 人的牧场状态待核实/);
-  select.props.onChange({target:{value:friends[10].gid}}); await h.flush();
-  assert.match(h.textOf(section), /已确认可偷 4 人 · 可清理 6 人/);
-  assert.doesNotMatch(h.textOf(section), /状态待核实/);
+  assert.match(h.textOf(section), /本轮可偷 3 人 · 可清理 5 人/);
+  assert.match(h.textOf(section), /正在自动读取好友牧场 0\/1/);
+  assert.deepEqual(requests, [{ gid: friends[10].gid, lookup: '1' }]);
+  detail.resolve({ data: { ok: true, data: { host: friends[10].gid, stealCount: 1, cleanCount: 1 } } });
+  await h.flush();
+  assert.match(h.textOf(section), /本轮可偷 4 人 · 可清理 6 人/);
+  assert.doesNotMatch(h.textOf(section), /待核实|待确认|正在自动读取/);
+  assert.equal(select.props.value, '');
+  assert.equal(f.posts.filter(row => row.url.endsWith('/operate')).length, 0);
+});
+
+test('missing details resume after the request budget returns and an inaccessible friend does not block the next one', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(); await h.flush();
+  const hosts = [];
+  f.read(async (url, config) => {
+    if (url.endsWith('/friends')) return { data: { ok: true, data: { friends: [{ gid: '73' }, { gid: '74' }] } } };
+    hosts.push(config.params.gid);
+    if (hosts.length === 1) throw { response: { data: { code: 'RANCH_BUDGET_BUSY', retryAfterMs: 9000 } } };
+    if (config.params.gid === '73') throw { response: { data: { code: 'RANCH_FRIEND_UNAVAILABLE', error: '游戏未返回可访问的好友牧场' } } };
+    return { data: { ok: true, data: { host: '74', stealCount: 0, cleanCount: 1 } } };
+  });
+  const section = h.findAll(f.root, node => node.tag === 'details' && h.textOf(node).includes('选择好友'))[0];
+  await section.props.onToggle({ currentTarget: { open: true } }); await h.flush();
+  assert.deepEqual(hosts, ['73']);
+  assert.match(h.textOf(section), /将自动继续/);
+  t.mock.timers.tick(8999); await h.flush();
+  assert.deepEqual(hosts, ['73']);
+  t.mock.timers.tick(1); await h.flush();
+  assert.deepEqual(hosts, ['73', '73', '74']);
+  assert.match(h.textOf(section), /本轮可偷 0 人 · 可清理 1 人/);
+  assert.match(h.textOf(section), /1 位好友（游戏未返回可访问的好友牧场）/);
+  assert.doesNotMatch(h.textOf(section), /待确认|待核实|将自动继续/);
+});
+
+test('closing and switching accounts cancel missing details and discard late game responses', async () => {
+  const f = fixture(); await h.flush();
+  const reads = [];
+  const section = () => h.findAll(f.root, node => node.tag === 'details' && h.textOf(node).includes('选择好友'))[0];
+  const open = () => section().props.onToggle({ currentTarget: { open: true } });
+  f.read(async (url, config) => {
+    const account = config.headers['x-account-id'];
+    if (url.endsWith('/friends')) return { data: { ok: true, data: { friends: account === 'account-a'
+      ? [{ gid: '73' }, { gid: '74' }] : [{ gid: '75', ranchSummary: { canSteal: false, canHelp: false } }] } } };
+    if (!url.endsWith('/friend')) return { data: { ok: true, data: state() } };
+    const pending = h.deferred();
+    reads.push({ pending, config, account });
+    return pending.promise;
+  });
+  await open(); await h.flush();
+  const reply = { data: { ok: true, data: { host: '73', stealCount: 1, cleanCount: 1 } } };
+  await section().props.onToggle({ currentTarget: { open: false } });
+  assert.equal(reads[0].config.signal.aborted, true);
+  reads[0].pending.resolve(reply); await h.flush();
+  assert.equal(reads.length, 1);
+  await open(); await h.flush();
+  assert.equal(reads.length, 2);
+  f.mount('account-b'); await h.flush();
+  assert.equal(reads[1].config.signal.aborted, true);
+  await open(); await h.flush();
+  reads[1].pending.resolve(reply); await h.flush();
+  assert.deepEqual(reads.map(row => [row.account, row.config.params.gid]), [['account-a', '73'], ['account-a', '73']]);
+  assert.match(h.textOf(section()), /本轮可偷 0 人 · 可清理 0 人/);
+  assert.doesNotMatch(h.textOf(section()), /待核实|正在自动读取/);
 });
 
 test('首页运行日志的牧场筛选展示名单、调度和已确认动作，实时系统消息不会混入', () => {

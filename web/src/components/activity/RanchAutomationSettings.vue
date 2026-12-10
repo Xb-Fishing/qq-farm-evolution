@@ -222,7 +222,7 @@ const routineActions = [
           收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友清理与农场共用「帮助」时段。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会随机择时分批探访。两项都遵守好友黑名单和静默时段。
+          好友清理与农场共用「帮助」时段。开启「经验满只帮护主犬」后，当天帮助经验满时会暂停牧场清理。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会择时分批探访。两项都遵守好友黑名单和静默时段。
         </p>
         <details v-if="draft.friendSteal" class="automation-note">
           <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>

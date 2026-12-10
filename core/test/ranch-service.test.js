@@ -2626,6 +2626,45 @@ test('own maturity advances the farm turn and farm priority preserves the deferr
   assert.equal(f.scene.snapshot().scene, 1);
 });
 
+test('read-only lookup fills absent summaries locally and checks quiet hours and exclusions before visiting', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendRoster.push({ gid: '73' });
+  assert.equal((await f.service.getFriends()).data.friends[0].ranchSummary, undefined);
+  f.friendQuiet = true;
+  assert.equal((await f.service.getFriend('73', true)).code, 'RANCH_FRIEND_QUIET');
+  f.friendQuiet = false;
+  f.blockedFriends.push('73');
+  assert.equal((await f.service.getFriend('73', true)).code, 'RANCH_FRIEND_EXCLUDED');
+  assert.deepEqual(f.friendVisits, []);
+  f.blockedFriends.length = 0;
+  f.friendRanches.push({ ranch_inst_id: '51', hazards: [{ hazard_id: '2', owner: '50', hazard_type: 1 }] });
+  const lookup = await f.service.getFriend('73', true);
+  assert.equal(lookup.data.cleanCount, 1);
+  const summary = (await f.service.getFriends()).data.friends[0].ranchSummary;
+  assert.deepEqual(summary, { canHelp: true, canSteal: false, observedAt: f.time() });
+  assert.deepEqual(f.friendVisits, ['73']);
+  assert.equal(f.writes, 0);
+  f.reconnect();
+  assert.equal((await f.service.getFriends()).data.friends[0].ranchSummary, undefined);
+});
+
+test('a help-only ranch uses fresh farm roster evidence at help time even if the next roster request is unavailable', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendHosts.push('74');
+  await setOnlyAutomation(f, { friendClean: true, friendSteal: false });
+  f.service.observeRoster({ gids: [73, 74], at: f.time(), ranchSummaries: { 74: { canHelp: true, canSteal: false } } });
+  f.rosterError = new Error('名单本轮无法重读');
+  f.friendRanches.push({ ranch_inst_id: '51', hazards: [{ hazard_id: '2', owner: '50', hazard_type: 1 }] });
+  await f.service.automate('steal');
+  assert.deepEqual(f.friendVisits, []);
+  const help = await f.service.automate('help');
+  assert.equal(help.data?.action, 'cleanFriend', JSON.stringify(help));
+  assert.deepEqual(f.friendVisits, ['74']);
+  assert.equal(f.writes, 1);
+});
+
 test('count-only farm roster evidence wakes a ranch steal before a long patrol, with cleanup reserved for the help turn', async () => {
   const f = fixture();
   f.friendHosts.push('74');
