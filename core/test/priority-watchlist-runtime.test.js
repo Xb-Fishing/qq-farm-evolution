@@ -128,7 +128,7 @@ function fixture(t, options = {}) {
     vm.runInContext([sourceReadState(), ...functions,
         sourceFunction(visits, 'captureGovernedWarnSeq'), sourceFunction(visits, 'wireGovernedEnterWarn'),
         sourceFunction(api, 'enterFriendFarm'),
-        sourceFunction(visits, 'visitTrace'), sourceFunction(visits, 'visitFriendForSteal')].join('\n'), context);
+        sourceFunction(visits, 'nextStealVisitAt'), sourceFunction(visits, 'visitTrace'), sourceFunction(visits, 'visitFriendForSteal')].join('\n'), context);
     return { flags, context, transport, logs,
         tick: () => context.watchlistPollTick(), time: () => time,
         setTime: value => { time = value; }, setGids: value => { gids = value; },
