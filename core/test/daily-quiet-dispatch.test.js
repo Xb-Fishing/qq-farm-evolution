@@ -148,7 +148,7 @@ test('actual unified tick uses the real daily pause, keeps dispatch pending and 
     getAutomation: () => ({ farm: true, harvest: false, friend_steal: false }), ownHarvestDueAt: () => 0,
     nextScheduledStealAt: () => 0, stealIsImminent: () => false, STEAL_REDISCOVERY_MAX_MS: 480000,
     runFarmTick: async () => { farm++; }, runHelpTick: async () => { help++; },
-  }, [['core/worker.js', 'pauseRemainMsNow'], ['core/worker.js', 'helpExperienceCapped'], ['core/worker.js', 'farmCheckTimes'], ['core/worker.js', 'runUnifiedTick']]);
+  }, [['core/worker.js', 'pauseRemainMsNow'], ['core/worker.js', 'helpExperienceCapped'], ['core/worker.js', 'farmCheckTimes'], ['core/worker.js', 'nextHelpDispatchAt'], ['core/worker.js', 'runUnifiedTick']]);
   clock('2026-10-22T02:15:00+08:00'); await c.runUnifiedTick();
   assert.equal(farm, 0); assert.equal(help, 0); assert.equal(reportsPaused, 1);
   assert.equal(pausedUntil, Date.parse('2026-10-22T06:30:00+08:00'));

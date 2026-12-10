@@ -764,10 +764,12 @@ function recordRosterReply(reply, reqSeq) {
   const ranchSummaries = {};
   const ranchExcluded = [];
   try {
-    const { noteFriendName } = require('./friend-activity');
+    const { noteFriendName, noteRosterLogin } = require('./friend-activity');
+    const now = Date.now();
     for (const friend of friends) {
       const gid = toNum(friend && friend.gid);
       if (!gid) continue;
+      noteRosterLogin(gid, friend.last_login, now);
       const name = String((friend && (friend.remark || friend.name)) || '').trim();
       if (!name) continue;
       names[gid] = name.slice(0, 60);
@@ -1012,6 +1014,8 @@ async function enterFriendFarm(gid) {
     payload
   );
   const reply = types.VisitEnterReply.decode(body);
+  // Manual visits and automated visits observe the same server response. Consume its edge once.
+  reply.__friendPresence = require('./friend-activity').noteEnterPresence(gid, reply);
 
   // Extract dog info (try both parsed field and raw bytes)
   const dogInfo = parseBriefDogInfoBytes(reply.brief_dog_info) ||

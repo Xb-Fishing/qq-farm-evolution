@@ -101,6 +101,7 @@ test('store: evidence older than 10s revokes online mark; clearFriendData wipes 
     assert.equal(h.store.applyOnlineEvidenceLog(evidenceLog('account-a', 1001, 'at_home', now), now), true);
     h.store.expireOnlineEvidence(now + 10_001);
     assert.equal(h.store.friends[0].online, false);
+    assert.equal(h.store.friends[0].lastSeenAt, now);
     assert.deepEqual(h.store.onlineEvidence, {});
 
     assert.equal(h.store.applyOnlineEvidenceLog(evidenceLog('account-a', 1001, 'presence_online', now), now), true);
@@ -122,6 +123,23 @@ test('store: late fetchFriends response cannot overwrite fresher realtime eviden
     assert.equal(h.store.friends[0].online, true);
     assert.equal(h.store.friends[0].activeAt, now);
     assert.equal(h.store.loading, false);
+});
+
+test('server sightings expire as live badges and survive an older list reply', async () => {
+    const h = storeHarness();
+    const now = Date.now();
+    const fresh = h.store.fetchFriends('account-a');
+    h.calls[0].resolve({ data: { ok: true, data: [{ gid: 1001, lastLoginAt: now - 86400000,
+        online: true, onlineAt: now, lastSeenAt: now }] } });
+    await fresh;
+    h.store.expireOnlineEvidence(now + 10001);
+    assert.equal(h.store.friends[0].online, false);
+    const stale = h.store.fetchFriends('account-a');
+    h.calls[1].resolve({ data: { ok: true, data: [{ gid: 1001, online: false, lastLoginAt: null }] } });
+    await stale;
+    assert.equal(h.store.friends[0].online, false);
+    assert.equal(h.store.friends[0].lastSeenAt, now);
+    assert.equal(h.store.friends[0].lastLoginAt, now - 86400000);
 });
 
 test('store: generation guard — older finally cannot clear newer request loading', async () => {
@@ -644,10 +662,14 @@ test('page: 最近登录严格超过门槛且排除活跃证据，和狗、搜�
             { gid: 5, name: '组合 E', dogId: 90021, lastLoginAt: null },
             { gid: 6, name: '组合 F', dogId: 90021, lastLoginAt: now - 11 * day, activeAt: now - 30 * 60_000 - 1 },
             { gid: 7, name: '组合 G', lastLoginAt: now - 11 * day },
+            { gid: 8, name: '组合 H', lastLoginAt: now - 11 * day, lastSeenAt: now - day },
+            { gid: 9, name: '组合 I', lastLoginAt: null, lastSeenAt: now - day },
             ...Array.from({ length: 27 }, (_, i) => ({ gid: i + 10, name: '填充', lastLoginAt: now - 11 * day })),
         ];
         await vue.nextTick();
-        const select = find(h.container, node => node.tag === 'select' && textOf(node).includes('暂无登录时间'));
+        assert.match(h.text(), /最近在线/);
+        assert.ok(h.text().includes(new Date(now - day).toLocaleString('zh-CN', { hour12: false })));
+        const select = find(h.container, node => node.tag === 'select' && textOf(node).includes('暂无登录或在线时间'));
         assert.ok(select, '好友页渲染最近登录筛选');
         const state = h.app._instance.subTree.component.setupState;
         assert.equal(state.totalPages, 2);
@@ -683,12 +705,12 @@ test('page: 最近登录严格超过门槛且排除活跃证据，和狗、搜�
         await vue.nextTick();
         assert.deepEqual(state.paginatedFriends.map(row => row.gid), [5]);
         assert.match(h.text(), /最近登录\s*暂无登录时间/);
-        assert.match(h.text(), /游戏名单没有提供这些好友的可用登录时间，按天数筛选时会跳过/);
+        assert.match(h.text(), /这些好友暂无登录或在线记录，按天数筛选时会跳过/);
         h.friendStore.friends = [{ gid: 5, name: '组合 E', dogId: 90021, lastLoginAt: null }];
         select.props.onChange({ target: { value: 'inactive' } });
         await vue.nextTick();
         assert.deepEqual(state.paginatedFriends, []);
-        assert.match(h.text(), /好友名单暂无可用的登录时间，暂时无法按天数筛选/);
+        assert.match(h.text(), /好友名单暂无可用的登录或在线时间，暂时无法按天数筛选/);
         h.account.currentAccountId = 'account-b';
         await vue.nextTick();
         assert.deepEqual(state.paginatedFriends, []);

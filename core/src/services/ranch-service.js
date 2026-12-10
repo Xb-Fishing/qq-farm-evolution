@@ -38,7 +38,7 @@ const AUTO_STATUS = {
   buy_daily_limit: '今日购买额度不足', insufficient_balance: '可用余额不足', shop_limit: '商品达到限购',
   no_product: '没有适配且可购买的商品', shop_unconfirmed: '商店货架未确认', pack_exceeds_vacancy: '商品整组数量超过可补空位',
   no_grass: '可用牧草不足', grass_daily_limit: '今日补草额度已用完',
-  no_animals: '暂未放养动物', grass_sufficient: '牧草已达到当前畜群的储备量',
+  no_animals: '暂未放养动物', grass_sufficient: '牧草机还有余草，用完后再补',
   grass_pack_exceeds_deficit: '商品整包数量超过牧草缺口',
   farm_priority: '农场操作优先', request_budget: '本轮请求预算不足', scene_recovery: '等待农场场景恢复',
   shop_unavailable: '牧场未提供所需商店', read_failed: '本轮状态查询失败',
@@ -690,10 +690,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw failure;
     }
   }
-  function validateInput(input) {
+  function validateInput(input, automaticFeed) {
     if (!input || typeof input !== 'object' || Array.isArray(input) || JSON.stringify(input).length > 6000)
       throw error('RANCH_INVALID_ARGUMENT', '操作参数无效');
-    if (input.count !== undefined && model.positiveCount(input.count) > 999) throw error('RANCH_INVALID_ARGUMENT', '单次数量不能超过999');
+    if (input.count !== undefined && model.positiveCount(input.count) > 999 && !automaticFeed) throw error('RANCH_INVALID_ARGUMENT', '单次数量不能超过999');
     for (const key of ['targets', 'taskIds']) if (input[key] && (!Array.isArray(input[key]) || input[key].length > 50))
       throw error('RANCH_INVALID_ARGUMENT', '本次目标数量过多，请分次操作');
   }
@@ -808,7 +808,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       && !friends.actions.has(action) && !(social.ACTIONS.has(action) && activeScene?.friend?.taskPlan)
       && !(Object.hasOwn(cans.ROUTES, action) && activeScene?.taskPlan?.action === action))
       throw error('RANCH_INVALID_ARGUMENT', '不支持的牧场操作');
-    validateInput(input);
+    // Automatic AddFeed is bounded by the live machine capacity and inventory in planAction and allowance.
+    validateInput(input, autoRevision !== undefined && action === 'addGrass');
     const accountOrigin = origin();
     const previous = read();
     if (unresolved(previous)) throw error('RANCH_RESULT_UNCONFIRMED', previous.lastOperation.action === 'cleanFriend'

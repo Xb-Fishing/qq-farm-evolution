@@ -510,7 +510,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
   // 2026-09-26 验收修复：必须在空地块早退之前——所有进门路径（含空土地）
   // 都先记录 presence 再返回。
   try {
-    const presence = friendActivity.noteEnterPresence(gid, enterReply);
+    const presence = enterReply?.__friendPresence || friendActivity.noteEnterPresence(gid, enterReply);
     if (presence.onlineEdge) {
       recordEvent(process.env.FARM_ACCOUNT_ID || '', 'info', 'friend_online',
         `好友上线：${friendActivity.resolveFriendDisplayName(gid, name)}`);
@@ -887,7 +887,7 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
   // 好友实时在场信号（同 visitFriend）：统一走 noteEnterPresence。
   // 2026-09-26 验收修复：空地块早退之前记录，所有进门路径不漏。
   try {
-    const presence = friendActivity.noteEnterPresence(gid, enterReply);
+    const presence = enterReply?.__friendPresence || friendActivity.noteEnterPresence(gid, enterReply);
     if (presence.onlineEdge) {
       recordEvent(process.env.FARM_ACCOUNT_ID || '', 'info', 'friend_online',
         `好友上线：${friendActivity.resolveFriendDisplayName(gid, name)}`);
@@ -1036,7 +1036,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
   // 帮助进门也产出在场证据（与其他进门路径共用 noteEnterPresence，
   // 在线证据生产/消费口径与面板 online 定义一致）
   try {
-    const presence = friendActivity.noteEnterPresence(gid, enterReply);
+    const presence = enterReply?.__friendPresence || friendActivity.noteEnterPresence(gid, enterReply);
     if (presence.onlineEdge) {
       recordEvent(process.env.FARM_ACCOUNT_ID || '', 'info', 'friend_online',
         `好友上线：${friendActivity.resolveFriendDisplayName(gid, name)}`);
@@ -1299,7 +1299,7 @@ async function visitFriendForAutoBad(friend, tally, myGid, options = {}) {
   const atHomeDecoded = Object.prototype.hasOwnProperty.call(enterReply || {}, 'at_home');
   let offlineSinceMs = 0;
   try {
-    const presence = friendActivity.noteEnterPresence(gid, enterReply);
+    const presence = enterReply?.__friendPresence || friendActivity.noteEnterPresence(gid, enterReply);
     atHomeNow = atHomeDecoded ? !!presence.atHome : null;
     offlineSinceMs = atHomeDecoded && presence.atHome ? 0 : presence.lastOnlineMs;
     if (presence.onlineEdge) {

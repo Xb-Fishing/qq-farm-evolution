@@ -13,6 +13,7 @@
  * 推送零成本信号用 networkEvents 事件，落地为 per-gid 最近活跃时刻。
  */
 
+const Long = require('long');
 const { toNum } = require('../utils/utils');
 const { log } = require('../utils/utils');
 
@@ -100,12 +101,41 @@ const EVIDENCE_RETENTION_MS = 30 * 60_000;
 const IMPLICIT_CLOCK_JUMP_MIN_MS = 5 * 60_000;
 const MAX_TRACKED_GIDS = 200;
 
+// Keep the latest trustworthy timestamps for the account after the live badge expires.
+const friendTimes = new Map();
+const MAX_FRIEND_TIMES = 4096;
+
+function gameTimeMs(value, now) {
+  const stamp = Long.isLong(value) ? value.toNumber() : value;
+  if (!Number.isSafeInteger(stamp) || stamp < 1_000_000_000) return null;
+  const ms = stamp < 100_000_000_000 ? stamp * 1000 : stamp;
+  return ms <= now ? ms : null;
+}
+
+function rememberTime(gid, key, at) {
+  if (!gid || !at) return;
+  const previous = friendTimes.get(gid);
+  if (previous?.[key] >= at) return;
+  if (previous) friendTimes.delete(gid);
+  else if (friendTimes.size >= MAX_FRIEND_TIMES) friendTimes.delete(friendTimes.keys().next().value);
+  friendTimes.set(gid, { ...previous, [key]: at });
+}
+
+function noteRosterLogin(gid, value, now = Date.now()) {
+  rememberTime(toNum(gid), 'lastLoginAt', gameTimeMs(value, now));
+}
+
+function getFriendTimes(gid) {
+  return friendTimes.get(toNum(gid)) || {};
+}
+
 function recordActivity(gid, at, source, detail = '') {
   const id = toNum(gid);
   if (!id) return;
   const atMs = Number(at) || 0;
   // 在线层独立结算，先于活跃表的"只保留更新时刻"早退——同毫秒更高
   // 优先级在线源（at_home > lands_push > presence_online）仍要胜出并通知
+  if (ONLINE_SOURCES.has(source) || source === 'last_online') rememberTime(id, 'lastSeenAt', atMs);
   if (ONLINE_SOURCES.has(source)) {
     const prevOnline = onlineEvidence.get(id);
     const better = !prevOnline
@@ -166,7 +196,7 @@ function noteSocialItems(lands, myGid, now = Date.now()) {
       if (!owner || owner === my || createdAtSec <= 0) continue;
       const atMs = createdAtSec > 1e12 ? createdAtSec : createdAtSec * 1000;
       // 只记最近 30 分钟内放置的道具；老道具不是"当前活跃"证据。
-      if (now - atMs > EVIDENCE_RETENTION_MS) continue;
+      if (atMs > now || now - atMs > EVIDENCE_RETENTION_MS) continue;
       recordActivity(owner, atMs, 'social_item_placed', `item ${toNum(item.item_id)}`);
     }
   }
@@ -267,11 +297,13 @@ function noteLastLogin(friends, myGid, now = Date.now()) {
     const gid = toNum(friend && friend.gid);
     const value = toNum(friend && friend.last_login);
     if (!gid || gid === my) continue;
+    noteRosterLogin(gid, friend.last_login, now);
     const prev = lastLoginBaselines.get(gid) ?? null;
     lastLoginBaselines.set(gid, value);
     if (prev == null || prev === value) continue;
-    const atMs = value > 1e12 ? value : value > 1e9 ? value * 1000 : now;
-    recordActivity(gid, Math.min(atMs, now), 'last_login_change', `${prev} -> ${value}`);
+    const atMs = gameTimeMs(friend.last_login, now);
+    if (!atMs || value < prev) continue;
+    recordActivity(gid, atMs, 'last_login_change', `${prev} -> ${value}`);
   }
 }
 
@@ -317,6 +349,9 @@ function notePresenceFromBatch(gid, lastOnlineSec, now = Date.now()) {
   const id = toNum(gid);
   if (!id) return null;
   const sec = toNum(lastOnlineSec);
+  const atMs = gameTimeMs(lastOnlineSec, now);
+  if (sec && !atMs) return null;
+  if (atMs) rememberTime(id, 'lastSeenAt', atMs);
   const online = !(sec > 0);
   const prev = presenceStates.get(id);
   presenceStates.set(id, { online, lastOnlineSec: sec });
@@ -326,8 +361,7 @@ function notePresenceFromBatch(gid, lastOnlineSec, now = Date.now()) {
     return 'online';
   }
   if (!online && prev.online) {
-    const atMs = sec > 1e12 ? sec : sec > 1e9 ? sec * 1000 : now;
-    recordActivity(id, Math.min(atMs, now), 'last_online', String(sec));
+    recordActivity(id, atMs, 'last_online', String(sec));
     return 'offline';
   }
   return null;
@@ -344,7 +378,7 @@ const ONLINE_SIGNAL_FRESH_MS = 10 * 1000;
 function isFriendOnlineRecently(gid, now = Date.now(), windowMs = ONLINE_SIGNAL_FRESH_MS) {
   const evidence = onlineEvidence.get(toNum(gid));
   if (!evidence) return false;
-  return now - evidence.at <= windowMs;
+  return evidence.at <= now && now - evidence.at <= windowMs;
 }
 
 /** 订阅已证实在线证据（at_home/lands_push/presence_online）。返回取消函数。 */
@@ -372,6 +406,7 @@ function getFriendActivity(gid, now = Date.now()) {
     // 2026-09-26 验收定标：面板 online 与调度用的可靠在线证据同口径
     // （10 秒窗口内 at_home/lands_push/presence_online），atHome 单独保留
     online: isFriendOnlineRecently(gid, now),
+    onlineAt: onlineEvidence.get(toNum(gid))?.at || null,
     atHome: isFriendAtHomeRecently(gid, now),
     recent: isFriendActiveRecently(gid, now),
   };
@@ -404,13 +439,15 @@ function getActivityEvidenceSummary(now = Date.now()) {
 function noteEnterPresence(gid, enterReply, now = Date.now()) {
   const id = toNum(gid);
   if (!id) return { atHome: false, onlineEdge: false, lastOnlineMs: 0 };
-  const atHome = !!(enterReply && enterReply.at_home);
+  const owner = toNum(enterReply?.basic?.gid);
+  if (owner && owner !== id) return { atHome: false, onlineEdge: false, lastOnlineMs: 0 };
+  const atHome = Object.hasOwn(enterReply || {}, 'at_home') && enterReply.at_home === true;
   // 回包里真的下发了 at_home 字段才算解码（protobuf 缺省 false 不当明确 false）
   const atHomeDecoded = Object.prototype.hasOwnProperty.call(enterReply || {}, 'at_home');
   let onlineEdge = false;
   if (atHome) {
     onlineEdge = noteAtHomeEdge(id, true);
-  } else {
+  } else if (atHomeDecoded) {
     noteAtHomeEdge(id, false);
   }
   let lastOnlineMs = 0;
@@ -420,11 +457,8 @@ function noteEnterPresence(gid, enterReply, now = Date.now()) {
     if (atHome) {
       recordActivity(id, now, 'at_home', 'host in farm');
     } else {
-      const sec = toNum(enterReply && enterReply.basic && enterReply.basic.last_online);
-      if (sec > 0) {
-        lastOnlineMs = sec > 1e12 ? sec : sec > 1e9 ? sec * 1000 : now;
-        recordActivity(id, Math.min(lastOnlineMs, now), 'last_online', String(sec));
-      }
+      lastOnlineMs = gameTimeMs(enterReply?.basic?.last_online, now) || 0;
+      if (lastOnlineMs) recordActivity(id, lastOnlineMs, 'last_online', String(enterReply.basic.last_online));
     }
   } catch { /* 证据记录失败不影响进门主流程 */ }
   // 被动在场观测分发（纯内存）：消费方自行过滤 atHomeDecoded=false
@@ -433,6 +467,7 @@ function noteEnterPresence(gid, enterReply, now = Date.now()) {
 }
 
 function resetForTest() {
+  friendTimes.clear();
   activityEvidence.clear();
   onlineEvidence.clear();
   summaryBaselines.clear();
@@ -447,6 +482,8 @@ module.exports = {
   EVIDENCE_RETENTION_MS,
   AT_HOME_FRESH_MS,
   recordActivity,
+  noteRosterLogin,
+  getFriendTimes,
   noteSocialItems,
   noteMischiefOwners,
   noteImplicitClock,
@@ -471,9 +508,10 @@ module.exports = {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
-  registerDataState('services/friend-activity.js', () => ({ activityEvidence, onlineEvidence, friendNames, summaryBaselines, lastLoginBaselines, atHomeStates, presenceStates }), value => {
+  registerDataState('services/friend-activity.js', () => ({ activityEvidence, onlineEvidence, friendTimes, friendNames, summaryBaselines, lastLoginBaselines, atHomeStates, presenceStates }), value => {
       restoreContainer(activityEvidence, value.activityEvidence);
       restoreContainer(onlineEvidence, value.onlineEvidence);
+      if (value.friendTimes) restoreContainer(friendTimes, value.friendTimes);
       restoreContainer(friendNames, value.friendNames);
       restoreContainer(summaryBaselines, value.summaryBaselines);
       restoreContainer(lastLoginBaselines, value.lastLoginBaselines);

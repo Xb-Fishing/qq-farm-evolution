@@ -271,8 +271,13 @@ function hasLastLoginTime(value: unknown, now: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= now
 }
 
+function latestFriendTime(friend: any, now: number) {
+  return Math.max(hasLastLoginTime(friend.lastLoginAt, now) ? friend.lastLoginAt : 0,
+    hasLastLoginTime(friend.lastSeenAt, now) ? friend.lastSeenAt : 0)
+}
+
 const noLoginTimeData = computed(() => friends.value.length > 0
-  && !friends.value.some(friend => hasLastLoginTime(friend.lastLoginAt, filterNow.value)))
+  && !friends.value.some(friend => latestFriendTime(friend, filterNow.value)))
 const showLoginTimeHint = computed(() => loginFilter.value === 'unknown'
   || (loginFilter.value === 'inactive' && noLoginTimeData.value))
 
@@ -280,8 +285,8 @@ const filteredFriends = computed(() => {
   const keyword = searchKeyword.value.trim().toLowerCase()
   const now = filterNow.value
   const list = loginFilter.value === 'all' ? dogFilteredFriends.value : dogFilteredFriends.value.filter((friend: any) => {
-    const at = friend.lastLoginAt
-    const known = hasLastLoginTime(at, now)
+    const at = latestFriendTime(friend, now)
+    const known = at > 0
     if (loginFilter.value === 'unknown')
       return !known
     const isActive = Number.isFinite(friend.activeAt) && friend.activeAt >= now - ACTIVE_EVIDENCE_MS
@@ -1022,11 +1027,11 @@ async function handleBatchAddKnownFriendGids() {
               </span>
             </button>
             <label class="max-w-full flex flex-wrap items-center gap-2 text-sm">
-              最近登录
+              最近登录或在线
               <select :value="loginFilter" :aria-describedby="showLoginTimeHint ? 'friend-login-missing-hint' : undefined" class="min-w-0 max-w-full border border-gray-200 rounded px-2 py-1 dark:border-gray-700 dark:bg-gray-800" @change="setLoginFilter">
                 <option value="all">全部</option>
-                <option value="inactive">超过指定天数未登录</option>
-                <option value="unknown">暂无登录时间</option>
+                <option value="inactive">超过指定天数未见在线</option>
+                <option value="unknown">暂无登录或在线时间</option>
               </select>
             </label>
             <label v-if="loginFilter === 'inactive'" class="flex items-center gap-2 text-sm">
@@ -1061,8 +1066,8 @@ async function handleBatchAddKnownFriendGids() {
             </button>
             <p v-if="showLoginTimeHint" id="friend-login-missing-hint" class="w-full text-sm text-gray-600 dark:text-gray-300">
               {{ loginFilter === 'inactive'
-                ? '好友名单暂无可用的登录时间，暂时无法按天数筛选。'
-                : '游戏名单没有提供这些好友的可用登录时间，按天数筛选时会跳过。' }}
+                ? '好友名单暂无可用的登录或在线时间，暂时无法按天数筛选。'
+                : '这些好友暂无登录或在线记录，按天数筛选时会跳过。' }}
             </p>
           </div>
 

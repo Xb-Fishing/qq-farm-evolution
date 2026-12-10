@@ -170,15 +170,32 @@ export const useFriendStore = defineStore('friend', () => {
   // 把仍在有效期内的实时在线证据合并进新拉取的好友快照：
   // 晚到的列表响应不能覆盖更新的实时在线标记。
   function mergeOnlineEvidence(list: any[], now = Date.now()) {
-    const fresh = Object.entries(onlineEvidence.value)
-      .filter(([, ev]) => now - ev.at <= ONLINE_EVIDENCE_TTL_MS)
-    if (fresh.length === 0)
-      return list
-    const byGid = new Map(fresh.map(([gid, ev]) => [Number(gid), ev]))
-    return list.map((f: any) => {
-      const ev = byGid.get(Number(f?.gid))
-      return ev ? { ...f, online: true, activeAt: ev.at } : f
+    const previous = new Map(friends.value.map(friend => [Number(friend.gid), friend]))
+    const evidence = { ...onlineEvidence.value }
+    const merged = list.map(friend => {
+      const gid = Number(friend.gid)
+      const old = previous.get(gid)
+      const row = { ...friend }
+      if (old?.lastLoginAt > (row.lastLoginAt || 0))
+        row.lastLoginAt = old.lastLoginAt
+      if (row.online && Number.isSafeInteger(row.onlineAt)) {
+        if (row.onlineAt > now || now - row.onlineAt > ONLINE_EVIDENCE_TTL_MS)
+          row.online = false
+        else if (row.onlineAt > (evidence[gid]?.at || 0))
+          evidence[gid] = { at: row.onlineAt, source: 'snapshot' }
+      }
+      const seenAt = Math.max(row.lastSeenAt || 0, old?.lastSeenAt || 0, evidence[gid]?.at || 0)
+      if (seenAt > 0)
+        row.lastSeenAt = seenAt
+      const at = evidence[gid]?.at
+      if (at && at <= now && now - at <= ONLINE_EVIDENCE_TTL_MS) {
+        row.online = true
+        row.activeAt = Math.max(row.activeAt || 0, at)
+      }
+      return row
     })
+    onlineEvidence.value = evidence
+    return merged
   }
 
   async function fetchFriends(accountId: string, forceSync = false) {
@@ -246,7 +263,7 @@ export const useFriendStore = defineStore('friend', () => {
     if (!Number.isSafeInteger(id) || id <= 0 || !ONLINE_EVIDENCE_SOURCES.has(src))
       return false
     const atMs = Number(at) || 0
-    if (!atMs || atMs > now + 1000 || now - atMs > ONLINE_EVIDENCE_TTL_MS)
+    if (!Number.isSafeInteger(atMs) || atMs <= 0 || atMs > now || now - atMs > ONLINE_EVIDENCE_TTL_MS)
       return false
     const key = String(id)
     const prev = onlineEvidence.value[key]
@@ -255,7 +272,8 @@ export const useFriendStore = defineStore('friend', () => {
     onlineEvidence.value = { ...onlineEvidence.value, [key]: { at: atMs, source: src } }
     const idx = friends.value.findIndex(f => Number(f?.gid) === id)
     if (idx >= 0) {
-      friends.value[idx] = { ...friends.value[idx], online: true, activeAt: atMs }
+      const friend = friends.value[idx]
+      friends.value[idx] = { ...friend, online: true, activeAt: Math.max(friend.activeAt || 0, atMs), lastSeenAt: Math.max(friend.lastSeenAt || 0, atMs) }
     }
     return true
   }
@@ -296,7 +314,7 @@ export const useFriendStore = defineStore('friend', () => {
         timeout: 600000,
       })
       if (res.data.ok && Array.isArray(res.data.friends) && epoch === friendRosterEpoch && isCurrentAccount(requestedId)) {
-        friends.value = res.data.friends
+        friends.value = mergeOnlineEvidence(res.data.friends)
       }
       return {
         ok: !!res.data.ok,

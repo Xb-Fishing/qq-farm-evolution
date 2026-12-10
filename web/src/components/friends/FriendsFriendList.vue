@@ -119,7 +119,10 @@ function formatLastLogin(at: unknown) {
             >
               {{ friend.dogName }}
             </span>
-            <span :title="friend.lastLoginAt == null ? '当前游戏名单未提供可用的最近登录时间' : undefined">
+            <span v-if="friend.lastSeenAt > (friend.lastLoginAt || 0)" :title="friend.lastLoginAt ? '游戏最近登录 ' + formatLastLogin(friend.lastLoginAt) : '根据游戏回包确认的在线时间'">
+              最近在线 <span>{{ formatLastLogin(friend.lastSeenAt) }}</span>
+            </span>
+            <span v-else :title="friend.lastLoginAt == null ? '当前游戏名单未提供可用的最近登录时间' : undefined">
               最近登录 <span>{{ formatLastLogin(friend.lastLoginAt) }}</span>
             </span>
           </div>

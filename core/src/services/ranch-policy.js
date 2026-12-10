@@ -1,6 +1,5 @@
 'use strict';
 const model = require('./ranch-model');
-const { CONFIG } = require('../config/config');
 
 const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: true, clean: true, tasks: true,
   smartFeed: false, grassEnabled: false, grassDailyLimit: 0, grassReserve: 0,
@@ -25,7 +24,7 @@ const STOCK_CURRENCY = '1007';
 const FEED_SHOP = '6';
 const FEED_GOODS = '10001';
 const FEED_ITEM = '7001';
-const EQUIPMENT_BATCH = 999n;
+const SHOP_BATCH = 999n;
 const stockEnabled = (policy, type) => type === 1 ? policy.stockCoop : policy.stockShed;
 const liveStock = policy => policy.stockBudgetMode === 'live';
 const fixedBuysFeed = policy => policy.shopId === FEED_SHOP && policy.goodsId === FEED_GOODS;
@@ -274,9 +273,7 @@ function feedDemand(state) {
   if (new Set([...rooms, ...machines].map(row => row.id)).size !== rooms.length + machines.length)
     return { reason: 'facility_unconfirmed' };
 
-  let animals = 0n;
-  let capacity = 0n;
-  let blocked = false;
+  let animals = 0;
   for (const room of rooms) {
     if (room.state === 2 || room.state === 3) continue;
     const ranch = room.ranch;
@@ -286,13 +283,13 @@ function feedDemand(state) {
       || !Array.isArray(ranch.animals) || ranch.animals.length !== ranch.count
       || new Set(ranch.animals.map(animal => animal.id)).size !== ranch.count)
       return { reason: 'facility_unconfirmed' };
-    animals += BigInt(ranch.count);
-    capacity += BigInt(ranch.capacity);
-    blocked ||= ranch.animals.some(animal => animal.grassBlocked);
+    animals += ranch.count;
   }
   if (!animals) return { reason: 'no_animals' };
+  return emptyFeedMachines(machines);
+}
 
-  const farmTurnSeconds = BigInt(Math.ceil((CONFIG.farmCheckIntervalMax || CONFIG.farmCheckInterval || 12000) / 1000));
+function emptyFeedMachines(machines) {
   const deficits = [];
   let ready = false;
   for (const machine of machines) {
@@ -305,53 +302,37 @@ function feedDemand(state) {
       || (feed.count === 0 && (!Number.isSafeInteger(feed.status) || feed.status <= 0)))
       return { reason: 'facility_unconfirmed' };
     ready = true;
-    const target = (BigInt(machine.capacity) * animals + capacity - 1n) / capacity;
-    const deficit = target - BigInt(feed.count);
-    if (deficit <= 0n) continue;
-    const remaining = /^\d+$/.test(String(feed.remainingSec)) ? BigInt(feed.remainingSec) : null;
-    const urgent = blocked || feed.count === 0
-      || (remaining !== null && remaining > 0n && remaining <= farmTurnSeconds);
-    deficits.push({ machine, deficit, remaining, urgent });
+    if (feed.count === 0) deficits.push({ machine, deficit: BigInt(machine.capacity) });
   }
   if (!deficits.length) return { reason: ready ? 'grass_sufficient' : 'no_facility' };
-  deficits.sort((a, b) => {
-    if (a.urgent !== b.urgent) return a.urgent ? -1 : 1;
-    if ((a.machine.feed.count === 0) !== (b.machine.feed.count === 0)) return a.machine.feed.count === 0 ? -1 : 1;
-    if (a.remaining !== b.remaining) {
-      if (a.remaining === null) return 1;
-      if (b.remaining === null) return -1;
-      return a.remaining < b.remaining ? -1 : 1;
-    }
-    return a.machine.id.localeCompare(b.machine.id, 'en', { numeric: true });
-  });
+  deficits.sort((a, b) => a.machine.id.localeCompare(b.machine.id, 'en', { numeric: true }));
   return { deficits };
 }
 
-function chooseSmartFeed(policy, state) {
+function chooseSmartFeed(policy, state, inventoryOnly = false) {
   if (!policy.smartFeed) return {};
   const { deficits, reason } = feedDemand(state);
   if (reason) return { reason };
   if (!/^\d+$/.test(String(state.grass))) return { reason: 'facility_unconfirmed' };
   const inventory = BigInt(state.grass);
-  const [{ machine, deficit, urgent }] = deficits;
-  if (inventory > 0n) {
-    const count = Number(least(inventory, deficit, EQUIPMENT_BATCH));
-    return { selected: { action: 'addGrass', input: { facilityId: machine.id, count } }, urgent };
-  }
+  const [{ machine, deficit }] = deficits;
+  const fromBag = inventory > 0n ? { selected: { action: 'addGrass',
+    input: { facilityId: machine.id, count: Number(least(inventory, deficit)) } }, urgent: true } : null;
+  if (inventory >= deficit || inventoryOnly) return fromBag || { reason: 'no_grass' };
 
   const budget = buyBudget(policy, state, {}, true);
-  if (budget.available <= 0n) return { reason: 'insufficient_balance' };
+  if (budget.available <= 0n) return fromBag || { reason: 'insufficient_balance' };
   if (state.shop?.shopId !== FEED_SHOP) return { needsShop: true };
   const cards = state.shop.goods.filter(card => card.id === FEED_GOODS);
   const [card] = cards;
-  if (cards.length > 1) return { reason: 'shop_unconfirmed' };
+  if (cards.length > 1) return fromBag || { reason: 'shop_unconfirmed' };
   if (!card || card.reward?.id !== FEED_ITEM || card.price?.id !== STOCK_CURRENCY
     || BigInt(card.reward.count) <= 0n || BigInt(card.price.count) <= 0n)
-    return { reason: 'no_product' };
-  const missing = deficits.reduce((total, row) => total + row.deficit, 0n);
-  const quantity = purchaseQuantity(budget, card, least(EQUIPMENT_BATCH, missing / BigInt(card.reward.count)));
+    return fromBag || { reason: 'no_product' };
+  const missing = deficits.reduce((total, row) => total + row.deficit, 0n) - inventory;
+  const quantity = purchaseQuantity(budget, card, least(SHOP_BATCH, missing / BigInt(card.reward.count)));
   if (!quantity.count)
-    return { reason: quantity.reason === 'pack_exceeds_vacancy' ? 'grass_pack_exceeds_deficit' : quantity.reason };
+    return fromBag || { reason: quantity.reason === 'pack_exceeds_vacancy' ? 'grass_pack_exceeds_deficit' : quantity.reason };
   return { selected: { action: 'buy', input: { shopId: FEED_SHOP, goodsId: FEED_GOODS, count: Number(quantity.count) } } };
 }
 
@@ -362,9 +343,10 @@ function allowance(policy, plan, raw, usage, slot, now) {
     && plan.costItems.every(row => row.id === model.EGG_ITEM);
   if (currentSlot.key === 'sellProducts') return plan.productSale === true && plan.costItems.length > 0;
   if (currentSlot.friend) return !!plan.payload.host_gid && plan.costItems.length === 0;
-  if (currentSlot.feed || currentSlot.type || plan.action === 'buy') {
+  if (currentSlot.feed || currentSlot.type || plan.action === 'buy' || plan.action === 'addGrass') {
     const state = model.normalizeState(raw, now);
-    const candidate = currentSlot.feed ? chooseSmartFeed(policy, state).selected
+    const candidate = currentSlot.feed ? chooseSmartFeed(policy, state, plan.action === 'addGrass').selected
+      : plan.action === 'addGrass' ? chooseAction(policy, state, slot, usage)
       : currentSlot.type ? chooseStock(policy, state, currentSlot.type, usage).selected : fixedBuy(policy, state, usage).selected;
     if (candidate?.action !== plan.action
       || (currentSlot.feed ? plan.count > candidate.input.count : plan.count !== candidate.input.count)) return false;
@@ -413,8 +395,8 @@ function chooseAction(policy, state, slot, usage = {}) {
   }
   if (action === 'buy') return fixedBuy(policy, state, usage).selected;
   if (action === 'addGrass') {
-    const facility = state.facilities.find(x => x.active && x.feed && x.feed.count < x.capacity / 2);
-    const count = facility ? Math.min(facility.capacity - facility.feed.count, Math.max(0, Number(state.grass) - policy.grassReserve), Number(remaining(policy, usage, 'addGrass', '7001')), 999) : 0;
+    const facility = emptyFeedMachines(state.facilities.filter(row => row.moduleType === 8)).deficits?.[0]?.machine;
+    const count = facility ? Math.min(facility.capacity - facility.feed.count, Math.max(0, Number(state.grass) - policy.grassReserve), Number(remaining(policy, usage, 'addGrass', '7001'))) : 0;
     if (count > 0) return { action, input: { facilityId: facility.id, count } };
   }
   if (action === 'place') {
@@ -450,8 +432,8 @@ function inspectAction(policy, state, slot, usage) {
     return { reason: 'no_inventory' };
   }
   if (config.action === 'addGrass') {
-    if (!state.facilities.some(row => row.active && row.feed)) return { reason: 'no_facility' };
-    if (!state.facilities.some(row => row.active && row.feed && row.feed.count < row.capacity / 2)) return {};
+    const { reason } = emptyFeedMachines(state.facilities.filter(row => row.moduleType === 8));
+    if (reason) return { reason };
     if (!remaining(policy, usage, 'addGrass', '7001')) return { reason: 'grass_daily_limit' };
     return { reason: 'no_grass' };
   }

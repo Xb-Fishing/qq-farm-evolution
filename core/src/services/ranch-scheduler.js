@@ -42,8 +42,7 @@ function createRanchScheduler(options) {
   function dueTurns(schedule = getRanchSchedule()) {
     // Rotate equal deadlines so repeated ready-to-collect hints cannot starve cleaning.
     return LANES.map((_, index) => LANES[(lastLane + 1 + index) % LANES.length])
-      .filter(lane => schedule[lane] && Number.isFinite(schedule[lane + 'At'])
-        && (lane !== 'help' || !options.helpCapped()))
+      .filter(lane => schedule[lane] && Number.isFinite(schedule[lane + 'At']))
       .map(lane => ({ lane, at: schedule[lane + 'At'] }))
       .sort((a, b) => a.at - b.at);
   }
@@ -69,7 +68,7 @@ function createRanchScheduler(options) {
   }
 
   function offer(lane) {
-    if (!active || !options.read()?.[lane] || (lane === 'help' && options.helpCapped())) return;
+    if (!active || !options.read()?.[lane]) return;
     pending[lane] ||= now();
     refresh();
   }

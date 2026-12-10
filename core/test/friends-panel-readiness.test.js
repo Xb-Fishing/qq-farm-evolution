@@ -901,3 +901,35 @@ test('已删除好友不会被在途名单和狗信息回包加回缓存', async
     restore();
   }
 });
+
+test('cached farm roster follows newer server logins and owner sightings independently of crops and the live badge', async () => {
+  const activity = require('../src/services/friend-activity');
+  const now = Date.now();
+  const gid = 987654;
+  const ago = now - 8 * 86400000;
+  let reads = 0;
+  const { service, restore } = loadAnalyzer({ getAllFriends: async () => {
+    reads++;
+    return { game_friends: [{ gid, name: '测试好友', last_login: ago, plant: { steal_plant_num: 3 } }] };
+  } });
+  try {
+    const [initial] = await service.getFriendsList(true);
+    assert.equal(initial.lastLoginAt, ago);
+    assert.equal(initial.lastSeenAt, null);
+    activity.noteLastLogin([{ gid, last_login: ago + 10000 }], 1, now);
+    activity.noteEnterPresence(gid, { basic: { gid, last_online: now - 86400000 } }, now);
+    activity.noteEnterPresence(gid, { at_home: true, basic: { gid } }, now - 3600000);
+    activity.noteEnterPresence(gid, { basic: { gid, last_online: now + 600000 } }, now);
+    activity.noteEnterPresence(gid, { at_home: true, basic: { gid: gid + 1 } }, now);
+    activity.recordActivity(gid, now, 'lands_push');
+    activity.getActivityEvidenceSummary(now + activity.EVIDENCE_RETENTION_MS + 1);
+    const [recent] = await service.getFriendsList();
+    assert.equal(recent.lastLoginAt, ago + 10000);
+    assert.equal(recent.lastSeenAt, now - 3600000);
+    assert.equal(recent.online, false);
+    assert.equal(reads, 1);
+    const [forced] = await service.getFriendsList(true);
+    assert.equal(forced.lastLoginAt, recent.lastLoginAt);
+    assert.equal(forced.lastSeenAt, recent.lastSeenAt);
+  } finally { restore(); activity.resetForTest(); }
+});

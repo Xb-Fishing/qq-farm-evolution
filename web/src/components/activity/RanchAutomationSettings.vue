@@ -186,7 +186,7 @@ const routineActions = [
             </label>
           </div>
           <p class="automation-card-copy">
-            按动物占栏比例计算牧草目标储备。有缺口时先用库存，库存不足再用金券补购，无需填写预算。
+            有动物且牧草机用空时，按机器容量一次补满。库存不足会用可用金券补购，余额或商店额度不足时先投喂已有的牧草。
           </p>
           <p v-if="draft.smartFeed" class="automation-notice" role="status">
             库存补草规则暂停，指定购买牧草也会暂停。关闭智能供草可恢复已启用且配置完整的规则。
@@ -200,7 +200,7 @@ const routineActions = [
             </summary>
             <div class="automation-disclosure-content">
               <label class="automation-control">
-                <input v-model="draft.grassEnabled" type="checkbox"><span>使用库存自动补草</span>
+                <input v-model="draft.grassEnabled" type="checkbox"><span>牧草机用空后使用库存补草</span>
               </label>
               <div class="automation-grid">
                 <label class="automation-field"><span>每日最多使用</span><input v-model.number="draft.grassDailyLimit" type="number" min="0" max="1000000000" :required="draft.grassEnabled && !draft.smartFeed"></label>
@@ -222,7 +222,7 @@ const routineActions = [
           收获后优先出售普通和巨大化产物，按每批未锁定库存的当前报价结算。可放养的幼崽和鸡蛋任务所需的数量会保留。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友清理与农场共用「帮助」时段。开启「经验满只帮护主犬」后，当天帮助经验满时会暂停牧场清理。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会择时分批探访。两项都遵守好友黑名单和静默时段。
+          好友清理与农场共用「帮助」时段。农场帮助经验满后，牧场仍会清理，所得牧场经验按本次清理回执记录。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会择时分批探访。两项都遵守好友黑名单和静默时段。
         </p>
         <details v-if="draft.friendSteal" class="automation-note">
           <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>

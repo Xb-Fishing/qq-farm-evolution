@@ -49,11 +49,17 @@ test('smart feed is opt-in and parks the old selected grass rules without affect
   assert.equal(slotEnabled(DEFAULT_POLICY, feedSlot), false);
 });
 
-test('uses complete active-room occupancy to set the target, never guessing a consumption rate', () => {
-  const machine100 = machine('22', 10);
-  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room('11', 1, 3), machine100], grass: '100' })).selected, add('22', 24));
-  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room('11', 4), machine100], grass: '33' })).selected, add('22', 33));
-  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room('11', 4), machine100], grass: '100' })).selected, add('22', 90));
+test('waits for confirmed empty machines and fills capacity regardless of occupancy', () => {
+  const machine100 = machine();
+  for (const remaining of [1, 10, 99]) {
+    const nearEmpty = machine('22', remaining, 100, '1');
+    const blocked = room();
+    blocked.ranch.animals[0].grassBlocked = true;
+    assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [blocked, nearEmpty], goods: null })), { reason: 'grass_sufficient' });
+  }
+  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room('11', 1, 3), machine100], grass: '100' })).selected, add('22', 100));
+  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room(), machine100], grass: '33' })).selected, buy(67));
+  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room(), machine100], grass: '33', gold: '0' })).selected, add('22', 33));
   assert.equal(chooseSmartFeed(smart, state({ facilities: [room('11', 0), machine100] })).reason, 'no_animals');
   assert.equal(chooseSmartFeed(smart, state({ facilities: [room(), machine('22', 100)] })).reason, 'grass_sufficient');
   assert.equal(chooseSmartFeed(smart, state({ facilities: [room(), { ...machine100, feed: null }] })).reason, 'facility_unconfirmed');
@@ -67,7 +73,7 @@ test('uses complete active-room occupancy to set the target, never guessing a co
 });
 
 test('prefers verified urgent machines and buys a single shared shortfall within exact shop and wallet bounds', () => {
-  const facilities = [room('11', 4), machine('22', 97), machine('23', 90, 100, '2')];
+  const facilities = [room('11', 4), machine('22', 1, 100, '2'), machine('23', 0, 7), machine('24', 0, 6)];
   const existing = chooseSmartFeed(smart, state({ facilities, grass: '7', goods: null }));
   assert.deepEqual(existing, { selected: add('23', 7), urgent: true });
   assert.deepEqual(chooseSmartFeed(smart, state({ facilities, goods: null })), { needsShop: true });
@@ -80,18 +86,18 @@ test('prefers verified urgent machines and buys a single shared shortfall within
   assert.equal(chooseSmartFeed(smart, state({ facilities, goods: [card(), card()] })).reason, 'shop_unconfirmed');
   assert.equal(chooseSmartFeed(smart, state({ facilities, goods: [card({ reward: { id: '7001', count: '14' } })] })).reason, 'grass_pack_exceeds_deficit');
   assert.equal(chooseSmartFeed(smart, state({ facilities, goods: [card({ reward: { id: '7003', count: '1' } })] })).reason, 'no_product');
-  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room('11', 4), machine('22', 1, 8000)] })).selected, buy(999));
+  assert.deepEqual(chooseSmartFeed(smart, state({ facilities: [room('11', 4), machine('22', 0, 8000)] })).selected, buy(999));
 });
 
 let fileSequence = 0;
-function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode = 'complete', afterFeed } = {}) {
+function fixture({ grass: initialGrass = 0, initialFeed = 10, machineCapacity = 100, beforePrepareDelta = 0, receiptMode = 'complete', afterFeed } = {}) {
   const file = path.join(root, `ledger-${++fileSequence}.json`);
   const writes = [];
   const reads = [];
   const leases = [];
   const ws = {};
   let now = 1800000000000;
-  let count = 10;
+  let count = initialFeed;
   let grass = initialGrass;
   let gold = 6000;
   let produce = false;
@@ -99,7 +105,7 @@ function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode 
   let allow = true;
   let gid = 42;
   let facilityId = 7001001;
-  let capacity = 100;
+  let capacity = machineCapacity;
   let failRefresh = false;
   const feed = () => ({ feed_count: count, consume_rate: 0, remaining_secs: '-1', is_owner: true, status: 3 });
   const cells = () => ({ grid_width: 10, grid_height: 10, facilities: [
@@ -183,15 +189,15 @@ function fixture({ grass: initialGrass = 0, beforePrepareDelta = 0, receiptMode 
 }
 
 test('scheduler buys only the deficit and uses a later fresh inventory snapshot to add it', async () => {
-  const f = fixture();
+  const f = fixture({ initialFeed: 0, grass: 15 });
   assert.equal((await f.service.setAutomation(policy)).ok, true);
   f.advance(30000);
   const bought = await f.service.automate();
   assert.equal(bought.data.outcome, 'confirmed', JSON.stringify(bought));
-  assert.deepEqual(f.writes, [['BuyGoods', '15']]);
+  assert.deepEqual(f.writes, [['BuyGoods', '85']]);
   assert.deepEqual(f.leases, [7, 7, 10]);
   const usage = (await f.service.getAutomation()).data.usage;
-  assert.equal(usage['smartFeed:buy:1007'], '900');
+  assert.equal(usage['smartFeed:buy:1007'], '5100');
   assert.equal(usage['buy:1007'], undefined);
   const reads = f.reads.length;
   assert.equal((await f.service.automate('help')).data.skipped, true);
@@ -199,7 +205,7 @@ test('scheduler buys only the deficit and uses a later fresh inventory snapshot 
   f.advance(30000);
   const fed = await f.service.automate();
   assert.equal(fed.data.outcome, 'confirmed', JSON.stringify(fed));
-  assert.deepEqual(f.writes, [['BuyGoods', '15'], ['AddFeed', 15]]);
+  assert.deepEqual(f.writes, [['BuyGoods', '85'], ['AddFeed', 100]]);
   assert.deepEqual(f.leases.slice(3), [7, 5, 10]);
   assert.ok(f.reads.slice(reads).includes('GetBag'));
   assert.ok(!f.reads.slice(reads).includes('ShopInfo'));
@@ -209,7 +215,7 @@ test('scheduler buys only the deficit and uses a later fresh inventory snapshot 
 });
 
 test('operator holding a grass quote, paused automation, and an unknown write each block further writes', async () => {
-  const f = fixture({ grass: 20 });
+  const f = fixture({ initialFeed: 0, grass: 100 });
   await f.service.setAutomation(policy);
   f.advance(30000);
   const manual = await f.service.prepare('addGrass', { facilityId: '22', count: 1 });
@@ -221,14 +227,14 @@ test('operator holding a grass quote, paused automation, and an unknown write ea
   assert.equal((await f.service.automate()).data.skipped, true);
   f.options({ enabled: true, loseReply: true });
   assert.equal((await f.service.automate()).data.outcome, 'unknown');
-  assert.deepEqual(f.writes, [['AddFeed', 15]]);
+  assert.deepEqual(f.writes, [['AddFeed', 100]]);
   f.advance(86400000);
   assert.equal((await f.make().automate()).data.skipped, true);
   assert.equal(f.writes.length, 1);
 });
 
 test('a starving machine takes one inventory-only turn and hands the deferred rotation slot back', async () => {
-  const f = fixture({ grass: 25 });
+  const f = fixture({ grass: 100 });
   f.options({ feedCount: 25 });
   await f.service.setAutomation({ ...policy, produce: true });
   f.advance(30000);
@@ -237,34 +243,58 @@ test('a starving machine takes one inventory-only turn and hands the deferred ro
   f.options({ feedCount: 0, produces: true });
   f.advance(300000);
   assert.equal((await f.service.automate()).data.action, 'addGrass');
-  assert.deepEqual(f.writes, [['AddFeed', 25]]);
+  assert.deepEqual(f.writes, [['AddFeed', 100]]);
   f.advance(300000);
   assert.equal((await f.service.automate()).data.action, 'produce');
-  assert.deepEqual(f.writes, [['AddFeed', 25], ['TriggerProduce']]);
+  assert.deepEqual(f.writes, [['AddFeed', 100], ['TriggerProduce']]);
 });
 
 test('a lost grass purchase reply does not start a second purchase or a feed against ambiguous inventory', async () => {
-  const f = fixture();
+  const f = fixture({ initialFeed: 0, grass: 15 });
   await f.service.setAutomation(policy);
   f.options({ loseReply: true });
   f.advance(30000);
   assert.equal((await f.service.automate()).data.outcome, 'unknown');
   f.advance(86400000);
   assert.equal((await f.make().automate()).data.skipped, true);
-  assert.deepEqual(f.writes, [['BuyGoods', '15']]);
+  assert.deepEqual(f.writes, [['BuyGoods', '85']]);
 });
 
-test('a natural decrease during preparation still permits a smaller, safe inventory transfer', async () => {
-  const f = fixture({ grass: 20, beforePrepareDelta: -1 });
+test('a newly refilled machine cancels an automatic transfer before the write', async () => {
+  const f = fixture({ initialFeed: 0, grass: 100, beforePrepareDelta: 1 });
   await f.service.setAutomation(policy);
   f.advance(30000);
   const result = await f.service.automate();
-  assert.equal(result.data.outcome, 'confirmed', JSON.stringify(result));
-  assert.deepEqual(f.writes, [['AddFeed', 15]]);
+  assert.equal(result.ok, false);
+  assert.deepEqual(f.writes, []);
+});
+
+test('stock-only feeding waits for zero and observes the reserve and daily allowance', async () => {
+  const f = fixture({ initialFeed: 1, grass: 90 });
+  await f.service.setAutomation({ ...policy, smartFeed: false, grassEnabled: true, grassReserve: 25, grassDailyLimit: 70 });
+  f.advance(60000);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  f.options({ feedCount: 0 });
+  f.advance(60000);
+  const fed = await f.service.automate();
+  assert.equal(fed.data?.outcome, 'confirmed', JSON.stringify(fed));
+  assert.deepEqual(f.writes, [['AddFeed', 65]]);
+  assert.equal((await f.service.getAutomation()).data.usage['addGrass:7001'], '65');
+  assert.ok(!f.reads.includes('ShopInfo'));
+});
+
+test('a high-level empty machine can receive its full capacity from inventory in one write', async () => {
+  const f = fixture({ initialFeed: 0, grass: 8000, machineCapacity: 8000 });
+  await f.service.setAutomation(policy);
+  f.advance(30000);
+  const result = await f.service.automate();
+  assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+  assert.deepEqual(f.writes, [['AddFeed', 8000]]);
+  assert.equal((await f.service.getAutomation()).data.usage['smartFeed:addGrass:7001'], '8000');
 });
 
 test('a fresh snapshot with a smaller deficit invalidates the older, larger purchase before sending', async () => {
-  const f = fixture({ beforePrepareDelta: 12 });
+  const f = fixture({ initialFeed: 0, beforePrepareDelta: 12 });
   await f.service.setAutomation(policy);
   f.advance(30000);
   assert.equal((await f.service.automate()).code, 'RANCH_AUTOMATION_PAUSED');
@@ -287,7 +317,7 @@ test('fresh before/after records settle missing feed debits and lost replies wit
     assert.equal(replay.data.replayed, true);
     assert.equal(f.writes.length, 1);
   }
-  const f = fixture({ receiptMode: 'lost' });
+  const f = fixture({ initialFeed: 0, grass: 85, receiptMode: 'lost' });
   await f.service.setAutomation(policy); f.advance(30000);
   const bought = (await f.service.automate()).data;
   assert.equal(bought.outcome, 'confirmed');
@@ -304,9 +334,8 @@ test('a complete AddFeed receipt confirms once while the bag rises and the machi
     reply.consumed = [{ id: '7001', count: '6' }, { id: '7001', count: '9' }];
     return concurrentFeedChanges;
   } });
-  await f.service.setAutomation(policy);
-  f.advance(30000);
-  const result = (await f.service.automate()).data;
+  const quote = (await f.service.prepare('addGrass', { facilityId: '22', count: 15 })).data;
+  const result = (await f.service.execute(quote.id)).data;
   assert.equal(result.outcome, 'confirmed');
   assert.equal(result.completed, 15);
   assert.deepEqual(result.costs.map(({ id, count }) => [id, count]), [['7001', '15']]);
@@ -315,7 +344,6 @@ test('a complete AddFeed receipt confirms once while the bag rises and the machi
   assert.equal(result.reconciliation.observedGrass, '-5');
   assert.equal(result.reconciliation.observedMachine, '-5');
   assert.match(result.message, /牧草扣除回执 15.*前后刷新净变化：背包牧草 5，牧草机 -5/);
-  assert.equal((await f.service.getAutomation()).data.usage['smartFeed:addGrass:7001'], '15');
   assert.equal((await f.make().execute(result.id)).data.replayed, true);
   assert.deepEqual(f.writes, [['AddFeed', 15]]);
 });

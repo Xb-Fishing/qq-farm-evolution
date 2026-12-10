@@ -14,7 +14,6 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   getFriendLandsDetail = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:getFriendLandsDetail', getFriendLandsDetail);
 }
-const Long = require('long');
 const { PlantPhase, PHASE_NAMES } = require('../config/config');
 const {
   getPlantName,
@@ -323,6 +322,9 @@ function mergeRipeSnapshotsIntoFriends(friends) {
   const now = Date.now();
   return (Array.isArray(friends) ? friends : []).map(friend => {
     const merged = mergeRipeSnapshotIntoFriend(friend);
+    const times = activity.getFriendTimes(merged.gid);
+    merged.lastLoginAt = Math.max(merged.lastLoginAt || 0, times.lastLoginAt || 0) || null;
+    merged.lastSeenAt = Math.max(merged.lastSeenAt || 0, times.lastSeenAt || 0) || null;
     // 好友在场/活跃证据（at_home 实时信号 + 六路活跃表）顺手带给面板
     try {
       const evidence = activity.getFriendActivity(merged.gid, now);
@@ -330,6 +332,7 @@ function mergeRipeSnapshotsIntoFriends(friends) {
         merged.activeAt = evidence.at;
         merged.activeSource = evidence.source;
         merged.online = evidence.online;
+        merged.onlineAt = evidence.onlineAt;
       }
       else {
         merged.online = false;
@@ -386,14 +389,6 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false } = {
   }
 }
 
-function normalizeLastLoginAt(value, now) {
-  const timestamp = Long.isLong(value) ? value.toNumber() : value;
-  if (!Number.isSafeInteger(timestamp) || timestamp < 1_000_000_000) return null;
-  // Ignore implausibly short epoch values rather than treating them as old logins.
-  const at = timestamp < 100_000_000_000 ? timestamp * 1000 : timestamp;
-  return at <= now ? at : null;
-}
-
 /** 实际读取好友列表；只有代次未变时才回填缓存（失败不缓存，无自动重试）。 */
 async function fetchFriendsListOnce(forceRefresh) {
   const generation = friendsListGeneration;
@@ -422,13 +417,13 @@ async function fetchFriendsListOnce(forceRefresh) {
       const gid = toNum(friend.gid);
       const cachedDog = dogInfoCache && dogInfoCache[gid] ? dogInfoCache[gid] : null;
       const ranch = friend.big_farm_status;
+      require('./friend-activity').noteRosterLogin(gid, friend.last_login, now);
       return {
         gid,
         name: friend.remark || friend.name || `GID:${gid}`,
         avatarUrl: String(friend.avatar_url || '').trim(),
         level: toNum(friend.level),
         gold: toNum(friend.gold),
-        lastLoginAt: normalizeLastLoginAt(friend.last_login, now),
         ...(ranch && {
           ranchSummary: require('./ranch-patrol').ranchSummary(ranch),
         }),
@@ -552,7 +547,7 @@ async function fetchFriendsDogInfo() {
 
   return {
     ok: true,
-    friends,
+    friends: mergeRipeSnapshotsIntoFriends(friends),
     failCount,
     blacklistCount,
     guardDogCount,
