@@ -59,6 +59,8 @@ test('uses complete active-room occupancy to set the target, never guessing a co
   assert.equal(chooseSmartFeed(smart, state({ facilities: [room(), { ...machine100, feed: null }] })).reason, 'facility_unconfirmed');
   assert.equal(chooseSmartFeed(smart, state({ facilities: [room(), { ...machine100, feed: { count: 0, status: 0 } }] })).reason, 'facility_unconfirmed');
   assert.equal(chooseSmartFeed(smart, state({ facilities: [room(), { ...machine100, upgradeState: 1 }] })).reason, 'no_facility');
+  const ready = { ...machine100, upgradeState: 2, upgrade: { canComplete: true } };
+  assert.equal(chooseSmartFeed(smart, state({ facilities: [room(), ready], grass: '100' })).selected.action, 'addGrass');
   const incomplete = room();
   incomplete.ranch.animals.length = 0;
   assert.equal(chooseSmartFeed(smart, state({ facilities: [incomplete, machine100] })).reason, 'facility_unconfirmed');

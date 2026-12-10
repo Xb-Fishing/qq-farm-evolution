@@ -1532,7 +1532,13 @@ test('invalid upgrade instance never requests its detail and a mismatched start 
   f.mutateReply = reply => ({ ...reply, upgrade: { ...reply.upgrade, target_level: 9 } });
   const result = await f.service.execute(q.data.id);
   assert.equal(result.data.outcome, 'unknown'); assert.equal(f.writes, 1);
-  assert.equal((await f.service.execute(q.data.id)).data.replayed, true); assert.equal(f.writes, 1);
+  f.advance(60000);
+  await f.service.automate();
+  const retained = await f.service.execute(q.data.id);
+  assert.equal(retained.data.replayed, true);
+  assert.equal(retained.data.outcome, 'replanned');
+  assert.equal(f.writes, 1);
+  assert.equal((await f.service.prepare('completeUpgrade', { facilityId: '11' })).ok, true);
 });
 
 const stockPolicy = { enabled: true, harvest: false, produce: false, clean: false, tasks: false,
@@ -2387,3 +2393,16 @@ test('opening the ranch friend panel reads back after an unknown report before i
   assert.deepEqual(await f.make().reportFriendPanel(), { ok: true, data: { completed: true } });
   assert.equal(f.calls.filter(method => method === 'ClientReportProgress').length, 1);
 });
+
+for (const type of [1, 2]) {
+  test(`active facility type ${type} uses current vacancies while upgrade awaits completion`, async () => {
+    const f = fixture();
+    f.facilities[0] = { ...stockRoom('11', type, 2), upgrade_state: 2, upgrade_end_time: '1799999999' };
+    f.cubs.set(type === 1 ? '60001' : '70001', 5);
+    await startStock(f, { stockCoop: type === 1, stockShed: type === 2 });
+    const result = await stockRound(f);
+    assert.equal(result.action, 'place');
+    assert.equal(result.completed, 2);
+    assert.equal(f.writes, 1);
+  });
+}

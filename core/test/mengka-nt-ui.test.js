@@ -54,7 +54,8 @@ test('真实账号弹窗呈现萌卡NT入口、专用地址和启动策略；复
   await vue.nextTick();
   assert.match(textOf(root), /萌卡 NT/);
   assert.match(textOf(root), /不是 QQ 密码/);
-  assert.match(textOf(root), /手动停止的账号不会被推送拉起/);
+  assert.match(textOf(root), /确认离线后，可用新 Code 恢复连接/);
+  assert.match(textOf(root), /手动停用的账号保持停用/);
   const address = find(root, value => value.tag === 'input');
   assert.equal(address.props.value, '', 'private deployment address is absent from the default input value');
   assert.doesNotMatch(textOf(root), /fixture-origin/);

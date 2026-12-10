@@ -332,6 +332,7 @@ function createDataProvider(deps) {
                 bagSeedPriority: s.bagSeedPriority,
                 bagSeedKnownIds: s.bagSeedKnownIds,
                 bagSeedSkip: s.bagSeedSkip,
+                shopWhenBagSeedsSkipped: s.shopWhenBagSeedsSkipped,
                 bagSeedFallbackStrategy: s.bagSeedFallbackStrategy,
             };
             store.applyConfigSnapshot(patch, { accountId: id });
@@ -362,6 +363,7 @@ function createDataProvider(deps) {
                 autoAcceptFriendMinLevel: store.getAutoAcceptFriendMinLevel(id),
                 bagSeedPriority: store.getBagSeedPriority(id),
                 bagSeedSkip: store.getBagSeedSkip(id),
+                shopWhenBagSeedsSkipped: store.getShopWhenBagSeedsSkipped(id),
                 bagSeedFallbackStrategy: store.getBagSeedFallbackStrategy(id),
                 configRevision: rev
             };
@@ -572,6 +574,7 @@ function createDataProvider(deps) {
             const account = findAccount(id || ref);
             if (!account) return false;
             invalidateConnectionRecovery(id);
+            if (account.loginType === 'mengka_nt') store.addOrUpdateAccount({ id: account.id, autoLogin: false });
             const result = id ? stopWorker(id) : null;
             return result && typeof result.then === 'function' ? result.then(() => true) : true;
         },

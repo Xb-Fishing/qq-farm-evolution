@@ -139,8 +139,8 @@ function vacancies(state, type) {
     if (!room.active || !ranch || ranch.husbandryType !== type || !Number.isSafeInteger(ranch.capacity)
       || !Number.isSafeInteger(ranch.count) || ranch.capacity <= 0 || ranch.count < 0 || ranch.count > ranch.capacity
       || ranch.animals.length !== ranch.count || new Set(ranch.animals.map(animal => animal.id)).size !== ranch.count) return null;
-    if (room.upgradeState === 1 || room.upgradeState === 2) continue;
-    if (room.upgradeState !== 0 || (room.upgradeEndTime !== '0' && room.upgradeEndTime !== null)) return null;
+    if ([1, 2].includes(room.upgradeState) && !room.upgrade?.canComplete) continue;
+    if (!room.upgrade?.canComplete && (room.upgradeState !== 0 || (room.upgradeEndTime !== '0' && room.upgradeEndTime !== null))) return null;
     ready = true;
     if (ranch.capacity > ranch.count) open.push({ id: room.id, count: BigInt(ranch.capacity - ranch.count) });
   }
@@ -294,10 +294,10 @@ function feedDemand(state, intervalMinutes) {
   const deficits = [];
   let ready = false;
   for (const machine of machines) {
-    if (machine.state === 2 || machine.state === 3 || machine.upgradeState === 1 || machine.upgradeState === 2) continue;
+    if (machine.state === 2 || machine.state === 3 || ([1, 2].includes(machine.upgradeState) && !machine.upgrade?.canComplete)) continue;
     const feed = machine.feed;
     // A default-decoded empty submessage also has count zero. Require a real status before refilling zero.
-    if (!machine.active || machine.upgradeState !== 0 || !feed
+    if (!machine.active || (machine.upgradeState !== 0 && !machine.upgrade?.canComplete) || !feed
       || !Number.isSafeInteger(machine.capacity) || machine.capacity <= 0
       || !Number.isSafeInteger(feed.count) || feed.count < 0 || feed.count > machine.capacity
       || (feed.count === 0 && (!Number.isSafeInteger(feed.status) || feed.status <= 0)))

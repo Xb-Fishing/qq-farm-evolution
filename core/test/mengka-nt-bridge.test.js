@@ -26,13 +26,16 @@ async function fixture(t, options = {}) {
   const starts = [];
   const restarts = [];
   const writes = [];
+  const saveOptions = [];
   const user = { username: 'fixture-owner', role: 'admin', accountLimit: options.limit || 2 };
   const sessions = new Map();
   const app = express();
   app.use(express.json());
   registerMengkaNtBridge(app);
   const getAccounts = () => ({ accounts: accounts.map(account => ({ ...account })) });
-  const provider = { getAccounts, isAccountRunning: id => running.has(String(id)),
+  const provider = { getAccounts,
+    recoverAccountConnection: async id => running.has(String(id)) ? { state: 'restored' }
+      : { state: 'offline', isCurrent: () => true, isLoginCurrent: () => true }, isAccountRunning: id => running.has(String(id)),
     startAccount: id => { starts.push(String(id)); running.add(String(id)); return true; },
     restartAccount: id => { restarts.push(String(id)); return true; }, addAccountLog: () => {} };
   const requireToken = (req, res, next) => {
@@ -49,7 +52,8 @@ async function fixture(t, options = {}) {
   });
   app.use('/api', requireToken);
   registerAdminAccountRoutes({ app, provider, getIo: () => null,
-    addOrUpdateAccount: body => {
+    addOrUpdateAccount: (body, options) => {
+      saveOptions.push(options);
       writes.push({ ...body });
       const index = accounts.findIndex(account => account.id === body.id);
       if (index >= 0) accounts[index] = { ...accounts[index], ...body };
@@ -81,7 +85,7 @@ async function fixture(t, options = {}) {
     outgoing.end(body === undefined ? undefined : JSON.stringify(body));
   });
   const login = () => request('/mengka-nt/api/login', { username: user.username, password: FIXTURE_PASSWORD }, '');
-  return { accounts, running, starts, restarts, writes, request, login, sessions };
+  return { accounts, running, starts, restarts, writes, saveOptions, request, login, sessions };
 }
 
 const push = overrides => ({ name: 'QQ fixture', code: 'fresh-code', platform: 'qq', uin: '10001', qq: '10001', ...overrides });
@@ -124,7 +128,7 @@ test('健康在线QQ只更新Code，保留连接代次；原手动保存仍沿�
   assert.deepEqual(f.restarts, ['1']);
 });
 
-test('已有离线或手动停用的QQ只保存，不拉起；请求不能改自动登录和微信凭据', async (t) => {
+test('手动停用的QQ只保存，不拉起；请求不能改自动登录和微信凭据', async (t) => {
   const f = await fixture(t, { accounts: [existing({ autoLogin: false })] });
   await f.login();
   const result = await f.request('/mengka-nt/api/accounts', push({ id: '1', autoLogin: true,
@@ -184,3 +188,16 @@ test('等待保存锁时账号转移、换绑或删除，拒绝迟到推送且�
     } finally { release(); adapter.withAccountCredentialLock = original; }
   }
 });
+
+for (const route of ['/api/accounts', '/mengka-nt/api/accounts']) {
+  test(`同一 QQ 断线后从 ${route} 推送新码，保留关联并恢复一次`, async t => {
+    const f = await fixture(t, { accounts: [existing({ autoLogin: true })] });
+    await f.login();
+    const r = await f.request(route, push({ id: '1' }));
+    assert.equal(r.data.bridge.state, 'reconnecting');
+    assert.equal(f.saveOptions[0].invalidateHarvestLinkOnCodeChange, false);
+    assert.deepEqual(f.restarts, ['1']);
+    await f.request(route, push({ id: '1' }));
+    assert.deepEqual(f.restarts, ['1']);
+  });
+}

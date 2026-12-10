@@ -26,6 +26,7 @@ interface StrategySettings {
   prioritize2x2Crops: boolean
   bagSeedPriority: number[]
   bagSeedSkip: number[]
+  shopWhenBagSeedsSkipped: boolean
   bagSeedFallbackStrategy: string
   stealDelaySeconds: number
   plantOrderRandom: boolean
@@ -173,6 +174,7 @@ function clearSeedSkip() {
           label="第二优先策略"
           :options="bagFallbackStrategyOptions"
         />
+        <BaseSwitch v-model="settings.shopWhenBagSeedsSkipped" label="只剩跳过的种子时，到商店补种" />
         <BagSeedPriorityPanel
           :seeds="bagSeeds"
           :sorted-seeds="sortedBagSeeds"
@@ -201,7 +203,7 @@ function clearSeedSkip() {
               </span>
             </h4>
             <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-              勾选的背包种子不会被自动播种，也不会因此转去商店购买。适合暂时不想种的种子。
+              背包优先播种和第二优先策略都会跳过勾选的种子。
             </p>
           </div>
           <BaseButton v-if="(settings.bagSeedSkip || []).length" variant="secondary" size="sm" @click="clearSeedSkip">

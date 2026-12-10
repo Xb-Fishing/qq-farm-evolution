@@ -154,7 +154,7 @@ require.cache[networkPath] = mockModule(networkPath, {
     }
     throw new Error(`unexpected wire call: ${serviceName}.${methodName}`);
   },
-  getUserState: () => ({ accountId: state.account, gid: 12345, level: state.level, gold: 0 }),
+  getUserState: () => ({ accountId: state.account, gid: 12345, level: state.level, gold: state.gold || 0 }),
   getWsErrorState: () => null,
   correctSessionWallet: (kind, payload) => state.walletCorrections.push({ kind, payload }),
 });
@@ -178,9 +178,9 @@ require.cache[analyticsPath] = mockModule(analyticsPath, {
   getPlantRankings: () => [],
 });
 require.cache[storePath] = mockModule(storePath, {
-  getPlantingStrategy: () => 'level',
+  getPlantingStrategy: () => state.strategy || 'level',
   getPreferredSeed: () => 0,
-  getBagSeedSkip: () => [], getBagSeedPriority: () => [],
+  getBagSeedSkip: () => state.skip || [], getShopWhenBagSeedsSkipped: () => state.fallback === true, getBagSeedPriority: () => [],
   getBagSeedFallbackStrategy: () => 'level',
   getPrioritize2x2Crops: () => false,
   getPlantOrderRandom: () => false,
@@ -197,6 +197,7 @@ function resetShop({ limitCount = 0, boughtNum = 0, price = PRICE } = {}) {
 
 function resetAll(opts = {}) {
   state.account = 'fixture-account-a';
+  state.skip = []; state.strategy = 'level'; state.gold = 0; state.fallback = false;
   state.level = 200;
   state.bag = new Map();
   state.shopInfoError = null;
@@ -658,5 +659,25 @@ test('购买只到账一部分或缺少入包回执时，仅按确认数量种�
     assert.deepEqual(state.buyCalls.map(row => row.num), [3]);
     assert.equal(result.plantedCount, 1 + delivered);
     assert.equal(state.plantCalls.length, 1 + delivered);
+  }
+});
+
+test('bag priority fills the remaining lands from the shop without using skipped seeds', async () => {
+  const service = await loadService();
+  const lands = Array.from({ length: 24 }, (_, i) => i + 1);
+  for (const usable of [0, 6]) {
+    resetAll();
+    state.strategy = 'bag_priority';
+    state.skip = [20533];
+    state.fallback = true;
+    state.gold = 1000;
+    state.bag.set(20533, 8);
+    if (usable) state.bag.set(20001, usable);
+    state.shopGoods.unshift({ ...state.shopGoods[0], id: 29, item_id: 20533, conds: [{ type: 1, param: 5 }] });
+    const result = await service.autoPlantEmptyLands([], lands);
+    assert.equal(result.plantedCount, 24);
+    assert.equal(state.bag.get(20533), 8);
+    assert.deepEqual(state.buyCalls, [{ goodsId: GOODS_ID, num: 24 - usable, price: PRICE }]);
+    assert.equal(result.plantedLands.length, 24);
   }
 });

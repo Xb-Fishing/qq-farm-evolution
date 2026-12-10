@@ -22,9 +22,9 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
 }
 const { PlantPhase } = require('../config/config');
 const { getPlantById } = require('../config/gameConfig');
-const { getPlantBlacklist, isAutomationOn, getPauseRemainMs } = require('../models/store');
+const { getPlantBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
 const { getUserState } = require('../utils/network');
-const { toNum, log, logWarn, randomDelay, sleep } = require('../utils/utils');
+const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay, sleep } = require('../utils/utils');
 const {
     getGovernedRejectionInfo,
     getGovernedWarnLifecycleSeq,
@@ -103,6 +103,11 @@ function noteVisitFailure(trace, phase, count, error, details = {}) {
   } catch { /* Observability must not change the operation. */ }
 }
 
+function nextStealVisitAt(observed, delayed) {
+  if (!delayed) return Number(observed) || 0;
+  return observed > Date.now() ? Math.min(observed, delayed) : delayed;
+}
+
 // A non-business failure can mean an already-sent write has an unknown result.
 // Stop this visit and keep its due evidence for a new land read, not a replay.
 async function stealVisitBatch(gid, targetLands, analysis, trace, linked) {
@@ -116,7 +121,7 @@ async function stealVisitBatch(gid, targetLands, analysis, trace, linked) {
       if (info) result.stolenNames.push(info.name);
     }
   };
-  try { collect(await stealHarvest(gid, targetLands, linked ? { all: false, linkedHarvestGuard: linked.wireGuard } : undefined), targetLands); }
+  try { collect(await stealHarvest(gid, targetLands, { all: false, linkedHarvestGuard: linked?.wireGuard }), targetLands); }
   catch (error) {
     if (!strictServerBusinessError(error)) {
       result.interrupted = true;
@@ -125,7 +130,7 @@ async function stealVisitBatch(gid, targetLands, analysis, trace, linked) {
       let finalError = error;
       for (const landId of targetLands) {
         if (linked && !linked.current()) break;
-        try { collect(await stealHarvest(gid, [landId], linked ? { all: false, linkedHarvestGuard: linked.wireGuard } : undefined), [landId]); }
+        try { collect(await stealHarvest(gid, [landId], { all: false, linkedHarvestGuard: linked?.wireGuard }), [landId]); }
         catch (singleError) {
           if (!strictServerBusinessError(singleError)) {
             result.interrupted = true;
@@ -519,10 +524,9 @@ async function visitFriend(friend, tally, myGid, accountId) {
   }
 
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
-  const ripeAtMs = Number(inspectResult.ripeAt) || 0;
-
   const plantBlacklist = getPlantBlacklist(accountId);
-  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist });
+  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist, automaticSteal: true, accountId });
+  const ripeAtMs = nextStealVisitAt(inspectResult.ripeAt, analysis.nextStealAt);
   const actionLogs = [];
 
   // ---- Steal first (highest priority vs water/weed/bug) ----
@@ -728,7 +732,8 @@ const fastLaneInFlight = new Map(); // gid -> Promise
 const fastLaneRecent = new Map(); // gid -> Map<landId, at>（防推送回声重复开火）
 
 function fastLaneRipeLandIds(lands) {
-  const serverSec = Math.floor(Date.now() / 1000);
+  const serverSec = getServerTimeSec();
+  const delay = getStealDelaySeconds(process.env.FARM_ACCOUNT_ID || '');
   const ids = [];
   for (const land of Array.isArray(lands) ? lands : []) {
     const plant = land && land.plant;
@@ -736,9 +741,9 @@ function fastLaneRipeLandIds(lands) {
     const landId = toNum(land && land.id);
     if (!landId || !Array.isArray(phases) || phases.length === 0) continue;
     const last = phases[phases.length - 1];
-    const begin = toNum(last && (last.begin_time != null ? last.begin_time : last.beginTime));
+    const begin = toTimeSec(last?.begin_time ?? last?.beginTime);
     // 已成熟（最后阶段开始时刻已过）且植株还在 = 可偷窗口
-    if (begin > 0 && begin <= serverSec) ids.push(landId);
+    if (begin > 0 && begin + delay <= serverSec) ids.push(landId);
   }
   return ids;
 }
@@ -793,7 +798,7 @@ async function fastLaneSteal(gid, lands) {
   const chain = () => prev.catch(() => undefined).then(async () => {
     if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
     try {
-      const reply = await stealHarvest(id, targets);
+      const reply = await stealHarvest(id, targets, { all: false });
       const got = sumHarvestItemCount(reply);
       const qty = got.total || targets.length;
       recordOperation('steal', qty);
@@ -889,10 +894,9 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
   }
 
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
-  const ripeAtMs = Number(inspectResult.ripeAt) || 0;
-
   const plantBlacklist = getPlantBlacklist(accountId);
-  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist });
+  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist, automaticSteal: true, accountId });
+  const ripeAtMs = nextStealVisitAt(inspectResult.ripeAt, analysis.nextStealAt);
   const linked = options.linkedTarget;
   if (linked) {
     const { cropStamp } = require('./linked-harvest');

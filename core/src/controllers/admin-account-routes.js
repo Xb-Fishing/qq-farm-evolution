@@ -299,7 +299,12 @@ function registerAdminAccountRoutes({
     try {
       const rawBody = req.body && typeof req.body === "object" ? req.body : {};
       let bridgeAccount = null;
-      if (req.mengkaNtBridge === true) {
+      // Older plugin configurations post this exact QQ/UIN payload to the
+      // regular account endpoint. Bind it using the same owner and QQ checks.
+      const qqBridgePayload = rawBody.platform === 'qq' && rawBody.qq && rawBody.qq === rawBody.uin
+        && typeof rawBody.code === 'string' && Object.keys(rawBody).every(key =>
+          ['id', 'name', 'code', 'platform', 'uin', 'qq'].includes(key));
+      if (req.mengkaNtBridge === true || qqBridgePayload) {
         if (!req.currentUser) return res.status(401).json({ ok: false, error: '未登录' });
         // Authorize before looking up or comparing another account's QQ binding.
         if (rawBody.id && !canAccessAccount(req, resolveAccountReference(rawBody.id))) {
@@ -326,7 +331,7 @@ function registerAdminAccountRoutes({
         delete body.username;
       }
 
-      const bridgeResponse = state => ({ source: 'mengka_nt', state, startPolicy: 'new_accounts_only' });
+      const bridgeResponse = state => ({ source: 'mengka_nt', state, startPolicy: 'new_or_confirmed_offline' });
       if (bridgeAccount?.existing && bridgeAccount.existing.code === body.code
           && bridgeAccount.existing.name === body.name) {
         return res.json({ ok: true, data: accountView(req), startup: { queued: false, autoRefreshEnabled: false },
@@ -422,15 +427,22 @@ function registerAdminAccountRoutes({
       const scanUser = currentUser?.username;
       const scanOwner = existingWxScan ? originalOwner : scanUser;
       let savedScan;
+      let bridgeCodeChanged = false;
       const saveAccount = () => {
         if (bridgeAccount?.existing) {
-          const latest = getAccountsForUser().find(account => String(account.id) === String(nextAccount.id));
+          const latest = lookup(nextAccount.id);
           if (!latest || latest.platform !== 'qq' || String(latest.qq || latest.uin || '') !== body.qq
               || latest.username !== currentUser.username || !canAccessAccount(req, nextAccount.id)) {
             const error = new Error('账号绑定已变化，请重新读取账号列表后推送');
             error.statusCode = 409;
             throw error;
           }
+          if (latest.code !== bridgeAccount.existing.code && latest.code !== body.code) {
+            const error = new Error('已有更新的登录码，请重新读取账号后推送');
+            error.statusCode = 409;
+            throw error;
+          }
+          bridgeCodeChanged = latest.code !== body.code;
         }
         if (wxScan) {
           const latest = wxLoginAdapter.peekPendingWxInfo(body.wxSessionId, body.wxid, currentUser.username);
@@ -528,6 +540,7 @@ function registerAdminAccountRoutes({
       let retryAvailable = false;
       let statusCheckRequired = false;
       let startupState;
+      let bridgeState = wasRunning ? 'saved_online' : 'saved_offline';
       if (!isUpdate && !wxScan) {
         const created = data.accounts.at(-1);
         if (created) {
@@ -608,6 +621,22 @@ function registerAdminAccountRoutes({
             catch { /* 页面仍需要明确的启动结果 */ }
           }
         }
+      } else if (bridgeCodeChanged) {
+        const codeCurrent = () => {
+          const current = lookup(nextAccount.id);
+          return current?.autoLogin !== false && current?.code === body.code && current.platform === 'qq'
+            && String(current.qq || current.uin) === body.qq && current.username === currentUser.username;
+        };
+        if (codeCurrent()) {
+          const connection = await provider.recoverAccountConnection(nextAccount.id);
+          bridgeState = connection?.connected === true || connection?.state === 'restored' ? 'saved_online' : 'saved_offline';
+          if (connection?.state === 'offline' && connection.isCurrent() && codeCurrent()) {
+            startQueued = (await provider.restartAccount(nextAccount.id, {
+              isCurrent: () => connection.isLoginCurrent() && codeCurrent(),
+            })) !== false;
+            if (startQueued) bridgeState = 'reconnecting';
+          }
+        }
       } else if (wasRunning && !onlyRenaming && !bridgeAccount) {
         await provider.restartAccount(nextAccount.id);
       }
@@ -619,7 +648,7 @@ function registerAdminAccountRoutes({
           ...(wxScan && !existingWxScan && startupState !== "superseded" && { accountId: scanAccountId }),
           ...(statusCheckRequired && { statusCheckRequired }),
           ...(retryAvailable && startupState === "not_started" && { retryAvailable: true, recoveryQueued }) },
-        ...(bridgeAccount ? { bridge: bridgeResponse(isUpdate ? (wasRunning ? 'saved_online' : 'saved_offline') : 'created') } : {}),
+        ...(bridgeAccount ? { bridge: bridgeResponse(isUpdate ? bridgeState : 'created') } : {}),
         clientVersion: gateway ? gateway.clientVersion : "",
         clientVersionUpdated,
       });

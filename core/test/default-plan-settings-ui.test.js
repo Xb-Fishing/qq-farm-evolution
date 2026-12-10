@@ -261,7 +261,8 @@ test('both real sections save their current fields while retaining compatibility
   await setSwitch(page, '启用静默时段', true);
   await setSwitch(page, '优先种植 2×2 作物', true);
   await setInput(page, '种植延迟 (秒)', 7);
-  await setInput(page, '偷菜延迟 (秒)', 6);
+  await setInput(page, '偷菜延迟 (秒)', 1200);
+  await setSwitch(page, '只剩跳过的种子时，到商店补种', true);
   await setInput(page, '农场巡查最小 (秒)', 10);
   const downArrow = findAll(page.root, node => String(node.props.class || '').includes('i-carbon-arrow-down'))[0];
   assert.ok(downArrow, 'real seed ordering control');
@@ -281,7 +282,8 @@ test('both real sections save their current fields while retaining compatibility
   assert.equal(saved.friendQuietHours.enabled, true);
   assert.equal(saved.prioritize2x2Crops, true);
   assert.equal(saved.plantDelaySeconds, 7);
-  assert.equal(saved.stealDelaySeconds, 6);
+  assert.equal(saved.stealDelaySeconds, 1200);
+  assert.equal(saved.shopWhenBagSeedsSkipped, true);
   assert.equal(saved.intervals.farmMin, 10);
   assert.deepEqual(saved.bagSeedPriority, [202, 101]);
   assert.equal(saved.automation.farm, true);
@@ -296,6 +298,8 @@ test('both real sections save their current fields while retaining compatibility
   await page.reload();
   assert.equal(input(page.root, '启用静默时段').checked, true);
   assert.equal(input(page.root, '种植延迟 (秒)').props.value, 7);
+  assert.equal(input(page.root, '偷菜延迟 (秒)').props.value, 1200);
+  assert.equal(input(page.root, '只剩跳过的种子时，到商店补种').checked, true);
   await section(page, '自动控制');
   assert.equal(input(page.root, '农场巡查（浇水/除草/除虫）').checked, true);
   assert.equal(input(page.root, '购买数量').props.value, 8);

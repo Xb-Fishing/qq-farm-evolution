@@ -594,6 +594,22 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const data = read();
       const reconciled = reconcileObserved(data, raw, observedId);
       const giftReconciled = reconcileMallGift(data, raw, observedId);
+      // An upgrade receipt may be lost on the same connection. Use the current
+      // facility for subsequent husbandry without replaying or inferring a debit.
+      const upgradeQuote = data.quotes.find(row => row.id === observedId && row.plan?.upgradeTarget);
+      if (upgradeQuote && data.lastOperation?.id === observedId && unresolved(data) && !inFlight.has(observedId)
+        && upgradeQuote.origin === origin()) {
+        const target = upgradeQuote.plan.upgradeTarget;
+        const facility = snapshot.facilities.find(row => row.id === target.instanceId);
+        const original = facility?.facilityId === String(target.fromId) && facility.level === target.fromLevel;
+        const upgraded = facility?.facilityId === String(target.toId) && facility.level === target.toLevel;
+        if (facility?.active && (original || upgraded) && [0, 1, 2].includes(facility.upgradeState)) {
+          const result = { ...data.lastOperation, outcome: 'replanned',
+            message: '已重新读取设施等级与容量，恢复巡查。原升级单回执未确认，不会重发' };
+          upgradeQuote.result = data.lastOperation = result;
+          upgradeQuote.status = result.outcome;
+        }
+      }
       const pending = data.lastOperation;
       if (pending && pending.id === observedId && pending.action !== 'cleanFriend' && !inFlight.has(pending.id) && unresolved(data)) {
         const pendingQuote = data.quotes.find(row => row.id === pending.id);
@@ -1078,6 +1094,15 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (quote.action !== 'cleanFriend' && dispatchConnectionReplaced(quote)) {
       const view = quote.plan?.mallGiftDay ? 'mallGift' : quote.plan?.taskSale ? 'tasks' : 'animals';
       await getState(view);
+      return { skipped: true };
+    }
+    if (quote.plan?.upgradeTarget && quote.origin === origin()) {
+      const at = quoteNow();
+      if (at - (quote.upgradeCheckedAt ?? quote.at) >= AUTOMATION_TICK_MS) {
+        quote.upgradeCheckedAt = at;
+        save(data);
+        await getState('animals');
+      }
       return { skipped: true };
     }
     if (quote.action === 'cleanFriend') {

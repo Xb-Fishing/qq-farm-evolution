@@ -163,6 +163,9 @@ test('a session-scoped openId refresh keeps harvest links while a real QQ change
   assert.deepEqual(store.getHarvestLink(alt), link);
   store.addOrUpdateAccount({ id: alt, openId: 'login-3', name: 'renamed' });
   assert.deepEqual(store.getHarvestLink(alt), link);
+  store.addOrUpdateAccount({ id: alt, gid: '201' });
+  assert.equal(store.getHarvestLink(alt).mainAccountId, null);
+  store.setHarvestLink(alt, main);
   store.addOrUpdateAccount({ id: alt, qq: '999999', uin: '999999' });
   assert.equal(store.getHarvestLink(alt).mainAccountId, null);
 });

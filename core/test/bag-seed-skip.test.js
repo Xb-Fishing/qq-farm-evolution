@@ -51,6 +51,7 @@ test('skipped bag seeds are not planted and never trigger a shop fallback', asyn
   });
   require.cache[storePath] = mockModule(storePath, {
     getBagSeedSkip: () => [...skipIds],
+    getShopWhenBagSeedsSkipped: () => false,
     getBagSeedPriority: () => [],
     getPlantOrderRandom: () => false,
     getPlantDelaySeconds: () => 0,

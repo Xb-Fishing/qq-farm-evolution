@@ -61,6 +61,7 @@ function createStrategySettings() {
     prioritize2x2Crops: false,
     bagSeedPriority: [] as number[],
     bagSeedSkip: [] as number[],
+    shopWhenBagSeedsSkipped: false,
     bagSeedFallbackStrategy: 'level',
     stealDelaySeconds: 1,
     plantOrderRandom: true,

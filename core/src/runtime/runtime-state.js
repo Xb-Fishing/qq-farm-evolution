@@ -75,10 +75,14 @@ function createRuntimeState(deps) {
             schema: 1, accountId: String(accountId), platform: account.platform || 'qq', clientVersion,
             issuer: clientVersionIssuer, revision: clientVersionRevision,
         } : null;
+        const config = store.getConfigSnapshot(accountId);
         return {
             ...(clientRuntime ? { __clientRuntime: clientRuntime } : {}),
             automation: store.getAutomation(accountId),
-            requestPolicy: store.getConfigSnapshot(accountId).requestPolicy,
+            requestPolicy: config.requestPolicy,
+            stealDelaySeconds: config.stealDelaySeconds,
+            bagSeedSkip: config.bagSeedSkip,
+            shopWhenBagSeedsSkipped: config.shopWhenBagSeedsSkipped,
             plantingStrategy: store.getPlantingStrategy(accountId),
             preferredSeedId: store.getPreferredSeed(accountId),
             prioritize2x2Crops: store.getPrioritize2x2Crops(accountId),

@@ -41,7 +41,7 @@ async function copyAddress() {
     </div>
     <div class="rounded bg-blue-50 p-3 text-xs text-blue-900 dark:bg-blue-900/20 dark:text-blue-200">
       兼容使用账号密码及面板 Token 的 Code 桥接插件。插件需要能访问本面板；仅有访问 Code / Cookie 登录的插件版本不适用。
-      在线账号收到新 Code 时保持连接，同一 Code 不重复处理。已有离线账号只保存 Code，请手动启动；手动停止的账号不会被推送拉起。
+      在线账号收到新 Code 时保持连接，同一 Code 不重复处理。已开启自动登录的账号确认离线后，可用新 Code 恢复连接；手动停用的账号保持停用。
     </div>
     <p class="text-xs opacity-70">
       本面板不托管 QQ 密码，也不代替萌卡登录 QQ。只在你配置插件并推送后接收 Code；微信扫码与手动填码仍可正常使用。

@@ -33,6 +33,9 @@ function harvestIdentityChanged(previous, next) {
         : platform === 'wx'
             ? ['openId', 'wxid', 'gid', 'qq', 'uin']
             : ['qq', 'uin', 'openId', 'wxid', 'gid'];
+    const previousGid = value(previous, ['gid']);
+    const nextGid = value(next, ['gid']);
+    if (previousGid && nextGid && previousGid !== nextGid) return true;
     const before = value(previous, fields);
     const after = value(next, fields);
     return Boolean(before && after && before !== after);

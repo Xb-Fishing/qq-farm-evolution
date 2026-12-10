@@ -111,6 +111,7 @@ function accountRoutes({ beforeLockedSave = () => {}, logFixture, userIsolation 
       })),
     }),
     isAccountRunning: id => running.has(id),
+    recoverAccountConnection: async () => ({ state: 'restored' }),
     startAccount: id => { events.push(['start', id]); running.add(id); },
     startAccountFromSavedWxCode: (id, code, generation) => {
       const account = accounts.find(entry => entry.id === id);
@@ -475,7 +476,7 @@ test('桥接重复提交保持启动结果并返回安全账号视图', async ()
     body: { ...ownerAccount },
   });
   assert.equal(duplicate.status, 200);
-  assert.deepEqual(duplicate.body.bridge, { source: 'mengka_nt', state: 'unchanged', startPolicy: 'new_accounts_only' });
+  assert.deepEqual(duplicate.body.bridge, { source: 'mengka_nt', state: 'unchanged', startPolicy: 'new_or_confirmed_offline' });
   assert.deepEqual(duplicate.body.startup, { queued: false, autoRefreshEnabled: false });
   assertAccountView(duplicate.body.data, ['1'], 3);
   assert.deepEqual(f.events, []);

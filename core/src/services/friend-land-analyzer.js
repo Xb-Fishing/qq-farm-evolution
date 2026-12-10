@@ -40,6 +40,7 @@ const {
 const { getUserState } = require('../utils/network');
 const {
   getPlantBlacklist,
+  getStealDelaySeconds,
   getFriendBlacklist,
   readFriendDogInfoCache,
   writeFriendDogInfoCache,
@@ -70,6 +71,8 @@ const GOLDEN_BUG_SOCIAL_TYPE = 2;
  */
 function analyzeFriendLands(lands, myGid, friendName = '', options = {}) {
   const { plantBlacklist = null } = options;
+  const delay = options.automaticSteal ? getStealDelaySeconds(options.accountId) : 0;
+  const serverNow = delay ? getServerTimeSec() : 0;
   const result = {
     stealable: [],
     stealableInfo: [],
@@ -130,6 +133,16 @@ function analyzeFriendLands(lands, myGid, friendName = '', options = {}) {
         // Respect plant blacklist
         if (plantBlacklist && seedId > 0 && plantBlacklist.includes(seedId)) continue;
 
+        if (delay > 0) {
+          const matureAt = toTimeSec(currentPhase.begin_time);
+          if (!(matureAt > 0)) continue;
+          const remaining = matureAt + delay - serverNow;
+          if (remaining > 0) {
+            const due = Date.now() + remaining * 1000;
+            result.nextStealAt = Math.min(result.nextStealAt ?? due, due);
+            continue;
+          }
+        }
         result.stealable.push(landId);
         result.stealableInfo.push({ landId, plantId, name: plantName });
       }
