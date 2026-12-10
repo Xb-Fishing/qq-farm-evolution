@@ -65,8 +65,9 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
       const previous = prior?.shelves.get(key);
       // No creation timestamp is supplied for a shelf. A new batch starts
       // its delay at first sight, including a batch added to an existing shelf.
-      const batch = offer.batch;
-      shelves.set(key, { batch, since: previous?.batch === batch ? previous.since : at });
+      const remaining = BigInt(offer.remaining);
+      const sameBatch = previous?.batch === offer.batch && remaining <= previous.remaining;
+      shelves.set(key, { batch: offer.batch, remaining, since: sameBatch ? previous.since : at });
     }
     visits.set(friend.host, { name: friend.name, checkedAt: at, wallAt: wallNow(), maturesAt, shelves,
       canHelp: friend.hazards.length > 0 });

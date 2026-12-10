@@ -234,8 +234,12 @@ const routineActions = [
           <div v-for="row in automation.friendMaturities" :key="row.gid">
             {{ row.name }} · {{ new Date(row.at).toLocaleString() }}
           </div>
-          <p v-if="!automation.friendMaturities?.length">尚未观察到可定时复查的产物。</p>
-          <BaseButton type="button" size="sm" variant="text" :disabled="saving" @click="emit('retryPolicy')">刷新复查时间</BaseButton>
+          <p v-if="!automation.friendMaturities?.length">
+            尚未观察到可定时复查的产物。
+          </p>
+          <BaseButton type="button" size="sm" variant="text" :disabled="saving" @click="emit('retryPolicy')">
+            刷新复查时间
+          </BaseButton>
         </details>
       </fieldset>
 

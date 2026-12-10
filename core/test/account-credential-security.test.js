@@ -388,15 +388,16 @@ for (const role of ['user', 'admin', 'super_admin']) {
     assertAccountView(read.body.data, initialIds, 3);
 
     const gateway = new URL(getDefaultSystemConfig().serverUrl);
+    const gatewayVersion = '1.18.1.1_20261210';
     gateway.searchParams.set('code', 'fixture-new');
-    gateway.searchParams.set('ver', '1.2.3_20261001');
+    gateway.searchParams.set('ver', gatewayVersion);
     const create = await f.invoke('POST /api/accounts', user, {
       body: { name: 'New', platform: 'qq', username: otherOwner,
         gatewayUrl: gateway.toString() },
     });
     assert.equal(create.status, 200);
     assert.deepEqual(create.body.startup, { queued: true, autoRefreshEnabled: false });
-    assert.equal(create.body.clientVersion, '1.2.3_20261001');
+    assert.equal(create.body.clientVersion, gatewayVersion);
     assert.equal(create.body.clientVersionUpdated, true);
     assertAccountView(create.body.data, visibleIds, 4);
     assert.equal(create.body.data.accounts.at(-1).username, owner.username);

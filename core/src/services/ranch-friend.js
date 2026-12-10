@@ -29,7 +29,8 @@ function describe(entry, detail, host, self) {
         && !lot.stealers.some(gid => String(gid) === self));
       if (lots.length) stealable.push({ ranchId, slot: shelf.slot_index,
         items: [...new Set(lots.map(lot => model.positiveId(lot.item_id)))].sort(),
-        batch: lots.map(lot => [lot.item_id, lot.animal_id, lot.base_num, lot.remain_num].join(':')).sort().join(',') });
+        batch: lots.map(lot => [lot.item_id, lot.animal_id, lot.base_num].join(':')).sort().join(','),
+        remaining: lots.reduce((sum, lot) => sum + BigInt(lot.remain_num), 0n).toString() });
     }
     for (const hazard of ranch.hazards) {
       const hazardId = model.positiveId(hazard.hazard_id);

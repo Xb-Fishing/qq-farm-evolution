@@ -2454,6 +2454,30 @@ test('two unflagged friends retain independent production clocks and recheck eac
   assert.equal(f.scene.snapshot().scene, 1);
 });
 
+test('a refilled shelf starts its own delay and a partial take by another friend keeps that deadline', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.delayMs = 10000;
+  f.friendRoster.push({ gid: '73' });
+  const lot = { item_id: '1060001', can_steal: true, remain_num: '4' };
+  f.friendRanches.push({ ranch_inst_id: '51', shelves: [{ slot_index: 0, can_steal: true, lots: [lot] }] });
+  await setOnlyAutomation(f, { friendSteal: true });
+  await f.service.automate();
+  f.advance(3000);
+  lot.remain_num = '5';
+  await f.service.getFriend('73');
+  const due = f.time() + f.delayMs;
+  assert.equal(f.service.schedule().nextAt, due);
+  f.advance(8000);
+  lot.remain_num = '2';
+  await f.service.getFriend('73');
+  assert.equal(f.service.schedule().nextAt, due);
+  assert.equal(f.writes, 0);
+  f.advance(2000);
+  assert.equal((await f.service.automate()).data.outcome, 'confirmed');
+  assert.equal(f.writes, 1);
+});
+
 test('empty shelves at predicted maturity consume the wakeup, and removed or blocked friends cannot be revisited', async () => {
   const f = fixture();
   f.wallNow = f.time;
