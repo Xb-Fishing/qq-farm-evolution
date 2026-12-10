@@ -250,8 +250,9 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
     }
   }
   function knownHelpTarget(gids, cursor, allowed) {
-    const members = gids ?? [...visits.keys()];
-    const rows = members.filter(allowed).map(gid => ({ gid }));
+    // The help cursor belongs to the roster. Individual visits can supply
+    // evidence but cannot define a smaller rotation before the list is read.
+    const rows = (gids || []).filter(allowed).map(gid => ({ gid }));
     return select(rows, cursor, { help: true, discover: false });
   }
   return { observe, consume, unavailable, retain, select, detailSummary, knownHelpTarget, noteHints, hasStealHint, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };

@@ -2649,6 +2649,20 @@ test('read-only lookup fills absent summaries locally and checks quiet hours and
   assert.equal((await f.service.getFriends()).data.friends[0].ranchSummary, undefined);
 });
 
+test('a detail read before the list cannot reset the help cursor and starve the next friend', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendHosts.push('74');
+  f.friendRoster.push({ gid: '73' }, { gid: '74' });
+  f.friendRanches.push({ ranch_inst_id: '51', hazards: [{ hazard_id: '2', owner: '50', hazard_type: 1 }] });
+  await setOnlyAutomation(f, { friendClean: true });
+  await f.service.getFriend('73');
+  assert.equal((await f.service.automate('help')).data.friendGid, '73');
+  f.advance(60 * 60000);
+  assert.equal((await f.service.automate('help')).data.friendGid, '74');
+  assert.deepEqual(f.friendVisits, ['73', '73', '74']);
+});
+
 test('a help-only ranch uses fresh farm roster evidence at help time even if the next roster request is unavailable', async () => {
   const f = fixture();
   f.wallNow = f.time;
