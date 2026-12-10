@@ -130,6 +130,7 @@ test('stale steal due yields only while stealing can actually run', () => {
   assert.deepEqual(ranchPriorityReasons({ behavior, ownQuietActive: false, paused: false, urgent: false, withinMs: 22000 }), ['steal_due']);
   // 免打扰/待机保护期间偷菜调度暂停，牧场不应整夜让位。
   assert.deepEqual(ranchPriorityReasons({ behavior, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), []);
+  assert.deepEqual(ranchPriorityReasons({ behavior, stealEnabled: false, paused: false, withinMs: 22000 }), []);
   // 自己的成熟收获在暂停期间仍然受保护。
   const ownDue = { ...behavior, ownHarvestIsDue: () => true };
   assert.deepEqual(ranchPriorityReasons({ behavior: ownDue, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_due']);

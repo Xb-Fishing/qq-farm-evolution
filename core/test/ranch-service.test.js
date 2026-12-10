@@ -185,10 +185,11 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
     send,
   });
   network.sendMsgAsync = (...args) => f.realScene ? scene.send(...args) : send(...args);
-  const make = () => createRanchService({ network, file: () => file, now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed,
-    getFriendTargets: () => { if (f.rosterError) throw f.rosterError; return f.friendRoster; },
+  const make = () => createRanchService({ network, file: () => file, wallNow: () => f.wallNow(), stealDelay: () => f.delayMs || 0,
+    randomInterval: (min, max) => f.randomInterval ? f.randomInterval(min, max) : Math.floor((min + max) / 2), now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed,
+    getFriendTargets: known => { f.usedKnownRoster = known; if (f.rosterError) throw f.rosterError; return f.friendRoster; },
     canVisitFriend: gid => !f.friendQuiet && !f.blockedFriends.includes(gid) });
-  const f = { service: make(), make, calls, leases, scene, file, cubs, facilities, lockedCubs: [], products: [], tasks: [], friendRanches: [], upgradeCost: 14000,
+  const f = { service: make(), make, time: () => now + gameOffset, wallNow: Date.now, calls, leases, scene, file, cubs, facilities, lockedCubs: [], products: [], tasks: [], friendRanches: [], upgradeCost: 14000,
     mallGoods: [], mallOpens: [],
     friendHosts: ['73'], friendVisits: [], friendRoster: [], blockedFriends: [], friendFacilityIds: ['51'], cleanFacilityIds: ['51'],
     goods: () => [{ id: '10002', item_id: '60001', item_count: '1', price: String(price), unlocked: true }], get writes() { return writes; }, advance: ms => { now += ms; }, correctGameClock: ms => { gameOffset = ms; },
@@ -589,7 +590,7 @@ test('the egg task owns its current gap before the surplus sale while both rules
   assert.equal(f.writes, 2);
 });
 
-test('automatic friend ranch runs on its own interval and executes both actions during one visit', async () => {
+test('automatic friend ranch shares the farm help opportunity and executes both actions during one visit', async () => {
   const f = fixture();
   f.realScene = true;
   f.friendHosts.push('74');
@@ -607,7 +608,7 @@ test('automatic friend ranch runs on its own interval and executes both actions 
   f.advance(30000);
   for (const gid of ['73', '74']) {
     const before = f.calls.length;
-    const result = await f.service.automate();
+    const result = await f.service.automate({ help: true });
     assert.equal(result.ok, true, result.error);
     assert.deepEqual(result.data.results.map(row => [row.action, row.friendGid, row.outcome]),
       [['stealFriend', gid, 'confirmed'], ['cleanFriend', gid, 'confirmed']]);
@@ -615,7 +616,7 @@ test('automatic friend ranch runs on its own interval and executes both actions 
       'StealProduce', 'CleanAllRanch', 'LeaveHomestead', 'PlayerSceneLogin']);
     assert.equal(f.scene.snapshot().scene, 1);
     if (gid === '73') {
-      f.advance(90001);
+      f.advance(30001);
       assert.equal((await f.service.automate()).data.action, 'produce');
       f.advance(30000);
     }
@@ -635,7 +636,9 @@ test('the own ranch rotation shares a two-minute setting across enabled slots wi
     assert.equal((await f.service.getAutomation()).data.cursor, cursor);
     assert.ok(f.calls.length > before);
     const after = f.calls.length;
-    f.advance(29999);
+    const until = (await f.service.getAutomation()).data.nextAt - f.time();
+    assert.ok(until >= 9750 && until <= 15000);
+    f.advance(until - 1);
     assert.equal((await f.service.automate()).data.skipped, true);
     assert.equal(f.calls.length, after);
     f.advance(1);
@@ -812,14 +815,15 @@ test('friend rotation ignores obsolete pending visits and preserves newer policy
   };
   assert.equal((await f.service.automate()).failureStage, 'friendDetail');
   const { data: afterFailure } = await f.service.getAutomation();
-  assert.equal(afterFailure.friendCursor, 0);
+  assert.deepEqual(f.friendVisits, ['75', '73'], 'the first detail already ruled out the stale summary for 75');
+  assert.equal(afterFailure.friendCursor, 1);
   assert.equal(afterFailure.friendRotationPending, false);
   f.advance(180000);
   f.onRead = undefined;
   f.tourist = true;
   assert.equal((await f.service.automate()).data.skipped, true);
-  assert.deepEqual(f.friendVisits, ['75', '75', '73']);
-  assert.equal((await f.service.getAutomation()).data.friendCursor, 1);
+  assert.deepEqual(f.friendVisits, ['75', '73', '74']);
+  assert.equal((await f.service.getAutomation()).data.friendCursor, 2);
   assert.equal(f.scene.snapshot().scene, 1);
   assert.equal(f.writes, 0);
 });
@@ -831,13 +835,13 @@ test('an empty steal shelf still lets the same visit clean and a failed roster i
   f.friendRanches.push({ ranch_inst_id: '51', hazards: [{ hazard_id: '2', owner: '50', hazard_type: 1 }] });
   await setOnlyAutomation(f, { friendSteal: true, friendClean: true, intervalMinutes: 2 });
   f.rosterError = new Error('upstream fixture');
-  assert.equal((await f.service.automate()).failureStage, 'friendRoster');
+  assert.equal((await f.service.automate({ help: true })).failureStage, 'friendRoster');
   assert.deepEqual(f.calls, []);
   assert.deepEqual(records.filter(row => row.meta.reason === 'read_failed').map(row => [row.meta.action, row.meta.failureStage]),
     [['stealFriend', 'friendRoster'], ['cleanFriend', 'friendRoster']]);
   f.rosterError = null;
   f.advance(120001);
-  const scan = await f.service.automate();
+  const scan = await f.service.automate({ help: true });
   assert.equal(scan.data.action, 'cleanFriend');
   assert.equal(scan.data.outcome, 'confirmed');
   assert.equal(f.calls.includes('StealProduce'), false);
@@ -855,12 +859,12 @@ test('friend patrol keeps its candidate during priority deferral and stops after
   ], hazards: [{ hazard_id: '2', owner: '50', hazard_type: 1 }] });
   await setOnlyAutomation(f, { friendSteal: true, friendClean: true });
   f.farmPriority = true;
-  assert.equal((await f.service.automate()).code, 'RANCH_FARM_PRIORITY');
+  assert.equal((await f.service.automate({ help: true })).code, 'RANCH_FARM_PRIORITY');
   assert.deepEqual(f.calls, []);
   f.advance(30001);
   f.farmPriority = false;
   f.timeout();
-  assert.equal((await f.service.automate()).data.outcome, 'unknown');
+  assert.equal((await f.service.automate({ help: true })).data.outcome, 'unknown');
   assert.deepEqual(f.friendVisits, ['73']);
   assert.equal(f.calls.includes('CleanAllRanch'), false);
   assert.equal(f.scene.snapshot().scene, 1);
@@ -1137,7 +1141,7 @@ test('archived friend cleaning protects the original target through restart and 
   const id = await unknownClean(f);
   for (const delay of [30000, 30000, 30000, 300000]) {
     f.advance(delay);
-    await f.service.automate();
+    await f.service.automate({ help: true });
   }
   const readTarget = () => f.service.getFriend('73');
   const prepareTarget = () => f.service.prepare('cleanFriend', { hostGid: '73' });
@@ -1153,11 +1157,11 @@ test('archived friend cleaning protects the original target through restart and 
   f.friendRoster.push(flaggedFriend('73'), flaggedFriend('74'));
   assert.equal((await f.service.runFriendTask('cleanFriend', 0, () => true)).data.outcome, 'no_target');
   await setOnlyAutomation(f, { friendClean: true });
-  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal((await f.service.automate({ help: true })).data.skipped, true);
   assert.equal(f.writes, 1, 'the same unknown targets cannot be sent on a new confirmation');
 
   f.advance(60 * 60000);
-  const other = await f.service.automate();
+  const other = await f.service.automate({ help: true });
   assert.equal(other.data.outcome, 'confirmed');
   assert.equal(other.data.friendGid, '74', 'another friend can use the same facility and hazard IDs');
   assert.equal(f.writes, 2);
@@ -1167,7 +1171,7 @@ test('archived friend cleaning protects the original target through restart and 
   original.hazards = [{ hazard_id: '4', owner: '50', hazard_type: 1 }];
   f.friendRanches.push(original);
   f.advance(60 * 60000);
-  assert.equal((await f.service.automate()).data.skipped, true, 'normal scheduled visits settle the hold without writing');
+  assert.equal((await f.service.automate({ help: true })).data.skipped, true, 'normal scheduled visits settle the hold without writing');
   assert.equal((await f.service.getCleanOperation(id)).data.outcome, 'acknowledged');
   assert.equal(f.writes, 2);
   assert.equal((await f.service.getState()).data.lastOperation.friendGid, '74', 'an older hold cannot replace a newer receipt');
@@ -2406,3 +2410,126 @@ for (const type of [1, 2]) {
     assert.equal(f.writes, 1);
   });
 }
+
+test('two unflagged friends retain independent production clocks and recheck each shelf after the farm steal delay', async () => {
+  const f = fixture();
+  f.realScene = true;
+  f.delayMs = 2000;
+  f.wallNow = () => f.time() - 35000;
+  f.friendHosts.push('74');
+  f.friendRoster.push(...f.friendHosts.map(gid => ({ gid })));
+  await setOnlyAutomation(f, { friendSteal: true, intervalMinutes: 60 });
+  const start = f.time();
+  const deadlines = { 73: start + 48000, 74: start + 4600 };
+  const shelf = slot_index => ({ slot_index, can_steal: true, lots: [{ item_id: '1060001', can_steal: true, remain_num: '2' }] });
+  f.onRead = method => {
+    if (method !== 'GetRanchDetail') return;
+    const due = deadlines[f.friendVisits.at(-1)];
+    f.friendRanches.splice(0, f.friendRanches.length, { ranch_inst_id: '51', animals: [{ produce_ready_at_ms: String(due) }],
+      shelves: f.time() < due ? [] : f.time() < due + f.delayMs ? [shelf(0)] : [shelf(0), shelf(1)] });
+  };
+  assert.equal((await f.service.getFriend('74')).ok, true);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.deepEqual(f.friendVisits, ['74', '73']);
+  f.service = f.make();
+  assert.deepEqual((await f.service.getAutomation()).data.friendMaturities.map(row => row.gid), ['74', '73']);
+  assert.equal(f.service.schedule().nextAt, f.wallNow() + 4600);
+  f.advance(4599);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.friendVisits.length, 2);
+  f.advance(1);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.usedKnownRoster, true);
+  assert.equal(f.friendVisits.at(-1), '74');
+  assert.equal(f.writes, 0);
+  assert.equal(f.service.schedule().nextAt, f.wallNow() + f.delayMs);
+  f.advance(f.delayMs - 1);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  f.advance(1);
+  const result = await f.service.automate();
+  assert.equal(result.data.outcome, 'confirmed', result.error);
+  assert.equal(result.data.friendGid, '74');
+  assert.equal(result.data.requested, 1, 'the newly filled second shelf keeps its own delay');
+  assert.equal(f.writes, 1);
+  assert.equal(f.scene.snapshot().scene, 1);
+});
+
+test('empty shelves at predicted maturity consume the wakeup, and removed or blocked friends cannot be revisited', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendHosts.push('74');
+  f.friendRoster.push({gid:'73'}, {gid:'74'});
+  await setOnlyAutomation(f, {friendSteal:true, intervalMinutes:10});
+  const at = f.time() + 4000;
+  f.friendRanches.push({ranch_inst_id:'51', animals:[{ produce_ready_at_ms: String(at) }]});
+  await f.service.automate();
+  await f.service.getFriend('74');
+  f.blockedFriends.push('73');
+  f.advance(4000);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.deepEqual(f.friendVisits, ['73', '74', '74']);
+  assert.equal(f.service.schedule().nextAt > f.wallNow(), true);
+  assert.deepEqual((await f.service.getAutomation()).data.friendMaturities, []);
+  assert.equal(f.writes, 0);
+  f.friendRoster.length = 0;
+  f.advance(600000);
+  await f.service.automate();
+  assert.equal(f.friendVisits.length, 3);
+});
+
+test('own patrol uses randomized rotation and interrupts it at harvest, preserving the turn on farm priority', async () => {
+  const f = fixture();
+  f.realScene = true;
+  f.wallNow = f.time;
+  const animal = f.facilities[0].ranch.animals[0];
+  animal.can_harvest = animal.can_deliver = false;
+  let short = false;
+  f.randomInterval = (min, max) => (short = !short) ? Math.ceil(min) : Math.floor(max);
+  await setOnlyAutomation(f, {harvest:true, tasks:true, intervalMinutes:10});
+  const at = f.time() + 5000;
+  animal.mature_ready_at_ms = String(at);
+  assert.ok((await f.service.automate()).data.skipped);
+  const regular = (await f.service.getAutomation()).data.nextAt;
+  assert.ok(regular > at + 60000);
+  assert.equal(f.service.schedule().nextAt, at);
+  const calls = f.calls.length;
+  f.advance(4999);
+  await f.service.automate();
+  assert.equal(f.calls.length, calls);
+  f.advance(1);
+  f.farmPriority = true;
+  assert.equal((await f.service.automate()).code, 'RANCH_FARM_PRIORITY');
+  const retry = f.service.schedule().nextAt;
+  assert.ok(retry > at && retry <= at + 12000);
+  f.farmPriority = false;
+  animal.can_harvest = true;
+  f.advance(retry - at);
+  assert.equal((await f.service.automate()).data.action, 'harvest');
+  assert.equal(f.writes, 1);
+  assert.equal(f.scene.snapshot().scene, 1);
+});
+
+test('count-only farm roster evidence wakes a ranch steal before a long patrol, with cleanup reserved for the help turn', async () => {
+  const f = fixture();
+  f.friendHosts.push('74');
+  f.friendRoster.push({gid:'73'}, {gid:'74'});
+  await setOnlyAutomation(f, {friendSteal:true,friendClean:true,intervalMinutes:60});
+  await f.service.automate();
+  const { recordRosterReply } = require('../src/services/friend-api');
+  const roster = recordRosterReply([{gid:73}, {gid:74, big_farm_status:{steal_lot_count:1,help_count:2}}]);
+  const hint = roster.ranchSummaries[74];
+  assert.deepEqual(hint, {canSteal:true,canHelp:true});
+  f.friendRoster[1].ranchSummary = {...hint, observedAt:roster.at};
+  f.service.observeRoster(roster);
+  f.advance(1000);
+  f.friendRanches.push({ ranch_inst_id:'51', hazards:[{hazard_id:'2', owner:'50', hazard_type:1}],
+    shelves:[{slot_index:0,can_steal:true,lots:[{item_id:'1060001',can_steal:true,remain_num:'2'}]}] });
+  const steal = await f.service.automate();
+  assert.equal(steal.data.action, 'stealFriend');
+  assert.equal(steal.data.friendGid, '74');
+  assert.equal(f.calls.includes('CleanAllRanch'), false);
+  f.friendRanches[0].shelves = [];
+  f.advance(1500);
+  assert.equal((await f.service.automate({help:true})).data.action, 'cleanFriend');
+  assert.equal(f.writes, 2);
+});

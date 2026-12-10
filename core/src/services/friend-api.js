@@ -716,6 +716,7 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
 // at 不变）；空数组 = 权威空表（好友删净）。不改变任何 RPC 与调用语义，
 // 不给其它路径加缓存。
 let rosterSnapshot = null;
+let ranchRosterListener;
 // 单调请求序号：并发 getAllFriends 共享同一快照，慢的旧请求成功回包
 // 不得覆盖更新请求的成功结果（如删好友后新请求拿到空表、旧请求的全表
 // 迟到会把已删好友写回）。只和"最新已成功发布序号"比较：更新的请求
@@ -735,6 +736,7 @@ function recordRosterReply(reply, reqSeq) {
   const friends = Array.isArray(reply) ? reply : extractReplyFriends(reply);
   const names = {};
   const ranchSummaries = {};
+  const ranchExcluded = [];
   try {
     const { noteFriendName } = require('./friend-activity');
     for (const friend of friends) {
@@ -748,17 +750,18 @@ function recordRosterReply(reply, reqSeq) {
   } catch { /* 名字缺失不影响名册快照 */ }
   for (const friend of friends) {
     const gid = toNum(friend?.gid);
-    const ranch = friend?.big_farm_status;
-    if (gid && ranch && (ranch.can_steal === true || ranch.can_help === true)) {
-      ranchSummaries[gid] = { canSteal: ranch.can_steal === true, canHelp: ranch.can_help === true };
-    }
+    if (toNum(friend?.level) === 1 && (friend.name === '小小农夫' || friend.remark === '小小农夫')) ranchExcluded.push(gid);
+    const summary = require('./ranch-patrol').ranchSummary(friend?.big_farm_status);
+    if (gid && (summary?.canSteal || summary?.canHelp)) ranchSummaries[gid] = summary;
   }
   rosterSnapshot = {
     gids: normalizeFriendGids(friends.map(f => f && f.gid)).sort((a, b) => a - b),
     names,
     at: Date.now(),
     ...(Object.keys(ranchSummaries).length && { ranchSummaries }),
+    ...(ranchExcluded.length && { ranchExcluded }),
   };
+  try { ranchRosterListener?.(rosterSnapshot); } catch { /* Ranch scheduling cannot invalidate the farm roster. */ }
   return rosterSnapshot;
 }
 
@@ -1154,6 +1157,7 @@ module.exports = {
   inFriendQuietHours,
   getAllFriends,
   getRosterSnapshot,
+  setRanchRosterListener: listener => { ranchRosterListener = listener; },
   recordRosterReply,
   getApplications,
   acceptFriends,

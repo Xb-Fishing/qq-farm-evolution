@@ -400,10 +400,32 @@ function startDailyRoutineTimer() {
 function canRunRanchAutomation() {
     return isRunning && loginReady && !friendSyncPaused && pauseRemainMsNow() <= 0;
 }
-async function onTimer_ranch_automation() {
-    if (!canRunRanchAutomation()) return;
-    await require('../services/ranch-service').runRanchAutomation();
+let unifiedTickActive = false;
+let ranchRetryAfter = 0;
+function nextRanchWakeAt(now) {
+    try {
+        const due = require('../services/ranch-service').getRanchSchedule().nextAt;
+        if (!Number.isFinite(due)) return Infinity;
+        const auto = getAutomation();
+        let freeAt = ranchRetryAfter;
+        if (auto.farm && auto.harvest && (ownHarvestIsDue(now) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS, now)))
+            freeAt = Math.max(freeAt, ownHarvestDueAt() + 200, now + 1000);
+        if (auto.friend !== false && auto.friend_steal && (stealIsDue(now) || stealIsImminent(1500, now)))
+            freeAt = Math.max(freeAt, nextScheduledStealAt() + 200, now + 1000);
+        return Math.max(due, freeAt);
+    } catch { return Infinity; } // A missing ranch ledger must not interrupt the farm.
 }
+function onRanchScheduleChanged() {
+    if (!unifiedSchedulerRunning || unifiedTickActive || !loginReady) return;
+    const now = Date.now();
+    if (require('../services/ranch-service').getRanchSchedule().help && nextHelpRunAt - now > CONFIG.helpCheckIntervalMax) {
+        nextHelpRunAt = now + randomIntervalMs(CONFIG.helpCheckIntervalMin, CONFIG.helpCheckIntervalMax);
+    }
+    if (Math.min(nextRanchWakeAt(now), nextHelpRunAt) < getIdleProtectionUntil(now)) setIdleProtectionUntil(0);
+    scheduleUnifiedNextTick();
+}
+// Older warm checkpoints restore this interval before refreshing the unified scheduler.
+function retireRanchInterval() { workerScheduler.clear('ranch_automation'); }
 let lastSweetPotatoAutomationFailureAt = 0;
 async function onTimer_sweet_potato_automation() {
     const ws = getWs();
@@ -424,10 +446,9 @@ async function onTimer_sweet_potato_automation() {
     }
 }
 function startRanchAutomationTimer() {
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation);
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
+    retireRanchInterval();
     if (!loginReady) return;
-    if (!workerScheduler.has('ranch_automation'))
-        workerScheduler.setIntervalTask('ranch_automation', 30000, onTimer_ranch_automation);
     if (!workerScheduler.has('sweet_potato_automation'))
         workerScheduler.setIntervalTask('sweet_potato_automation', 30000, onTimer_sweet_potato_automation, { preventOverlap: true });
 }
@@ -559,7 +580,7 @@ async function runFarmTick(autoConfig) {
         const delay = Math.max(normalDelay, ordinarySlowdownFloorMs('farm'));
         nextFarmRunAt = Date.now() + delay;
         logIdleSleep(delay, horizon, { activeMs: effectiveWakeBeforeMs() });
-        armStealWake();
+        if (autoConfig.friend !== false && autoConfig.friend_steal) armStealWake();
         farmTaskRunning = false;
     }
 }
@@ -569,16 +590,19 @@ async function runFarmTick(autoConfig) {
 let helpTaskRunning = false;
 let nextHelpRunAt = 0;
 
-async function runHelpTick(autoConfig) {
+async function runHelpTick(autoConfig, ranch) {
     if (helpTaskRunning || friendSyncPaused) return;
     if (ownHarvestIsDue() || ownHarvestIsImminent(10_000)) return;
     if (stealIsDue() || stealIsImminent(1500)) return;
-    if (!autoConfig.friend_help && !autoConfig.friend_golden_bug) return;
     helpTaskRunning = true;
+    let ranchHelp = false;
 
     try {
         if (autoConfig.friend_help) await checkFriends({ onlyHelp: true });
         if (autoConfig.friend_golden_bug) await runGoldenBugPlacement();
+        ranchHelp = ranch && canRunRanchAutomation() && ranch.getRanchSchedule().help;
+        if (ranchHelp)
+            await ranch.runRanchAutomation({ help: true });
     } catch (err) {
         if (!isTransientNetworkError(err)) {
             log('系统', `帮助巡查执行失败: ${  err.message}`, {
@@ -593,7 +617,7 @@ async function runHelpTick(autoConfig) {
             CONFIG.helpCheckIntervalMax || 35000
         );
         const horizon = nextIdleHorizonMs();
-        const nap = idleNapMs(horizon, patrol, {
+        const nap = ranchHelp ? patrol : idleNapMs(horizon, patrol, {
             maxSleepMs: idleMaxSleepMs(),
             minSleepMs: idleMinSleepMs(),
             activeMs: effectiveWakeBeforeMs(),
@@ -601,7 +625,7 @@ async function runHelpTick(autoConfig) {
         const delay = Math.max(nap, ordinarySlowdownFloorMs('help'));
         nextHelpRunAt = Date.now() + delay;
         logIdleSleep(delay, horizon, { activeMs: effectiveWakeBeforeMs() });
-        armStealWake();
+        if (autoConfig.friend !== false && autoConfig.friend_steal) armStealWake();
         helpTaskRunning = false;
     }
 }
@@ -1070,7 +1094,7 @@ function nextActivityRewardsAt() {
     return Infinity; // The expired season has no automatic deadline.
 }
 
-async function runUnifiedTick() {
+async function runUnifiedTick(ranch) {
     if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
 
     // Own maturity keeps its independent guard; ordinary farm/friend work remains paused.
@@ -1127,9 +1151,10 @@ async function runUnifiedTick() {
 
     // Retired season flags are retained as inert preferences only.
     const shouldActivity = false;
-    if (!shouldFarm && !shouldHelp && !shouldSteal && !shouldActivity && !stealIsImminent(1500)) return;
+    const shouldRanch = ranch && nextRanchWakeAt(now) <= now;
+    if (!shouldFarm && !shouldHelp && !shouldSteal && !shouldActivity && !shouldRanch && !stealIsImminent(1500)) return;
 
-    if (!autoConfig.friend_steal) {
+    if (autoConfig.friend === false || !autoConfig.friend_steal) {
         nextStealRunAt = now + STEAL_IDLE_MS;
         markStealDueAt(0);
     } else if (shouldSteal || stealIsDue()) {
@@ -1143,7 +1168,12 @@ async function runUnifiedTick() {
     }
     if (shouldFarm) await runFarmTick(autoConfig);
     if (pauseRemainMsNow() > 0) return;
-    if (shouldHelp) await runHelpTick(autoConfig);
+    if (shouldHelp) await runHelpTick(autoConfig, ranch);
+    if (ranch && canRunRanchAutomation() && nextRanchWakeAt(Date.now()) <= Date.now()) {
+        await ranch.runRanchAutomation();
+        // Manual confirmations and temporary admission failures can leave a deadline overdue.
+        if (nextRanchWakeAt(Date.now()) <= Date.now()) ranchRetryAfter = Date.now() + randInt(3000, 8000);
+    }
 
 }
 
@@ -1158,11 +1188,12 @@ function scheduleUnifiedNextTick() {
 
     const now = Date.now();
     const activityAt = nextActivityRewardsAt(now);
+    const ranchAt = nextRanchWakeAt(now);
     let pauseRemain = pauseRemainMsNow();
     if (pauseRemain <= 0) {
         const until = planIdleProtection({
             enabled: getFriendQuietHours().idleProtectionEnabled,
-            now, farmAt: Math.min(nextFarmRunAt, activityAt), helpAt: nextHelpRunAt,
+            now, farmAt: Math.min(nextFarmRunAt, activityAt, ranchAt), helpAt: nextHelpRunAt,
             ownDueAt: ownHarvestDueAt(), stealDueAt: resolveStealDueAt(now),
             horizonMs: nextIdleHorizonMs(now), activeMs: effectiveWakeBeforeMs(now),
         });
@@ -1185,7 +1216,7 @@ function scheduleUnifiedNextTick() {
         Number(nextFarmRunAt) || now + 8000,
         Number(nextHelpRunAt) || now + 30000,
         Number(stealAt) || now + STEAL_IDLE_MS,
-        activityAt
+        activityAt, ranchAt
     );
     const waitMs = Math.max(100, nearest - now);
     if (waitMs >= 60_000) {
@@ -2489,8 +2520,11 @@ async function onTimer_own_harvest_guard() {
     }
 
 async function onTimer_unified_next_tick() {
-            try { await runUnifiedTick(); } finally { scheduleUnifiedNextTick(); }
-        }
+    if (unifiedTickActive) return;
+    unifiedTickActive = true;
+    try { await runUnifiedTick(require('../services/ranch-service')); }
+    finally { unifiedTickActive = false; scheduleUnifiedNextTick(); }
+}
 
 function onTimer_mystery_shop_auto_buy_after_save() {
                     return runMysteryShopAutoBuy().catch(() => null);
@@ -2547,8 +2581,8 @@ function onTimer_ws_error_cleanup() {
 
 function bindWorkerSessionState() {
     initializeScheduledRipen();
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation);
-    workerScheduler.bindIntervalTask('ranch_automation', onTimer_ranch_automation);
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
+    workerScheduler.bindIntervalTask('ranch_automation', retireRanchInterval);
     workerScheduler.bindIntervalTask('sweet_potato_automation', onTimer_sweet_potato_automation);
     workerScheduler.bindTimeoutTask('sentinel_strike', runSentinelStrike);
     workerScheduler.bindTimeoutTask('sentinel_pre_enter', onSentinelPreEnterTimer);

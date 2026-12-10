@@ -429,10 +429,7 @@ async function fetchFriendsListOnce(forceRefresh) {
         gold: toNum(friend.gold),
         lastLoginAt: normalizeLastLoginAt(friend.last_login, now),
         ...(ranch && {
-          ranchSummary: {
-            canSteal: Object.hasOwn(ranch, 'can_steal') ? ranch.can_steal === true : null,
-            canHelp: Object.hasOwn(ranch, 'can_help') ? ranch.can_help === true : null,
-          },
+          ranchSummary: require('./ranch-patrol').ranchSummary(ranch),
         }),
         dogId: cachedDog ? cachedDog.dogId : 0,
         dogName: cachedDog ? cachedDog.dogName : '',

@@ -5,7 +5,8 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 const props = defineProps<{ automation: any, state: any, shops: Record<string, any>, loading: boolean, optionsError: string, saving: boolean, policyError: string }>()
 const emit = defineEmits<{ save: [policy: Record<string, any>], retryPolicy: [], load: [shopId: string, force?: boolean] }>()
 const draft = ref<Record<string, any>>({})
-watch(() => props.automation, (value) => {
+watch(() => props.automation?.revision, () => {
+  const value = props.automation
   draft.value = value ? { ...value.policy, smartFeed: value.policy.smartFeed === true, mallGift: value.policy.mallGift === true } : {}
 }, { immediate: true })
 const opened = ref(false)
@@ -122,13 +123,13 @@ const routineActions = [
           <span>启用牧场自动化</span>
         </label>
         <label class="automation-interval">
-          <span>整轮巡检间隔</span>
+          <span>常规轮巡参考间隔</span>
           <input v-model.number="draft.intervalMinutes" type="number" min="2" max="60" required>
           <span class="automation-unit">分钟</span>
         </label>
       </div>
       <p class="automation-note">
-        自家项目轮流巡检。项目较多或请求预算不足时，实际轮巡时间会延长。
+        自家项目按随机间隔轮巡，动物生产、成熟或牧草将耗尽时会提前检查。农场收获和请求预算会影响实际时间。
       </p>
 
       <div class="automation-cards">
@@ -226,8 +227,16 @@ const routineActions = [
           收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友牧场单独计时，每轮巡查一位好友并执行已开启的操作。沿用好友黑名单和静默时段。
+          好友清理跟随农场帮助时段。偷取按好友产物时间和采摘延迟安排，缺少时间的好友分批探访。两项都遵守好友黑名单和静默时段。
         </p>
+        <details v-if="draft.friendSteal" class="automation-note">
+          <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>
+          <div v-for="row in automation.friendMaturities" :key="row.gid">
+            {{ row.name }} · {{ new Date(row.at).toLocaleString() }}
+          </div>
+          <p v-if="!automation.friendMaturities?.length">尚未观察到可定时复查的产物。</p>
+          <BaseButton type="button" size="sm" variant="text" :disabled="saving" @click="emit('retryPolicy')">刷新复查时间</BaseButton>
+        </details>
       </fieldset>
 
       <div class="automation-rule-list">

@@ -35,9 +35,10 @@ test.after(() => {
   }
 });
 function fixture(initialPolicy = {}) {
+  const maturities = [];
   const posts = []; let read = async () => ({ data: { ok: true, data: state() } }); let prepare; let operate; let acknowledge; let cancel;
   const api = {
-    get: async (url, config) => url.endsWith('/automation') ? { data: { ok: true, data: { policy: { ...DEFAULT_POLICY, ...initialPolicy }, targetTypes, revision: 0 } } } : read(url, config),
+    get: async (url, config) => url.endsWith('/automation') ? { data: { ok: true, data: { policy: { ...DEFAULT_POLICY, ...initialPolicy }, targetTypes, revision: 0, friendMaturities: [...maturities] } } } : read(url, config),
     post: async (url, body, config) => {
       posts.push({ url, body, config });
       if (url.endsWith('/prepare')) return prepare ? prepare() : { data: { ok: true, data: { id: 'synthetic-quote', label: '牧场生产', count: 1, costItems: [], expiresAt: Date.now() + 60000 } } };
@@ -60,7 +61,7 @@ function fixture(initialPolicy = {}) {
   const root = h.makeNode('root'); roots.push(root);
   const mount = id => h.render(h.vue.h(Panel, { accountId: id }), root);
   mount('account-a');
-  return { root, store, posts, mount, read: fn => { read = fn; }, prepare: fn => { prepare = fn; }, operate: fn => { operate = fn; }, acknowledge: fn => { acknowledge = fn; }, cancel: fn => { cancel = fn; } };
+  return { root, store, posts, mount, maturities, read: fn => { read = fn; }, prepare: fn => { prepare = fn; }, operate: fn => { operate = fn; }, acknowledge: fn => { acknowledge = fn; }, cancel: fn => { cancel = fn; } };
 }
 const button = (root, label) => h.buttonsOf(root).find(x => h.textOf(x).includes(label));
 const giftReward = { id: '80021', name: '无机罐头（1小时）', count: '5' };
@@ -412,6 +413,25 @@ test('ranch sale and friend switches are initially disabled and save as independ
   assert.equal(saved.body.sellProducts, true);
   assert.equal(saved.body.friendSteal, false);
   assert.equal(saved.body.friendClean, true);
+});
+
+test('refreshing observed friend production times preserves an unsaved ranch policy', async () => {
+  const f = fixture({ friendSteal: true });
+  await h.flush();
+  assert.match(h.textOf(f.root), /尚未观察到/);
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  const option = h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === '自动帮好友清理牧场')[0];
+  h.findAll(option, node => node.tag === 'input')[0].props['onUpdate:modelValue'](true);
+  const at = Date.parse('2026-12-10T12:00:00Z');
+  f.maturities.push({ gid: '74', name: '牧友甲', at });
+  h.click(button(f.root, '刷新复查时间'));
+  await h.flush();
+  assert.ok(h.textOf(f.root).includes('牧友甲'));
+  assert.ok(h.textOf(f.root).includes(new Date(at).toLocaleString()));
+  assert.equal(f.posts.length, 0);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  assert.equal(f.posts.at(-1).body.friendClean, true);
 });
 
 test('real ranch panel prepares then confirms once; free and paid automation preferences save for selected account', async () => {

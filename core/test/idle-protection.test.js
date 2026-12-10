@@ -125,7 +125,8 @@ test('real unified scheduling converts a long nap to protection and resumes at i
   const ctx = {
     unifiedSchedulerRunning: true, loginReady: true, Date: { now: () => now },
     nextFarmRunAt: now + 180_000, nextHelpRunAt: now + 240_000,
-    nextActivityRewardsAt: () => now + 86400_000,
+    nextActivityRewardsAt: () => now + 86400_000, nextRanchWakeAt: () => Infinity,
+    unifiedTickActive: false, require: () => ({}),
     pauseRemainMsNow: () => Math.max(0, protectedUntil - now),
     getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
     setIdleProtectionUntil: n => { protectedUntil = n; }, planIdleProtection: protection.planIdleProtection,
@@ -141,6 +142,54 @@ test('real unified scheduling converts a long nap to protection and resumes at i
   assert.equal(scheduled.delay, 180_000); assert.equal(protectedUntil, now + 180_000);
   assert.equal(ran, 0); now += 180_000;
   await scheduled.fn(); assert.equal(ran, 1); assert.equal(scheduled.delay, 8000);
+});
+
+test('the unified timer wakes at ranch maturity and runs ranch cleanup on the configured farm help turns', async () => {
+  let now = 100_000;
+  let ranchAt = now + 3500;
+  let scheduled;
+  const calls = [];
+  const automation = { friend: true, friend_steal: false, friend_help: true };
+  const ranch = {
+    getRanchSchedule: () => ({ nextAt: ranchAt, help: true }),
+    async runRanchAutomation(opportunity) {
+      calls.push(opportunity?.help ? 'ranch-help' : 'ranch-due');
+      if (!opportunity?.help) ranchAt = Infinity;
+    },
+  };
+  const ctx = {
+    require: () => ranch, Date: { now: () => now }, CONFIG: { helpCheckIntervalMin: 8000, helpCheckIntervalMax: 16000 },
+    unifiedSchedulerRunning: true, loginReady: true, isRunning: true, unifiedTickActive: false, helpTaskRunning: false,
+    friendSyncPaused: false, ranchRetryAfter: 0, nextFarmRunAt: now + 300_000, nextHelpRunAt: now + 5000,
+    getAutomation: () => automation, nextActivityRewardsAt: () => Infinity, pauseRemainMsNow: () => 0,
+    getFriendQuietHours: () => ({ idleProtectionEnabled: true }), planIdleProtection: protection.planIdleProtection,
+    workerScheduler: { clear() {}, setTimeoutTask: (_key, delay, fn) => { scheduled = { delay, fn }; } },
+    ownHarvestDueAt: () => 0, ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false,
+    stealIsDue: () => false, stealIsImminent: () => false, nextScheduledStealAt: () => 0, resolveStealDueAt: () => 0,
+    armOwnHarvestGuard() {}, markStealDueAt() {}, markIdleQuietUntil() {}, pauseAceReports() {}, resumeAceReports() {},
+    nextIdleHorizonMs: () => 3_600_000, effectiveWakeBeforeMs: () => 600_000, ordinarySlowdownFloorMs: () => 0,
+    STEAL_IDLE_MS: 86_400_000, logIdleSleep() {}, isTransientNetworkError: () => false,
+    randomIntervalMs(min, max) { assert.deepEqual([min, max], [8000, 16000]); return 12000; },
+    checkFriends({ onlyHelp }) { assert.equal(onlyHelp, true); calls.push('farm-help'); },
+  };
+  vm.createContext(ctx);
+  const names = ['canRunRanchAutomation', 'nextRanchWakeAt', 'runUnifiedTick', 'runHelpTick', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'];
+  vm.runInContext(names.map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+  ctx.scheduleUnifiedNextTick();
+  assert.equal(scheduled.delay, 3500);
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.deepEqual(calls, ['ranch-due']);
+  assert.equal(scheduled.delay, 1500);
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.deepEqual(calls, ['ranch-due', 'farm-help', 'ranch-help']);
+  assert.equal(scheduled.delay, 12000);
+  automation.friend_help = false;
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.deepEqual(calls, ['ranch-due', 'farm-help', 'ranch-help', 'ranch-help']);
+  assert.equal(scheduled.delay, 12000);
 });
 
 test('queued push fast-lane rechecks protection before harvest, with normal behavior restored afterward', async () => {

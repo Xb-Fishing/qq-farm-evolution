@@ -34,7 +34,8 @@ test('updates persisted and runtime client versions only when they differ', () =
       return next;
     },
   };
-  const gateway = { code: 'abc', clientVersion: '1.13.2.9_20260723' };
+  assert.equal(syncGatewayClientVersion({ clientVersion: '1.17.0.4_20261117' }, store, () => assert.fail()), false);
+  const gateway = { code: 'abc', clientVersion: '1.18.1.1_20261210' };
   assert.equal(syncGatewayClientVersion(gateway, store, next => runtime = next), true);
   assert.equal(saved.clientVersion, gateway.clientVersion);
   assert.equal(runtime.clientVersion, gateway.clientVersion);

@@ -1,6 +1,6 @@
 const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}(?:_\d{8})?$/;
 // QQ build metadata and the WeChat client version are maintained independently.
-const VERIFIED_CLIENT_VERSION = '1.17.0.4_20261117';
+const VERIFIED_CLIENT_VERSION = require('../gameConfig/GameClientReference.json').version;
 // 微信侧界面显示 1.18.0.7，但连接参数必须带构建日期的 1.18.0.6_20261201
 // （裸 1.18.0.7 会被网关按 code=10「客户端版本过低」踢下线）。
 const WECHAT_CLIENT_VERSION = '1.18.0.6_20261201';
@@ -10,8 +10,11 @@ function platformVersion(platform) {
 }
 function configuredClientVersion(platform, settings) {
   const value = settings?.clientVersion;
-  if (!validClientVersion(value) || (settings.platform && settings.platform !== platform)) return platformVersion(platform);
-  if (platform === 'wx' && (value === VERIFIED_CLIENT_VERSION || value === WECHAT_UI_VERSION)) return WECHAT_CLIENT_VERSION;
+  const baseline = platformVersion(platform);
+  if (!validClientVersion(value) || (settings.platform && settings.platform !== platform)) return baseline;
+  // Settings from an older installation can contain the pre-upgrade QQ build
+  // or the version displayed by the miniapp without its connection build date.
+  if (value === WECHAT_UI_VERSION || compareClientVersions(value, baseline) < 0) return baseline;
   return value;
 }
 function isVersionKickout(code, reason) {

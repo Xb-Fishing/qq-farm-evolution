@@ -42,7 +42,7 @@ async function readFriend(gid?: string) {
         const id = String(row?.gid || '')
         if (!/^[1-9]\d*$/.test(id) || (typeof row.gid === 'number' && !Number.isSafeInteger(row.gid)))
           return []
-        // 农场好友列表已带牧场摘要（big_farm_status）；只有标记为可偷/可清理的好友才进快照。
+        // 好友列表保留全部候选，带牧场操作提示的好友排在前面。
         const summary = row?.ranchSummary
         return [{
           gid: id,
@@ -386,7 +386,7 @@ defineExpose({ refresh })
         当前账号没有好友。
       </p>
       <p v-if="friendLoaded && friendOptions.length" class="mt-2 text-sm text-gray-500">
-        好友列表标记：可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人，巡查时会优先访问这些好友，不必逐个遍历。
+        可偷 {{ friendSummary.steal }} 人 · 可清理 {{ friendSummary.clean }} 人。巡查优先处理已到点或有提示的好友，其余好友轮流查看。
       </p>
       <div v-if="friendState" class="mt-2 flex flex-wrap gap-2">
         <BaseButton :disabled="ranch.blocked || friendBusy || !friendState.stealCount" @click="ranch.prepare('stealFriend', { hostGid: friendState.host })">

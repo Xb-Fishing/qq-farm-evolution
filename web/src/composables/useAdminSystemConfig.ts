@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import api from '@/api'
+import gameClientReference from '../../../core/src/gameConfig/GameClientReference.json'
 
 export interface SystemConfig {
   serverUrl: string
@@ -40,7 +41,7 @@ interface UseAdminSystemConfigOptions {
 
 const defaultSystemConfigValues: SystemConfig = {
   serverUrl: 'wss://gate-obt.nqf.qq.com/prod/ws',
-  clientVersion: '1.17.0.4_20261117',
+  clientVersion: gameClientReference.version,
   platform: 'qq',
   os: 'iOS',
 }

@@ -273,6 +273,7 @@ function normalizeState(raw, nowMs = Date.now()) {
                         canProduce: animal.can_deliver === true, canHarvest: animal.can_harvest === true,
                         canFeed: animal.can_feed === true, canRelease: animal.can_donate === true,
                         grassBlocked: animal.grass_blocked === true, producing: animal.producing === true, limitedCanUsed: animal.limited_can_used === true,
+                        deliveringUntilMs: optionalTime(animal.delivering_until_ms, '生产结束时间'),
                         produceCount: animal.produce_count, maxProduceCount: cfg?.max_produce_count ?? null,
                         infantReadyAtMs: optionalTime(animal.infant_ready_at_ms, '动物阶段时间'), growReadyAtMs: optionalTime(animal.grow_ready_at_ms, '动物阶段时间'),
                         produceReadyAtMs: optionalTime(animal.produce_ready_at_ms, '动物阶段时间'), matureReadyAtMs: optionalTime(animal.mature_ready_at_ms, '动物阶段时间'),

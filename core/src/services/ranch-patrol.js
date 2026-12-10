@@ -1,0 +1,172 @@
+'use strict';
+
+const SUMMARY_MAX_AGE_MS = 90_000;
+
+function ranchSummary(status) {
+  if (!status) return undefined;
+  const flag = (key, count) => Number(status[count]) > 0 || (Object.hasOwn(status, key) ? status[key] === true : null);
+  return { canSteal: flag('can_steal', 'steal_lot_count'), canHelp: flag('can_help', 'help_count') };
+}
+
+function firstFuture(values, now) {
+  let earliest = Infinity;
+  for (const value of values) {
+    const at = Number(value);
+    if (Number.isSafeInteger(at) && at > now && at < earliest) earliest = at;
+  }
+  return earliest;
+}
+
+function ownDeadline(snapshot, policy, now) {
+  let next = { at: Infinity };
+  function consider(key, value) {
+    const at = Number(value);
+    if (Number.isSafeInteger(at) && at > now && at < next.at) next = { key, at };
+  }
+  for (const animal of snapshot.animals) {
+    if (animal.grassBlocked) continue;
+    if (policy.produce) consider('produce', animal.produceReadyAtMs);
+    if (policy.harvest) consider('harvest', animal.matureReadyAtMs);
+    if (policy.harvest || policy.produce) {
+      const key = policy.harvest ? 'harvest' : 'produce';
+      consider(key, animal.deliveringUntilMs);
+      if (!(policy.produce && Number(animal.produceReadyAtMs) > now)
+        && !(policy.harvest && Number(animal.matureReadyAtMs) > now))
+        consider(key, firstFuture([animal.infantReadyAtMs, animal.growReadyAtMs], now));
+    }
+  }
+  if (policy.smartFeed || policy.grassEnabled) {
+    const key = policy.smartFeed ? 'smartFeed' : 'grassEnabled';
+    for (const room of snapshot.facilities) {
+      consider(key, room.ranch?.grass?.emptyAtMs);
+      if (Number(room.feed?.remainingSec) > 0) consider(key, now + Number(room.feed.remainingSec) * 1000);
+    }
+  }
+  return next;
+}
+
+// All deadlines are server milliseconds. Roster evidence is stamped by the local
+// clock, so only compare its age and observation order on that clock.
+function createFriendPatrol({ now, wallNow, stealDelay }) {
+  const visits = new Map();
+  let targetedTurns = 0;
+
+  function observe(friend) {
+    const at = now();
+    const prior = visits.get(friend.host);
+    const animals = friend.detail.ranches.flatMap(room => room.animals).filter(animal => !animal.grass_blocked);
+    const maturesAt = firstFuture(animals.map(animal => {
+      const product = firstFuture([animal.delivering_until_ms, animal.produce_ready_at_ms, animal.mature_ready_at_ms], at);
+      return Number.isFinite(product) ? product : firstFuture([animal.infant_ready_at_ms, animal.grow_ready_at_ms], at);
+    }), at);
+    const shelves = new Map();
+    for (const offer of friend.stealable) {
+      const key = shelfKey(offer);
+      const previous = prior?.shelves.get(key);
+      // No creation timestamp is supplied for a shelf. A new batch starts
+      // its delay at first sight, including a batch added to an existing shelf.
+      const batch = offer.batch;
+      shelves.set(key, { batch, since: previous?.batch === batch ? previous.since : at });
+    }
+    visits.set(friend.host, { name: friend.name, checkedAt: at, wallAt: wallNow(), maturesAt, shelves,
+      canHelp: friend.hazards.length > 0 });
+  }
+
+  function shelfKey(offer) { return `${offer.ranchId}:${offer.slot}`; }
+
+  function eligibleShelf(gid, offer) {
+    const shelf = visits.get(gid)?.shelves.get(shelfKey(offer));
+    return shelf && shelf.batch === offer.batch && shelf.since + stealDelay() <= now();
+  }
+
+  function consume(gid, action, offers) {
+    const visit = visits.get(gid);
+    if (!visit) return;
+    if (action === 'stealFriend') for (const offer of offers) visit.shelves.delete(shelfKey(offer));
+    if (action === 'cleanFriend') visit.canHelp = false;
+  }
+
+  function unavailable(gid) {
+    visits.set(gid, { checkedAt: now(), wallAt: wallNow(), maturesAt: Infinity, shelves: new Map(), canHelp: false });
+  }
+
+  function retain(candidates) {
+    const gids = new Set(candidates.map(row => row.gid));
+    for (const gid of visits.keys()) if (!gids.has(gid)) visits.delete(gid);
+  }
+
+  function stealAt(visit, delay) {
+    if (!visit) return Infinity;
+    let earliest = visit.maturesAt;
+    for (const shelf of visit.shelves.values()) earliest = Math.min(earliest, shelf.since + delay);
+    return earliest;
+  }
+
+  function nextStealAt() {
+    let due = Infinity;
+    if (!visits.size) return due;
+    const delay = stealDelay();
+    for (const visit of visits.values()) due = Math.min(due, stealAt(visit, delay));
+    return due;
+  }
+
+  function select(candidates, cursor, { steal, help, discover }, revisitMs) {
+    const at = now();
+    const local = wallNow();
+    const delay = steal ? stealDelay() : 0;
+    let bestRank = Infinity;
+    let selected;
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const index = (cursor + offset) % candidates.length;
+      const row = candidates[index];
+      const visit = visits.get(row.gid);
+      const hint = row.ranchSummary;
+      const age = local - hint?.observedAt;
+      const fresh = age >= 0 && age <= SUMMARY_MAX_AGE_MS && (!visit || hint.observedAt > visit.wallAt);
+      const due = stealAt(visit, delay);
+      const signaled = (help && (visit?.canHelp || (fresh && hint.canHelp)))
+        || (steal && fresh && hint.canSteal && !visit?.shelves.size);
+      const scout = discover && (!visit || (at - visit.checkedAt >= revisitMs && !(steal && Number.isFinite(due))));
+      let rank;
+      if (steal && due <= at) rank = 0;
+      else if (signaled) rank = targetedTurns < 3 ? 1 : 2;
+      else if (scout) rank = targetedTurns < 3 ? 2 : 1;
+      else continue;
+      if (rank < bestRank) {
+        bestRank = rank;
+        selected = { target: row, nextCursor: (index + 1) % candidates.length, scouting: scout && !signaled && rank !== 0 };
+        if (rank === 0) break;
+      }
+    }
+    return selected || { target: null, nextCursor: cursor };
+  }
+
+  function upcoming() {
+    const delay = stealDelay();
+    return [...visits].flatMap(([gid, visit]) => {
+      const due = stealAt(visit, delay);
+      return Number.isFinite(due) ? [{ gid, name: visit.name || gid, at: wallNow() + due - now() }] : [];
+    }).sort((a, b) => a.at - b.at);
+  }
+
+  function finishTurn(scouting) { targetedTurns = scouting ? 0 : Math.min(3, targetedTurns + 1); }
+
+  // Persist only predicted animal transitions. A confirmed shelf is read again
+  // on the new connection before it can authorize any operation.
+  function transitions() {
+    return [...visits].filter(([, visit]) => Number.isFinite(visit.maturesAt))
+      .map(([gid, visit]) => ({ gid, at: visit.maturesAt, name: visit.name }));
+  }
+  function reset(saved) {
+    visits.clear();
+    targetedTurns = 0;
+    for (const row of Array.isArray(saved) ? saved : []) {
+      if (!/^[1-9]\d{0,18}$/.test(row?.gid) || !Number.isSafeInteger(row.at) || row.at < now() - SUMMARY_MAX_AGE_MS) continue;
+      visits.set(row.gid, { maturesAt: row.at, name: String(row.name || row.gid).slice(0, 60), checkedAt: 0,
+        wallAt: 0, shelves: new Map(), canHelp: false });
+    }
+  }
+  return { observe, consume, unavailable, retain, select, finishTurn, nextStealAt, upcoming, eligibleShelf, transitions, reset };
+}
+
+module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, createFriendPatrol };

@@ -3,6 +3,7 @@ const process = require('node:process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { configuredClientVersion } = require('../runtime/client-runtime-version');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
@@ -1116,7 +1117,7 @@ function loadGlobalConfig() {
         if (data.systemConfig && typeof data.systemConfig === 'object') {
             globalConfig.systemConfig = {
                 serverUrl: String(data.systemConfig.serverUrl || '').trim(),
-                clientVersion: String(data.systemConfig.clientVersion || '').trim(),
+                clientVersion: configuredClientVersion(data.systemConfig.platform || 'qq', data.systemConfig),
                 platform: String(data.systemConfig.platform || 'qq').trim(),
                 os: String(data.systemConfig.os || 'iOS').trim()
             };
@@ -2285,7 +2286,7 @@ function setSystemConfig(config) {
     if (!config || typeof config !== 'object') return null;
     globalConfig.systemConfig = {
         serverUrl: String(config.serverUrl || '').trim(),
-        clientVersion: String(config.clientVersion || '').trim(),
+        clientVersion: configuredClientVersion(config.platform || 'qq', config),
         platform: String(config.platform || 'qq').trim(),
         os: String(config.os || 'iOS').trim()
     };

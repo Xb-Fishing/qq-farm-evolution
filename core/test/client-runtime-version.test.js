@@ -16,9 +16,9 @@ test('strict version envelope rejects unrelated data, stale changed versions and
  assert.equal(prepareClientRuntime(envelope(21),{...context,currentVersion:'1.18.0.8_20300101'}).apply,false,'server upgrade is not downgraded');
  assert.ok(compareClientVersions('1.16.3.8_20261028',old)>0);assert.equal(compareClientVersions('1.16.3_20261028','1.16.3.0_20261028'),0);
 });
-async function adapterFixture(savedVersion=old){
+async function adapterFixture(savedVersion=old, platform='wx'){
  const file=path.resolve(__dirname,'../src/runtime/session-game-adapter.js');const req=createRequire(file);const socket={readyState:1};const calls=[];
- const account={id:'fixture-account',platform:'wx',sessionGeneration:'fixture-binding'};const config={CONFIG:{clientVersion:old,platform:'qq'},updateRuntimeConfig:value=>{assert.deepEqual(Object.keys(value),['clientVersion']);config.CONFIG.clientVersion=value.clientVersion;calls.push(['version',value.clientVersion]);}};
+ const account={id:'fixture-account',platform,sessionGeneration:'fixture-binding'};const config={CONFIG:{clientVersion:old,platform:'qq'},updateRuntimeConfig:value=>{assert.deepEqual(Object.keys(value),['clientVersion']);config.CONFIG.clientVersion=value.clientVersion;calls.push(['version',value.clientVersion]);}};
  let fail=false;const store={getConfigSnapshot:()=>({requestPolicy:{enabled:true,total60s:80,friend60s:80,method60s:30}}),getSystemConfig:()=>({clientVersion:savedVersion}),getAccounts:()=>({accounts:[account]}),getFriendQuietHours:()=>({}),applyConfigSnapshot:(value)=>{if(fail)throw Error('synthetic store failure');assert.equal(Object.hasOwn(value,'__clientRuntime'),false);calls.push(['store',value]);}};
  const network={networkEvents:new EventEmitter(),getWs:()=>socket,isConnected:()=>true,getUserState:()=>({}),setSessionTransportHooks(){},stopNetwork(){throw Error('must not close connection');},connect(){throw Error('must not reconnect');}};
  const replacements={'../utils/network':network,'../config/config':config,'../models/store':store,'../services/stats':{},'../services/status':{setStatusPlatform(){},setRecordGoldExpHook(){}},'../services/request-governor':req('../services/request-governor'),'../utils/idle-protection':{setIdleProtectionUntil(){}},'../utils/utils':{setLogHook(){},getServerClockSnapshot:()=>({})},'../utils/proto':{loadProto:async()=>{},getRoot:()=>({})}};
@@ -27,10 +27,11 @@ async function adapterFixture(savedVersion=old){
  const adapter=await mod.exports.createSessionGameAdapter({account});return{adapter,config,calls,socket,fail:value=>{fail=value;},network};
 }
 test('native adapter loads saved version before login and normal config_sync updates only version after successful store application',async()=>{
- const f=await adapterFixture('1.15.0.1_20261001');assert.equal(f.config.CONFIG.clientVersion,'1.15.0.1_20261001');f.calls.length=0;
- try{f.fail(true);assert.throws(()=>f.adapter.syncConfig({__clientRuntime:envelope(10)}),/store failure/);assert.equal(f.config.CONFIG.clientVersion,'1.15.0.1_20261001');
- f.fail(false);const applied=f.adapter.syncConfig({__clientRuntime:envelope(9),automation:{task:false}});assert.equal(f.config.CONFIG.clientVersion,target);assert.deepEqual(f.calls.map(row=>row[0]),['store','version']);assert.equal(f.network.getWs(),f.socket);assert.equal(f.adapter.syncConfig({__clientRuntime:envelope(10),automation:{task:false}}).__revision,applied.__revision,'metadata-only refresh does not invalidate ordinary game requests');
- f.adapter.syncConfig({automation:{task:false}});assert.equal(f.config.CONFIG.clientVersion,target,'legacy configuration never resets the physical version');}finally{f.adapter.dispose();}
+ const newer='1.18.1.1_20261210';
+ const f=await adapterFixture('1.15.0.1_20261001');assert.equal(f.config.CONFIG.clientVersion,target);f.calls.length=0;
+ try{f.fail(true);assert.throws(()=>f.adapter.syncConfig({__clientRuntime:envelope(10)}),/store failure/);assert.equal(f.config.CONFIG.clientVersion,target);
+ f.fail(false);const applied=f.adapter.syncConfig({__clientRuntime:envelope(9,newer),automation:{task:false}});assert.equal(f.config.CONFIG.clientVersion,newer);assert.deepEqual(f.calls.map(row=>row[0]),['store','version']);assert.equal(f.network.getWs(),f.socket);assert.equal(f.adapter.syncConfig({__clientRuntime:envelope(10,newer),automation:{task:false}}).__revision,applied.__revision,'metadata-only refresh does not invalidate ordinary game requests');
+ f.adapter.syncConfig({automation:{task:false}});assert.equal(f.config.CONFIG.clientVersion,newer,'legacy configuration never resets the physical version');}finally{f.adapter.dispose();}
 });
 test('real manager snapshot includes configured version bound to the account; normal system-config save broadcasts after persistence',()=>{
  const base=require('../src/models/store');const account={id:'fixture-account',platform:'wx'};base.setSystemConfig({clientVersion:target});
@@ -54,4 +55,24 @@ test('version rejection and platform-specific defaults are kept distinct', () =>
  assert.equal(isVersionKickout(10,''), true);
  assert.equal(isVersionKickout(undefined,'客户端版本过低，请升级到最新版本。'), true);
  assert.equal(isVersionKickout(1,'已在其他终端登录'), false);
+});
+
+test('QQ first login upgrades old installations and honors a newer QQ build across manager and physical host', async () => {
+ const { configuredClientVersion } = require('../src/runtime/client-runtime-version');
+ const current = '1.18.0.6_20261201', newer = '1.18.1.1_20261210';
+ for (const saved of [null, { clientVersion: old }, { platform: 'qq', clientVersion: '1.17.0.4_20261117' },
+   { platform: 'qq', clientVersion: '1.18.0.7' }, { platform: 'wx', clientVersion: newer }])
+   assert.equal(configuredClientVersion('qq', saved), current);
+ assert.equal(configuredClientVersion('qq', {platform:'qq',clientVersion:newer}), newer);
+ const store = require('../src/models/store');
+ const accounts = [{id:'qq-test',platform:'qq'}, {id:'wx-test',platform:'wx'}];
+ const runtime = require('../src/runtime/runtime-state').createRuntimeState({store:{...store,getAccounts:()=>({accounts})}});
+ store.setSystemConfig({platform:'qq',clientVersion:'1.17.0.4_20261117'});
+ assert.equal(store.getSystemConfig().clientVersion, current);
+ store.setSystemConfig({platform:'wx',clientVersion:newer});
+ assert.equal(runtime.buildConfigSnapshotForAccount('qq-test').__clientRuntime.clientVersion, current);
+ assert.equal(runtime.buildConfigSnapshotForAccount('wx-test').__clientRuntime.clientVersion, newer);
+ const host = await adapterFixture('1.17.0.4_20261117', 'qq');
+ try { assert.equal(host.config.CONFIG.platform, 'qq'); assert.equal(host.config.CONFIG.clientVersion, current); }
+ finally { host.adapter.dispose(); }
 });

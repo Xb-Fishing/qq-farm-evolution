@@ -6,15 +6,15 @@ const { createGameSceneCoordinator } = require('./game-scene-coordinator');
 
 // 牧场让位判定。免打扰/待机保护期间偷菜调度不会运行，过期的 steal due
 // 只反映"本来该偷了但被暂停"，不能让牧场整夜无法进入。
-function ranchPriorityReasons({ behavior, ownQuietActive, paused, urgent, withinMs }) {
+function ranchPriorityReasons({ behavior, ownQuietActive, paused, stealEnabled = true, urgent, withinMs }) {
   const harvestDue = behavior.ownHarvestIsDue();
-  const stealDue = !paused && behavior.stealIsDue();
+  const stealDue = stealEnabled && !paused && behavior.stealIsDue();
   return [
     ownQuietActive && 'own_harvest_active',
     harvestDue && 'harvest_due',
     !harvestDue && behavior.ownHarvestIsImminent(withinMs) && 'harvest_imminent',
     stealDue && 'steal_due',
-    !paused && !stealDue && behavior.stealIsImminent(withinMs) && 'steal_imminent',
+    stealEnabled && !paused && !stealDue && behavior.stealIsImminent(withinMs) && 'steal_imminent',
     urgent && 'urgent',
   ].filter(Boolean);
 }
@@ -45,13 +45,17 @@ function bindRanchScene(options) {
     priority: ms => {
       const behavior = require('../utils/behavior');
       let paused = false;
+      let stealEnabled = true;
       try {
         // 免打扰/待机保护期间偷菜调度不会执行，过期的 steal due 不能整夜压住牧场。
-        paused = require('../models/store').getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0;
+        const store = require('../models/store');
+        paused = store.getPauseRemainMs(account) > 0;
+        const automation = store.getAutomation(account);
+        stealEnabled = automation.friend && automation.friend_steal;
       } catch { /* 读不到暂停状态时保持原有让位逻辑 */ }
       return ranchPriorityReasons({
         behavior, ownQuietActive: require('../services/own-quiet-priority').isActive(),
-        paused, urgent: options.urgent?.() === true, withinMs: ms,
+        paused, stealEnabled, urgent: options.urgent?.() === true, withinMs: ms,
       }).length > 0;
     },
     scheduleRecovery: (callback, delay) => {

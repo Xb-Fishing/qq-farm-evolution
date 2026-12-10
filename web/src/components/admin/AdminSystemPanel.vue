@@ -224,7 +224,7 @@ function handleLogoFileChange(event: Event) {
             v-model="localSystemConfig.clientVersion"
             label="客户端版本"
             type="text"
-            :placeholder="localSystemConfig.platform === 'wx' ? '1.18.0.7' : '1.17.0.4_20261117'"
+            :placeholder="gameClientReference.version"
             class="col-span-2"
           />
           <div class="flex flex-col gap-1.5">

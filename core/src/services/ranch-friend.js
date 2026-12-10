@@ -28,7 +28,8 @@ function describe(entry, detail, host, self) {
       const lots = shelf.lots.filter(lot => lot.can_steal && BigInt(model.decimal(lot.remain_num)) > 0n
         && !lot.stealers.some(gid => String(gid) === self));
       if (lots.length) stealable.push({ ranchId, slot: shelf.slot_index,
-        items: [...new Set(lots.map(lot => model.positiveId(lot.item_id)))].sort() });
+        items: [...new Set(lots.map(lot => model.positiveId(lot.item_id)))].sort(),
+        batch: lots.map(lot => [lot.item_id, lot.animal_id, lot.base_num, lot.remain_num].join(':')).sort().join(',') });
     }
     for (const hazard of ranch.hazards) {
       const hazardId = model.positiveId(hazard.hazard_id);
@@ -56,7 +57,7 @@ function plan(action, data) {
     ? { host_gid: data.host, targets: targets.map(row => ({ ranch_inst_id: row.ranchId, slot_index: row.slot })) }
     : { host_gid: data.host, ranch_inst_ids: [...new Set(targets.map(row => row.ranchId))] };
   return { action, label, route: steal ? 'stealFriend' : 'clean', payload, count: targets.length,
-    resultKeys, friendOffers: targets, costItems: [], expectedRewards: [] };
+    resultKeys, friendOffers: steal ? targets.map(({ ranchId, slot, items }) => ({ ranchId, slot, items })) : targets, costItems: [], expectedRewards: [] };
 }
 
 function verify(plan, reply) {

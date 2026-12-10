@@ -163,8 +163,10 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
     network[method] = (...args) => command(`network.${method}`, args);
   network.applyServerVersionInfo = info => {
     const version = network.extractServerClientVersion(info);
-    if (version) require('../config/config').CONFIG.clientVersion = version;
-    return Boolean(version);
+    const config = require('../config/config').CONFIG;
+    if (!version || require('./client-runtime-version').configuredClientVersion(config.platform, { clientVersion: version }) !== version) return false;
+    config.clientVersion = version;
+    return true;
   };
   const stats = {};
   for (const method of STATS_METHODS) stats[method] = (...args) => (STATS_READ_METHODS.has(method) ? query : command)(`stats.${method}`, args);
