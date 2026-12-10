@@ -1233,10 +1233,10 @@ function scheduleUnifiedNextTick() {
     const activityAt = nextActivityRewardsAt(now);
     const checks = farmCheckTimes(now);
     let pauseRemain = pauseRemainMsNow();
-    if (pauseRemain <= 0 && getFriendQuietHours().idleProtectionEnabled) {
+    if (pauseRemain <= 0 && getFriendQuietHours().idleProtectionEnabled === true) {
         const ranch = ranchScheduler.getRanchSchedule();
         const until = planIdleProtection({
-            enabled: true,
+            enabled: !ranchScheduler.isRunning(),
             now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, activityAt),
             helpAt: Math.min(checks.helpAt, checks.helpExpCapped ? Infinity : ranch.helpAt),
             ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, ranch.knownStealAt ?? Infinity),

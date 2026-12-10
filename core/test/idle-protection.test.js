@@ -121,13 +121,13 @@ test('a pause beginning during encoding cancels the queued send and clears callb
 });
 
 test('real unified scheduling converts a long nap to protection and resumes at its deadline', async () => {
-  let now = Date.now(); let scheduled; let ran = 0; let protectedUntil = 0;
+  let now = Date.now(); let scheduled; let ran = 0; let protectedUntil = 0; let ranchBusy = true;
   const ctx = {
     unifiedSchedulerRunning: true, loginReady: true, Date: { now: () => now },
     nextFarmRunAt: now + 180_000, helpRetryAt: 0, nextHelpRunAt: now + 240_000,
     nextActivityRewardsAt: () => now + 86400_000, getAutomation: () => ({ friend_steal: true }), stealIsImminent: () => false,
     unifiedTickActive: false, hasPartialFriendStealTimes: () => false,
-    ranchScheduler: { getRanchSchedule: () => ({ farmAt: Infinity, helpAt: Infinity, stealAt: Infinity }), farmTurnEnded() {} },
+    ranchScheduler: { isRunning: () => ranchBusy, getRanchSchedule: () => ({ farmAt: Infinity, helpAt: Infinity, stealAt: Infinity }), farmTurnEnded() {} },
     pauseRemainMsNow: () => Math.max(0, protectedUntil - now),
     getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
     setIdleProtectionUntil: n => { protectedUntil = n; }, planIdleProtection: protection.planIdleProtection,
@@ -139,6 +139,9 @@ test('real unified scheduling converts a long nap to protection and resumes at i
     runUnifiedTick: async () => { ran++; ctx.nextFarmRunAt = now + 8000; ctx.nextHelpRunAt = now + 30_000; },
   };
   vm.createContext(ctx); vm.runInContext(['helpExperienceCapped', 'farmCheckTimes', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'].map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+  ctx.scheduleUnifiedNextTick();
+  assert.equal(protectedUntil, 0, "an in-flight ranch turn must finish before an account-wide idle pause");
+  ranchBusy = false;
   ctx.scheduleUnifiedNextTick();
   assert.equal(scheduled.delay, 180_000); assert.equal(protectedUntil, now + 180_000);
   assert.equal(ran, 0); now += 180_000;
