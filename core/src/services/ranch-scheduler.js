@@ -30,6 +30,10 @@ function createRanchScheduler(options) {
     return { ...hints, farmAt: at('farm'), helpAt: at('help'), stealAt: at('steal') };
   }
 
+  function report(reason, lane, knownAt) {
+    try { options.onStatus?.(reason, lane, knownAt); } catch { /* Logging cannot interrupt a due turn. */ }
+  }
+
   function cancel() {
     options.cancel();
     armedAt = 0;
@@ -52,7 +56,7 @@ function createRanchScheduler(options) {
       const known = Number.isFinite(schedule.knownStealAt) ? schedule.knownStealAt : 0;
       if (lastKnownAt === undefined || Boolean(known) !== Boolean(lastKnownAt) || Math.abs(known - lastKnownAt) >= 1000) {
         lastKnownAt = known;
-        options.onStatus?.(known ? 'maturity' : 'discover', 'steal', known);
+        report(known ? 'maturity' : 'discover', 'steal', known);
       }
     } else lastKnownAt = undefined;
     const turn = dueTurns(schedule)[0];
@@ -78,7 +82,7 @@ function createRanchScheduler(options) {
     const turn = dueTurns()[0];
     if (!turn || turn.at > time) { refresh(); return; }
     if (options.farmStrikeDue()) {
-      if (!waitForFarmUntil) options.onStatus?.('farm_priority', turn.lane);
+      if (!waitForFarmUntil) report('farm_priority', turn.lane);
       waitForFarmUntil = time + options.retryMs();
       refresh();
       return;

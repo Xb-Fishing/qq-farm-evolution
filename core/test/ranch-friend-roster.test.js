@@ -87,8 +87,12 @@ test('500 ranch friends advance one slice per turn, keep the denied page past 90
   const ids = Array.from({length: 500}, (_, i) => String(10000 + i));
   const { types } = proto;
   const attempts = [], seen = [], reports = [];
-  let refused = false, enumerations = 0;
-  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'fixture', knownFriends: () => [],
+  let refused = false, enumerations = 0, connected = true;
+  const origin = () => {
+    if (!connected) throw Object.assign(new Error('offline'), { code: 'RANCH_OFFLINE' });
+    return 'fixture';
+  };
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin, knownFriends: () => [],
     now: () => now, onRead: progress => reports.push(progress),
     network: { getUserState: () => ({gid: '1'}), withRanchScene: fn => fn({assertCurrent() {}}),
       async sendMsgAsync(_, method, body) {
@@ -112,6 +116,9 @@ test('500 ranch friends advance one slice per turn, keep the denied page past 90
   assert.equal(first.partial, true);
   assert.equal(reports[0].checked, 105);
   assert.equal(first.friends.at(-1).ranchSummary, undefined);
+  connected = false;
+  assert.equal(get.nextPageAt(), 0, 'the status panel can read a disconnected clock during a partial scan');
+  connected = true;
   now = get.nextPageAt();
   await assert.rejects(get(false, false, true), /quota/);
   const count = attempts.length;

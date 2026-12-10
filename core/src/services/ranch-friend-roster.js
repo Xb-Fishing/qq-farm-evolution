@@ -134,7 +134,14 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       if (pending === task) pending = undefined;
     }
   }
-  getFriends.nextPageAt = () => progress && progress.scope === origin() ? progress.nextAt : 0;
+  getFriends.nextPageAt = () => {
+    if (!progress) return 0;
+    try { return origin() === progress.scope ? progress.nextAt : 0; }
+    catch (error) {
+      if (error.code === 'RANCH_OFFLINE') return 0;
+      throw error;
+    }
+  };
   return getFriends;
 }
 module.exports = { createRanchFriendRoster };
