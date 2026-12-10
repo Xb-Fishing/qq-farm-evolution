@@ -201,3 +201,18 @@ test('only fully confirmed automatic ranch results enter daily events, while all
   assert.match(exported, /自动偷取好友牧场产物已确认 · 2 项/);
   assert.match(exported, /自动帮好友清理牧场已确认 · 2 项/);
 });
+
+test('a partial ranch collection records exactly its paid shelves and the readback status adds no second gain', () => {
+  for (const result of ['partial', 'reconciled']) {
+    const rows = [];
+    const meta = { module: 'ranch', event: 'ranch_automation_action', action: 'stealFriend',
+      result, completed: 1, requested: 5, receiptedShelves: 1 };
+    const observeRow = entry => observe.observeAutomationLog('fixture-ranch', '牧场', '采摘', false, entry, (...args) => rows.push(args));
+    observeRow(meta);
+    observeRow({ ...meta, result: 'reconciled', event: 'ranch_automation_status', logKind: 'status' });
+    observeRow({ ...meta, replayed: true });
+    observeRow({ ...meta, completed: 0, receiptedShelves: 0 });
+    observeRow({ ...meta, completed: 5 });
+    assert.deepEqual(rows.map(row => row[2]), ['自动偷取好友牧场产物已确认 · 1 项']);
+  }
+});

@@ -79,7 +79,9 @@ function actionFromLog(message, meta = {}) {
       : category === 'fertilizer' ? (['购买化肥', '开启化肥礼包'].includes(event) ? 'warehouse' : 'farm') : category;
   if (meta.module !== expectedModule) return null;
   if (event === 'ranch_automation_action') {
-    if (meta.result !== 'confirmed' || meta.replayed === true || !Number.isSafeInteger(meta.completed) || meta.completed <= 0) return null;
+    const verifiedSteal = meta.action === 'stealFriend' && ['partial', 'reconciled'].includes(meta.result)
+      && meta.receiptedShelves === meta.completed;
+    if ((!verifiedSteal && meta.result !== 'confirmed') || meta.replayed === true || !Number.isSafeInteger(meta.completed) || meta.completed <= 0) return null;
     if (Object.hasOwn(RANCH_FRIEND_ACTIONS, meta.action))
       return { category, message: `${RANCH_FRIEND_ACTIONS[meta.action]}已确认 · ${meta.completed} 项`, level: 'info' };
     if (!['harvest', 'produce', 'clean', 'claimTasks', 'addGrass', 'buy', 'place'].includes(meta.action)) return null;

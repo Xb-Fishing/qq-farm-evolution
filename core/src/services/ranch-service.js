@@ -143,7 +143,8 @@ function logAutomationResult(context, operation, fallback = 'error') {
   if (rewards.length) details.push(`获得 ${format(rewards)}`);
   if (operation?.reconciliation || operation?.shelfReview) details.push(operation.message);
   automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
-    { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards },
+    { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards,
+      ...(operation?.stealReceipt && { receiptedShelves: operation.stealReceipt.keys.length }) },
     outcome !== 'confirmed' && outcome !== 'reconciled');
 }
 
@@ -580,7 +581,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const { result, changed } = stealAudit.observe(data, self, friend, inFlight, finishingId);
     if (changed) save(data);
     if (result) friend.stealOperation = visibleOperation(result);
-    if (result && !finishingId) automationLog(result.message, { event: 'ranch_steal_reconciled', logKind: 'status',
+    if (result && !finishingId) automationLog(result.message, { event: 'ranch_automation_status', logKind: 'status', reason: 'friend_steal_reconciled',
       action: 'stealFriend', result: result.outcome, completed: result.completed, requested: result.requested,
       shelfReview: result.shelfReview });
     updateOwner();

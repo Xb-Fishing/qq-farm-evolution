@@ -1242,7 +1242,8 @@ test('#80 five shelves and one yak wool receipt settle without a click or a repl
   assert.equal((await f.service.getFriend('73')).data.stealCount, 1);
 });
 
-test('#80 failed detail resumes on the worker after restart while other targets continue', async () => {
+test('#80 failed detail resumes on the worker after restart while other targets continue', async t => {
+  const records = ranchLogs(t);
   const f = fixture();
   yakShelves(f);
   f.friendHosts.push('74');
@@ -1292,6 +1293,10 @@ test('#80 failed detail resumes on the worker after restart while other targets 
   assert.equal(checked.outcome, 'reconciled');
   assert.deepEqual([checked.completed, checked.shelfReview.eligible, checked.shelfReview.guarded], [1, 4, 1]);
   assert.equal(JSON.parse(fs.readFileSync(f.file)).lastOperation.id, last);
+  const updates = records.filter(row => row.meta.reason === 'friend_steal_reconciled');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].meta.event, 'ranch_automation_status');
+  assert.equal(updates[0].meta.rewards, undefined);
   assert.deepEqual(f.service.schedule(), {});
   assert.equal(f.writes, writeCount);
 });
