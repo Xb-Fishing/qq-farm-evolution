@@ -92,7 +92,10 @@ test('automatic selling retains pasture feed, including in a mixed ordinary frui
 test('actual seed-priority card consumes the real DTO: pasture loses unknown-footprint badge while genuine unknowns and four-plot crops stay distinct', t => {
   config.registerRuntimeItem(940041, { name: '合成缺映射种子', type: 5, evidence: 'isolated synthetic item fixture' });
   const f = warehouse(t, []);
-  const seeds = f.service.getBagSeedsFromItems([{ id: 20040, count: 2 }, { id: 29005, count: 1 }, { id: 940041, count: 1 }]);
+  const seeds = f.service.getBagSeedsFromItems([{ id: 20040, count: 2 }, { id: 26084, count: 301 }, { id: 29005, count: 1 }, { id: 940041, count: 1 }]);
+  const camellia = seeds.find(seed => seed.seedId === 26084);
+  assert.equal(camellia.plantSize, 1);
+  assert.equal(camellia.requiredLevel, 1);
   const web = path.resolve(__dirname, '../../web'); const vue = require(path.join(web, 'node_modules/vue'));
   const compiler = require(path.join(web, 'node_modules/vue/compiler-sfc')); const ts = require(path.join(web, 'node_modules/typescript'));
   const source = path.join(web, 'src/components/settings/BagSeedPriorityPanel.vue');
@@ -117,13 +120,23 @@ test('actual seed-priority card consumes the real DTO: pasture loses unknown-foo
   try {
     render(vue.h(mod.exports.default, { seeds, sortedSeeds: seeds, unplannedSeeds: [], loading: false, error: null, onRemove: id => removed.push(id) }), root);
     const rows = find(root, el => el.props.draggable === 'true' || el.props.draggable === true);
-    assert.equal(rows.length, 3);
+    assert.equal(rows.length, 4);
+    const checkCamellia = el => {
+      assert.match(textOf(el), /山茶花种子.*数量:\s*301.*土地等级:\s*1/s);
+      assert.doesNotMatch(textOf(el), /占地待确认|2×2/);
+    };
+    checkCamellia(rows.find(el => textOf(el).includes('山茶花种子')));
     const pasture = rows.find(el => textOf(el).includes('牧草种子'));
     assert.ok(pasture); assert.doesNotMatch(textOf(pasture), /占地待确认|2×2/);
     assert.equal(find(pasture, el => el.tag === 'img')[0].props.src, config.getSeedImageBySeedId(20040));
     assert.match(textOf(rows.find(el => textOf(el).includes('合成缺映射种子'))), /占地待确认/);
+    assert.doesNotMatch(textOf(rows.find(el => textOf(el).includes('合成缺映射种子'))), /等级:\s*0/);
     assert.match(textOf(rows.find(el => textOf(el).includes(config.getItemById(29005).name))), /2×2/);
     find(pasture, el => el.tag === 'button' && el.props['aria-label'] === '移出优先列表')[0].props.onClick();
     assert.deepEqual(removed, [20040]); assert.deepEqual(f.calls, []);
+    render(vue.h(mod.exports.default, { seeds, sortedSeeds: seeds.filter(seed => seed !== camellia), unplannedSeeds: [camellia], loading: false, error: null }), root);
+    const add = find(root, el => el.tag === 'button' && el.props['aria-label'] === '加入优先列表');
+    assert.equal(add.length, 1);
+    checkCamellia(add[0].parent);
   } finally { render(null, root); }
 });

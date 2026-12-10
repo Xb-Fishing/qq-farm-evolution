@@ -2344,6 +2344,7 @@ function syncStatus() {
     const pauseMs = pauseRemainMsNow();
     stats.nextChecks = nextCheckStatus(now, checks, pauseMs);
     stats.ranchNextChecks = nextCheckStatus(now, checks.ranch, pauseMs);
+    if (connected) stats.ranchDailyEarnings = require('../services/ranch-service').getRanchDailyEarnings();
     stats.automation = getAutomation();
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;

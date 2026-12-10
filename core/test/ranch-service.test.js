@@ -537,6 +537,24 @@ function saleStack(uid, itemId, count, extra = {}) {
   return { uid, id: itemId, count: String(count), show: { sells: [{ id: '1002', count: '5' }] }, ...extra };
 }
 
+test('upgrade imports a legacy payout before the next preview evicts the oldest quote', async () => {
+  const f = fixture();
+  f.products.push(saleStack('101', '1060001', 3, { show: { sells: [{ id: '1008', count: '5' }] } }));
+  const { data: sale } = await f.service.prepare('sell', { all: true });
+  assert.equal((await f.service.execute(sale.id)).data.outcome, 'confirmed');
+  for (let i = 0; i < 19; i++) await quoteBuy(f);
+  const old = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  assert.equal(old.quotes.length, 20);
+  assert.equal(old.quotes[0].id, sale.id);
+  delete old.dailyEarnings;
+  fs.writeFileSync(f.file, JSON.stringify(old));
+  f.service = f.make();
+  await quoteBuy(f);
+  assert.equal(JSON.parse(fs.readFileSync(f.file, 'utf8')).quotes.some(row => row.id === sale.id), false);
+  assert.equal((await f.make().getState('overview')).data.dailyEarnings.amounts[1008], '15');
+  assert.equal(f.writes, 1);
+});
+
 test('automatic ranch sale keeps the egg task gap and skips locked or conditionally priced stacks', async () => {
   const f = fixture();
   f.tasks.push({ id: '300006', desc: '出售鸡蛋', progress: '1', total_progress: '3', task_type: 4, is_unlocked: true });
@@ -570,8 +588,10 @@ test('automatic sale uses each giant product stack and its current pinecone pric
   assert.equal(result.data.outcome, 'confirmed', JSON.stringify(result));
   assert.equal(result.data.completed, 4);
   assert.deepEqual(result.data.rewards.map(row => [row.id, row.count]), [['1008', '193']]);
+  assert.equal(result.data.dailyEarnings.amounts['1008'], '193');
   assert.deepEqual(f.products.map(row => row.count), ['0', '0', '0', '0', '1', '2']);
   assert.equal((await f.make().execute(result.data.id)).data.replayed, true);
+  assert.equal((await f.make().getState('overview')).data.dailyEarnings.amounts['1008'], '193');
   f.advance(300001);
   assert.equal((await f.service.automate()).data.skipped, true);
   assert.equal(f.writes, 1);
@@ -964,6 +984,25 @@ test('friend cleanup confirms every valid receipt row in the requested facility,
   assert.equal(result.completed, 2);
   assert.equal(result.requested, 1);
   assert.deepEqual(result.rewards, []);
+  assert.equal(f.writes, 1);
+});
+
+test('friend cleaning credits the actor without a home snapshot, including after restart and across account switches', async () => {
+  const f = fixture();
+  f.friendRanches.push({ ranch_inst_id: '51', hazards: [{ hazard_id: '2', owner: '50', hazard_type: 1 }] });
+  const { data: quote } = await f.service.prepare('cleanFriend', { hostGid: '73' });
+  f.mutateReply = reply => ({ ...reply, op_results: [{ ...reply.op_results[0], rewards: [{ id: '7002', count: '2' }] }] });
+  const { data: result } = await f.service.execute(quote.id);
+  assert.equal(result.outcome, 'confirmed');
+  assert.equal(result.snapshot, null);
+  assert.equal(result.dailyEarnings.amounts[7002], '2');
+  const callCount = f.calls.length;
+  assert.deepEqual(f.service.currentDailyEarnings(), result.dailyEarnings);
+  assert.equal(f.calls.length, callCount);
+  const restarted = f.make();
+  assert.equal((await restarted.getState('overview')).data.dailyEarnings.amounts[7002], '2');
+  f.reconnect(73);
+  assert.equal((await restarted.getState('overview')).data.dailyEarnings.amounts[7002], '0');
   assert.equal(f.writes, 1);
 });
 

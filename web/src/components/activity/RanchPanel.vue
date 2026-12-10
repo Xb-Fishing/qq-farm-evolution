@@ -459,7 +459,7 @@ defineExpose({ refresh })
     <template v-if="ranch.state">
       <div class="mb-4 flex flex-wrap gap-3 rounded-lg bg-emerald-50 p-3 text-sm dark:bg-emerald-950">
         <span>牧草库存：<strong>{{ ranch.state.grass }}</strong></span>
-        <span v-for="coin in ranch.state.currencies" :key="coin.id">{{ coin.name }}：{{ coin.total }}</span>
+        <span v-for="coin in ranch.state.currencies?.filter((row: any) => !['1007', '1008'].includes(row.id))" :key="coin.id">{{ coin.name }}：{{ coin.total }}</span>
       </div>
       <template v-if="ranch.view === 'animals'">
         <div class="mb-4 grid grid-cols-2 gap-2 lg:grid-cols-4">

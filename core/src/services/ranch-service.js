@@ -4,6 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const codec = require('./ranch-codec');
 const model = require('./ranch-model');
+const dailyEarnings = require('./ranch-daily-earnings');
 const feedAudit = require('./ranch-feed-reconciliation');
 const friends = require('./ranch-friend');
 const stealAudit = require('./ranch-steal-reconciliation');
@@ -398,6 +399,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     try {
       const data = JSON.parse(fs.readFileSync(file(), 'utf8'));
       if (data.version !== 1 || !Array.isArray(data.quotes) || data.quotes.length > 30) throw new Error('invalid');
+      // Import saved receipts before a new preview can evict old quotes.
+      if (data.dailyEarnings?.day !== model.ranchDay(now())) dailyEarnings.collect(data, now());
       if (stealAudit.migrate(data)) save(data);
       return data;
     } catch (failure) {
@@ -406,6 +409,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
   }
   function save(data) {
+    dailyEarnings.collect(data, now());
     const target = file(); fs.mkdirSync(path.dirname(target), { recursive: true });
     const temporary = `${target}.${crypto.randomUUID()}.tmp`;
     const fd = fs.openSync(temporary, 'wx', 0o600);
@@ -858,7 +862,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const visible = playerOrigin ? (operation.action === 'stealFriend'
         ? stealAudit.ownerOf(quote) === playerOrigin.split(':')[0] : ownsCleanQuote(quote, playerOrigin) || storedCleanReceipt(data, operation.id, playerOrigin))
         : !(quote?.autoRevision !== undefined || operation?.automatic) || stealAudit.ownerOf(quote) === String(network.getUserState().gid);
-      return { ...snapshot, view, lastOperation: visible ? visibleOperation(operation, quote) : null };
+      return { ...snapshot, view, dailyEarnings: dailyEarnings.summary(data, network.getUserState().gid, snapshot.serverTime),
+        lastOperation: visible ? visibleOperation(operation, quote) : null };
     }, READ_CALLS[scan ? 'shop' : view]);
     if (state.mallGift && model.ranchDay(state.serverTime) !== model.ranchDay(now()))
       throw error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试');
@@ -1238,6 +1243,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       }
       throw failure;
     });
+    if (!result.storageWarning) result.dailyEarnings = dailyEarnings.summary(data, network.getUserState().gid, now());
     if (result.action === 'claimMallGift' && result.snapshot && model.ranchDay(result.snapshot.serverTime) !== model.ranchDay(now())) {
       return { ...result, snapshot: null, refreshRequired: true,
         message: result.outcome === 'confirmed' ? '操作已确认，礼包日期已切换，请刷新' : result.message };
@@ -1855,7 +1861,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw failure;
     } finally { autoRunning = false; }
   }
-  return { schedule, observeRoster, getFriends: () => safe(getFriends, true, true), getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)),
+  function currentDailyEarnings() {
+    if (!scheduleRecord || !network.isConnected()) return null;
+    return dailyEarnings.summary(scheduleRecord, network.getUserState().gid, now());
+  }
+  return { schedule, observeRoster, currentDailyEarnings, getFriends: () => safe(getFriends, true, true), getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)),
     getFriend: (host, lookup) => safe(() => getFriend(host, lookup), true, lookup === true),
     getCleanOperation: id => safe(() => getCleanOperation(id), false), getOperation: id => safe(() => getOperation(id), false),
     reportFriendPanel: () => safe(reportFriendPanel),
@@ -1898,6 +1908,7 @@ module.exports = { createRanchService, planIdentity, sumItems,
     require('./friend-api').setRanchRosterListener(snapshot => instance?.observeRoster(snapshot));
   },
   getRanchSchedule: () => service().schedule(),
+  getRanchDailyEarnings: () => instance?.currentDailyEarnings() ?? null,
   runRanchAutomation: lane => service().automate(lane), getRanchAutomation: () => service().getAutomation(),
   setRanchAutomation: value => service().setAutomation(value),
   getRanchState: (...args) => service().getState(...args), getRanchFriends: () => service().getFriends(), getRanchFriend: (...args) => service().getFriend(...args), prepareRanchAction: (...args) => service().prepare(...args),

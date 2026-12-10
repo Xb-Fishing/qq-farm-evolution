@@ -70,6 +70,35 @@ const giftQuote = id => ({ data: { ok: true, data: { id, label: '领取牧场每
   costItems: [], expectedRewards: [giftReward], validForMs: 60000 } } });
 const giftBadge = root => h.findAll(root, node => node.props['aria-label'] === '可领取').length;
 
+test('the ranch tab distinguishes balances, progress and daily receipts, including zero, max level and a missing snapshot', () => {
+  assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Ranch.vue'), 'utf8'), /<RanchStats :snapshot="snapshot"/);
+  const component = h.compileSfcModule(path.join(h.WEB, 'src/components/activity/RanchStats.vue'), spec => spec === 'vue' ? h.vue : undefined);
+  const root = h.makeNode('root'); roots.push(root);
+  const show = (snapshot, liveEarnings = null) => h.render(h.vue.h(component, { snapshot, liveEarnings }), root);
+  const snap = { level: 3, exp: '160', currentExp: '0', neededExp: '125',
+    currencies: [{ id: '1007', total: '9007199254740993' }, { id: '1008', total: '41' }],
+    dailyEarnings: { day: '2026-12-10', revision: 4, amounts: { 1001: '19', 1005: '0', 1007: '1', 1008: '2', 7002: '3' } } };
+  show(snap);
+  const text = h.textOf(root).replace(/\s+/g, '');
+  for (const expected of ['0/125', '金券余额9007199254740993', '松果余额41', '2026-12-10', '金币19', '金豆0', '金券1', '松果2', '便便3'])
+    assert.ok(text.includes(expected), expected);
+  const bar = h.findAll(root, node => node.tag === 'progress')[0];
+  assert.equal(bar.props.max, 125);
+  assert.equal(bar.props.value, 0);
+  const live = { ...snap.dailyEarnings, revision: 5, amounts: { ...snap.dailyEarnings.amounts, 1008: '122' } };
+  show(snap, live);
+  assert.match(h.textOf(root).replace(/\s+/g, ''), /松果122/);
+  show({ ...snap, dailyEarnings: live }, snap.dailyEarnings);
+  assert.match(h.textOf(root).replace(/\s+/g, ''), /松果122/);
+  show(snap, { day: '2026-12-11', revision: 0, amounts: { 1008: '0' } });
+  assert.match(h.textOf(root).replace(/\s+/g, ''), /2026-12-11.*松果0/);
+  show({ ...snap, level: 65, exp: '5222000', neededExp: null });
+  assert.match(h.textOf(root), /已达最高等级.*5222000/);
+  show(null);
+  assert.doesNotMatch(h.textOf(root), /5222000|9007199254740993|2026-12-10/);
+  assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
+});
+
 test('农场和牧场倒计时使用各自的时间及成熟提示，并与当前账号同步', async () => {
   const store = h.vue.reactive({ currentStatusReady: true, statusReceivedAt: Date.now(), status: {
     connection: { connected: true }, status: { platform: 'qq' },

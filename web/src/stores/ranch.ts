@@ -503,11 +503,14 @@ export const useRanchStore = defineStore('ranch', () => {
         return false
       result.value = data.data
       if (data.data.snapshot) {
-        state.value = { ...data.data.snapshot, lastOperation: data.data, sceneRecoveryRequired: data.data.sceneRecoveryRequired }
+        state.value = { ...data.data.snapshot, dailyEarnings: data.data.dailyEarnings ?? data.data.snapshot.dailyEarnings, lastOperation: data.data, sceneRecoveryRequired: data.data.sceneRecoveryRequired }
         rememberOptions(state.value)
       }
-      else if (data.data.refreshRequired) {
-        readError.value = true
+      else {
+        if (state.value && data.data.dailyEarnings)
+          state.value = { ...state.value, dailyEarnings: data.data.dailyEarnings }
+        if (data.data.refreshRequired)
+          readError.value = true
       }
       return ['confirmed', 'reconciled'].includes(data.data.outcome)
     }

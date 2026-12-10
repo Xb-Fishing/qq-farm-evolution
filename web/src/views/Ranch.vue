@@ -3,17 +3,20 @@ import { storeToRefs } from 'pinia'
 import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import RanchPanel from '@/components/activity/RanchPanel.vue'
+import RanchStats from '@/components/activity/RanchStats.vue'
 import CheckCountdowns from '@/components/CheckCountdowns.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useAccountStore } from '@/stores/account'
 import { useRanchStore } from '@/stores/ranch'
+import { useStatusStore } from '@/stores/status'
 
 const accountStore = useAccountStore()
 const ranch = useRanchStore()
+const status = useStatusStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const panel = ref<InstanceType<typeof RanchPanel> | null>(null)
 
-const snapshot = computed<any>(() => ranch.state)
+const snapshot = computed<any>(() => ranch.accountId === String(currentAccountId.value) ? ranch.state : null)
 const facilities = computed<any[]>(() => snapshot.value?.facilities || [])
 const animals = computed<any[]>(() => snapshot.value?.animals || [])
 const cubs = computed<any[]>(() => snapshot.value?.cubs || [])
@@ -33,7 +36,6 @@ const giftReady = computed(() => snapshot.value?.mallGift?.status === 'ready')
 const connected = computed(() => !!(snapshot.value && !ranch.error))
 
 const metrics = computed(() => [
-  { key: 'level', label: '牧场等级', value: level.value ? `Lv.${level.value}` : '—', icon: 'i-fas-medal', tone: 'text-amber-500' },
   { key: 'grass', label: '牧草库存', value: String(grass.value), icon: 'i-fas-seedling', tone: 'text-emerald-500' },
   { key: 'produce', label: '可生产', value: connected.value ? String(producers.value) : '—', icon: 'i-fas-egg', tone: 'text-sky-500' },
   { key: 'harvest', label: '可收获', value: connected.value ? String(harvests.value) : '—', icon: 'i-fas-box-open', tone: 'text-indigo-500' },
@@ -94,7 +96,8 @@ function refresh() {
       请先选择账号，再查看牧场数据。
     </div>
     <template v-else>
-      <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+      <RanchStats :snapshot="snapshot" :live-earnings="status.currentStatusReady ? status.status?.ranchDailyEarnings : null" />
+      <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
         <article v-for="item in metrics" :key="item.key" class="ranch-metric rounded-xl bg-white p-3.5 shadow-sm dark:bg-gray-800">
           <div class="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400">
             <span>{{ item.label }}</span>
