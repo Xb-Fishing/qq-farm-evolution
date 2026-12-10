@@ -23,6 +23,32 @@ function ripeDueAtMs(ripeRaw, nowMs) {
   return nowMs + n * 1000;
 }
 
+// A roster can repeat the previous harvest after the land read is already newer.
+// Remove only its steal evidence. Help fields and independent friends stay actionable.
+function effectiveStealSummary(friend, settled, now, minutes) {
+  const gid = toNum(friend?.gid);
+  const seen = settled.get(gid);
+  if (!seen) return friend;
+  const plant = friend.plant;
+  const count = plantNum(plant, 'steal_plant_num', 'stealPlantNum');
+  const fruit = plantNum(plant, 'ripe_fruit_id', 'ripeFruitId');
+  const raw = plantNum(plant, 'ripe_time_sec', 'ripeTimeSec');
+  const due = ripeDueAtMs(raw, now);
+  const absolute = raw > 1e12 ? raw : raw > 1e9 ? now + (raw - getServerTimeSec()) * 1000 : 0;
+  const until = minutes > 0 ? Math.min(seen.until, seen.checkedAt + minutes * 60_000) : seen.until;
+  if ((now >= until && count > 0) || (seen.nextAt > 0 && seen.nextAt <= now) || (absolute > seen.checkedAt + 999 && absolute <= now)
+    || (count > 0 && ((seen.count != null && count > seen.count) || (fruit && seen.fruit && fruit !== seen.fruit)))) {
+    settled.delete(gid);
+    if (!count && seen.nextAt && (!due || seen.nextAt < due))
+      return { ...friend, plant: { ...plant, ripe_time_sec: seen.nextAt } };
+    return friend;
+  }
+  if (plant) seen.count = count;
+  if (fruit) seen.fruit = fruit;
+  if (due > now) seen.nextAt = mergeDueAt(seen.nextAt, due);
+  return { ...friend, plant: { ...plant, steal_plant_num: 0, ripe_time_sec: seen.nextAt || 0 } };
+}
+
 function computeNextStealDueAt(friends, options = {}) {
   const now = Number(options.now) || Date.now();
   const myGid = toNum(options.myGid);
@@ -92,6 +118,7 @@ function nextPreRipeScanAt(dueAt, now, wakeBeforeMs) {
 }
 
 module.exports = {
+  effectiveStealSummary,
   computeNextStealDueAt,
   ripeDueAtMs,
   mergeDueAt,

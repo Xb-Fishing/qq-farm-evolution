@@ -78,6 +78,7 @@ export interface IntervalsConfig {
   helpMax?: number
   stealMin?: number
   stealMax?: number
+  stealRediscoveryMinutes?: number | null
 }
 
 export interface FriendQuietHoursConfig {

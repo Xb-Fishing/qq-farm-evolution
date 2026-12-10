@@ -18,6 +18,7 @@ interface StrategyTimingSettings {
     helpMax: number
     stealMin: number
     stealMax: number
+    stealRediscoveryMinutes?: number | null
   }
   friendQuietHours: {
     enabled: boolean
@@ -56,7 +57,7 @@ function disableBudgets() {
   policy.value = { ...policy.value, enabled: false }
   showDisableConfirmation.value = false
 }
-type IntervalKey = keyof StrategyTimingSettings['intervals']
+type IntervalKey = 'farmMin' | 'farmMax' | 'helpMin' | 'helpMax'
 
 function intervalModel(key: IntervalKey) {
   return computed({
@@ -78,6 +79,14 @@ const farmMin = intervalModel('farmMin')
 const farmMax = intervalModel('farmMax')
 const helpMin = intervalModel('helpMin')
 const helpMax = intervalModel('helpMax')
+const rediscoveryMinutes = computed({
+  get: () => settings.value.intervals.stealRediscoveryMinutes ?? '',
+  set: (value: number | string) => {
+    const minutes = Number(value)
+    const interval = Number.isSafeInteger(minutes) && minutes > 0 ? minutes : null
+    settings.value = { ...settings.value, intervals: { ...settings.value.intervals, stealRediscoveryMinutes: interval } }
+  },
+})
 
 function addPauseMinutes(minutes: number) {
   const current = Date.parse(settings.value.friendQuietHours.pauseUntil || '')
@@ -191,8 +200,17 @@ async function restartAccount() {
       />
     </div>
 
+    <BaseInput
+      v-model="rediscoveryMinutes"
+      label="未知成熟时间的重新发现间隔（分钟）"
+      placeholder="留空使用随机 5–8 分钟"
+      type="number"
+      min="1"
+      step="1"
+      clearable
+    />
     <p class="text-sm text-gray-500 dark:text-gray-400 leading-relaxed">
-      偷菜检查按好友作物成熟时间自动安排；暂无成熟时间时，约每5–8分钟重新发现。重点好友仍按在线状态和成熟时间检查。
+      农场和牧场各自按好友成熟时间检查。暂无成熟时间时，可填 1 或其他整分钟数，留空则每次随机等待 5–8 分钟。重点好友仍按在线状态和成熟时间检查。
     </p>
 
     <div class="idle-rest-settings flex flex-wrap items-center gap-4 border-t pt-3 dark:border-gray-700">

@@ -20,7 +20,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   visitFriendForAutoBad = require('./business-state').wrapBusinessFunction('services/friend-visit.js:visitFriendForAutoBad', visitFriendForAutoBad);
 }
-const { PlantPhase } = require('../config/config');
+const { alreadyHarvested, rememberHarvest } = require('./friend-harvest-evidence');
 const { getPlantById } = require('../config/gameConfig');
 const { getPlantBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
 const { getUserState } = require('../utils/network');
@@ -42,7 +42,6 @@ const {
 } = require('./friend-api');
 const { inspectFriendLands, unwatchFriend, isPriorityGid } = require('./fertilizer-watch');
 const friendActivity = require('./friend-activity');
-const { getCurrentPhase } = require('./farm-land-analyzer');
 const { analyzeFriendLands } = require('./friend-land-analyzer');
 const {
   getRemainingTimes,
@@ -110,10 +109,11 @@ function nextStealVisitAt(observed, delayed) {
 
 // A non-business failure can mean an already-sent write has an unknown result.
 // Stop this visit and keep its due evidence for a new land read, not a replay.
-async function stealVisitBatch(gid, targetLands, analysis, trace, linked) {
-  const result = { stolen: 0, stolenQty: 0, stolenItems: [], stolenNames: [], interrupted: false };
+async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, linked) {
+  const result = { stolen: 0, confirmed: 0, stolenQty: 0, stolenItems: [], stolenNames: [], interrupted: false };
   const collect = (reply, ids) => {
     const got = sumHarvestItemCount(reply);
+    result.confirmed += rememberHarvest(reply, ids, lands, myGid, gid, got.total);
     result.stolen += ids.length; result.stolenQty += got.total;
     if (got.detail) result.stolenItems.push(got.detail);
     for (const landId of ids) {
@@ -260,7 +260,7 @@ async function doFriendOperation(gid, opType) {
     const userState = getUserState();
     const plantBlacklist = getPlantBlacklist(userState.accountId);
     inspectFriendLands(numericGid, '', lands);
-    const analysis = analyzeFriendLands(lands, userState.gid, '', { plantBlacklist });
+    const analysis = analyzeFriendLands(lands, userState.gid, '', { plantBlacklist, hostGid: numericGid });
 
     let okCount = 0;
 
@@ -279,11 +279,13 @@ async function doFriendOperation(gid, opType) {
       const targetLands = analysis.stealable.slice(0, stealCount);
 
       let stolenQty = 0;
-      okCount = await runBatchWithFallback(
-        targetLands,
-        ids => stealHarvest(numericGid, ids).then(r => { stolenQty += sumHarvestItemCount(r).total; }),
-        id => stealHarvest(numericGid, id).then(r => { stolenQty += sumHarvestItemCount(r).total; })
-      );
+      const harvest = async ids => {
+        const reply = await stealHarvest(numericGid, ids, { all: false });
+        const quantity = sumHarvestItemCount(reply).total;
+        rememberHarvest(reply, ids, lands, userState.gid, numericGid, quantity);
+        stolenQty += quantity;
+      };
+      okCount = await runBatchWithFallback(targetLands, harvest, harvest);
 
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, okCount);
       if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('偷菜');
@@ -520,17 +522,20 @@ async function visitFriend(friend, tally, myGid, accountId) {
     inspectFriendLands(gid, name, []);
     unwatchFriend(gid);
     await leaveFriendFarm(gid);
-    return { acted: false, entered: true, ripeAtMs: 0 };
+    return { acted: false, entered: true, ripeAtMs: 0,
+      stealSettled: !!isAutomationOn('friend_steal') && Array.isArray(enterReply.lands) };
   }
 
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
   const plantBlacklist = getPlantBlacklist(accountId);
-  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist, automaticSteal: true, accountId });
+  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist, automaticSteal: true, accountId, hostGid: gid });
   const ripeAtMs = nextStealVisitAt(inspectResult.ripeAt, analysis.nextStealAt);
   const actionLogs = [];
 
   // ---- Steal first (highest priority vs water/weed/bug) ----
-  if (isAutomationOn('friend_steal') && analysis.stealable.length > 0) {
+  const stealEnabled = !!isAutomationOn('friend_steal');
+  let stealSettled = stealEnabled && !analysis.stealable.length;
+  if (stealEnabled && analysis.stealable.length > 0) {
     const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
     if (canOp.deferred === true) { stopVisit = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate) {
@@ -538,8 +543,9 @@ async function visitFriend(friend, tally, myGid, accountId) {
         ? canOp.canStealNum
         : analysis.stealable.length;
       const targetLands = analysis.stealable.slice(0, stealCount);
-      const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
-        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace);
+      const { stolen, confirmed, stolenQty, stolenItems, stolenNames, interrupted } =
+        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, lands, myGid);
+      stealSettled = confirmed === analysis.stealable.length;
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stopVisit = true;
       if (stolen > 0) {
@@ -701,6 +707,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
   return {
     acted: actionLogs.length > 0,
     retryNeeded: stopVisit,
+    stealSettled,
     entered: true,
     ripeAtMs,
     count: badCount,
@@ -731,7 +738,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
 const fastLaneInFlight = new Map(); // gid -> Promise
 const fastLaneRecent = new Map(); // gid -> Map<landId, at>（防推送回声重复开火）
 
-function fastLaneRipeLandIds(lands) {
+function fastLaneRipeLandIds(lands, host, actor = getUserState()?.gid) {
   const serverSec = getServerTimeSec();
   const delay = getStealDelaySeconds(process.env.FARM_ACCOUNT_ID || '');
   const ids = [];
@@ -740,6 +747,7 @@ function fastLaneRipeLandIds(lands) {
     const phases = plant && plant.phases;
     const landId = toNum(land && land.id);
     if (!landId || !Array.isArray(phases) || phases.length === 0) continue;
+    if (alreadyHarvested(plant, actor, host, landId)) continue;
     const last = phases[phases.length - 1];
     const begin = toTimeSec(last?.begin_time ?? last?.beginTime);
     // 已成熟（最后阶段开始时刻已过）且植株还在 = 可偷窗口
@@ -782,7 +790,7 @@ async function fastLaneSteal(gid, lands) {
   if (!id || !isPriorityGid(id)) return;
   // 在线闸门（用户定标）：离线时失败率高、也无施肥竞速意义
   if (!friendActivity.isFriendOnlineRecently(id)) return;
-  const ripeIds = fastLaneRipeLandIds(lands);
+  const ripeIds = fastLaneRipeLandIds(lands, id);
   if (ripeIds.length === 0) return;
   // 防重复：3 秒内已开火过的地块不再发（我们自己偷完的推送回声会被这里挡住）
   const recent = fastLaneRecent.get(id) || new Map();
@@ -800,6 +808,7 @@ async function fastLaneSteal(gid, lands) {
     try {
       const reply = await stealHarvest(id, targets, { all: false });
       const got = sumHarvestItemCount(reply);
+      rememberHarvest(reply, targets, lands, getUserState()?.gid, id, got.total);
       const qty = got.total || targets.length;
       recordOperation('steal', qty);
       log('好友', `[重点] 快车道偷菜成功：${targets.length} 块（推送直达，未进门）`, {
@@ -890,12 +899,12 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     inspectFriendLands(gid, name, []);
     unwatchFriend(gid);
     await maybeLurkLeave(gid);
-    return { acted: false, entered: true, ripeAtMs: 0, enterOutcome, enterEpoch };
+    return { acted: false, entered: true, ripeAtMs: 0, stealSettled: !options.linkedTarget && Array.isArray(enterReply.lands), enterOutcome, enterEpoch };
   }
 
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
   const plantBlacklist = getPlantBlacklist(accountId);
-  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist, automaticSteal: true, accountId });
+  const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist, automaticSteal: true, accountId, hostGid: gid });
   const ripeAtMs = nextStealVisitAt(inspectResult.ripeAt, analysis.nextStealAt);
   const linked = options.linkedTarget;
   if (linked) {
@@ -911,29 +920,13 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
   const actionLogs = [];
   let stealAttemptFailed = false;
 
-  // Check if any stealable land still has remaining steal slots for us
-  const hasStealSlot = lands.some(land => {
-    const plant = land.plant;
-    if (!plant || !plant.phases || plant.phases.length === 0) return false;
-    const phase = getCurrentPhase(plant.phases, false, '', plant.id);
-    if (!phase || phase.phase !== PlantPhase.MATURE) return false;
-    if (!plant.stealable) return false;
-
-    const stealPlayers = plant.steal_player;
-    if (!stealPlayers || stealPlayers.length === 0) return true;
-
-    const mySteal = stealPlayers.find(s => toNum(s.gid) === myGid);
-    const myStealCount = mySteal ? toNum(mySteal.num) : 0;
-    const maxSteal = toNum(plant.steal_num, 0);
-    return myStealCount < maxSteal;
-  });
-
-  if (!hasStealSlot && analysis.stealable.length === 0) {
+  if (!analysis.stealable.length) {
     await maybeLurkLeave(gid);
-    return { acted: false, entered: true, ripeAtMs, enterOutcome, enterEpoch };
+    return { acted: false, entered: true, ripeAtMs, stealSettled: !linked, enterOutcome, enterEpoch };
   }
 
   // Steal
+  let stealSettled = false;
   if (analysis.stealable.length > 0 && (!linked || linked.current())) {
     const canOp = await checkCanOperateRemote(gid, 0x2714, linked ? { requireConfirmation: true } : undefined); // 10004
     if (canOp.deferred === true) { stealAttemptFailed = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
@@ -942,8 +935,9 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
         ? canOp.canStealNum
         : analysis.stealable.length;
       const targetLands = analysis.stealable.slice(0, stealCount);
-      const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
-        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, linked);
+      const { stolen, confirmed, stolenQty, stolenItems, stolenNames, interrupted } =
+        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, lands, myGid, linked);
+      stealSettled = !linked && confirmed === analysis.stealable.length;
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stealAttemptFailed = true;
       if (stolen > 0) {
@@ -987,6 +981,7 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     entered: true,
     ripeAtMs,
     retryNeeded: stealAttemptFailed && isPriorityGid(gid),
+    stealSettled,
     enterOutcome,
     enterEpoch,
   };
@@ -1059,7 +1054,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
   const ripeAtMs = Number(inspectResult.ripeAt) || 0;
 
-  const analysis = analyzeFriendLands(lands, myGid, name, {});
+  const analysis = analyzeFriendLands(lands, myGid, name, { hostGid: gid });
   const actionLogs = [];
 
   const helpOptions = [
@@ -1379,7 +1374,9 @@ module.exports = {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
-  registerDataState('services/friend-visit.js', () => ({ fastLaneRecent }), value => {
+  const { plots } = require('./friend-harvest-evidence');
+  registerDataState('services/friend-visit.js', () => ({ fastLaneRecent, plots }), value => {
       restoreContainer(fastLaneRecent, value.fastLaneRecent);
+      restoreContainer(plots, value.plots ?? new Map());
   }, { idle: () => fastLaneInFlight.size === 0, });
 }

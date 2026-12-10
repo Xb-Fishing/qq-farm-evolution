@@ -27,8 +27,14 @@ function gaussianInt(min, max) {
 }
 
 // Farm and ranch keep separate deadlines; only the fallback interval is shared.
-function stealRediscoveryDelayMs(randomInterval = gaussianInt) {
-  return randomInterval(5 * 60_000, 8 * 60_000);
+function normalizeRediscoveryMinutes(value) {
+  const minutes = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  return minutes > 0 && Number.isSafeInteger(minutes) && Number.isSafeInteger(minutes * 60_000) ? minutes : null;
+}
+
+function stealRediscoveryDelayMs(randomInterval = gaussianInt, minutes = null) {
+  const fixed = normalizeRediscoveryMinutes(minutes);
+  return fixed === null ? randomInterval(5 * 60_000, 8 * 60_000) : fixed * 60_000;
 }
 
 function shuffleInPlace(arr) {
@@ -154,6 +160,7 @@ module.exports = {
   randInt,
   gaussianInt,
   stealRediscoveryDelayMs,
+  normalizeRediscoveryMinutes,
   shuffleInPlace,
   delayMsFromSeconds,
   humanPause,

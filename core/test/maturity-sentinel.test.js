@@ -68,7 +68,7 @@ test('steal tick protects own crops before entering any friend farm', () => {
   const end = src.indexOf('// ==================== 统一调度器', start);
   const body = src.slice(start, end);
   const own = body.indexOf('await runOwnHarvestStrike()');
-  const friend = body.indexOf('await checkFriends({ onlySteal: true })');
+  const friend = body.indexOf('await checkFriends({ onlySteal: true');
   assert.ok(own >= 0, 'own harvest strike exists in steal tick');
   assert.ok(friend > own, 'friend stealing starts only after own harvest');
 });
@@ -201,7 +201,7 @@ test('friend due stealing retains the 80-300ms wake cap and onlySteal path', () 
   assert.match(src, /matureInMs \+ randInt\(80, 300\)/);
   const start = src.indexOf('async function runStealTick');
   const end = src.indexOf('// ==================== 统一调度器', start);
-  assert.match(src.slice(start, end), /await checkFriends\(\{ onlySteal: true \}\)/);
+  assert.match(src.slice(start, end), /await checkFriends\(\{ onlySteal: true\b/);
 });
 
 test('known steal maturity waits for its deadline while PREARM remains independent', () => {
@@ -227,10 +227,13 @@ test('no dedicated fertilizer summary floor remains', () => {
   assert.doesNotMatch(src, /const PRIORITY_SUMMARY_FLOOR/);
 });
 
-test('unknown friend maturity uses only a five-to-eight-minute rediscovery fallback', () => {
+test('unknown maturity defaults to a fresh five-to-eight-minute draw and can use one specified minute', () => {
   const { stealRediscoveryDelayMs } = require('../src/utils/behavior');
   assert.equal(stealRediscoveryDelayMs(min => min), 300000);
   assert.equal(stealRediscoveryDelayMs((_min, max) => max), 480000);
+  assert.equal(stealRediscoveryDelayMs(() => assert.fail('fixed discovery must not draw jitter'), 1), 60000);
+  for (const unset of [undefined, null, '', 0, -1, 0.5, true, 'invalid'])
+    assert.equal(stealRediscoveryDelayMs(min => min, unset), 300000);
   const delay = stealRediscoveryDelayMs();
   assert.ok(delay >= 300000 && delay <= 480000);
 });

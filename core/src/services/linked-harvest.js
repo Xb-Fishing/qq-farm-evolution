@@ -3,18 +3,11 @@
 // One worker owns one farm. The main account's game GID comes from its live
 // session, never from a user-editable account profile or a notification sender.
 const { isCurrentWorker, getWorker } = require('../runtime/linked-account-worker');
+const { cropStamp } = require('./friend-harvest-evidence');
 const RETRY_MS = 30_000;
 const positiveId = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const fresh = msg => Number.isFinite(msg?.at) && Date.now() >= msg.at && Date.now() - msg.at <= RETRY_MS;
 const readLink = id => require('../models/store').getHarvestLink(id);
-
-// Identify the current season of a crop from the server's phase start time.
-// Without a cycle stamp, a delayed notice must never target a replacement crop.
-function cropStamp(plant) {
-  const began = plant?.phases?.[0]?.begin_time;
-  if (!positiveId(plant?.id) || !positiveId(began)) return '';
-  return [String(plant.id), String(plant.season || 0), String(began)].join('/');
-}
 
 function isCurrentLink(smallId, mainId, linkId) {
   if (!smallId || !mainId || !linkId) return false;

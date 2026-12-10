@@ -146,16 +146,17 @@ function logAutomationResult(context, operation, fallback = 'error') {
 /** Intents are persisted before writes; a late response or process replacement never replays them. */
 function createRanchService({ network, file, now = Date.now, quoteNow = now, canAutomate = () => false,
   getFriendTargets, canVisitFriend = () => true, wallNow = Date.now, stealDelay = () => 0,
-  randomInterval = gaussianInt, scheduleChanged: notifyScheduler = () => {} }) {
+  randomInterval = gaussianInt, rediscoveryMinutes = () => null, scheduleChanged: notifyScheduler = () => {} }) {
   const sockets = new WeakMap();
   const inFlight = new Set();
   let autoRunning = false;
-  const patrol = createFriendPatrol({ now, wallNow, stealDelay });
+  const rediscoveryDelay = () => stealRediscoveryDelayMs(randomInterval, rediscoveryMinutes());
+  const patrol = createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay });
   let ownStage = { at: Infinity };
-  let friendHintAt = Infinity;
   let friendRetryAt = 0;
   let rosterRetryAt = 0;
   let friendDiscoveryAt = 0;
+  let lastDiscoveryMinutes;
   let rosterGids = null;
   let ranchRosterScope;
   let farmHints;
@@ -194,13 +195,19 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const timedFarm = ownSlot && policyTools.slotEnabled(policy, ownSlot) && !manualReviewOwns(scheduleRecord, ownSlot);
     const timedSteal = steal && !manualReviewOwns(scheduleRecord, policyTools.SLOTS.find(slot => slot.action === 'stealFriend'));
     const shelfAt = timedSteal ? patrol.nextStealAt() : Infinity;
+    const friendHintAt = timedSteal && patrol.hasStealHint() ? now() : Infinity;
     const knownStealAt = timedSteal ? Math.min(friendHintAt, shelfAt) : Infinity;
     const partial = steal && (rosterGids === null || patrol.hasUnknownTimes(rosterGids));
     const discover = timedSteal && (partial || !rosterGids?.length);
     const at = now();
+    const minutes = rediscoveryMinutes();
+    if (lastDiscoveryMinutes !== minutes) {
+      friendDiscoveryAt = 0;
+      lastDiscoveryMinutes = minutes;
+    }
     if (discover && !friendDiscoveryAt) {
       const cold = rosterGids === null && !Number.isFinite(knownStealAt);
-      friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : stealRediscoveryDelayMs(randomInterval));
+      friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : rediscoveryDelay());
     }
     const offset = wallNow() - at;
     const pageAt = timedSteal && readRoster.nextPageAt?.();
@@ -220,22 +227,20 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       rosterGids = (snapshot.gids || []).map(String).filter(gid => gid !== patrolOwner && !excluded.has(Number(gid)) && canVisitFriend(gid));
       patrol.retain(rosterGids);
     }
-    // Farm replies may omit ranch friends. Keep only fresh, positive signals
-    // for members of the current roster and recheck the shelf before writing.
+    // An omitted ranch is unknown. An explicit false followed by true can
+    // identify replenishment even when the next batch contains the same items.
     const members = new Set(rosterGids);
     if (farmHints?.scope !== scope) farmHints = { scope, rows: new Map() };
     for (const [gid, hint] of farmHints.rows) {
       if (!members.has(gid) || wallNow() - hint.observedAt > SUMMARY_MAX_AGE_MS) farmHints.rows.delete(gid);
     }
     for (const [gid, hint] of Object.entries(snapshot.ranchSummaries || {})) {
-      if (members.has(gid) && (hint.canSteal || hint.canHelp) && canVisitFriend(gid))
+      if (members.has(gid) && canVisitFriend(gid))
         farmHints.rows.set(gid, { ...hint, observedAt: snapshot.at });
     }
     const rows = Array.from(farmHints.rows, ([gid, ranchSummary]) => ({ gid, ranchSummary }));
-    const { target } = patrol.select(rows, 0, { steal: true });
-    if (target) friendHintAt = now();
-    else if (!verified) friendHintAt = Infinity;
-    if (target && !autoRunning) scheduleChanged();
+    patrol.noteHints(rows);
+    if (!autoRunning) scheduleChanged();
   }
   function observeOwn(snapshot, data) {
     if (!data.automation?.policy.enabled) return;
@@ -250,7 +255,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const record = scheduleRecord ??= read();
     patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
     ownStage = { at: Infinity };
-    friendHintAt = Infinity;
     friendRetryAt = 0;
     rosterRetryAt = 0;
     friendDiscoveryAt = 0;
@@ -539,7 +543,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         context.assertCurrent();
         const friend = await stage('friendDetail', 'normalize', () => friends.describe(entry, detail, host, self));
         updateOwner();
-        patrol.observe({ ...friend, detail });
+        friend.stealable = patrol.observe({ ...friend, detail });
         observedFriend = { ...friend, self };
         observedHoldId = read().friendCleanHolds?.[cleanHoldKey(self, host)]?.result.id;
         return await callback({ ...context, friend: { ...friend, entry, detail, self } });
@@ -1075,7 +1079,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           else if (result.outcome === 'confirmed') data.mallGiftAttempt.outcome = 'confirmed';
         }
         if (snapshot) observeOwn(snapshot, data);
-        if (friend && result.outcome !== 'not_sent') patrol.consume(friend.host, plan.action, plan.friendOffers);
+        if (friend && plan.action === 'stealFriend' && ['confirmed', 'partial'].includes(result.outcome)) {
+          const taken = new Set(reply.op_results.map(row => `${row.facility_inst_id}:${row.target_id}`));
+          patrol.consume(friend.host, plan.action, plan.friendOffers.filter(row => taken.has(`${row.ranchId}:${row.slot}`)));
+        }
+        if (friend && plan.action === 'cleanFriend' && result.outcome !== 'not_sent') patrol.consume(friend.host, plan.action);
         if (snapshot && !plan.mallGiftDay) { data.lastObservedAt = now(); data.lastObservedOperationId = id; }
         try { save(data); } catch { result.storageWarning = true; }
         if (plan.action === 'sell' && result.outcome === 'confirmed') {
@@ -1353,7 +1361,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const candidates = rows.filter(row => canVisitFriend(row.gid));
       rosterGids = candidates.map(row => row.gid);
       patrol.retain(rosterGids);
-      friendHintAt = patrol.select(candidates, 0, { steal: true }).target ? now() : Infinity;
+      patrol.noteHints(candidates);
       scheduleChanged();
     }
     return roster;
@@ -1487,8 +1495,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         if (steal && now() < rosterRetryAt) return { skipped: true };
         const pageAt = readRoster.nextPageAt?.();
         if (steal && rosterGids?.length && !patrol.hasUnknownTimes(rosterGids)
-          && friendHintAt > now() && (!pageAt || pageAt > wallNow())) return { skipped: true };
-        candidates = await friendCandidates(steal && friendHintAt <= now(), true);
+          && !patrol.hasStealHint() && (!pageAt || pageAt > wallNow())) return { skipped: true };
+        candidates = await friendCandidates(steal && patrol.hasStealHint(), true);
       }
       const latest = read();
       if (!canAutomate() || !canVisitFriend() || unresolved(latest) || latest.automation?.revision !== state.revision)
@@ -1496,7 +1504,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (candidates) {
         rosterGids = candidates.map(row => row.gid);
         patrol.retain(rosterGids);
-        ({ target, nextCursor, scouting } = patrol.select(candidates, cursor, { steal, help: !steal, discover: true }));
+        ({ target, nextCursor, scouting } = patrol.select(candidates, cursor, {
+          steal, help: !steal, discover: true, discoveryDue: steal && friendDiscoveryAt <= now(),
+        }));
       }
       if (!target) {
         noteAutoStatus(slot, candidates.length ? 'no_friend_targets' : 'no_ranch_friends', state.revision);
@@ -1521,8 +1531,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         return { operation };
       });
       patrol.finishTurn(scouting);
-      if (!scan.operation) return { skipped: true, sceneRecoveryRequired: scan.sceneRecoveryRequired };
-      const result = { ...scan.operation, results: [scan.operation], sceneRecoveryRequired: scan.sceneRecoveryRequired };
+      const next = steal && patrol.firstDueTarget(canVisitFriend);
+      const anotherFriendDue = !!next && next.gid !== target.gid && !scan.sceneRecoveryRequired;
+      if (!scan.operation) return { skipped: true, anotherFriendDue, sceneRecoveryRequired: scan.sceneRecoveryRequired };
+      const result = { ...scan.operation, results: [scan.operation], anotherFriendDue, sceneRecoveryRequired: scan.sceneRecoveryRequired };
       if (steal) scheduleProductSale(state.revision, result);
       return result;
     } catch (failure) {
@@ -1546,12 +1558,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (latest.automation?.revision === state.revision) {
         // Only the ranch steal turn consumes its own discovery deadline.
         if (steal && friendRetryAt <= now() && friendDiscoveryAt <= now())
-          friendDiscoveryAt = now() + stealRediscoveryDelayMs(randomInterval);
+          friendDiscoveryAt = now() + rediscoveryDelay();
         latest.automation.friendCursors = { ...state.friendCursors, [action]: nextCursor };
         latest.automation.friendCursor = nextCursor;
         latest.automation.friendRotationPending = false;
-        if (candidates && state.policy.friendSteal)
-          friendHintAt = patrol.select(candidates, nextCursor, { steal: true }).target ? now() : Infinity;
         saveFriendPatrol(latest);
       }
     }
@@ -1685,6 +1695,7 @@ function service() {
       file: () => require('../config/runtime-paths').getDataFile(`ranch-operations-${suffix}.json`),
       // Heartbeat clock corrections affect game rules, not the user's review window.
       stealDelay: () => require('../models/store').getStealDelaySeconds(account) * 1000,
+      rediscoveryMinutes: () => require('../config/config').CONFIG.stealRediscoveryMinutes ?? null,
       scheduleChanged: () => automationWake?.(),
       quoteNow: () => Math.floor(performance.timeOrigin + performance.now()),
       now: () => require('../utils/utils').getServerTimeMs() });

@@ -392,8 +392,8 @@ test('shared timing panel drops dead steal interval inputs and renders maturity 
   config.intervals.stealMax = 456;
   const page = await mountPage(t, config);
   assert.doesNotMatch(textOf(page.root), /偷菜巡查最小|偷菜巡查最大/, 'ineffective steal interval inputs must not render');
-  assert.match(textOf(page.root), /偷菜检查按好友作物成熟时间自动安排/);
-  assert.match(textOf(page.root), /暂无成熟时间时，约每5–8分钟重新发现/);
+  assert.match(textOf(page.root), /农场和牧场各自按好友成熟时间检查/);
+  assert.match(textOf(page.root), /留空则每次随机等待 5–8 分钟/);
   assert.match(textOf(page.root), /重点好友仍按在线状态和成熟时间检查/);
   for (const label of ['农场巡查最小 (秒)', '农场巡查最大 (秒)', '帮助巡查最小 (秒)', '帮助巡查最大 (秒)', '种植延迟 (秒)', '偷菜延迟 (秒)']) {
     const control = input(page.root, label);
@@ -409,10 +409,12 @@ test('non-default steal intervals survive real load, valid timing edits, save an
   assert.doesNotMatch(textOf(page.root), /偷菜巡查最小/);
   await setInput(page, '农场巡查最小 (秒)', 11);
   await setInput(page, '帮助巡查最大 (秒)', 44);
+  await setInput(page, '未知成熟时间的重新发现间隔（分钟）', 1);
   await setInput(page, '偷菜延迟 (秒)', 9);
   const saved = await save(page);
   assert.equal(saved.intervals.farmMin, 11);
   assert.equal(saved.intervals.helpMax, 44);
+  assert.equal(saved.intervals.stealRediscoveryMinutes, 1);
   assert.equal(saved.stealDelaySeconds, 9);
   assert.equal(saved.intervals.stealMin, 123, 'compat stealMin must pass through the real model chain untouched');
   assert.equal(saved.intervals.stealMax, 456, 'compat stealMax must pass through the real model chain untouched');
@@ -422,6 +424,11 @@ test('non-default steal intervals survive real load, valid timing edits, save an
   assert.equal(reloaded.intervals.stealMin, 123);
   assert.equal(reloaded.intervals.stealMax, 456);
   assert.equal(reloaded.intervals.farmMin, 11);
+  assert.equal(input(page.root, '未知成熟时间的重新发现间隔（分钟）').props.value, 1);
+  await setInput(page, '未知成熟时间的重新发现间隔（分钟）', '');
+  assert.equal((await save(page)).intervals.stealRediscoveryMinutes, null);
+  await page.reload();
+  assert.equal(input(page.root, '未知成熟时间的重新发现间隔（分钟）').props.value, '');
 });
 
 test('page load and local timing edits perform zero PUT', async (t) => {

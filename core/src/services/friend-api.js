@@ -789,7 +789,7 @@ function recordRosterReply(reply, reqSeq) {
     const gid = toNum(friend?.gid);
     if (toNum(friend?.level) === 1 && (friend.name === '小小农夫' || friend.remark === '小小农夫')) ranchExcluded.push(gid);
     const summary = require('./ranch-patrol').ranchSummary(friend?.big_farm_status);
-    if (gid && (summary?.canSteal || summary?.canHelp)) ranchSummaries[gid] = summary;
+    if (gid && summary && (summary.canSteal !== null || summary.canHelp !== null)) ranchSummaries[gid] = summary;
   }
   rosterSnapshot = {
     gids: normalizeFriendGids(friends.map(f => f && f.gid)).sort((a, b) => a - b),

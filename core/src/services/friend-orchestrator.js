@@ -45,6 +45,7 @@ const { getUserState, isConnected, networkEvents } = require('../utils/network')
 const { toNum, log, logWarn, randomDelay, getServerTimeSec } = require('../utils/utils');
 const {
   computeNextStealDueAt,
+  effectiveStealSummary,
   mergeDueAt,
   ripeDueAtMs,
   cachedDueWithinGrace,
@@ -79,6 +80,7 @@ const {
   ownHarvestIsDue,
   ownHarvestIsImminent,
   gaussianInt,
+  stealRediscoveryDelayMs,
 } = require('../utils/behavior');
 const { setOperationLimitsCallback } = require('./farm');
 const { createScheduler } = require('./scheduler');
@@ -163,6 +165,7 @@ const SUMMARY_GATE_LADDER_MS = [
 // 摘要只给"当前可偷"数量的取证时刻；两者都在 90s 宽限内可不经摘要直接派发。
 // 合并时钟（getNextStealDueAtMs）与盯梢重查时间不得写入本缓存。
 const summaryDueActionCache = new Map();
+const settledStealSummaries = new Map();
 // isCheckingFriends 占位所有权：{ seq, phase: 'summary'|'visit' }。停止只释放
 // 尚处摘要读取阶段的旧占位；已进入访问阶段的不释放（在途访问互斥保持）。
 let checkingPlaceholder = null;
@@ -212,6 +215,7 @@ function advanceFriendReadLifecycle() {
   summaryReadGate.blockedUntil = 0;
   summaryReadGate.lastCleanSuccessAt = 0;
   summaryDueActionCache.clear();
+  settledStealSummaries.clear();
   resetGovernedWarnAggregation(friendReadLifecycleSeq);
   return friendReadLifecycleSeq;
 }
@@ -232,7 +236,8 @@ function updateSummaryDueActionCache(rawFriends, { myGid, blacklist, now, partia
       // 重复“当前可偷”不能延长同一证据的总宽限；真实访问确认后才清理。
       const stealableSince = Number(previous && previous.stealableSince)
         || (previous && previous.dueAt > 0 && previous.dueAt <= now ? previous.dueAt : now);
-      summaryDueActionCache.set(gid, { dueAt: 0, stealableSince, name, level, watch: false });
+      summaryDueActionCache.set(gid, { dueAt: 0, stealableSince, count: stealNum,
+        fruit: toNum(plant.ripe_fruit_id ?? plant.ripeFruitId), name, level, watch: false });
       continue;
     }
     const rawDue = plant ? toNum(plant.ripe_time_sec != null ? plant.ripe_time_sec : plant.ripeTimeSec) : 0;
@@ -663,8 +668,15 @@ function recomputeFriendSummaryClocks(now = Date.now()) {
 function applyStealVisitResult(gid, result, visitedAt = Date.now(), meta = null) {
   const id = toNum(gid);
   if (!id || !result || !result.entered) return;
+  if (Number.isSafeInteger(meta?.lifecycleSeq) && meta.lifecycleSeq !== friendReadLifecycleSeq) return;
 
   const ripeAt = Number(result.ripeAtMs) || 0;
+  if (result.stealSettled && !result.retryNeeded) {
+    const summary = summaryDueActionCache.get(id);
+    settledStealSummaries.set(id, { checkedAt: visitedAt,
+      until: visitedAt + stealRediscoveryDelayMs(undefined, CONFIG.stealRediscoveryMinutes),
+      nextAt: ripeAt > visitedAt ? ripeAt : 0, count: summary?.count, fruit: summary?.fruit });
+  }
   if (result.retryNeeded === true) {
     // 已进门但 Harvest 失败：建立一个当前到期点交给短退避链继续抢，
     // 不删除 PREARM/重点好友缓存；90s 总宽限仍负责最终收敛。
@@ -980,6 +992,10 @@ async function checkFriends(options = {}) {
           } catch { }
           applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: roundSeq });
           if (roundSeq !== friendReadLifecycleSeq) return false;
+          if (result?.stealSettled && options.onNextFriendDue
+            && getDueWatchFriends().some(watch => watch.gid !== target.gid && !fastBlacklist.has(watch.gid))) {
+            options.onNextFriendDue();
+          }
           if (ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
           await randomDelay(40, 120);
         }
@@ -1097,8 +1113,7 @@ async function checkFriends(options = {}) {
         if (dispatchedGids.has(gid)) continue;
 
         const name = friend.remark || friend.name || `GID:${gid}`;
-        const plant = friend.plant;
-        const stealNum = plant ? toNum(plant.steal_plant_num) : 0;
+        const stealNum = summaryDueActionCache.get(gid)?.count || 0;
         const level = toNum(friend.level);
 
         if (stealNum > 0) {
@@ -2223,6 +2238,13 @@ async function watchlistPollTick() {
 
 function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial = false, lifecycleSeq = null, completeGids }) {
   const now = Date.now();
+  if (settledStealSummaries.size) {
+    const members = !partial || completeGids ? new Set(completeGids || rawFriends.map(row => toNum(row.gid))) : null;
+    for (const gid of settledStealSummaries.keys()) {
+      if (blacklist.has(gid) || (members && !members.has(gid))) settledStealSummaries.delete(gid);
+    }
+    rawFriends = rawFriends.map(friend => effectiveStealSummary(friend, settledStealSummaries, now, CONFIG.stealRediscoveryMinutes));
+  }
   lastRipeRefreshAt = now;
   const watchlistSet = new Set(getWatchlistFriendGids(process.env.FARM_ACCOUNT_ID || ''));
   setPriorityGids(watchlistSet);
@@ -2480,7 +2502,7 @@ function bindFriendSessionState() {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
-  registerDataState('services/friend-orchestrator.js', () => ({ isCheckingFriends, watchlistVisitInFlight, friendLoopRunning, externalSchedulerMode, badExecutedOnStartup, consecutiveBadFailureCount, dogInfoBootstrapAttempted, dogInfoBootstrapReadyAt, nextFriendStealDueAtMs, friendStealTimesPartial, friendSummaryDueByGid, friendReadLifecycleSeq, summaryReadGate, summaryDueActionCache, nextWatchlistStealDueAtMs, lastWatchlistKey, watchlistWindowAnnounced, watchlistPollNextAt, watchlistPollRipeAt, watchlistNames, watchlistPollLoopArmed, lastRipeRefreshAt, watchlistPauseRows, watchlistEntryEpochs, watchlistConsumedOpSeq, watchlistStateSeeded, lastWatchlistStatePush, lastInteractActivityAt, presencePollArmed, presenceBaselineLogged }), value => {
+  registerDataState('services/friend-orchestrator.js', () => ({ isCheckingFriends, watchlistVisitInFlight, friendLoopRunning, externalSchedulerMode, badExecutedOnStartup, consecutiveBadFailureCount, dogInfoBootstrapAttempted, dogInfoBootstrapReadyAt, nextFriendStealDueAtMs, friendStealTimesPartial, friendSummaryDueByGid, friendReadLifecycleSeq, summaryReadGate, summaryDueActionCache, settledStealSummaries, nextWatchlistStealDueAtMs, lastWatchlistKey, watchlistWindowAnnounced, watchlistPollNextAt, watchlistPollRipeAt, watchlistNames, watchlistPollLoopArmed, lastRipeRefreshAt, watchlistPauseRows, watchlistEntryEpochs, watchlistConsumedOpSeq, watchlistStateSeeded, lastWatchlistStatePush, lastInteractActivityAt, presencePollArmed, presenceBaselineLogged }), value => {
       isCheckingFriends = value.isCheckingFriends;
       watchlistVisitInFlight = value.watchlistVisitInFlight;
       friendLoopRunning = value.friendLoopRunning;
@@ -2495,6 +2517,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       friendReadLifecycleSeq = value.friendReadLifecycleSeq;
       restoreContainer(summaryReadGate, value.summaryReadGate);
       restoreContainer(summaryDueActionCache, value.summaryDueActionCache);
+      restoreContainer(settledStealSummaries, value.settledStealSummaries ?? new Map());
       nextWatchlistStealDueAtMs = value.nextWatchlistStealDueAtMs;
       lastWatchlistKey = value.lastWatchlistKey;
       restoreContainer(watchlistWindowAnnounced, value.watchlistWindowAnnounced);

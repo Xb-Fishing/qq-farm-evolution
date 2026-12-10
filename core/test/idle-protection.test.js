@@ -55,6 +55,19 @@ test('protection only covers idle time, never an already due target or known har
   assert.equal(protection.planIdleProtection({ ...base, stealDueAt: now + 90_000 }), now + 88_500);
 });
 
+test('rediscovery minutes apply only to the selected account, survive partial saves and clear explicitly', () => {
+  const save = (accountId, intervals) => store.applyConfigSnapshot({ intervals }, { persist: false, accountId });
+  const id = 'fixture-discovery';
+  assert.equal(store.getIntervals(id).stealRediscoveryMinutes, null);
+  save(id, { stealRediscoveryMinutes: 1 });
+  save(id, { helpMin: 11 });
+  assert.equal(store.getIntervals(id).stealRediscoveryMinutes, 1);
+  assert.equal(store.getIntervals('other-fixture-discovery').stealRediscoveryMinutes, null);
+  save(id, { stealRediscoveryMinutes: null });
+  assert.equal(store.getIntervals(id).stealRediscoveryMinutes, null);
+  assert.equal(store.getIntervals(id).helpMin, 11);
+});
+
 test('saved setting defaults off, roundtrips the range and preserves a longer manual pause', () => {
   const id = process.env.FARM_ACCOUNT_ID;
   store.applyConfigSnapshot({ friendQuietHours: {} }, { persist: false, accountId: id });
@@ -152,7 +165,7 @@ test('farm and help rearming cannot postpone the shared unknown-maturity discove
   let now = 100000;
   let marked = 0;
   const ctx = {
-    Date: { now: () => now }, nextStealRunAt: 0, stealOverdueStrikes: 0, farmStealRetryAt: 0, farmDiscoveryAt: 0, hasPartialFriendStealTimes: () => false,
+    Date: { now: () => now }, CONFIG: {}, nextStealRunAt: 0, stealOverdueStrikes: 0, farmStealRetryAt: 0, farmDiscoveryAt: 0, hasPartialFriendStealTimes: () => false,
     getNextFarmSummaryWakeAt: () => 0, getNextStealDueAtMs: () => 0, getNextWatchDueAt: () => 0, getNextWatchlistStealDueAtMs: () => 0,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel() {},
     getStealDueAt: () => marked, markStealDueAt: value => { marked = value; }, stealRediscoveryDelayMs: () => 350000,
@@ -255,7 +268,7 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
     return [v.farmRemainSec, v.helpRemainSec, v.stealRemainSec, v.stealKnownRemainSec, v.stealTimePartial];
   };
   assert.deepEqual(summary('farm'), [430, 410, 450, 0, false]);
-  assert.deepEqual(summary('ranch'), [32, 410, 266, 266, true]);
+  assert.deepEqual(summary('ranch'), [430, 410, 266, 266, true]);
   scheduler.start();
   ctx.scheduleUnifiedNextTick();
   const originalFarmTimer = timers.get(farmKey);
@@ -359,7 +372,8 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   await fire(ranchKey, now + 1);
   assert.deepEqual(calls.splice(0), ['help', 'ranch-help']);
   deferHelp = false;
-  assert.ok(status('ranch').helpRemainSec > status().helpRemainSec);
+  assert.equal(status('ranch').helpRemainSec, status().helpRemainSec);
+  assert.ok(ctx.helpRetryAt < ctx.nextHelpRunAt);
   await fire(farmKey, ctx.helpRetryAt);
   assert.deepEqual(calls.splice(0), ['help']);
   assert.equal(timers.has(ranchKey), false);

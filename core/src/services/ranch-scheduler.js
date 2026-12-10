@@ -65,7 +65,7 @@ function createRanchScheduler(options) {
     if (armedAt === next) return;
     if (armedAt) cancel();
     armedAt = next;
-    options.arm(next - time);
+    options.arm(Math.min(next - time, 2147483647));
   }
 
   function offer(lane) {
@@ -100,7 +100,7 @@ function createRanchScheduler(options) {
       if (result?.deferred || result?.data?.deferred || TRANSIENT.has(result?.code)) {
         pending[lane] ||= opportunity || time;
         retryAt[lane] = now() + options.retryMs();
-      } else if (getRanchSchedule()[lane + 'At'] <= now()) {
+      } else if (!(result?.anotherFriendDue || result?.data?.anotherFriendDue) && getRanchSchedule()[lane + 'At'] <= now()) {
         // A still-due hint after a skipped/unsuccessful turn must not spin the timer.
         retryAt[lane] = now() + options.retryMs();
       } else {

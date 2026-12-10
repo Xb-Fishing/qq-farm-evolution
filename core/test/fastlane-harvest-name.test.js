@@ -151,6 +151,26 @@ test('只有杂物/回包缺 items：不宣称偷到果实，只如实报处理�
 
 test.after(() => fs.rmSync(DATA_DIR, { recursive: true, force: true }));
 
+test('ordinary visits and maturity pushes skip only this actor and crop season, including a partial receipt', async () => {
+  const { fastLaneRipeLandIdsForTests } = await loadServices();
+  const { analyzeFriendLands } = require('../src/services/friend-land-analyzer');
+  const { rememberHarvest } = require('../src/services/friend-harvest-evidence');
+  const sec = require('../src/utils/utils').getServerTimeSec() - 2;
+  const actor = 123, host = 81009;
+  const lands = [1, 2, 3].map(id => ({ id, plant: { id: DOGTAIL_PLANT, stealable: true, season: 1,
+    stealers: id === 1 ? ['123'] : ['456'], phases: [{ phase: 6, begin_time: sec }] } }));
+  const check = ids => {
+    assert.deepEqual(analyzeFriendLands(lands, actor, '', { hostGid: host }).stealable, ids);
+    assert.deepEqual(fastLaneRipeLandIdsForTests(lands, host, actor), ids);
+  };
+  check([2, 3]);
+  assert.equal(rememberHarvest({}, [2, 3], lands, actor, host, 4), 0);
+  assert.equal(rememberHarvest({ land: [{ id: 2, plant: { stealers: [actor] } }] }, [2, 3], lands, actor, host, 4), 1);
+  check([3]);
+  lands[1].plant.season++;
+  check([2, 3]);
+});
+
 test('20 minute setting gates ordinary and push harvests at the boundary', async t => {
   const id = 'delay-fixture';
   t.mock.method(Date, 'now', () => 1800000000000);

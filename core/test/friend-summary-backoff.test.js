@@ -227,7 +227,7 @@ function workerEntry(h) {
   const to = source.indexOf('function scheduleUnifiedNextTick()', from);
   assert.ok(from > 0 && to > from);
   const b = h.behavior;
-  const sandbox = { ...b, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
+  const sandbox = { ...b, CONFIG: { stealRediscoveryMinutes: 1 }, Date, Math, process: { env: { FARM_ACCOUNT_ID: 'synthetic-budget-account' } },
     unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false, stealTaskRunning: false,
     nextFarmRunAt: h.clock.now + 1e9, helpRetryAt: 0, nextHelpRunAt: h.clock.now + 1e9, nextStealRunAt: h.clock.now,
     STEAL_REDISCOVERY_MAX_MS: 480000, OWN_HARVEST_RESERVE_MS: 10000,
@@ -241,7 +241,7 @@ function workerEntry(h) {
     getNextFarmSummaryWakeAt: () => h.orchestrator.getNextFarmSummaryWakeAt(), getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
     getNextWatchDueAt: h.watch.getNextWatchDueAt, getNextWatchlistStealDueAtMs: h.orchestrator.getNextWatchlistStealDueAtMs,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel: () => {},
-    stealRediscoveryDelayMs: () => 60000, checkFriends: h.orchestrator.checkFriends,
+    checkFriends: h.orchestrator.checkFriends,
     isTransientNetworkError: () => false, runOwnHarvestStrike: async () => {},
     runFarmTick: async () => {}, runHelpTick: async () => {},
   };
@@ -500,6 +500,48 @@ test('actual failed Enter retains evidence, actual empty land and already stolen
   h.state.enterGate = deferred(); const checking = h.orchestrator.checkFriends({ onlySteal: true }); await flush();
   h.state.enterGate.resolve({ lands: [{ id: 1, plant: { id: 1, phases: [], stealable: false } }] }); await checking;
   assert.equal(stateOf(h).actionCache.length, 0, 'successful already-stolen observation clears');
+});
+
+test('a settled friend cannot re-arm old hints or delay another friend, and a later crop is discovered', async t => {
+  const h = makeHarness(t);
+  const old = dueFriend(81001, h.clock.now / 1000 - 3, { steal_plant_num: 2, ripe_fruit_id: 10 });
+  const other = dueFriend(81002, h.clock.now / 1000 + 20);
+  const start = h.clock.now;
+  h.state.summaryMode = 'success';
+  h.state.friends = [old, other];
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(row => row.gid), [81001]);
+  for (const offset of [1000, 5000, 14000]) {
+    h.clock.now = start + offset;
+    seed(h, [old, other]);
+    assert.equal(h.orchestrator.getNextStealDueAtMs(), start + 20000);
+    assert.ok(!stateOf(h).actionCache.some(row => row.gid === 81001));
+  }
+  h.clock.now = start + 20000;
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(row => row.gid), [81001, 81002]);
+  seed(h, [dueFriend(81001, 0, { steal_plant_num: 0 }), other]);
+  h.clock.now += 2000;
+  seed(h, [old, other]);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now);
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.equal(h.state.visits.filter(row => row.gid === 81001).length, 2, 'empty to positive releases the same fruit type');
+});
+
+test('identical hints get one bounded recheck while a spent absolute time alone never re-arms', () => {
+  const { effectiveStealSummary } = require('../src/services/steal-schedule');
+  const start = Date.now(), gid = 81001;
+  const spent = new Map([[gid, { checkedAt: start, until: start + 480000, count: 1 }]]);
+  const old = dueFriend(gid, start - 10000, { steal_plant_num: 1, weed_num: 2 });
+  const early = effectiveStealSummary(old, spent, start + 59999, 1);
+  assert.equal(early.plant.steal_plant_num, 0);
+  assert.equal(early.plant.weed_num, 2);
+  assert.equal(old.plant.steal_plant_num, 1);
+  assert.equal(effectiveStealSummary(old, spent, start + 60000, 1).plant.steal_plant_num, 1);
+  spent.set(gid, { checkedAt: start, until: start + 60000, count: 1 });
+  assert.equal(effectiveStealSummary(dueFriend(gid, start - 3000), spent, start + 480001, 1).plant.ripe_time_sec, 0);
+  const next = start + 700000;
+  assert.equal(effectiveStealSummary(dueFriend(gid, next), spent, start + 480002, 1).plant.ripe_time_sec, next);
 });
 
 test('90-second grace keeps original evidence after repeated refusal, skips and retryNeeded', async t => {

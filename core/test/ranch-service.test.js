@@ -186,6 +186,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
   });
   network.sendMsgAsync = (...args) => f.realScene ? scene.send(...args) : send(...args);
   const make = () => createRanchService({ network, file: () => file, wallNow: () => f.wallNow(), stealDelay: () => f.delayMs || 0,
+    rediscoveryMinutes: () => f.rediscoveryMinutes ?? null,
     randomInterval: (min, max) => f.randomInterval ? f.randomInterval(min, max) : Math.floor((min + max) / 2), now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed,
     getFriendTargets: known => { f.usedKnownRoster = known; if (f.rosterError) throw f.rosterError; return f.friendRoster; },
     canVisitFriend: gid => !f.friendQuiet && !f.blockedFriends.includes(gid) });
@@ -2451,6 +2452,62 @@ test('unknown ranch clocks get one jittered scouting deadline, independent of he
   assert.equal(f.service.schedule().stealAt, Infinity);
 });
 
+test('changing the fallback to one minute and clearing it only reschedules unknown ranch times', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.randomInterval = min => min;
+  f.friendRoster.push({ gid: '73' });
+  await setOnlyAutomation(f, { friendSteal: true, friendClean: true });
+  await f.service.automate('steal');
+  assert.equal(f.service.schedule().stealAt, f.time() + 300000);
+  f.rediscoveryMinutes = 1;
+  const due = f.time() + 60000;
+  assert.equal(f.service.schedule().stealAt, due);
+  f.advance(5000);
+  await f.service.automate('help');
+  assert.equal(f.service.schedule().stealAt, due);
+  f.advance(55000);
+  await f.service.automate('steal');
+  assert.equal(f.friendVisits.at(-1), '73');
+  assert.equal(f.service.schedule().stealAt, due + 60000);
+  f.rediscoveryMinutes = null;
+  assert.equal(f.service.schedule().stealAt, due + 300000);
+});
+
+test('a stale ranch hint and the previous shelf do not postpone another friend or hide replenishment', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.rediscoveryMinutes = 1;
+  f.friendHosts.push('74');
+  const hint = { canSteal: true, observedAt: f.time() };
+  f.friendRoster.push({ gid: '73', ranchSummary: hint }, { gid: '74' });
+  await setOnlyAutomation(f, { friendSteal: true });
+  const due = f.time() + 10000;
+  const lot = { item_id: '1060001', can_steal: true, remain_num: '3' };
+  f.onRead = method => {
+    if (method !== 'GetRanchDetail') return;
+    const growing = f.friendVisits.at(-1) === '74' && f.time() < due;
+    f.friendRanches.splice(0, f.friendRanches.length, { ranch_inst_id: '51',
+      animals: growing ? [{ produce_ready_at_ms: String(due) }] : [],
+      shelves: growing ? [] : [{ slot_index: 0, can_steal: true, lots: [lot] }] });
+  };
+  await f.service.getFriend('74');
+  assert.equal((await f.service.automate('steal')).data.friendGid, '73');
+  f.advance(1000);
+  hint.observedAt = f.time();
+  await f.service.getFriends();
+  assert.equal(f.service.schedule().stealAt, due);
+  await f.service.getFriend('73');
+  assert.equal(f.service.schedule().stealAt, due, 'the same detailed shelf cannot re-arm a confirmed take');
+  f.advance(9000);
+  assert.equal((await f.service.automate('steal')).data.friendGid, '74');
+  assert.equal(f.writes, 2);
+  lot.remain_num = '5';
+  await f.service.getFriend('73');
+  assert.equal((await f.service.automate('steal')).data.friendGid, '73');
+  assert.equal(f.writes, 3);
+});
+
 test('two unflagged friends retain independent production clocks and recheck each shelf after the farm steal delay', async () => {
   const f = fixture();
   f.realScene = true;
@@ -2578,7 +2635,7 @@ test('count-only farm roster evidence wakes a ranch steal before a long patrol, 
   const { recordRosterReply } = require('../src/services/friend-api');
   const roster = recordRosterReply([{gid:73}, {gid:74, big_farm_status:{steal_lot_count:1,help_count:2}}]);
   const hint = roster.ranchSummaries[74];
-  assert.deepEqual(hint, {canSteal:true,canHelp:true});
+  assert.deepEqual(hint, {canSteal:true,canHelp:true,stealLots:1});
   f.service.observeRoster(roster);
   assert.ok(Number.isFinite(f.service.schedule().knownStealAt));
   f.service.observeRoster({gids:[73],ranchSummaries:{},at:roster.at});

@@ -59,6 +59,7 @@ const {
   getQixiDewStatus,
 } = require('./farm-land-analyzer');
 const { inspectFriendLands, getFriendRipeSnapshot } = require('./fertilizer-watch');
+const { alreadyHarvested } = require('./friend-harvest-evidence');
 
 const GOLDEN_BUG_ITEM_ID = 301101;
 const GOLDEN_BUG_SOCIAL_TYPE = 2;
@@ -119,7 +120,7 @@ function analyzeFriendLands(lands, myGid, friendName = '', options = {}) {
 
     // Mature & stealable
     if (phase === PlantPhase.MATURE) {
-      if (plant.stealable) {
+      if (plant.stealable && !alreadyHarvested(plant, myGid, options.hostGid, landId)) {
         const plantId = canonicalPlantId;
         const plantName = getKnownPlantName(plantId)
           || String(plant.name || '').trim()
@@ -570,7 +571,7 @@ async function getFriendLandsDetail(gid) {
     inspectFriendLands(gid, '', lands);
     const userState = getUserState();
     const plantBlacklist = getPlantBlacklist(userState.accountId);
-    const analysis = analyzeFriendLands(lands, userState.gid, '', { plantBlacklist });
+    const analysis = analyzeFriendLands(lands, userState.gid, '', { plantBlacklist, hostGid: gid });
     await leaveFriendFarm(gid);
 
     const detailLands = [];
@@ -685,7 +686,7 @@ async function getFriendLandsDetail(gid) {
       // Determine status
       let status = 'growing';
       if (phase === PlantPhase.MATURE) {
-        status = targetPlant.stealable ? 'stealable' : 'harvested';
+        status = targetPlant.stealable && !alreadyHarvested(targetPlant, userState.gid, gid, masterLandId || landId) ? 'stealable' : 'harvested';
       } else if (phase === PlantPhase.DEAD) {
         status = 'dead';
       }
