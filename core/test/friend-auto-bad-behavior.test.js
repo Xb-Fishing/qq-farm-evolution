@@ -39,8 +39,9 @@ function makeFakeQuota() {
 }
 
 function stub(overrides = {}) {
+  const now = overrides.now || (() => fakeNow);
   const base = {
-    now: () => fakeNow,
+    now,
     gids: () => [303],
     myGid: () => 1,
     connected: () => true,
@@ -55,7 +56,7 @@ function stub(overrides = {}) {
     stealImminent: () => false,
     harvestDue: () => false,
     harvestImminent: () => false,
-    online: gid => friendActivity.isFriendOnlineRecently(gid, fakeNow),
+    online: gid => friendActivity.isFriendOnlineRecently(gid, now()),
     friendName: gid => friendActivity.getCachedFriendName(gid),
     visit: async () => ({ entered: true, online: false, bug: 0, weed: 0 }),
     delay: async () => { },
