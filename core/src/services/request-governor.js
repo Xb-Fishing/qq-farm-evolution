@@ -45,6 +45,24 @@ function isFriendRequest(service, method, body, ownGid) {
         return target !== '0' && target !== String(ownGid || '0');
     } catch { return true; } // Unknown target cannot become a friend-budget exemption.
 }
+const ROSTER_TYPES = new Map([
+    ['GetGameFriends', 'GetGameFriendsRequest'], ['GetAll', 'GetAllFriendsRequest'], ['SyncAll', 'SyncAllFriendsRequest'],
+]);
+
+function getRosterReadLane(service, method, body) {
+    if (service !== 'gamepb.friendpb.FriendService' || !ROSTER_TYPES.has(method)) return undefined;
+    try {
+        const request = require('../utils/proto').types[ROSTER_TYPES.get(method)].decode(body);
+        return Number(request.global_scene_id) === 2 ? 'ranch' : 'farm';
+    } catch { return 'farm'; }
+}
+
+// Reserve each side a share of the existing method allowance. A configured
+// limit of one is still enforced by the shared physical method ceiling.
+function rosterLimit(lane) {
+    return Math.max(1, lane === 'farm' ? Math.ceil(policy.method60s / 2) : Math.floor(policy.method60s / 2));
+}
+
 // 白名单：防封兜底与核心链路的关键请求不受预算限制（仍计入画像）
 // AntiData 是官方客户端固定节奏的 ACE 风控上报；心跳是 userpb.UserService.Heartbeat
 const WHITELIST = new Set([
@@ -118,6 +136,7 @@ const SLOWDOWN_MAX_MS = 10 * 60 * 1000;
 const SLOWDOWN_RECOMMENDED_DELAY_MS = 90 * 1000;
 
 const windowEvents = [];   // { at, key, ok }
+const pendingRosterReads = new Set();
 const errEvents = [];      // { at, key }
 let slowdownUntil = 0;
 let slowdownCount = 0;
@@ -155,23 +174,37 @@ function checkRequest(serviceName, methodName, now = Date.now(), options = {}) {
     // 施肥 HOT 内总预算同步放宽（目标好友需要高频往返，80/min 的常规预算
     // 会被盯梢+常规巡查挤满，导致 Enter 被拦、盯哨失明）
     const totalLimit = effectiveTotalBudget(totalBudgetForRoster(policy, rosterSize), now);
-    if (windowEvents.length >= totalLimit) {
+    // Reserve in-flight roster calls until the response records them. Concurrent
+    // manual/automatic reads must see each other's reservations at admission.
+    const entries = pendingRosterReads.size ? [...windowEvents, ...pendingRosterReads] : windowEvents;
+    function exhausted(matches, limit, reason) {
+        if (matches.length < limit) return null;
         droppedTotal++;
-        return { allowed: false, reason: 'budget_total' };
+        // Completed entries are ordered by completion. In-flight requests
+        // have no expiry yet and are rechecked when they may have settled.
+        const first = matches[matches.length - Math.ceil(limit)];
+        return { allowed: false, reason, retryAt: first.at === undefined ? now + 3000 : first.at + WINDOW_MS + 1 };
     }
-    // 施肥 HOT 内的进门/读地块放宽单接口限值。
+    const totalGate = exhausted(entries, totalLimit, 'budget_total');
+    if (totalGate) return totalGate;
     const methodLimit = WATCHMODE_METHODS.has(key) && watchModeActive(now)
-        ? policy.method60s * WATCHMODE_BOOST
-        : policy.method60s;
-    const methodCount = windowEvents.filter(e => e.key === key).length;
-    if (methodCount >= methodLimit) {
-        droppedTotal++;
-        return { allowed: false, reason: 'budget_method' };
-    }
+        ? policy.method60s * WATCHMODE_BOOST : policy.method60s;
+    const methodGate = exhausted(entries.filter(e => e.key === key), methodLimit, 'budget_method');
+    if (methodGate) return methodGate;
     const friendLimit = watchModeActive(now) ? Math.floor(policy.friend60s * 1.5) : policy.friend60s;
-    if (options.friend === true && windowEvents.filter(e => e.friend).length >= friendLimit) {
-        droppedTotal++;
-        return { allowed: false, reason: 'budget_friend' };
+    if (options.friend === true) {
+        const friendGate = exhausted(entries.filter(e => e.friend), friendLimit, 'budget_friend');
+        if (friendGate) return friendGate;
+    }
+    if (options.rosterLane) {
+        const lane = options.rosterLane;
+        const laneGate = exhausted(entries.filter(e => e.rosterLane === lane), rosterLimit(lane), 'budget_method');
+        if (laneGate) return laneGate;
+        if (options.reserve) {
+            const ticket = { key, friend: true, rosterLane: lane };
+            pendingRosterReads.add(ticket);
+            return { allowed: true, reason: 'ok', release: () => pendingRosterReads.delete(ticket) };
+        }
     }
     return { allowed: true, reason: 'ok' };
 }
@@ -180,7 +213,7 @@ function checkRequest(serviceName, methodName, now = Date.now(), options = {}) {
 function recordSent(serviceName, methodName, ok, now = Date.now(), options = {}) {
     pruneWindow(now);
     const key = methodKey(serviceName, methodName);
-    windowEvents.push({ at: now, key, ok: ok !== false, friend: options.friend === true });
+    windowEvents.push({ at: now, key, ok: ok !== false, friend: options.friend === true, rosterLane: options.rosterLane });
     if (ok === false) {
         // 施肥 HOT / 成熟竞速中的目标链路失败不计入异常阈值：它们通常只是状态竞争。
         // 此外，调用方可把明确的只读探测“业务错误”标为 breakerExempt；网络超时、
@@ -266,6 +299,11 @@ function getRequestProfile(now = Date.now()) {
         effectiveFriendLimit: watchModeActive(now) ? Math.floor(policy.friend60s * 1.5) : policy.friend60s,
         friendCount: windowEvents.filter(e => e.friend).length,
         perMethodLimit: policy.method60s,
+        rosterReads: Object.fromEntries(['farm', 'ranch'].map(lane => [lane, {
+            count: windowEvents.filter(e => e.rosterLane === lane).length,
+            pending: [...pendingRosterReads].filter(e => e.rosterLane === lane).length,
+            limit: rosterLimit(lane),
+        }])),
         watchModeActive: watchModeActive(now),
         contentionModeActive: contentionModeActive(now),
         watchModeBoost: WATCHMODE_BOOST,
@@ -298,6 +336,7 @@ function resetForTest() {
     policy = { ...DEFAULT_REQUEST_POLICY };
     rosterSize = 0;
     windowEvents.length = 0;
+    pendingRosterReads.clear();
     errEvents.length = 0;
     slowdownUntil = 0;
     slowdownCount = 0;
@@ -307,7 +346,7 @@ function resetForTest() {
 }
 
 module.exports = {
-    configurePolicy, setRosterSize, isFriendRequest,
+    configurePolicy, setRosterSize, isFriendRequest, getRosterReadLane,
     checkRequest,
     recordSent,
     getRequestProfile,

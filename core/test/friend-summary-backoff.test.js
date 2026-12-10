@@ -238,7 +238,7 @@ function workerEntry(h) {
     ownHarvestDueAt: () => h.state.ownDue, armOwnHarvestGuard: () => {},
     nextScheduledStealAt: () => sandbox.nextStealRunAt,
     hasPartialFriendStealTimes: h.orchestrator.hasPartialFriendStealTimes,
-    getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
+    getNextFarmSummaryWakeAt: () => h.orchestrator.getNextFarmSummaryWakeAt(), getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
     getNextWatchDueAt: h.watch.getNextWatchDueAt, getNextWatchlistStealDueAtMs: h.orchestrator.getNextWatchlistStealDueAtMs,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel: () => {},
     stealRediscoveryDelayMs: () => 60000, checkFriends: h.orchestrator.checkFriends,
@@ -318,7 +318,7 @@ test('force makes one protected composite attempt; normal error neutral and clea
   assert.equal(h.state.composites.length, 3, 'force retains own last-ten-seconds protection');
 });
 
-test('QQ partial neutral vs governed partial, multiple swallowed refusals advance only one level, fallback success honest', async t => {
+test('QQ partial reads leave ordinary failures neutral and stop on the first governed page', async t => {
   const h = makeHarness(t, { platform: 'qq' });
   const known = Array.from({ length: 105 }, (_, i) => 83001 + i);
   h.state.known = known;
@@ -336,14 +336,14 @@ test('QQ partial neutral vs governed partial, multiple swallowed refusals advanc
     throw governed();
   };
   await h.orchestrator.refreshFriendRipeSchedule({ force: true });
-  assert.equal(stateOf(h).gate.level, 1, 'two swallowed refusals advance one composite level');
+  assert.equal(stateOf(h).gate.level, 1, 'one total-budget refusal advances one composite level');
   h.state.known = known;
   h.state.summaryHandler = method => { if (method === 'SyncAll') return { game_friends: [dueFriend(83001, 100)] }; throw governed(); };
   await h.orchestrator.refreshFriendRipeSchedule({ force: true });
-  assert.equal(stateOf(h).gate.level, 2, 'successful fallback retains governed provenance');
+  assert.equal(stateOf(h).gate.level, 1, 'a forced call during the page hold does not send or advance the gate');
   assert.equal(h.state.composites.length, 3);
-  assert.equal(h.state.attempts.length, 10);
-  assert.equal(h.state.sends.length, 3);
+  assert.equal(h.state.attempts.length, 5);
+  assert.equal(h.state.sends.length, 2);
 });
 
 test('bounded QQ roster stops before the next batch or legacy fallback after its caller deadline', async t => {
@@ -380,7 +380,7 @@ for (const platform of ['qq', 'wechat']) test(`${platform  } actual composite ob
   assert.equal(h.state.attempts.length, attempts, 'pre-encoding failure has zero transport calls');
 });
 
-test('observer exceptions preserve original direct success and original failure object; QQ fallback error reconstruction and order unchanged', async t => {
+test('observer exceptions preserve original direct success and original failure object; QQ method refusal stops the manual list without an empty success or a fallback', async t => {
   const h = makeHarness(t);
   h.state.summaryMode = 'success';
   assert.deepEqual(await h.api.getAllFriends(false, () => { throw new Error('callback'); }), { game_friends: [] });
@@ -389,9 +389,9 @@ test('observer exceptions preserve original direct success and original failure 
   try { await h.api.getAllFriends(false, () => { throw new Error('callback'); }); } catch (err) { captured = err; }
   assert.equal(captured, original);
   const q = makeHarness(t, { platform: 'qq' }); const observations = [];
-  await assert.rejects(q.api.getAllFriends(false, obs => observations.push(obs)), /^Error: SyncAll: synthetic budget refusal \| GetAll: synthetic budget refusal$/);
-  assert.deepEqual(q.state.attempts.map(r => r.method), ['GetGameFriends', 'SyncAll', 'GetAll']);
-  assert.equal(observations.length, 1); assert.equal(observations[0].attempts, 3);
+  await assert.rejects(q.api.getAllFriends(false, obs => observations.push(obs)), /synthetic budget refusal/);
+  assert.deepEqual(q.state.attempts.map(r => r.method), ['GetGameFriends']);
+  assert.equal(observations.length, 1); assert.equal(observations[0].attempts, 1);
   assert.equal(observations[0].governedRejection, true);
 });
 
@@ -843,4 +843,47 @@ test('a partial roster keeps discovery alongside known farm maturity', async t =
   assert.ok(worker.nextStealAt() >= h.clock.now + 1_800_000);
   seed(h, [known], true);
   assert.equal(h.orchestrator.hasPartialFriendStealTimes(), true);
+});
+
+test('500 QQ farm summaries resume at a denied page, preserve maturity times across slices, and publish only a complete roster', async t => {
+  const h = makeHarness(t, { platform: 'qq' });
+  const gids = Array.from({ length: 500 }, (_, index) => 83001 + index);
+  const seen = [];
+  const attempts = [];
+  let refused = false;
+  h.state.known = gids;
+  const firstAt = h.clock.now;
+  const releaseAt = firstAt + 60001;
+  h.state.summaryHandler = (method, input) => {
+    assert.equal(method, 'GetGameFriends');
+    const ids = input.gids.map(realUtils.toNum);
+    attempts.push(ids[0]);
+    if (!refused && ids[0] === gids[70]) {
+      refused = true;
+      throw Object.assign(governed('budget_method'), { governedRetryAt: releaseAt });
+    }
+    seen.push(...ids);
+    return { game_friends: ids.map(id => dueFriend(id, id === gids[0] ? 180 : 600)) };
+  };
+  await h.orchestrator.refreshFriendRipeSchedule({ force: true });
+  assert.deepEqual(attempts, [gids[0], gids[35], gids[70]]);
+  assert.equal(h.api.getRosterSnapshot(), null);
+  assert.equal(stateOf(h).gate.level, 0);
+  assert.equal(h.orchestrator.getNextFarmSummaryWakeAt(), releaseAt);
+  h.clock.now += 30000;
+  await h.orchestrator.refreshFriendRipeSchedule({ force: true });
+  assert.equal(attempts.length, 3);
+  while (h.orchestrator.getNextFarmSummaryWakeAt()) {
+    assert.ok(attempts.length < 17);
+    h.clock.now = h.orchestrator.getNextFarmSummaryWakeAt();
+    const before = attempts.length;
+    await h.orchestrator.refreshFriendRipeSchedule({ force: true });
+    assert.ok(attempts.length - before > 0 && attempts.length - before <= 3);
+  }
+  assert.equal(attempts[3], gids[70]);
+  assert.deepEqual(seen, gids);
+  assert.deepEqual(h.api.getRosterSnapshot().gids, gids);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), firstAt + 180000);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
+  assert.equal(stateOf(h).gate.lastCleanSuccessAt, h.clock.now);
 });

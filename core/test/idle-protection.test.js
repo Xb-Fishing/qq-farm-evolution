@@ -86,7 +86,7 @@ function wireHarness() {
     clientSeq: 1, nextRequestId: 0, requestGeneration: 0, requestsStopping: false, networkStopped: false,
     activeRequests: new Map(), performance: { now: () => 0 }, pendingCallbacks: new Map(),
     prepareMsgBody: async () => Buffer.from('synthetic'), encodeMsg: (_service, _method, encoded) => encoded,
-    userState: { gid: 42 }, requestGovernor: { isFriendRequest: () => false, checkRequest: () => { governed++; return { allowed: true }; }, recordSent: () => { recorded++; } },
+    userState: { gid: 42 }, requestGovernor: { getRosterReadLane: () => undefined, isFriendRequest: () => false, checkRequest: () => { governed++; return { allowed: true }; }, recordSent: () => { recorded++; } },
     networkScheduler: { setTimeoutTask: (key, delay, fn) => timers.set(key, fn), clear: key => timers.delete(key) },
     isConnected: () => true, log() {}, GOVERNED_BUDGET_REASONS: new Set(), sessionTransportHooks: null,
   };
@@ -153,7 +153,7 @@ test('farm and help rearming cannot postpone the shared unknown-maturity discove
   let marked = 0;
   const ctx = {
     Date: { now: () => now }, nextStealRunAt: 0, stealOverdueStrikes: 0, farmStealRetryAt: 0, farmDiscoveryAt: 0, hasPartialFriendStealTimes: () => false,
-    getNextStealDueAtMs: () => 0, getNextWatchDueAt: () => 0, getNextWatchlistStealDueAtMs: () => 0,
+    getNextFarmSummaryWakeAt: () => 0, getNextStealDueAtMs: () => 0, getNextWatchDueAt: () => 0, getNextWatchlistStealDueAtMs: () => 0,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel() {},
     getStealDueAt: () => marked, markStealDueAt: value => { marked = value; }, stealRediscoveryDelayMs: () => 350000,
   };
@@ -175,6 +175,7 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   let now = Date.UTC(2026, 11, 10, 14);
   const start = now;
   const calls = [];
+  const runtimeLogs = [];
   const timers = new Map();
   let holdRanch;
   let holdFarm;
@@ -198,7 +199,9 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
       createRanchScheduler: options => require('../src/services/ranch-scheduler').createRanchScheduler({ ...options, now: () => now }),
     } : name.endsWith('ranch-service') ? ranch : name.endsWith('friend-operation-limits') ? limits
       : { getServerTimeSec: () => now / 1000 },
-    Date: { now: () => now }, CONFIG: { farmCheckIntervalMin: 550000, farmCheckIntervalMax: 650000,
+    Date: class extends Date { static now() { return now; } }, formatLocalDateTime24: date => date.toISOString(),
+    log(tag, msg, meta) { runtimeLogs.push({ tag, msg, meta }); },
+    CONFIG: { farmCheckIntervalMin: 550000, farmCheckIntervalMax: 650000,
       helpCheckIntervalMin: 400000, helpCheckIntervalMax: 500000 },
     nextFarmRunAt: now + 430000, helpRetryAt: 0, nextHelpRunAt: now + 410000, nextStealRunAt: now + 450000,
     nextScheduledStealAt: () => ctx.nextStealRunAt, resolveStealDueAt: () => cropMaturity, getStealDueAt: () => cropMaturity,
@@ -330,17 +333,23 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   await fire(ranchKey, now + 1);
   assert.deepEqual(calls.splice(0), ['ranch-steal']);
 
-  // A slow crop discovery has no known maturity to reserve the scene for.
+  // Discovery owns the farm scene even before it finds a maturity deadline.
   holdFarm = new Promise(resolve => { releaseFarm = resolve; });
   ctx.nextStealRunAt = now + 1000;
   friendMaturity = now + 1500;
   ctx.scheduleUnifiedNextTick();
   ctx.onRanchScheduleChanged();
   const discovery = fire(farmKey, ctx.nextStealRunAt);
+  const beforeWait = runtimeLogs.length;
   await fire(ranchKey, friendMaturity);
-  assert.deepEqual(calls.splice(0), ['steal', 'ranch-steal']);
+  assert.deepEqual(calls.splice(0), ['steal']);
+  assert.equal(status('ranch').stealPending, true);
+  assert.ok(runtimeLogs.slice(beforeWait).some(row => row.tag === '牧场' && row.meta.event === 'ranch_schedule'
+    && row.meta.result === 'farm_priority' && row.msg.includes('等待农场')));
   releaseFarm();
   await discovery;
+  await fire(ranchKey, now + 1);
+  assert.deepEqual(calls.splice(0), ['ranch-steal']);
 
   // A deferred farm help opportunity does not duplicate the shared ranch cleaning turn.
   ctx.nextHelpRunAt = now + 1000;

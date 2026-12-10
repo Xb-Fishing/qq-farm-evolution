@@ -158,7 +158,12 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let rosterGids = null;
   let ranchRosterScope;
   let farmHints;
+  const reportedStatuses = new Map();
   const readRoster = getFriendTargets || require('./ranch-friend-roster').createRanchFriendRoster({
+    onRead({ checked, total, canSteal, canHelp, complete }) {
+      automationLog(`好友牧场名单已核对 ${checked}/${total} 人 · 可采摘 ${canSteal} 人 · 可清理 ${canHelp} 人${complete ? '' : ' · 下次接着核对'}`,
+        { event: 'ranch_roster_scan', logKind: 'query', result: complete ? 'complete' : 'partial', checked, total, canSteal, canHelp });
+    },
     network, origin, now: wallNow, types: require('../utils/proto').types,
     platform: () => require('../config/config').CONFIG.platform,
     knownFriends: () => {
@@ -195,8 +200,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const cold = rosterGids === null && !Number.isFinite(knownStealAt);
       friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : stealRediscoveryDelayMs(randomInterval));
     }
-    const nextSteal = Math.min(knownStealAt, discover ? friendDiscoveryAt : Infinity);
     const offset = wallNow() - at;
+    const pageAt = timedSteal && readRoster.nextPageAt?.();
+    const nextSteal = Math.min(knownStealAt, discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
     return { farm, help: policy.friendClean, steal, farmAt: timedFarm ? ownStage.at + offset : Infinity,
       knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
@@ -237,6 +243,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const owner = String(network.getUserState().gid);
     if (owner === patrolOwner) return;
     patrolOwner = owner;
+    reportedStatuses.clear();
     const record = scheduleRecord ??= read();
     patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
     ownStage = { at: Infinity };
@@ -258,11 +265,16 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const data = read();
       if (data.automation?.revision !== revision) return;
       const statuses = data.automationStatuses || {};
-      if (statuses[slot.key] === status) return;
-      if (status) statuses[slot.key] = status;
-      else delete statuses[slot.key];
-      data.automationStatuses = statuses;
-      save(data);
+      if (statuses[slot.key] !== status) {
+        if (status) statuses[slot.key] = status;
+        else delete statuses[slot.key];
+        data.automationStatuses = statuses;
+        save(data);
+      }
+      const last = reportedStatuses.get(slot.key);
+      if (status && last?.status === status && wallNow() - last.at < 600_000) return;
+      if (status) reportedStatuses.set(slot.key, { status, at: wallNow() });
+      else reportedStatuses.delete(slot.key);
     } catch { return; /* Observation must never block or corrupt automation. */ }
     if (!reason) return;
     const target = slot.feed ? '智能供草' : slot.type === 1 ? '窝补齐' : slot.type === 2 ? '棚补齐' : automaticLabel(slot);
@@ -1322,8 +1334,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ...(quoteId && { operationNotSent: true, quoteId }) };
     }
   }
-  async function loadFriendRoster(useKnown, force = false) {
-    const roster = await stage('friendRoster', 'request', () => readRoster(useKnown, force));
+  async function loadFriendRoster(useKnown, force = false, incremental = false) {
+    const roster = await stage('friendRoster', 'request', () => readRoster(useKnown, force, incremental));
     return Array.isArray(roster) ? { friends: roster, knownOnly: false } : roster;
   }
   async function getFriends() {
@@ -1342,9 +1354,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
     return roster;
   }
-  async function friendCandidates(useKnownRoster = false) {
+  async function friendCandidates(useKnownRoster = false, incremental = false) {
     const self = String(network.getUserState().gid);
-    const { friends: roster } = await loadFriendRoster(useKnownRoster);
+    const { friends: roster } = await loadFriendRoster(useKnownRoster, false, incremental);
     ranchRosterScope = origin();
     const targets = new Map();
     for (const row of roster) {
@@ -1464,13 +1476,23 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     let nextCursor = cursor;
     let scouting = false;
     try {
-      candidates = await friendCandidates(steal && patrol.nextStealAt() <= now());
+      // A predicted shelf gets its own visit at maturity, even if listing
+      // is currently out of quota. visitFriend verifies it before any action.
+      if (steal) target = patrol.firstDueTarget(canVisitFriend);
+      if (!target) {
+        const pageAt = readRoster.nextPageAt?.();
+        if (steal && rosterGids?.length && !patrol.hasUnknownTimes(rosterGids)
+          && friendHintAt > now() && (!pageAt || pageAt > wallNow())) return { skipped: true };
+        candidates = await friendCandidates(steal && friendHintAt <= now(), true);
+      }
       const latest = read();
       if (!canAutomate() || !canVisitFriend() || unresolved(latest) || latest.automation?.revision !== state.revision)
         return { skipped: true };
-      rosterGids = candidates.map(row => row.gid);
-      patrol.retain(rosterGids);
-      ({ target, nextCursor, scouting } = patrol.select(candidates, cursor, { steal, help: !steal, discover: true }));
+      if (candidates) {
+        rosterGids = candidates.map(row => row.gid);
+        patrol.retain(rosterGids);
+        ({ target, nextCursor, scouting } = patrol.select(candidates, cursor, { steal, help: !steal, discover: true }));
+      }
       if (!target) {
         noteAutoStatus(slot, candidates.length ? 'no_friend_targets' : 'no_ranch_friends', state.revision);
         return { skipped: true };
@@ -1664,7 +1686,8 @@ let automationWake;
 module.exports = { createRanchService, planIdentity, sumItems,
   runRanchFriendTask: (...args) => service().runFriendTask(...args),
   runRanchOwnTask: (...args) => service().runOwnTask(...args),
-  bindRanchAutomation: (callback, wake) => {
+  bindRanchAutomation: (callback, wake, farmStealRunning) => {
+    require('../runtime/ranch-scene-binding').setFarmStealRunningProbe(farmStealRunning);
     automationAdmission = callback;
     automationWake = wake;
     require('./friend-api').setRanchRosterListener(snapshot => instance?.observeRoster(snapshot));

@@ -17,6 +17,7 @@ function createRanchScheduler(options) {
   let armedAt = 0;
   let lastLane = -1;
   let waitForFarmUntil = 0;
+  let lastKnownAt;
 
   function getRanchSchedule() {
     const hints = options.read() || {};
@@ -34,8 +35,7 @@ function createRanchScheduler(options) {
     armedAt = 0;
   }
 
-  function dueTurns() {
-    const schedule = getRanchSchedule();
+  function dueTurns(schedule = getRanchSchedule()) {
     // Rotate equal deadlines so repeated ready-to-collect hints cannot starve cleaning.
     return LANES.map((_, index) => LANES[(lastLane + 1 + index) % LANES.length])
       .filter(lane => schedule[lane] && Number.isFinite(schedule[lane + 'At'])
@@ -47,7 +47,15 @@ function createRanchScheduler(options) {
   function refresh() {
     if (!active || running) return;
     const time = now();
-    const turn = dueTurns()[0];
+    const schedule = getRanchSchedule();
+    if (options.ready() && schedule.steal) {
+      const known = Number.isFinite(schedule.knownStealAt) ? schedule.knownStealAt : 0;
+      if (known !== lastKnownAt) {
+        lastKnownAt = known;
+        options.onStatus?.(known ? 'maturity' : 'discover', 'steal', known);
+      }
+    } else lastKnownAt = undefined;
+    const turn = dueTurns(schedule)[0];
     if (!turn || !options.ready()) { if (armedAt) cancel(); return; }
     const next = Math.max(time + 1, turn.at, time + options.pauseMs(), waitForFarmUntil);
     if (armedAt === next) return;
@@ -70,6 +78,7 @@ function createRanchScheduler(options) {
     const turn = dueTurns()[0];
     if (!turn || turn.at > time) { refresh(); return; }
     if (options.farmStrikeDue()) {
+      if (!waitForFarmUntil) options.onStatus?.('farm_priority', turn.lane);
       waitForFarmUntil = time + options.retryMs();
       refresh();
       return;
@@ -108,6 +117,7 @@ function createRanchScheduler(options) {
 
   function stop() {
     active = false;
+    lastKnownAt = undefined;
     running = false;
     waitForFarmUntil = 0;
     generation++;

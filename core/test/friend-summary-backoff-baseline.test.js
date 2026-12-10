@@ -228,7 +228,7 @@ function workerEntry(h) {
     ownHarvestDueAt: () => h.state.ownDue, armOwnHarvestGuard: () => {},
     nextScheduledStealAt: () => sandbox.nextStealRunAt,
     hasPartialFriendStealTimes: h.orchestrator.hasPartialFriendStealTimes,
-    getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
+    getNextFarmSummaryWakeAt: () => h.orchestrator.getNextFarmSummaryWakeAt(), getNextStealDueAtMs: () => h.orchestrator.getNextStealDueAtMs(),
     getNextWatchDueAt: h.watch.getNextWatchDueAt, getNextWatchlistStealDueAtMs: h.orchestrator.getNextWatchlistStealDueAtMs,
     mergeDueAt: require('../src/services/steal-schedule').mergeDueAt, armMaturitySentinel: () => {},
     stealRediscoveryDelayMs: () => 60000, checkFriends: h.orchestrator.checkFriends,

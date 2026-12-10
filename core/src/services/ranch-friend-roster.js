@@ -3,10 +3,10 @@
 const { positiveId } = require('./ranch-model');
 const { ranchSummary, SUMMARY_MAX_AGE_MS } = require('./ranch-patrol');
 const FRIEND_SERVICE = 'gamepb.friendpb.FriendService';
-const BATCH_SIZE = require('./friend-api').QQ_FRIEND_LIST_BATCH_SIZE;
+const { QQ_FRIEND_LIST_BATCH_SIZE: BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt } = require('./friend-roster-pages');
 const METHODS = {
   GetAll: ['GetAllFriendsRequest', 'GetAllFriendsReply'],
-  SyncAll: ['SyncAllRequest', 'SyncAllReply'],
+  SyncAll: ['SyncAllFriendsRequest', 'SyncAllFriendsReply'],
   GetGameFriends: ['GetGameFriendsRequest', 'GetAllFriendsReply'],
 };
 
@@ -16,7 +16,7 @@ function gidOf(value) {
 
 // Large rosters can exceed a single scene lease. Keep the cursor only
 // after a checked reply, and publish the roster after the last lease restores.
-function createRanchFriendRoster({ network, types, platform, knownFriends, origin, now = Date.now }) {
+function createRanchFriendRoster({ network, types, platform, knownFriends, origin, now = Date.now, onRead }) {
   let saved, progress, pending;
   async function request(method, params) {
     const [req, rep] = METHODS[method].map(name => types[name]);
@@ -24,15 +24,30 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     const { body } = await network.sendMsgAsync(FRIEND_SERVICE, method, req.encode(payload).finish(), 2500);
     return rep.decode(body).game_friends;
   }
-  async function load(scope) {
+  function result(work, partial) {
+    const stamp = now();
+    const friends = Array.from(work.rows.values(), row => row.ranchSummary && stamp - row.ranchSummary.observedAt > SUMMARY_MAX_AGE_MS
+      ? { gid: row.gid, name: row.name } : row);
+    return { friends, knownOnly: work.knownOnly || partial, ...(partial && { partial: true }) };
+  }
+  function report(work, roster) {
+    try {
+      onRead?.({ checked: work.ids.length ? work.offset : roster.friends.length, total: work.ids.length || roster.friends.length,
+        canSteal: roster.friends.filter(row => row.ranchSummary?.canSteal).length,
+        canHelp: roster.friends.filter(row => row.ranchSummary?.canHelp).length, complete: !roster.partial });
+    } catch { /* Logging does not change scan progress. */ }
+    return roster;
+  }
+  async function load(scope, incremental) {
     const self = gidOf(network.getUserState().gid);
     function check() {
-      if (origin() !== scope) throw Object.assign(new Error('同步好友名单时连接已变化，请重新刷新'), { code: 'RANCH_SESSION_CHANGED' });
+      if (origin() !== scope || work !== progress) throw Object.assign(new Error('同步好友名单时连接已变化，请重新刷新'), { code: 'RANCH_SESSION_CHANGED' });
     }
-    if (!progress || progress.scope !== scope || now() - progress.at > SUMMARY_MAX_AGE_MS) {
-      progress = { scope, at: now(), rows: new Map(), listed: false, knownOnly: false, ids: [], offset: 0 };
+    if (progress?.scope !== scope) {
+      progress = { scope, nextAt: 0, rows: new Map(), listed: false, knownOnly: false, ids: [], offset: 0 };
     }
     const work = progress;
+    work.refusal = undefined;
     const qq = platform() === 'qq';
     function merge(rows, allowed) {
       for (const row of rows) {
@@ -47,7 +62,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     }
     do {
       check();
-      const result = await network.withRanchScene(async ({ assertCurrent }) => {
+      const lease = await network.withRanchScene(async ({ assertCurrent }) => {
         let calls = 0;
         if (!work.listed) {
           const seeds = qq ? knownFriends() : [];
@@ -69,31 +84,57 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           if (qq) work.ids = [...work.rows.keys()];
           work.listed = true;
         }
-        while (work.offset < work.ids.length && calls < 4) {
+        let pages = 0;
+        while (work.offset < work.ids.length && calls < 4 && pages < AUTO_BATCHES_PER_TURN) {
           const gids = work.ids.slice(work.offset, work.offset + BATCH_SIZE);
           const rows = await request('GetGameFriends', { gids });
           assertCurrent(); check();
           merge(rows, new Set(gids));
           work.offset += gids.length;
-          work.at = now();
+          pages++;
           calls++;
         }
         return {};
       }, { maxCalls: qq ? 6 : 4 });
       check();
-      if (result.sceneRecoveryRequired) throw Object.assign(new Error('正在恢复农场场景，请稍后刷新好友列表'), { code: 'RANCH_SCENE_RECOVERING' });
+      if (lease.sceneRecoveryRequired) throw Object.assign(new Error('正在恢复农场场景，请稍后刷新好友列表'), { code: 'RANCH_SCENE_RECOVERING' });
+      if (incremental && work.offset < work.ids.length) {
+        work.nextAt = nextRosterPageAt(now());
+        return report(work, result(work, true));
+      }
     } while (work.offset < work.ids.length);
-    saved = { scope, roster: { friends: [...work.rows.values()], knownOnly: work.knownOnly }, at: now() };
+    saved = { scope, roster: result(work, false), at: now() };
     progress = undefined;
-    return saved.roster;
+    return report(work, saved.roster);
   }
-  return async function getFriends(useKnown = false, force = false) {
+  async function getFriends(useKnown = false, force = false, incremental = false) {
     const scope = origin();
-    if (pending?.scope === scope) return pending.promise;
-    if (!force && saved?.scope === scope && (useKnown || now() - saved.at < SUMMARY_MAX_AGE_MS)) return saved.roster;
-    const task = { scope, promise: load(scope) };
+    if (pending?.scope === scope) {
+      const roster = await pending.promise;
+      if (incremental || !roster.partial) return roster;
+      return getFriends(false, true, false);
+    }
+    if (progress?.scope === scope) {
+      if (progress.refusal && now() < progress.nextAt && (!incremental || !progress.listed)) throw progress.refusal;
+      if (incremental && progress.listed && (useKnown || now() < progress.nextAt)) return result(progress, true);
+    } else if (!force && saved?.scope === scope && (useKnown || now() - saved.at < SUMMARY_MAX_AGE_MS)) {
+      return saved.roster;
+    }
+    const task = { scope, promise: load(scope, incremental) };
     pending = task;
-    try { return await task.promise; } finally { if (pending === task) pending = undefined; }
-  };
+    try {
+      return await task.promise;
+    } catch (error) {
+      if (progress?.scope === scope) {
+        progress.refusal = error.isGovernedRejection ? error : undefined;
+        progress.nextAt = Math.max(Number(error.governedRetryAt) || 0, nextRosterPageAt(now()));
+      }
+      throw error;
+    } finally {
+      if (pending === task) pending = undefined;
+    }
+  }
+  getFriends.nextPageAt = () => progress?.scope === origin() ? progress.nextAt : 0;
+  return getFriends;
 }
 module.exports = { createRanchFriendRoster };

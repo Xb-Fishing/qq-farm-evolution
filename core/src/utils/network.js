@@ -428,7 +428,10 @@ function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, optio
         const automaticFruitSaleScope = serviceName === 'gamepb.itempb.ItemService' && methodName === 'Sell'
             ? options.automaticFruitSaleScope : undefined;
         const friend = requestGovernor.isFriendRequest(serviceName, methodName, bodyBytes, userState.gid);
+        const rosterLane = requestGovernor.getRosterReadLane(serviceName, methodName, bodyBytes);
+        let releaseRosterRead;
         const request = createSendContext(methodName, (err, body, meta) => {
+            releaseRosterRead?.();
             if (err) {
                 // A socket.send attempt can have written bytes even if it throws.
                 if (automaticFruitSaleScope !== undefined && !request.sent) err.isLocalRequestRejection = true;
@@ -436,11 +439,11 @@ function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, optio
                     && err.code !== 'LOCAL_BUSINESS_PAUSED'
                     && err.isSessionAuthorityRejection !== true && err.isLocalRequestRejection !== true) {
                     const breakerExempt = options.breakerExemptBusinessError === true && err.isServerBusinessError === true;
-                    requestGovernor.recordSent(serviceName, methodName, false, Date.now(), { breakerExempt, friend });
+                    requestGovernor.recordSent(serviceName, methodName, false, Date.now(), { breakerExempt, friend, rosterLane });
                 }
                 reject(err);
             } else {
-                requestGovernor.recordSent(serviceName, methodName, true, Date.now(), { friend });
+                requestGovernor.recordSent(serviceName, methodName, true, Date.now(), { friend, rosterLane });
                 resolve({ body, meta });
             }
         }, timeout);
@@ -452,7 +455,8 @@ function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, optio
             if (paused) { request.finish(paused); return; }
             // 请求治理：硬预算过闸 + 异常画像（白名单放行；预算拒绝走正常错误路径）。
             // 注意：被预算拦截的请求不会计入失败窗口，避免降速阈值自我强化。
-            const gate = requestGovernor.checkRequest(serviceName, methodName, Date.now(), { friend });
+            const gate = requestGovernor.checkRequest(serviceName, methodName, Date.now(), { friend, rosterLane, reserve: true });
+            releaseRosterRead = gate.release;
             if (!gate.allowed) {
                 const governedError = new Error(`请求被治理器拦截(${gate.reason}): ${methodName}`);
                 // 结构化标记（严格布尔 + 白名单类别）：仅供本地读取观测/警告聚合识别。
@@ -460,6 +464,7 @@ function sendMsgAsync(serviceName, methodName, bodyBytes, timeout = 20000, optio
                 if (GOVERNED_BUDGET_REASONS.has(gate.reason)) {
                     governedError.isGovernedRejection = true;
                     governedError.governedReason = gate.reason;
+                    if (gate.retryAt) governedError.governedRetryAt = gate.retryAt;
                 }
                 // Local policy rejection must not enter the communication breaker.
                 governedError.isLocalRequestRejection = true;

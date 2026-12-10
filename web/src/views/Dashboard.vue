@@ -13,7 +13,7 @@ import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
-import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory } from '@/utils/automation-observability'
+import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory, matchesRuntimeLogFilter } from '@/utils/automation-observability'
 import { formatDuration } from '@/utils/duration'
 import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 
@@ -144,11 +144,12 @@ const allLogs = computed(() => {
     time: log.time,
     tag: log.action === 'Error' ? '错误' : '系统',
     msg: log.reason ? `${log.msg} (${log.reason})` : log.msg,
-    isAccountLog: true,
+    isAccountLog: true, isWarn: log.action === 'Error',
   }))
 
   // 新日志在上、旧日志在下
-  return [...sLogs, ...aLogs]
+  const rows = [...sLogs, ...aLogs]
+  return (hasActiveLogFilter.value ? rows.filter(row => matchesRuntimeLogFilter(row, filter)) : rows)
     .sort((a: any, b: any) => b.ts - a.ts)
 })
 
@@ -760,6 +761,11 @@ useIntervalFn(updateRuntimeCounters, 1000)
       总预算 {{ status.requestProfile.effectiveTotalLimit }}
       <template v-if="status.requestProfile.rosterSize > 0">（{{ status.requestProfile.rosterSize }} 位好友）</template>
       · 好友 {{ status.requestProfile.effectiveFriendLimit }} · 单接口 {{ status.requestProfile.perMethodLimit }}
+      <template v-if="status.requestProfile.rosterReads">
+        · 农场摘要 {{ status.requestProfile.rosterReads.farm.count }}/{{ status.requestProfile.rosterReads.farm.limit }}
+        · 牧场名单 {{ status.requestProfile.rosterReads.ranch.count }}/{{ status.requestProfile.rosterReads.ranch.limit }}
+      </template>
+      <template v-else-if="status.sessionUpgrade">· 重启账号进程后启用农牧场名单分额</template>
     </span>
     <span v-if="status.requestProfile.enabled && status.sessionUpgrade && status.requestProfile.rosterSize === undefined">好友增量将在连接更新后生效</span>
   </div>

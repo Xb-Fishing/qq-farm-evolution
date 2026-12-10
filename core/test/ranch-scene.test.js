@@ -149,3 +149,18 @@ test('farm work waiting for a ranch lease cannot cross into a replacement connec
   await assert.rejects(farm, { code: 'RANCH_SESSION_CHANGED' });
   assert.equal(f.calls.filter(call => call.method === 'Harvest').length, 0);
 });
+
+test('a farm summary already in progress prevents a manual ranch scene before any transport or lease', async () => {
+  const { bindRanchScene, setFarmStealRunningProbe } = require('../src/runtime/ranch-scene-binding');
+  let sends = 0;
+  const scene = bindRanchScene({
+    identity: () => ({ key: 'fixture-summary', connected: true, level: 30, revision: 1 }),
+    send: async () => { sends++; },
+  });
+  setFarmStealRunningProbe(() => true);
+  try {
+    await assert.rejects(scene.run(async () => {}), { code: 'RANCH_FARM_PRIORITY' });
+    assert.equal(sends, 0);
+    assert.equal(scene.snapshot().scene, 1);
+  } finally { setFarmStealRunningProbe(undefined); }
+});

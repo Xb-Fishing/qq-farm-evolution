@@ -83,7 +83,7 @@ const {
 const { setOperationLimitsCallback } = require('./farm');
 const { createScheduler } = require('./scheduler');
 const {
-  getAllFriends,
+  getAllFriends, getNextFarmSummaryPageAt, resetFarmSummaryScan,
   batchGetBasicInfo,
   briefGetBasicInfo,
   extractReplyFriends,
@@ -170,6 +170,11 @@ function isSummaryReadBlocked(now = Date.now()) {
   return now < summaryReadGate.blockedUntil;
 }
 
+function getNextFarmSummaryWakeAt() {
+  const page = getNextFarmSummaryPageAt();
+  return page ? Math.max(page, summaryReadGate.blockedUntil) : 0;
+}
+
 function advanceSummaryReadGate(now = Date.now()) {
   summaryReadGate.level = Math.min(summaryReadGate.level + 1, SUMMARY_GATE_LADDER_MS.length);
   const [minMs, maxMs] = SUMMARY_GATE_LADDER_MS[summaryReadGate.level - 1];
@@ -188,16 +193,19 @@ function resetSummaryReadGate(now = Date.now()) {
 function settleSummaryReadGate(seq, observation) {
   if (seq !== friendReadLifecycleSeq || !observation) return;
   if (observation.governedRejection === true) {
-    advanceSummaryReadGate();
+    if (observation.sharded && observation.governedReasons.every(reason => reason === 'budget_method')) {
+      summaryReadGate.blockedUntil = Math.max(summaryReadGate.blockedUntil, observation.nextPageAt);
+    } else advanceSummaryReadGate();
     return;
   }
-  if (observation.ok === true && observation.partial !== true && observation.ordinaryFailure !== true) resetSummaryReadGate();
+  if (observation.ok === true && (!observation.partial || observation.completeGids) && observation.ordinaryFailure !== true) resetSummaryReadGate();
   // 普通失败 / 无治理拒绝的部分结果：中性（不推进也不复位）
 }
 
 /** 权威生命周期推进：复位读取门、阶梯、动作缓存与警告聚合（不自增聚合内部代次）。 */
 function advanceFriendReadLifecycle() {
   friendReadLifecycleSeq += 1;
+  resetFarmSummaryScan?.();
   friendStealTimesPartial = false;
   summaryReadGate.level = 0;
   summaryReadGate.blockedUntil = 0;
@@ -1027,7 +1035,7 @@ async function checkFriends(options = {}) {
     const allFriendsReply = await getAllFriends(false, (observation) => {
       summaryObservation = observation;
       settleSummaryReadGate(roundSeq, observation);
-    });
+    }, undefined, { paged: true });
     summaryReadPending = false;
     if (roundSeq !== friendReadLifecycleSeq) {
       // 迟到旧代响应：不派发动作、不写新代状态（既有结构保持原语义）
@@ -1037,12 +1045,13 @@ async function checkFriends(options = {}) {
     const rawFriends = extractReplyFriends(allFriendsReply);
 
     if (rawFriends.length === 0) {
-      if (!summaryPartial) applyStealScheduleFromFriends(rawFriends, {
+      if (!summaryPartial || summaryObservation?.completeGids) applyStealScheduleFromFriends(rawFriends, {
+        partial: summaryPartial, completeGids: summaryObservation?.completeGids,
         myGid: userState.gid,
         blacklist: new Set(getFriendBlacklist(accountId)),
         lifecycleSeq: roundSeq,
       });
-      log('好友', '没有好友', {
+      if (!summaryPartial) log('好友', '没有好友', {
         module: 'friend',
         event: '好友扫描',
         result: 'empty',
@@ -1067,7 +1076,7 @@ async function checkFriends(options = {}) {
     applyStealScheduleFromFriends(rawFriends, {
       myGid: userState.gid,
       blacklist,
-      partial: summaryPartial,
+      partial: summaryPartial, completeGids: summaryObservation?.completeGids,
       lifecycleSeq: roundSeq,
     });
     const currentStealDueAt = getNextStealDueAtMs();
@@ -1860,7 +1869,7 @@ async function refreshFriendRipeSchedule(options = {}) {
     const allFriendsReply = await getAllFriends(force, (observation) => {
       summaryObservation = observation;
       settleSummaryReadGate(roundSeq, observation);
-    });
+    }, undefined, { paged: true });
     summaryReadPending = false;
     if (roundSeq !== friendReadLifecycleSeq) {
       // 迟到旧代响应：不写新代状态（既有结构保持原语义，由调用方另行刷新）
@@ -1873,7 +1882,7 @@ async function refreshFriendRipeSchedule(options = {}) {
     applyStealScheduleFromFriends(rawFriends, {
       myGid: userState.gid,
       blacklist: new Set(getFriendBlacklist(accountId)),
-      partial: summaryPartial,
+      partial: summaryPartial, completeGids: summaryObservation?.completeGids,
       lifecycleSeq: roundSeq,
     });
     if (!rawFriends.length) return false;
@@ -2210,7 +2219,7 @@ async function watchlistPollTick() {
   }
 }
 
-function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial = false, lifecycleSeq = null }) {
+function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial = false, lifecycleSeq = null, completeGids }) {
   const now = Date.now();
   lastRipeRefreshAt = now;
   const watchlistSet = new Set(getWatchlistFriendGids(process.env.FARM_ACCOUNT_ID || ''));
@@ -2268,6 +2277,12 @@ function applyStealScheduleFromFriends(rawFriends, { myGid, blacklist, partial =
   const cacheSeq = Number.isSafeInteger(lifecycleSeq) ? lifecycleSeq : friendReadLifecycleSeq;
   if (cacheSeq === friendReadLifecycleSeq) {
     updateSummaryDueActionCache(rawFriends, { myGid, blacklist, now, partial });
+  }
+  if (completeGids) {
+    const members = new Set(completeGids.filter(gid => gid !== myGid && !blacklist.has(gid)));
+    for (const gid of friendSummaryDueByGid.keys()) if (!members.has(gid)) friendSummaryDueByGid.delete(gid);
+    for (const gid of summaryDueActionCache.keys()) if (!members.has(gid)) summaryDueActionCache.delete(gid);
+    friendStealTimesPartial = [...members].some(gid => !friendSummaryDueByGid.has(gid));
   }
   recomputeFriendSummaryClocks(now);
   const combinedDueAt = getNextStealDueAtMs(now);
@@ -2424,6 +2439,7 @@ module.exports = {
   syncFriendsFromGids,
   getNextStealMatureInMs,
   getNextStealDueAtMs,
+  getNextFarmSummaryWakeAt, isFarmSummaryReadActive: () => checkingPlaceholder?.phase === 'summary',
   hasPartialFriendStealTimes: () => friendStealTimesPartial,
   getNextWatchlistStealDueAtMs,
   getWatchlistRipeSnapshots,

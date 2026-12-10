@@ -19,6 +19,9 @@ function ranchPriorityReasons({ behavior, ownQuietActive, paused, stealEnabled =
   ].filter(Boolean);
 }
 
+let farmStealRunning;
+function setFarmStealRunningProbe(probe) { farmStealRunning = probe; }
+
 function bindRanchScene(options) {
   let scheduler;
   const account = String(process.env.FARM_ACCOUNT_ID || '');
@@ -43,6 +46,7 @@ function bindRanchScene(options) {
       try { fs.renameSync(temporary, target); } finally { fs.rmSync(temporary, { force: true }); }
     },
     priority: ms => {
+      if (farmStealRunning?.()) return true;
       const behavior = require('../utils/behavior');
       let paused = false;
       let stealEnabled = true;
@@ -66,4 +70,4 @@ function bindRanchScene(options) {
   });
   return coordinator;
 }
-module.exports = { bindRanchScene, ranchPriorityReasons };
+module.exports = { bindRanchScene, ranchPriorityReasons, setFarmStealRunningProbe };

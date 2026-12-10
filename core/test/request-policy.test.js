@@ -110,3 +110,42 @@ test('default plan rejects invalid request policy before mutation instead of sil
     assert.deepEqual(store.getUserDefaultAccountPlan('synthetic-owner'), before);
   }
 });
+
+test('farm and ranch roster reads reserve separate shares at the physical transport and retain account ceilings', () => {
+  governor.resetForTest();
+  governor.configurePolicy({ enabled: true, method60s: 30, friend60s: 80, total60s: 80 });
+  const service = 'gamepb.friendpb.FriendService';
+  const method = 'GetGameFriends';
+  function lane(id, name = method) {
+    const type = proto.types[{ GetGameFriends: 'GetGameFriendsRequest', SyncAll: 'SyncAllFriendsRequest', GetAll: 'GetAllFriendsRequest' }[name]];
+    return governor.getRosterReadLane(service, name, type.encode(type.fromObject({ global_scene_id: id })).finish());
+  }
+  for (const name of ['GetGameFriends', 'GetAll', 'SyncAll']) {
+    assert.equal(lane(1, name), 'farm');
+    assert.equal(lane(2, name), 'ranch');
+  }
+  const admit = (domain, time = at, name = method) => governor.checkRequest(service, name, time, { friend: true, rosterLane: domain, reserve: true });
+  const reservations = Array.from({ length: 15 }, () => admit('ranch'));
+  assert.ok(reservations.every(ticket => ticket.allowed));
+  assert.equal(admit('ranch', at, 'GetAll').reason, 'budget_method');
+  const farm = admit('farm');
+  assert.ok(farm.allowed);
+  for (const ticket of reservations) {
+    ticket.release();
+    governor.recordSent(service, method, true, at, { friend: true, rosterLane: 'ranch' });
+  }
+  assert.equal(admit('ranch').retryAt, at + 60001);
+  assert.deepEqual(governor.getRequestProfile(at).rosterReads, {
+    farm: { count: 0, pending: 1, limit: 15 }, ranch: { count: 15, pending: 0, limit: 15 },
+  });
+  farm.release();
+  assert.equal(admit('ranch', at + 60001).allowed, true);
+  governor.resetForTest();
+  governor.configurePolicy({ enabled: true, method60s: 30, friend60s: 1, total60s: 2 });
+  const ticket = admit('farm');
+  assert.equal(admit('ranch').reason, 'budget_friend');
+  governor.recordSent('other', 'read', true, at);
+  assert.equal(admit('ranch').reason, 'budget_total');
+  ticket.release();
+  governor.resetForTest();
+});

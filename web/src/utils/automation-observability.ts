@@ -22,7 +22,7 @@ export const AUTOMATION_LOG_EVENT_GROUPS = [
   { label: '自动控制：出售', value: 'sell_success,sell_done,sell_failed,sell_empty' },
   { label: '自动控制：商城', value: '神秘商人自动购买,mall_free_gifts' },
   { label: '自动控制：好友互动', value: '帮助好友,照顾好友,在线自动捣乱,放置黄金虫,自动同意好友' },
-  { label: '自动控制：牧场', value: 'ranch_automation_action,ranch_automation_status,ranch_feed_reconciliation' },
+  { label: '自动控制：牧场', value: 'ranch_automation_action,ranch_automation_status,ranch_feed_reconciliation,ranch_schedule,ranch_roster_scan' },
   { label: '活动操作', value: 'activity_confirmed,muge_reward_claimed,muge_task_advanced' },
   { label: '自动控制：奶茶', value: 'milk_tea_operate,milk_tea_auto_check' },
 ]
@@ -37,4 +37,23 @@ export function getDailyEventCategory(event: { type: string, category?: string }
   if (['kickout', 'reconnect_failed', 'code_refresh_failed', 'credential_keepalive_failed'].includes(event.type))
     return 'login'
   return 'system'
+}
+
+export function matchesRuntimeLogFilter(
+  entry: { tag?: string, msg?: string, meta?: Record<string, unknown>, isWarn?: boolean },
+  filter: { module: string, event: string, keyword: string, isWarn: string },
+) {
+  const meta = entry.meta || {}
+  const system = entry.tag === '系统' || entry.tag === '错误'
+  if (filter.module && meta.module !== filter.module && !(filter.module === 'system' && system))
+    return false
+  if (filter.event && !filter.event.split(',').includes(String(meta.event || '')))
+    return false
+  if (filter.isWarn && Boolean(entry.isWarn) !== (filter.isWarn === 'warn'))
+    return false
+  const words = filter.keyword.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  if (!words.length)
+    return true
+  const text = [entry.tag, entry.msg, JSON.stringify(meta)].join(' ').toLowerCase()
+  return words.every(word => text.includes(word))
 }

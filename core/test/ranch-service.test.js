@@ -2180,7 +2180,7 @@ test('enabled due rounds report concrete stop reasons only when the reason chang
   assert.deepEqual(records.map(row => row.meta.reason), ['insufficient_balance']);
   f.service = f.make();
   assert.equal((await stockRound(f)).skipped, true);
-  assert.deepEqual(records.map(row => row.meta.reason), ['insufficient_balance']);
+  assert.deepEqual(records.map(row => row.meta.reason), ['insufficient_balance', 'insufficient_balance']);
   f.gold(100);
   f.goods = () => [{ ...chick, limit_count: '1', bought_num: '1' }];
   assert.equal((await stockRound(f)).skipped, true);
@@ -2194,7 +2194,7 @@ test('enabled due rounds report concrete stop reasons only when the reason chang
   assert.equal((await stockRound(f)).skipped, true);
   assert.equal((await stockRound(f)).skipped, true);
   assert.deepEqual(records.filter(row => row.meta.event === 'ranch_automation_status').map(row => row.meta.reason),
-    ['insufficient_balance', 'shop_limit', 'no_product', 'full']);
+    ['insufficient_balance', 'insufficient_balance', 'shop_limit', 'no_product', 'full']);
   const saved = await f.service.setAutomation({ ...stockPolicy, enabled: false });
   assert.equal(saved.ok, true, saved.error);
   const previous = records.length;
@@ -2478,8 +2478,8 @@ test('two unflagged friends retain independent production clocks and recheck eac
   assert.equal((await f.service.automate('steal')).data.skipped, true);
   assert.equal(f.friendVisits.length, 2);
   f.advance(1);
+  f.rosterError = Object.assign(new Error('名单额度已用完'), { isGovernedRejection: true });
   assert.equal((await f.service.automate('steal')).data.skipped, true);
-  assert.equal(f.usedKnownRoster, true);
   assert.equal(f.friendVisits.at(-1), '74');
   assert.equal(f.writes, 0);
   assert.equal(f.service.schedule().stealAt, f.wallNow() + f.delayMs);

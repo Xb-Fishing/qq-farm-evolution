@@ -112,6 +112,25 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
     return due;
   }
 
+  function firstDueTarget(allowed) {
+    const at = now();
+    const delay = stealDelay();
+    let earliest = Infinity;
+    let target;
+    for (const [gid, visit] of visits) {
+      const due = stealAt(visit, delay);
+      if (!allowed(gid)) {
+        visits.delete(gid);
+        continue;
+      }
+      if (due <= at && due < earliest) {
+        earliest = due;
+        target = { gid, name: visit.name || gid };
+      }
+    }
+    return target;
+  }
+
   function select(candidates, cursor, { steal, help, discover }) {
     const at = now();
     const local = wallNow();
@@ -175,7 +194,7 @@ function createFriendPatrol({ now, wallNow, stealDelay }) {
         wallAt: 0, shelves: new Map(), canHelp: false });
     }
   }
-  return { observe, consume, unavailable, retain, select, finishTurn, nextStealAt, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
+  return { observe, consume, unavailable, retain, select, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
 }
 
 module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, createFriendPatrol };

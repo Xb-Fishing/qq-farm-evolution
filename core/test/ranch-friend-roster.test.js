@@ -81,3 +81,52 @@ test('QQ still checks authorized known friends when full enumeration is unavaila
   assert.equal(roster.knownOnly,true); assert.equal(roster.friends[0].ranchSummary.canSteal,true);
   assert.deepEqual(methods,['GetAll','GetGameFriends']);
 });
+
+test('500 ranch friends advance one slice per turn, keep the denied page past 90s and expire only the old hints', async () => {
+  let now = 100000;
+  const ids = Array.from({length: 500}, (_, i) => String(10000 + i));
+  const { types } = proto;
+  const attempts = [], seen = [], reports = [];
+  let refused = false, enumerations = 0;
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'fixture', knownFriends: () => [],
+    now: () => now, onRead: progress => reports.push(progress),
+    network: { getUserState: () => ({gid: '1'}), withRanchScene: fn => fn({assertCurrent() {}}),
+      async sendMsgAsync(_, method, body) {
+        let rows;
+        if (method === 'GetAll') { enumerations++; rows = ids.map(gid => ({gid})); }
+        else {
+          assert.equal(method, 'GetGameFriends');
+          const batch = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          attempts.push(batch[0]);
+          if (!refused && batch[0] === ids[140]) {
+            refused = true;
+            throw Object.assign(new Error('quota'), { isGovernedRejection: true, governedRetryAt: now + 60001 });
+          }
+          seen.push(...batch);
+          rows = batch.map(gid => ({ gid, big_farm_status: { can_steal: true, can_help: gid === ids.at(-1) } }));
+        }
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({game_friends: rows})).finish() };
+      } },
+  });
+  const first = await get(false, false, true);
+  assert.equal(first.partial, true);
+  assert.equal(reports[0].checked, 105);
+  assert.equal(first.friends.at(-1).ranchSummary, undefined);
+  now = get.nextPageAt();
+  await assert.rejects(get(false, false, true), /quota/);
+  const count = attempts.length;
+  now += 100;
+  await get(false, false, true);
+  assert.equal(attempts.length, count);
+  now += 95000;
+  const tail = await get(false, true);
+  assert.equal(enumerations, 1);
+  assert.deepEqual(attempts.slice(4, 6), [ids[140], ids[140]]);
+  assert.deepEqual(seen, ids);
+  assert.equal(tail.friends[0].ranchSummary, undefined);
+  assert.equal(tail.friends.at(-1).ranchSummary.canHelp, true);
+  assert.equal(reports.at(-1).checked, 500);
+  now += 90001;
+  await get(false, false, true);
+  assert.equal(enumerations, 2, 'a completed roster still expires at 90 seconds');
+});

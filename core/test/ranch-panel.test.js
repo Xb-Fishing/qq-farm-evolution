@@ -87,6 +87,10 @@ test('农场和牧场倒计时使用各自的时间及成熟提示，并与当�
   assert.doesNotMatch(h.textOf(farm), /部分好友|偷产物/);
   assert.match(h.textOf(ranch), /牧场.*00:00:19.*帮助.*00:06:50.*偷产物.*00:01:23.*部分好友成熟时刻不可见/s);
   assert.doesNotMatch(h.textOf(ranch), /农场|偷菜|00:04:26/);
+  Object.assign(store.status.ranchNextChecks, { stealRemainSec: 3, stealKnownRemainSec: 83 });
+  await h.flush();
+  assert.match(h.textOf(ranch), /偷产物.*00:01:23/s, 'nearer background pages cannot replace the earliest known maturity');
+  assert.doesNotMatch(h.textOf(ranch), /00:00:03/);
   store.currentStatusReady = false; await h.flush();
   for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/--:--:--/g) || []).length, 3);
   store.currentStatusReady = true; store.status.connection.connected = false; await h.flush();
@@ -1424,4 +1428,13 @@ test('the mounted ranch panel counts all returned friends, distinguishes unknown
   select.props.onChange({target:{value:friends[10].gid}}); await h.flush();
   assert.match(h.textOf(section), /已确认可偷 4 人 · 可清理 6 人/);
   assert.doesNotMatch(h.textOf(section), /状态待核实/);
+});
+
+test('首页运行日志的牧场筛选展示名单、调度和已确认动作，实时系统消息不会混入', () => {
+  const file = path.join(h.WEB, 'src/utils/automation-observability.ts');
+  const { matchesRuntimeLogFilter, AUTOMATION_LOG_EVENT_GROUPS } = h.evaluateModule(fs.readFileSync(file, 'utf8'), () => undefined);
+  const filter = { module: 'ranch', event: AUTOMATION_LOG_EVENT_GROUPS.find(g => g.label.endsWith('牧场')).value, isWarn: '', keyword: '' };
+  const rows = ['ranch_schedule', 'ranch_roster_scan', 'ranch_automation_action'].map(event => ({ tag: '牧场', msg: '牧场', meta: { module: 'ranch', event } }));
+  rows.push({tag: '系统', msg: '登录', meta: {module: 'system'}});
+  assert.deepEqual(rows.filter(row => matchesRuntimeLogFilter(row, filter)).map(row => row.meta.event), ['ranch_schedule', 'ranch_roster_scan', 'ranch_automation_action']);
 });

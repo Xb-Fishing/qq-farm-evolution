@@ -97,6 +97,7 @@ const {
     syncFriendsFromGids,
     fetchFriendsDogInfo,
     getNextStealDueAtMs,
+    getNextFarmSummaryWakeAt, isFarmSummaryReadActive,
     hasPartialFriendStealTimes,
     getNextWatchlistStealDueAtMs,
     setArmStealWakeCallback,
@@ -413,17 +414,26 @@ const ranchScheduler = require('../services/ranch-scheduler').createRanchSchedul
     helpCapped: () => helpExperienceCapped(getAutomation()),
     farmStrikeDue() {
         const auto = getAutomation();
-        if (ownHarvestStrikeRunning) return true;
+        if (ownHarvestStrikeRunning || stealTaskRunning) return true;
         if (auto.friend === false || !auto.friend_steal) return false;
         const reserved = getStealDueAt();
         const now = Date.now();
         return reserved > 0 && reserved <= now + 1500
-            && (stealTaskRunning || (nextStealRunAt > 0 && nextStealRunAt <= now));
+            && nextStealRunAt > 0 && nextStealRunAt <= now;
     },
     run: lane => require('../services/ranch-service').runRanchAutomation(lane),
     arm: delay => workerScheduler.setTimeoutTask('ranch_next_tick', delay, onTimer_ranch_next_tick),
     cancel: () => workerScheduler.clear('ranch_next_tick'),
     retryMs: () => randInt(3000, 12000),
+    onStatus(reason, lane, knownAt) {
+        const action = { farm: '自家牧场巡查', help: '好友牧场清理', steal: '好友牧场采摘' }[lane];
+        const message = reason === 'farm_priority' ? `${action}暂缓，等待农场巡查结束`
+            : reason === 'discover' ? '好友牧场暂无已知成熟时刻，按名单分批核对'
+            : knownAt <= Date.now() ? '好友牧场已到采摘时刻，准备检查货架'
+            : `好友牧场下次到点检查货架 ${formatLocalDateTime24(new Date(knownAt))}`;
+        log('牧场', message, { module: 'ranch', automationCategory: 'ranch', event: 'ranch_schedule',
+            logKind: 'status', result: reason, action: lane, ...(knownAt && { knownAt }) });
+    },
     onError(err) {
         if (!isTransientNetworkError(err))
             log('牧场', `牧场检查暂缓 ${err.message}`, { module: 'ranch', event: '牧场检查', result: 'error' });
@@ -521,7 +531,7 @@ async function onTimer_sweet_potato_automation() {
     }
 }
 function startRanchAutomationTimer() {
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     retireRanchInterval();
     if (!loginReady) return;
     ranchScheduler.start();
@@ -1098,6 +1108,7 @@ function armStealWake(now = Date.now(), checked = false) {
     else if (!farmDiscoveryAt || (checked && farmDiscoveryAt <= now))
         farmDiscoveryAt = now + stealRediscoveryDelayMs();
 
+    const pageAt = getNextFarmSummaryWakeAt();
     armMaturitySentinel(now);
     if (dueAt > 0 && dueAt <= now) {
         if (checked) {
@@ -1119,6 +1130,7 @@ function armStealWake(now = Date.now(), checked = false) {
         nextStealRunAt = farmDiscoveryAt;
         markStealDueAt(0);
     }
+    if (pageAt) nextStealRunAt = Math.min(nextStealRunAt || Infinity, Math.max(pageAt, checked ? now + 2000 : now));
 }
 
 function onFarmStealEvidence() {
@@ -2608,7 +2620,7 @@ function onTimer_ws_error_cleanup() {
 
 function bindWorkerSessionState() {
     initializeScheduledRipen();
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     workerScheduler.bindIntervalTask('ranch_automation', retireRanchInterval);
     workerScheduler.bindTimeoutTask('ranch_next_tick', onTimer_ranch_next_tick);
     workerScheduler.bindIntervalTask('sweet_potato_automation', onTimer_sweet_potato_automation);
