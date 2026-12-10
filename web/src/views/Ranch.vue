@@ -124,7 +124,7 @@ function refresh() {
         </div>
       </div>
 
-      <CheckCountdowns />
+      <CheckCountdowns ranch />
       <RanchPanel ref="panel" :account-id="String(currentAccountId)" />
     </template>
   </section>

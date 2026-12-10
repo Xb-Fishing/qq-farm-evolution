@@ -154,6 +154,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let ownStage = { at: Infinity };
   let friendHintAt = Infinity;
   let friendRetryAt = 0;
+  let friendDiscoveryAt = 0;
   let rosterGids = null;
   let scheduleRecord;
   let patrolOwner;
@@ -174,11 +175,17 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const timedFarm = ownSlot && policyTools.slotEnabled(policy, ownSlot) && !manualReviewOwns(scheduleRecord, ownSlot);
     const timedSteal = steal && !manualReviewOwns(scheduleRecord, policyTools.SLOTS.find(slot => slot.action === 'stealFriend'));
     const knownStealAt = timedSteal ? Math.min(friendHintAt, patrol.nextStealAt()) : Infinity;
-    const offset = wallNow() - now();
-    // Only observed transitions can bring a shared check forward. The worker owns regular turns.
+    const partial = steal && (rosterGids === null || patrol.hasUnknownTimes(rosterGids));
+    const discover = timedSteal && (partial || !rosterGids?.length);
+    const at = now();
+    if (discover && !friendDiscoveryAt) {
+      const cold = rosterGids === null && !Number.isFinite(knownStealAt);
+      friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : randomInterval(5 * 60_000, 8 * 60_000));
+    }
+    const nextSteal = Math.min(knownStealAt, discover ? friendDiscoveryAt : Infinity);
+    const offset = wallNow() - at;
     return { farm, help: policy.friendClean, steal, farmAt: timedFarm ? ownStage.at + offset : Infinity,
-      knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, knownStealAt) + offset,
-      partial: steal && (rosterGids === null || patrol.hasUnknownTimes(rosterGids)) };
+      knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
   function observeRoster(snapshot) {
     const data = scheduleRecord ??= read();
@@ -209,6 +216,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     ownStage = { at: Infinity };
     friendHintAt = Infinity;
     friendRetryAt = 0;
+    friendDiscoveryAt = 0;
     rosterGids = null;
   }
 
@@ -274,6 +282,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
     ownStage = { at: Infinity };
     friendRetryAt = 0;
+    if (!policy.enabled || !policy.friendSteal) friendDiscoveryAt = 0;
     save(data);
     scheduleChanged();
     return getAutomation();
@@ -1448,6 +1457,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     } finally {
       const latest = read();
       if (latest.automation?.revision === state.revision) {
+        // Only the ranch steal turn consumes its own discovery deadline.
+        if (steal && friendRetryAt <= now() && friendDiscoveryAt <= now())
+          friendDiscoveryAt = now() + randomInterval(5 * 60_000, 8 * 60_000);
         latest.automation.friendCursor = nextCursor;
         latest.automation.friendRotationPending = false;
         if (candidates && state.policy.friendSteal)

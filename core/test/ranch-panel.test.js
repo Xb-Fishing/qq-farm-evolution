@@ -70,26 +70,39 @@ const giftQuote = id => ({ data: { ok: true, data: { id, label: '领取牧场每
   costItems: [], expectedRewards: [giftReward], validForMs: 60000 } } });
 const giftBadge = root => h.findAll(root, node => node.props['aria-label'] === '可领取').length;
 
-test('首页和牧场共用账号的三个倒计时，隐藏未知成熟时刻并在切换时清空旧状态', async () => {
+test('农场和牧场倒计时使用各自的时间及成熟提示，并与当前账号同步', async () => {
   const store = h.vue.reactive({ currentStatusReady: true, statusReceivedAt: Date.now(), status: {
     connection: { connected: true }, status: { platform: 'qq' },
-    nextChecks: { farmRemainSec: 32, helpRemainSec: 410, stealRemainSec: 266, stealTimePartial: true, stealEnabled: true },
+    nextChecks: { farmRemainSec: 32, helpRemainSec: 410, stealRemainSec: 266, stealEnabled: true },
+    ranchNextChecks: { farmRemainSec: 19, helpRemainSec: 410, stealRemainSec: 83, stealTimePartial: true, stealEnabled: true },
   } });
   const resolve = spec => spec === 'vue' ? h.vue : spec === '@/stores/status' ? { useStatusStore: () => store }
     : spec === '@vueuse/core' ? { useIntervalFn() {} } : undefined;
   const card = h.compileSfcModule(path.join(h.WEB, 'src/components/CheckCountdowns.vue'), resolve);
-  for (const view of ['Dashboard', 'Ranch']) {
-    assert.match(fs.readFileSync(path.join(h.WEB, 'src/views', view + '.vue'), 'utf8'), /<CheckCountdowns\s*\/>/);
-  }
-  const root = h.makeNode('root'); roots.push(root); h.render(h.vue.h(card), root);
-  assert.match(h.textOf(root), /农场.*00:00:32.*帮助.*00:06:50.*偷菜.*00:04:26.*部分好友成熟时刻不可见/s);
+  assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Dashboard.vue'), 'utf8'), /<CheckCountdowns\s*\/>/);
+  assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Ranch.vue'), 'utf8'), /<CheckCountdowns ranch\s*\/>/);
+  const farm = h.makeNode('root'), ranch = h.makeNode('root'); roots.push(farm, ranch);
+  h.render(h.vue.h(card), farm); h.render(h.vue.h(card, { ranch: true }), ranch);
+  assert.match(h.textOf(farm), /农场.*00:00:32.*帮助.*00:06:50.*偷菜.*00:04:26/s);
+  assert.doesNotMatch(h.textOf(farm), /部分好友|偷产物/);
+  assert.match(h.textOf(ranch), /牧场.*00:00:19.*帮助.*00:06:50.*偷产物.*00:01:23.*部分好友成熟时刻不可见/s);
+  assert.doesNotMatch(h.textOf(ranch), /农场|偷菜|00:04:26/);
   store.currentStatusReady = false; await h.flush();
-  assert.equal((h.textOf(root).match(/--:--:--/g) || []).length, 3);
+  for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/--:--:--/g) || []).length, 3);
   store.currentStatusReady = true; store.status.connection.connected = false; await h.flush();
-  assert.equal((h.textOf(root).match(/账号未登录/g) || []).length, 3);
-  store.status.connection.connected = true; store.status.nextChecks.stealTimePartial = false;
-  store.status.nextChecks.stealEnabled = false; await h.flush();
-  assert.match(h.textOf(root), /已关闭/); assert.doesNotMatch(h.textOf(root), /部分好友/);
+  for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/账号未登录/g) || []).length, 3);
+  store.status.connection.connected = true; store.status.status.platform = 'wx';
+  store.status.ranchNextChecks.stealTimePartial = false;
+  store.status.ranchNextChecks.stealEnabled = false; await h.flush();
+  assert.match(h.textOf(ranch), /已关闭/); assert.doesNotMatch(h.textOf(ranch), /部分好友/);
+  assert.match(h.textOf(farm), /部分好友/);
+  Object.assign(store.status.ranchNextChecks, { farmEnabled: false, helpEnabled: false, stealEnabled: true, stealScheduled: false });
+  await h.flush();
+  assert.equal((h.textOf(ranch).match(/已关闭/g) || []).length, 2);
+  assert.match(h.textOf(ranch), /等待调度/);
+  assert.doesNotMatch(h.textOf(ranch), /部分好友/);
+  delete store.status.ranchNextChecks; await h.flush();
+  assert.equal((h.textOf(ranch).match(/--:--:--/g) || []).length, 3, 'an old worker cannot supply ranch times');
 });
 
 test('牧场首页展示服务端礼包状态，查询失败可重试且不发起领取', async () => {

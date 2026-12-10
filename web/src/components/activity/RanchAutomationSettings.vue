@@ -124,7 +124,7 @@ const routineActions = [
         </label>
       </div>
       <p class="automation-note">
-        自家牧场在「农场」倒计时到点时检查。动物生产、成熟和牧草耗尽时间会提前唤醒这一轮。
+        自家牧场跟随农场的随机巡查。动物生产、成熟或牧草即将耗尽时，「牧场」会提前到点检查。
       </p>
 
       <div class="automation-cards">
@@ -222,7 +222,7 @@ const routineActions = [
           收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友清理跟随「帮助」倒计时，采摘跟随「偷菜」倒计时。已知产物时间会提前唤醒偷菜检查，缺少时间的好友分批探访。两项都遵守好友黑名单和静默时段。
+          好友清理与农场共用「帮助」时段。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会随机择时分批探访。两项都遵守好友黑名单和静默时段。
         </p>
         <details v-if="draft.friendSteal" class="automation-note">
           <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>

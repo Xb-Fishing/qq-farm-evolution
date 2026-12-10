@@ -4,41 +4,47 @@ import { computed, ref } from 'vue'
 import { useStatusStore } from '@/stores/status'
 import { formatDuration } from '@/utils/duration'
 
+const props = defineProps<{ ranch?: boolean }>()
 const store = useStatusStore()
 const now = ref(Date.now())
 useIntervalFn(() => {
   now.value = Date.now()
 }, 1000)
 const status = computed(() => store.currentStatusReady ? store.status : null)
-const checks = computed(() => status.value?.nextChecks)
+const checks = computed(() => props.ranch ? status.value?.ranchNextChecks : status.value?.nextChecks)
 const helpExpCapped = computed(() => checks.value?.helpExpCapped === true)
 function remaining(seconds: number) {
   const elapsed = Math.max(0, Math.floor((now.value - store.statusReceivedAt) / 1000))
   return Math.max(0, Number(seconds || 0) - elapsed)
 }
-function countdown(seconds: number, steal = false) {
+function countdown(seconds: number, enabled: boolean | undefined, steal = false) {
   if (status.value && !status.value.connection?.connected)
     return '账号未登录'
   if (!checks.value)
     return '--:--:--'
-  if (steal && checks.value.stealEnabled === false)
+  if (enabled === false)
     return '已关闭'
+  if (steal && checks.value.stealScheduled === false)
+    return '等待调度'
   const left = remaining(seconds)
-  if (steal && checks.value.stealPending)
+  if (steal && checks.value.stealPending) {
+    if (props.ranch)
+      return left ? `采摘重试 ${formatDuration(left)}` : '正在检查货架...'
     return left ? `抢收重试 ${formatDuration(left)}` : '正在抢收...'
+  }
   return left ? formatDuration(left) : '检查中...'
 }
-const nextFarmCheck = computed(() => countdown(checks.value?.farmRemainSec))
-const nextHelpCheck = computed(() => countdown(checks.value?.helpRemainSec))
-const nextStealCheck = computed(() => countdown(checks.value?.stealPending ? checks.value.stealRetryRemainSec : checks.value?.stealRemainSec, true))
+const nextFarmCheck = computed(() => countdown(checks.value?.farmRemainSec, checks.value?.farmEnabled))
+const nextHelpCheck = computed(() => countdown(checks.value?.helpRemainSec, checks.value?.helpEnabled))
+const nextStealCheck = computed(() => countdown(checks.value?.stealPending ? checks.value.stealRetryRemainSec : checks.value?.stealRemainSec, checks.value?.stealEnabled, true))
 const nextStealKnown = computed(() => {
   const c = checks.value
   if (!c || !status.value.connection?.connected || c.stealEnabled === false)
     return ''
   const left = remaining(c.stealKnownRemainSec)
-  const partial = c.stealTimePartial || String(status.value.status?.platform).toLowerCase() === 'wx'
+  const partial = c.stealTimePartial || (!props.ranch && String(status.value.status?.platform).toLowerCase() === 'wx')
   const known = !c.stealPending && left > 0 && Math.abs(left - remaining(c.stealRemainSec)) > 2
-    ? `全局已知最早成熟 ${formatDuration(left)}`
+    ? `${props.ranch ? '好友牧场最早复查' : '好友农田最早成熟'} ${formatDuration(left)}`
     : ''
   return [known, partial ? '部分好友成熟时刻不可见' : ''].filter(Boolean).join(' · ')
 })
@@ -53,8 +59,8 @@ const nextStealKnown = computed(() => {
     <div class="flex flex-col justify-center gap-4">
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-          <div class="i-carbon-sprout text-lg text-green-500" />
-          <span>农场</span>
+          <div class="text-lg text-green-500" :class="ranch ? 'i-fas-horse' : 'i-carbon-sprout'" />
+          <span>{{ ranch ? '牧场' : '农场' }}</span>
         </div>
         <div class="text-lg font-bold font-mono">
           {{ nextFarmCheck }}
@@ -77,7 +83,7 @@ const nextStealKnown = computed(() => {
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
           <div class="i-carbon-run text-lg text-orange-500" />
-          <span>偷菜</span>
+          <span>{{ ranch ? '偷产物' : '偷菜' }}</span>
         </div>
         <div class="flex flex-col items-end">
           <div class="text-lg font-bold font-mono">
@@ -86,7 +92,7 @@ const nextStealKnown = computed(() => {
           <div
             v-if="nextStealKnown"
             class="max-w-36 text-right text-[11px] text-gray-400"
-            title="已知时间来自好友农田或牧场的最近一次观察"
+            :title="ranch ? '根据好友动物生产和货架的最近一次观察安排复查' : '根据好友农田的最近一次观察安排检查'"
           >
             {{ nextStealKnown }}
           </div>

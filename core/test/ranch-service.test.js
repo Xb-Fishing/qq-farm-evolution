@@ -2424,6 +2424,31 @@ for (const type of [1, 2]) {
   });
 }
 
+test('unknown ranch clocks get one jittered scouting deadline, independent of help or status reads', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendRoster.push({ gid: '73' });
+  f.randomInterval = (min, max) => min + (max - min) / 4;
+  await setOnlyAutomation(f, { friendSteal: true, friendClean: true });
+  const started = f.time();
+  const first = f.service.schedule();
+  assert.equal(first.partial, true);
+  assert.equal(first.knownStealAt, Infinity);
+  assert.equal(first.stealAt, started + 1100);
+  f.advance(100);
+  assert.equal(f.service.schedule().stealAt, first.stealAt);
+  await f.service.automate('help');
+  assert.equal(f.service.schedule().stealAt, first.stealAt, 'help cannot postpone the planned ranch visit');
+  f.advance(first.stealAt - f.time());
+  await f.service.automate('steal');
+  const next = f.service.schedule();
+  assert.equal(next.stealAt, f.time() + 345000);
+  assert.equal(next.knownStealAt, Infinity, 'an exploratory visit is never reported as a known maturity');
+  await setOnlyAutomation(f, { friendClean: true, friendSteal: false });
+  assert.equal(f.service.schedule().steal, false);
+  assert.equal(f.service.schedule().stealAt, Infinity);
+});
+
 test('two unflagged friends retain independent production clocks and recheck each shelf after the farm steal delay', async () => {
   const f = fixture();
   f.realScene = true;

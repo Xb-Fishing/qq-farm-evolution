@@ -412,25 +412,14 @@ function sharedCheckTimes(now, ranch, auto = getAutomation()) {
     let hints = {};
     try { hints = ranch?.getRanchSchedule() || {}; } catch { /* An unreadable ranch ledger cannot stop the farm. */ }
     const cropSteal = auto.friend !== false && !!auto.friend_steal;
-    const stealEnabled = cropSteal || !!hints.steal;
     const cropDue = cropSteal ? resolveStealDueAt(now) : 0;
-    const ranchStealAt = hints.steal && Number.isFinite(hints.stealAt) ? hints.stealAt : Infinity;
-    const ranchKnown = hints.steal && Number.isFinite(hints.knownStealAt) ? hints.knownStealAt : ranchStealAt;
-    const ranchFarmAt = hints.farm && Number.isFinite(hints.farmAt) ? hints.farmAt : Infinity;
-    let ordinaryStealAt = nextScheduledStealAt() || now;
-    if (!cropSteal) {
-        // Warm checkpoints can still contain the old disabled (24-hour) deadline.
-        if (ordinaryStealAt > now + STEAL_REDISCOVERY_MAX_MS) ordinaryStealAt = now;
-        if (!hints.partial && Number.isFinite(ranchStealAt)) ordinaryStealAt = Infinity;
-    }
+    const cropAt = cropSteal ? nextScheduledStealAt() || now : Infinity;
     let freeAt = 0;
     if (auto.farm && auto.harvest && (ownHarvestIsDue(now) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS, now)))
         freeAt = Math.max(ownHarvestDueAt() + 200, now + 1000);
-    // A due crop with a backed-off retry still owns the scene until its next actual attempt.
-    const cropFirst = cropSteal && stealIsImminent(1500, now);
-    const ordinaryFreeAt = Math.max(freeAt, cropFirst ? ordinaryStealAt + 200 : 0);
-    const farmAt = Math.max(ordinaryFreeAt, Math.min(nextFarmRunAt || now, ranchFarmAt));
-    const stealAt = stealEnabled ? Math.max(freeAt, Math.min(ordinaryStealAt, cropFirst ? Infinity : ranchStealAt)) : Infinity;
+    // A farm strike owns the shared scene through its actual attempt, including backoff.
+    const ordinaryFreeAt = Math.max(freeAt, cropSteal && stealIsImminent(1500, now) ? cropAt + 200 : 0);
+    const farmAt = Math.max(ordinaryFreeAt, nextFarmRunAt || now);
     const helpExpCapped = helpExperienceCapped(auto);
     let helpAt = Math.max(ordinaryFreeAt, nextHelpRunAt || now);
     if (helpExpCapped) {
@@ -438,8 +427,20 @@ function sharedCheckTimes(now, ranch, auto = getAutomation()) {
         const day = 86400_000;
         helpAt = now + day - ((serverMs + 8 * 3600_000) % day);
     }
-    return { farmAt, helpAt, stealAt, cropSteal, stealEnabled, helpExpCapped,
-        knownStealAt: Math.min(cropDue || Infinity, ranchKnown), partial: !!hints.partial };
+    const ranchFarmDue = Number.isFinite(hints.farmAt) ? hints.farmAt : Infinity;
+    const ranchStealDue = Number.isFinite(hints.stealAt) ? hints.stealAt : Infinity;
+    return {
+        farmAt, helpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
+        knownStealAt: cropDue || Infinity, helpExpCapped,
+        ranch: {
+            farmEnabled: !!hints.farm, helpEnabled: !!hints.help, stealEnabled: !!hints.steal,
+            farmAt: hints.farm ? Math.max(ordinaryFreeAt, Math.min(nextFarmRunAt || now, ranchFarmDue)) : Infinity,
+            helpAt: hints.help ? helpAt : Infinity, helpExpCapped: !!hints.help && helpExpCapped,
+            stealAt: hints.steal ? Math.max(ordinaryFreeAt, ranchStealDue) : Infinity,
+            knownStealAt: hints.steal && Number.isFinite(hints.knownStealAt) ? hints.knownStealAt : Infinity,
+            partial: !!hints.partial,
+        },
+    };
 }
 
 function nextCheckStatus(now, checks, pauseMs) {
@@ -450,8 +451,9 @@ function nextCheckStatus(now, checks, pauseMs) {
     const nextSteal = remaining(Math.max(resumeAt, checks.stealAt));
     const stealPending = checks.knownStealAt <= now;
     return {
-        farmRemainSec, helpRemainSec, helpExpCapped: checks.helpExpCapped, stealEnabled: checks.stealEnabled,
-        stealTimePartial: checks.partial, stealRemainSec: stealPending ? 0 : nextSteal,
+        farmRemainSec, helpRemainSec, farmEnabled: checks.farmEnabled !== false, helpEnabled: checks.helpEnabled !== false,
+        helpExpCapped: checks.helpExpCapped, stealEnabled: checks.stealEnabled, stealScheduled: Number.isFinite(checks.stealAt),
+        stealTimePartial: !!checks.partial, stealRemainSec: stealPending ? 0 : nextSteal,
         stealKnownRemainSec: remaining(checks.knownStealAt), stealPending, stealRetryRemainSec: stealPending ? nextSteal : 0,
         friendRemainSec: Math.max(helpRemainSec, stealPending ? 0 : nextSteal),
     };
@@ -460,8 +462,8 @@ function nextCheckStatus(now, checks, pauseMs) {
 function onRanchScheduleChanged() {
     if (!unifiedSchedulerRunning || !loginReady) return;
     const now = Date.now();
-    const { farmAt, helpAt, knownStealAt } = sharedCheckTimes(now, require('../services/ranch-service'));
-    if (Math.min(farmAt, helpAt, knownStealAt) < getIdleProtectionUntil(now)) setIdleProtectionUntil(0);
+    const { ranch } = sharedCheckTimes(now, require('../services/ranch-service'));
+    if (Math.min(ranch.farmAt, ranch.stealAt, ranch.knownStealAt) < getIdleProtectionUntil(now)) setIdleProtectionUntil(0);
     if (!unifiedTickActive) scheduleUnifiedNextTick();
 }
 // Older warm checkpoints restore this interval before refreshing the unified scheduler.
@@ -1096,30 +1098,24 @@ function armStealWake(now = Date.now(), checked = false) {
 async function runRanchTurn(ranch, lane) {
     if (!canRunRanchAutomation()) return;
     try {
-        if (ranch.getRanchSchedule()[lane]) await ranch.runRanchAutomation(lane);
+        const schedule = ranch.getRanchSchedule();
+        if (schedule[lane] && (lane !== 'steal' || schedule.stealAt <= Date.now())) await ranch.runRanchAutomation(lane);
     } catch (err) {
         if (!isTransientNetworkError(err))
             log('牧场', `牧场检查暂缓 ${err.message}`, { module: 'ranch', event: '牧场检查', result: 'error' });
     }
 }
 
-async function runStealTick(autoConfig, ranch, cropTurn = autoConfig.friend !== false && autoConfig.friend_steal) {
+async function runStealTick(autoConfig) {
     if (stealTaskRunning || friendSyncPaused) return;
     stealTaskRunning = true;
     try {
         if (autoConfig.farm && autoConfig.harvest && ownHarvestIsDue()) await runOwnHarvestStrike();
         if (ownHarvestIsDue() || ownHarvestIsImminent(10_000)) return;
         try {
-            if (cropTurn) await checkFriends({ onlySteal: true });
+            await checkFriends({ onlySteal: true });
         } finally {
-            const now = Date.now();
-            if (cropTurn) armStealWake(now, true);
-            else if ((autoConfig.friend === false || !autoConfig.friend_steal)
-                && (nextStealRunAt <= now || nextStealRunAt > now + STEAL_REDISCOVERY_MAX_MS)) {
-                nextStealRunAt = now + stealRediscoveryDelayMs();
-                markStealDueAt(0);
-            }
-            if (ranch) await runRanchTurn(ranch, 'steal');
+            armStealWake(Date.now(), true);
         }
     } catch (err) {
         if (!isTransientNetworkError(err))
@@ -1190,14 +1186,19 @@ async function runUnifiedTick(ranch) {
             return;
         }
     }
-    const { farmAt, helpAt, stealAt, cropSteal } = sharedCheckTimes(now, ranch, autoConfig);
-    if (!cropSteal) markStealDueAt(0);
-    if (now >= stealAt) {
-        await runStealTick(autoConfig, ranch, cropSteal && now >= nextScheduledStealAt());
+    const checks = sharedCheckTimes(now, ranch, autoConfig);
+    if (!checks.stealEnabled) markStealDueAt(0);
+    if (now >= checks.stealAt) {
+        await runStealTick(autoConfig);
         return;
     }
-    if (now >= farmAt) await runFarmTick(autoConfig, ranch);
-    if (pauseRemainMsNow() <= 0 && now >= helpAt) await runHelpTick(autoConfig, ranch);
+    if (now >= checks.ranch.stealAt) {
+        await runRanchTurn(ranch, 'steal');
+        if (pauseRemainMsNow() > 0) return;
+    }
+    if (now >= checks.farmAt) await runFarmTick(autoConfig, ranch);
+    else if (now >= checks.ranch.farmAt) await runRanchTurn(ranch, 'farm');
+    if (pauseRemainMsNow() <= 0 && now >= checks.helpAt) await runHelpTick(autoConfig, ranch);
 }
 
 function scheduleUnifiedNextTick() {
@@ -1216,8 +1217,8 @@ function scheduleUnifiedNextTick() {
     if (pauseRemain <= 0) {
         const until = planIdleProtection({
             enabled: getFriendQuietHours().idleProtectionEnabled,
-            now, farmAt: Math.min(checks.farmAt, activityAt), helpAt: checks.helpAt,
-            ownDueAt: ownHarvestDueAt(), stealDueAt: checks.knownStealAt,
+            now, farmAt: Math.min(checks.farmAt, checks.ranch.farmAt, checks.ranch.stealAt, activityAt), helpAt: checks.helpAt,
+            ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, checks.ranch.knownStealAt),
             horizonMs: nextIdleHorizonMs(now), activeMs: effectiveWakeBeforeMs(now),
         });
         if (until > now) {
@@ -1234,7 +1235,7 @@ function scheduleUnifiedNextTick() {
         workerScheduler.setTimeoutTask('unified_next_tick', pauseRemain, onTimer_unified_next_tick);
         return;
     }
-    const nearest = Math.min(checks.farmAt, checks.helpAt, checks.stealAt, activityAt);
+    const nearest = Math.min(checks.farmAt, checks.helpAt, checks.stealAt, checks.ranch.farmAt, checks.ranch.stealAt, activityAt);
     const waitMs = Math.max(100, nearest - now);
     if (waitMs >= 60_000) {
         markIdleQuietUntil(now + waitMs);
@@ -2269,7 +2270,9 @@ function syncStatus() {
     stats.watchlistRipe = require('../services/friend').getWatchlistRipeSnapshots(now);
     stats.watchlistWakeBeforeMinutes = Math.round(getWatchlistWakeBeforeMs() / 60000);
 
-    stats.nextChecks = nextCheckStatus(now, checks, pauseRemainMsNow());
+    const pauseMs = pauseRemainMsNow();
+    stats.nextChecks = nextCheckStatus(now, checks, pauseMs);
+    stats.ranchNextChecks = nextCheckStatus(now, checks.ranch, pauseMs);
     stats.automation = getAutomation();
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;
