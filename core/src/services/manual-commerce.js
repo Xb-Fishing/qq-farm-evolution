@@ -151,8 +151,10 @@ function writeJournal(owner, value) {
     const fd = fs.openSync(temp, 'wx', 0o600);
     try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(temp, file);
-    const parent = fs.openSync(dir, 'r');
-    try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+    // Win32 FlushFileBuffers requires a writable file handle. On POSIX sync
+    // the containing directory so the replacement name is durable as well.
+    const committed = process.platform === 'win32' ? fs.openSync(file, 'r+') : fs.openSync(dir, 'r');
+    try { fs.fsyncSync(committed); } finally { fs.closeSync(committed); }
   } finally { fs.rmSync(temp, { force: true }); }
 }
 function definitelyUnsent(error) {

@@ -28,16 +28,16 @@ const stock = (id, uid, count = '5', flags = {}) => ({ id, uid, count, ...flags 
 function source(file) {
   return fs.readFileSync(file, 'utf8');
 }
-function evaluate(file, mocks, env, bridge, clock) {
+function evaluate(file, mocks, env, bridge, clock, platform) {
   const module = { exports: {} };
   const nativeRequire = createRequire(file);
   vm.compileFunction(source(file), ['require', 'module', 'exports', 'process', 'globalThis', 'Date'], { filename: file })(
     name => Object.hasOwn(mocks, name) ? mocks[name] : nativeRequire(name),
-    module, module.exports, { env }, bridge, clock,
+    module, module.exports, { env, platform }, bridge, clock,
   );
   return module.exports;
 }
-function fixture(t, bag) {
+function fixture(t, bag, platform = process.platform) {
   const dir = fs.mkdtempSync(path.join(testDir, 'account-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env = { ...process.env, FARM_ACCOUNT_ID: 'synthetic-bag', FARM_SESSION_BUSINESS: '', FARM_DATA_DIR: dir };
@@ -85,6 +85,11 @@ function fixture(t, bag) {
   const utils = require('../src/utils/utils');
   const record = (_tag, message, meta) => state.logs.push({ message, ...meta });
   const journalFs = Object.create(fs);
+  journalFs.openSync = (file, flags, mode) => {
+    if (platform === 'win32' && fs.existsSync(file) && fs.statSync(file).isDirectory())
+      throw Object.assign(new Error('fixture: cannot flush directory'), { code: 'EPERM' });
+    return fs.openSync(file, flags, mode);
+  };
   journalFs.renameSync = (from, to) => {
     fs.renameSync(from, to);
     state.onJournalWrite?.();
@@ -111,8 +116,8 @@ function fixture(t, bag) {
   function reload() {
     const files = ['warehouse', 'manual-commerce'].map(name => path.join(root, 'core/src/services', `${name}.js`));
     let manual;
-    const warehouse = evaluate(files[0], { ...mocks, './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }) }, env, bridge, clock);
-    manual = evaluate(files[1], { ...mocks, './warehouse': warehouse }, env, bridge, clock);
+    const warehouse = evaluate(files[0], { ...mocks, './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }) }, env, bridge, clock, platform);
+    manual = evaluate(files[1], { ...mocks, './warehouse': warehouse }, env, bridge, clock, platform);
     return { warehouse, manual };
   }
   const services = reload();
@@ -164,6 +169,17 @@ test('a proven unsent manual sale releases the stack for a new manual confirmati
   f.state.onSell = null;
   await f.manual.guardedBagSale(request);
   assert.deepEqual(f.state.sells.at(-1), [stock(40002, uidA)]);
+});
+
+test('a Windows sale saves its declaration and receipt without flushing a directory handle', async t => {
+  const f = fixture(t, [stock(40002, uidA)], 'win32');
+  const detail = await f.warehouse.getBagDetail();
+  const request = { items: [stock(40002, uidA)], operationId: 'windows_sale_fixture',
+    quotes: { 40002: detail.items[0].saleQuoteFingerprint } };
+  await f.manual.guardedBagSale(request);
+  assert.equal((await f.reload().manual.guardedBagSale(request)).replayed, true);
+  assert.equal(f.state.sells.length, 1);
+  assert.deepEqual(f.claims(), {});
 });
 
 test('the bag sale route returns the worker rejection reason and leaves unexpected exceptions as server errors', async () => {
