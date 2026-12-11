@@ -86,7 +86,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         assert.equal(request.slot_type, 6);
         assert.equal(request.global_scene_id, 2);
         f.mallOpens.push(request.is_manual_open);
-        reply = { goods_list: f.mallGoods };
+        reply = { goods_list: f.mallGoodsRequireOpen && !request.is_manual_open ? [] : f.mallGoods };
       }
       else if (method === 'TaskInfo') reply = { task_info: { growth_tasks: f.tasks } };
       else if (method === 'EnterHomestead') {
@@ -131,8 +131,8 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
           if (good.limit_count) good.bought_num = String(Number(good.bought_num ?? 0) + count);
           reply = { goods: { id: good.id }, cost_items: [{ id: '1007', count: String(cost) }], get_items: [{ id: good.item_id, count: String(quantity) }] };
         } else if (method === 'Purchase') {
-          assert.deepEqual(request, { goods_id: '2001', count: '1' });
-          reply = { goods_id: '2001', success: true, reward_items: f.mallGoods[0].reward_items,
+          assert.deepEqual(request, { goods_id: f.mallGoods[0].goods_id, count: '1' });
+          reply = { goods_id: request.goods_id, success: true, reward_items: f.mallGoods[0].reward_items,
             purchase_limit: { type: 1, bought_count: '1', limit_count: '1' } };
           if (!f.keepMallCatalogStale) f.mallGoods[0].purchase_limit.bought_count = '1';
         } else if (method === 'Sell') {
@@ -328,11 +328,13 @@ test('超时后只核对商城，同日手工核对可恢复其他操作但不�
 
 test('礼包回执超时后自动流程只读，多次查询仍不会再次领取', async () => {
   const f = fixture(false, MALL_GIFT_CUTOVER);
+  f.wallNow = f.time;
   f.mallGoods = [fiveCanGift()];
   await setOnlyAutomation(f, { mallGift: true });
   f.timeout();
   assert.equal((await f.service.automate()).data.outcome, 'unknown');
   const replacement = f.make();
+  assert.equal(replacement.schedule().farmAt, f.time() + 30_000);
   f.advance(31000);
   assert.equal((await replacement.automate()).data.skipped, true);
   assert.equal((await replacement.getState('mallGift')).data.lastOperation.outcome, 'unknown');
@@ -341,6 +343,28 @@ test('礼包回执超时后自动流程只读，多次查询仍不会再次领�
   assert.equal((await replacement.automate()).data.skipped, true);
   assert.equal((await replacement.getState('mallGift')).data.lastOperation.outcome, 'acknowledged');
   assert.equal(f.writes, 1);
+});
+
+test('昨日礼品回执丢失时，新一日后台核对原单并恢复领取', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER - 31_001);
+  f.wallNow = f.time;
+  f.mallGoods = [dailyMallGift()];
+  await setOnlyAutomation(f, { mallGift: true });
+  f.timeout();
+  const { data: yesterday } = await f.service.automate();
+  assert.equal(yesterday.outcome, 'unknown');
+  const service = f.make();
+  assert.equal(service.schedule().farmAt, MALL_GIFT_CUTOVER);
+  f.advance(1);
+  f.timeout(false);
+  f.mallGoods = [fiveCanGift()];
+  assert.equal((await service.automate()).data.skipped, true);
+  assert.equal((await service.execute(yesterday.id)).data.outcome, 'replanned');
+  assert.equal(f.writes, 1);
+  const { data: today } = await service.automate();
+  assert.equal(today.outcome, 'confirmed');
+  assert.equal(today.rewards[0].count, '5');
+  assert.equal(f.writes, 2);
 });
 
 test('牧场礼包跨日重新确认，明确未发出才可在同一天重试', async () => {
@@ -391,13 +415,13 @@ test('北京时间零点切换礼包，按当日目录确认五个罐头并在�
   const f = fixture(false, MALL_GIFT_CUTOVER - 1);
   const reward = { id: '80021', count: '5', name: '无机罐头（1小时）' };
   f.mallGoods = [fiveCanGift()];
-  assert.deepEqual((await f.service.getState('mallGift')).data.mallGift, { status: 'unconfirmed' });
+  assert.equal((await f.service.getState('mallGift')).data.mallGift.reward.count, '5');
   f.mallGoods = [dailyMallGift()];
   const old = await f.service.prepare('claimMallGift');
   assert.equal(old.data.expectedRewards[0].count, '1');
   assert.equal((await f.service.execute(old.data.id)).data.outcome, 'confirmed');
   f.advance(1);
-  assert.deepEqual((await f.make().getState('mallGift')).data.mallGift, { status: 'unconfirmed' });
+  assert.equal((await f.make().getState('mallGift')).data.mallGift.status, 'claimed', 'live limit reflects the previous server response');
   f.mallGoods = [fiveCanGift()];
   f.keepMallCatalogStale = true;
   const newService = f.make();
@@ -424,8 +448,9 @@ test('新日目录缺失或不匹配不发布奖励，读后变价、变类别�
   for (const [catalog, status] of [
     [[], 'unavailable'], [[fiveCanGift({ goods_id: '2002' })], 'unavailable'],
     [[fiveCanGift({ is_available: false })], 'unavailable'],
-    [[dailyMallGift()], 'unconfirmed'], [[fiveCanGift(), fiveCanGift()], 'unconfirmed'],
+    [[fiveCanGift(), fiveCanGift()], 'unconfirmed'],
     [[fiveCanGift({ reward_items: [] })], 'unconfirmed'],
+    [[fiveCanGift({ reward_items: [{ id: '80021', count: '0' }] })], 'unconfirmed'],
     [[fiveCanGift({ reward_items: [{ id: '80022', count: '5' }] })], 'unconfirmed'],
   ]) {
     f.mallGoods = catalog;
@@ -516,21 +541,36 @@ test('礼包已到账后恢复场景跨日保留历史回执，清除旧日视�
   assert.equal(f.writes, 1);
 });
 
-test('新日自动礼包启用后核对目录，只领取一次五个罐头', async () => {
+test('新日自动礼包复查后台遗漏的商店商品，按实时报价领取一次', async () => {
   const f = fixture(false, MALL_GIFT_CUTOVER);
+  f.wallNow = f.time;
+  f.realScene = true;
   assert.equal((await f.service.getAutomation()).data.policy.mallGift, false);
-  f.mallGoods = [dailyMallGift()];
   await setOnlyAutomation(f, { mallGift: true });
-  await f.service.automate();
+  const { createRanchScheduler } = require('../src/services/ranch-scheduler');
+  let alarm = 0;
+  const runs = [];
+  const scheduler = createRanchScheduler({ now: f.time, ready: () => true, pauseMs: () => 0, farmStrikeDue: () => false,
+    read: f.service.schedule, retryMs: () => 3000, cancel: () => { alarm = 0; }, arm: delay => { alarm = f.time() + delay; },
+    run: async lane => { const result = await f.service.automate(lane); runs.push(result); return result; }, onError: assert.fail });
+  scheduler.start();
+  f.advance(alarm - f.time());
+  await scheduler.tick();
   assert.equal(f.writes, 0);
-  f.mallGoods = [fiveCanGift()];
-  f.advance(300001);
-  const result = await f.service.automate();
+  assert.deepEqual(f.mallOpens, [false, true]);
+  f.mallGoodsRequireOpen = true;
+  f.mallGoods = [dailyMallGift({ goods_id: '2002', name: '每日福利', reward_items: [{ id: '80021', count: '3' }] })];
+  f.advance(alarm - f.time());
+  await scheduler.tick();
+  const result = runs.at(-1);
+  assert.equal(result.ok, true, result.error);
   assert.equal(result.data.outcome, 'confirmed');
-  assert.deepEqual(result.data.rewards.map(({ id, count }) => ({ id, count })), [{ id: '80021', count: '5' }]);
+  assert.deepEqual(result.data.rewards.map(({ id, count }) => ({ id, count })), [{ id: '80021', count: '3' }]);
+  assert.equal(alarm, MALL_GIFT_CUTOVER + 86400000);
   f.advance(300001);
   assert.equal((await f.make().automate()).data.skipped, true);
   assert.equal(f.writes, 1);
+  assert.equal(f.scene.snapshot().scene, 1);
 });
 
 function saleStack(uid, itemId, count, extra = {}) {
@@ -909,6 +949,30 @@ test('an empty shelf allows help and a failed help roster is attributed only to 
   assert.equal((await f.service.automate('steal')).data.skipped, true);
   assert.ok(records.some(row => row.meta.action === 'stealFriend' && row.meta.reason === 'no_friend_targets'));
   assert.ok(records.some(row => row.meta.action === 'cleanFriend' && row.meta.result === 'confirmed'));
+});
+
+test('empty friend shelf checks stay read-only and are coalesced across a real collection', async t => {
+  const records = ranchLogs(t);
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendHosts.push('74', '75');
+  f.friendRoster.push(...f.friendHosts.map(gid => ({ gid, name: `好友 ${gid}`,
+    ranchSummary: { canSteal: true, observedAt: f.time() } })));
+  f.onRead = method => {
+    if (method === 'GetRanchDetail') f.friendRanches.splice(0, f.friendRanches.length, { ranch_inst_id: '51',
+      shelves: f.friendVisits.at(-1) === '74' ? [{ slot_index: 0, can_steal: true,
+        lots: [{ item_id: '1060001', can_steal: true, remain_num: '2' }] }] : [] });
+  };
+  await setOnlyAutomation(f, { friendSteal: true });
+  for (let i = 0; i < 3; i++) { f.advance(5000); await f.service.automate('steal'); }
+  assert.deepEqual(f.friendVisits, ['73', '74', '75']);
+  assert.equal(f.calls.filter(method => method === 'StealProduce').length, 1);
+  const empty = records.filter(row => row.meta.reason === 'no_friend_targets');
+  assert.equal(empty.length, 1);
+  assert.equal(empty[0].meta.logKind, 'query');
+  assert.match(empty[0].message, /^好友牧场巡查/);
+  assert.doesNotMatch(empty[0].message, /自动偷取|好友 73|好友 75/);
+  assert.equal(records.filter(row => row.meta.logKind === 'action' && row.meta.result === 'confirmed').length, 1);
 });
 
 test('friend patrol keeps its candidate during priority deferral and automatically checks a lost receipt', async () => {

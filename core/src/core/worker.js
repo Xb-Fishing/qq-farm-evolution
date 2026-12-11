@@ -455,6 +455,8 @@ function farmCheckTimes(now, auto = getAutomation()) {
     // A farm strike owns the shared scene through its actual attempt, including backoff.
     const ordinaryFreeAt = Math.max(freeAt, cropSteal && stealIsImminent(1500, now) ? cropAt + 200 : 0);
     const farmAt = Math.max(ordinaryFreeAt, nextFarmRunAt || now);
+    const dogAt = auto.dog_auto_feed === true && !friendSyncPaused
+        ? Math.max(ordinaryFreeAt, require('../services/manual-commerce').getDogAutoFeedingAt(now)) : Infinity;
     const helpExpCapped = helpExperienceCapped(auto);
     const sharedHelpAt = Math.max(ordinaryFreeAt, nextHelpRunAt || now);
     let helpAt = Math.max(ordinaryFreeAt, Math.min(sharedHelpAt, helpRetryAt || Infinity));
@@ -463,7 +465,7 @@ function farmCheckTimes(now, auto = getAutomation()) {
         const day = 86400_000;
         helpAt = now + day - ((serverMs + 8 * 3600_000) % day);
     }
-    return { farmAt, helpAt, sharedHelpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
+    return { farmAt, dogAt, helpAt, sharedHelpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
         knownStealAt: cropDue || Infinity, helpExpCapped, partial: cropSteal && hasPartialFriendStealTimes() };
 }
 
@@ -1243,6 +1245,7 @@ async function runUnifiedTick(onPatrol) {
     }
     if (now >= checks.farmAt) await runFarmTick(autoConfig, onPatrol);
     if (pauseRemainMsNow() <= 0 && Date.now() >= nextHelpDispatchAt(checks)) await runHelpTick(autoConfig, onPatrol, !checks.helpExpCapped);
+    if (Date.now() >= checks.dogAt) await require('../services/manual-commerce').runDogAutoFeeding().catch(() => null);
 }
 
 function scheduleUnifiedNextTick() {
@@ -1258,12 +1261,15 @@ function scheduleUnifiedNextTick() {
     const activityAt = nextActivityRewardsAt(now);
     const checks = farmCheckTimes(now);
     const helpAt = nextHelpDispatchAt(checks);
+    if (checks.dogAt < Infinity && checks.dogAt < getIdleProtectionUntil(now)) {
+        setIdleProtectionUntil(checks.dogAt);
+    }
     let pauseRemain = pauseRemainMsNow();
     if (pauseRemain <= 0 && getFriendQuietHours().idleProtectionEnabled === true) {
         const ranch = ranchScheduler.getRanchSchedule();
         const until = planIdleProtection({
             enabled: !ranchScheduler.isRunning(),
-            now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, activityAt),
+            now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, activityAt, checks.dogAt),
             helpAt: Math.min(helpAt, ranch.helpAt),
             ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, ranch.knownStealAt ?? Infinity),
             horizonMs: nextIdleHorizonMs(now), activeMs: effectiveWakeBeforeMs(now),
@@ -1282,7 +1288,7 @@ function scheduleUnifiedNextTick() {
         workerScheduler.setTimeoutTask('unified_next_tick', pauseRemain, onTimer_unified_next_tick);
         return;
     }
-    const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, activityAt);
+    const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, activityAt, checks.dogAt);
     const waitMs = Math.max(100, nearest - now);
     if (waitMs >= 60_000) {
         markIdleQuietUntil(now + waitMs);
@@ -2552,7 +2558,6 @@ function hasPendingDailyRoutine(accountId) {
 // Named timer bindings are stable across business versions.
 function onTimer_daily_routine_interval() {
         if (!loginReady || pauseRemainMsNow() > 0) return;
-        if (!friendSyncPaused) void require('../services/manual-commerce').runDogAutoFeeding().catch(() => null);
         const today = getLocalDateKey();
         const isNewDay = today !== lastDailyRunDate;
         if (!isNewDay && !(lastDailyAttemptAt > 0 && Date.now() - lastDailyAttemptAt >= DAILY_ROUTINE_RETRY_MS)) return;

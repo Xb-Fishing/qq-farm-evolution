@@ -13,6 +13,16 @@ export const AUTOMATION_CATEGORY_LABELS: Record<string, string> = {
   system: '系统',
 }
 
+export const RANCH_LOG_EVENT_LABELS: Record<string, string> = {
+  ranch_automation_action: '操作回执',
+  ranch_automation_status: '巡查状态',
+  ranch_feed_reconciliation: '供草核验',
+  ranch_schedule: '调度',
+  ranch_roster_scan: '名单核对',
+  ranch_mall_gift_claimed: '礼包领取',
+  ranch_mall_gift_reconciled: '礼包核验',
+}
+
 export const AUTOMATION_LOG_EVENT_GROUPS = [
   { label: '自动控制：查询/检查', value: 'automation_query,扫描任务,扫描活跃奖励,milk_tea_refresh,milk_tea_auto_check' },
   { label: '自动控制：配置变化', value: 'automation_config' },
@@ -22,7 +32,7 @@ export const AUTOMATION_LOG_EVENT_GROUPS = [
   { label: '自动控制：出售', value: 'sell_success,sell_done,sell_failed,sell_empty' },
   { label: '自动控制：商城', value: '神秘商人自动购买,mall_free_gifts' },
   { label: '自动控制：好友互动', value: '帮助好友,照顾好友,在线自动捣乱,放置黄金虫,自动同意好友' },
-  { label: '自动控制：牧场', value: 'ranch_automation_action,ranch_automation_status,ranch_feed_reconciliation,ranch_schedule,ranch_roster_scan' },
+  { label: '自动控制：牧场', value: Object.keys(RANCH_LOG_EVENT_LABELS).join(',') },
   { label: '活动操作', value: 'activity_confirmed,muge_reward_claimed,muge_task_advanced' },
   { label: '自动控制：奶茶', value: 'milk_tea_operate,milk_tea_auto_check' },
 ]

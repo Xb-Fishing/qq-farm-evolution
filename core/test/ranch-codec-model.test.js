@@ -82,8 +82,9 @@ test('牧场商场礼包 wire 区分场景、限购、状态和零价格', () =>
     assert.equal(status(makeList(Buffer.from([8, 1]))), 'unconfirmed');
     assert.equal(status(makeList(Buffer.from([8, 1, 16, 0]))), 'ready');
     const fiveCans = makeList(Buffer.alloc(0), 5);
-    assert.equal(status(fiveCans), 'unconfirmed');
-    assert.equal(status(makeList(Buffer.alloc(0)), currentDay), 'unconfirmed');
+    assert.equal(status(fiveCans), 'ready');
+    assert.equal(status(makeList(Buffer.alloc(0)), currentDay), 'ready');
+    assert.equal(status(makeList(Buffer.alloc(0), 0), currentDay), 'unconfirmed');
     assert.equal(model.mallGiftOffer(fiveCans, currentDay).reward.count, '5');
     assert.deepEqual(model.normalizeState({ ...fixture(), mallGift: fiveCans, mallGiftDay: previousDay }, before + 1).mallGift,
         { status: 'unconfirmed' });

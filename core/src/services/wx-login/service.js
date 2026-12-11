@@ -53,7 +53,7 @@ async function request(url, cookies, init = {}, timeout = 35e3) {
             const response = await fetch(currentUrl, { ...init, method, body, headers, redirect: "manual", signal: controller.signal });
             storeCookies(cookies, response.headers);
             const location = response.headers.get("location");
-            if (response.status < 300 || response.status >= 400 || !location) {
+            if (init.redirect === "manual" || response.status < 300 || response.status >= 400 || !location) {
                 return { status: response.status, body: Buffer.from(await response.arrayBuffer()), headers: response.headers };
             }
             currentUrl = new URL(location, currentUrl).toString();
@@ -67,12 +67,6 @@ async function request(url, cookies, init = {}, timeout = 35e3) {
     finally {
         clearTimeout(timer);
     }
-}
-function requiredCookie(cookies, name) {
-    const value = cookies.get(name);
-    if (!value)
-        throw new Error(`WeChat OAuth callback did not provide ${name}`);
-    return value;
 }
 function positiveSeconds(value, fallback = DEFAULT_CREDENTIAL_EXPIRES_IN_SECONDS) {
     const seconds = Number.parseInt(String(value || ""), 10);
@@ -169,11 +163,22 @@ class WxLoginService {
                 throw new Error("扫码授权兑换未完成，请重新获取二维码");
             session.oauthCallbackAttempted = true;
             const params = new URLSearchParams({ login_type: "WX", code: session.oauthCode, state: "web" });
-            const callback = await request(`${CALLBACK_URL}?${params}`, session.cookies);
-            if (callback.status < 200 || callback.status >= 400)
-                throw new Error(`WeChat authorization callback failed (HTTP ${callback.status})`);
-            session.openid = requiredCookie(session.cookies, "openid");
-            session.accesstoken = requiredCookie(session.cookies, "accesstoken");
+            // The callback can grant credentials on a redirect. Its landing page
+            // is unrelated to the exchange and must not receive these cookies.
+            const cookies = new Map();
+            const callback = await request(`${CALLBACK_URL}?${params}`, cookies, { redirect: "manual" });
+            const openid = cookies.get("openid");
+            const accessToken = cookies.get("accesstoken");
+            if (callback.status < 200 || callback.status >= 400 || !openid || !accessToken) {
+                throw Object.assign(new Error(callback.status >= 400
+                    ? `微信授权兑换失败（HTTP ${callback.status}），请重新获取二维码并在微信内确认`
+                    : "微信授权兑换未返回凭据，请重新获取二维码并在微信内确认"), {
+                    wxStage: "oauth_callback", wxCode: callback.status,
+                });
+            }
+            session.cookies = cookies;
+            session.openid = openid;
+            session.accesstoken = accessToken;
             session.refreshtoken = session.cookies.get("refreshtoken") || "";
             session.loginType = session.cookies.get("logintype") || "WX";
             session.credentialExpiresIn = positiveSeconds(session.cookies.get("expires_in"));

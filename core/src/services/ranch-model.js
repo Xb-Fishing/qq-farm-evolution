@@ -23,8 +23,8 @@ const EGG_SALE_TASK = '300006';
 const EGG_ITEM = '1060001';
 const MALL_GIFT_ID = '2001';
 const MALL_GIFT_ITEM = '80021';
-const MALL_GIFT_CHANGE_DAY = '2026-12-05';
 const ranchDay = now => new Date(now + 8 * 3600000).toISOString().slice(0, 10);
+const nextRanchDay = now => Date.parse(`${ranchDay(now)}T00:00:00+08:00`) + 86400000;
 
 function dailyMallLimit(limit, boughtCount) {
     return limit?.type === 1 && limit.limit_count === '1' && limit.bought_count === boughtCount && limit.share_only === false;
@@ -37,22 +37,23 @@ function mallGiftReward(items, expected) {
 
 function mallGiftOffer(reply, day) {
     if (!day || !Array.isArray(reply?.goods_list)) return { status: 'unconfirmed' };
-    const rows = reply.goods_list.filter(row => row?.goods_id === MALL_GIFT_ID);
+    const rows = reply.goods_list.filter(row => row?.goods_id === MALL_GIFT_ID || row?.name === '每日福利');
     if (rows.length > 1) return { status: 'unconfirmed' };
     if (!rows.length) return { status: 'unavailable' };
     const [gift] = rows;
     const price = gift.price;
     // An empty Item is the proto3 zero value. A currency without an amount remains unconfirmed.
     const zeroPrice = price && (price.count === '0' || (price.count === undefined && price.id === '0'));
-    const expected = { id: MALL_GIFT_ITEM, count: day < MALL_GIFT_CHANGE_DAY ? '1' : '5' };
-    if (gift.is_free !== true || !zeroPrice || typeof price.id !== 'string' || price.id.startsWith('-')
-        || gift.ad_only !== false || gift.share_only !== false || !mallGiftReward(gift.reward_items, expected))
+    const item = gift.reward_items?.[0];
+    if (!/^[1-9]\d*$/.test(gift.goods_id) || gift.is_free !== true || !zeroPrice || typeof price.id !== 'string' || price.id.startsWith('-')
+        || gift.ad_only !== false || gift.share_only !== false || gift.reward_items?.length !== 1
+        || item?.id !== MALL_GIFT_ITEM || !/^[1-9]\d*$/.test(item.count))
         return { status: 'unconfirmed' };
-    const reward = itemDto(gift.reward_items[0]);
-    if (dailyMallLimit(gift.purchase_limit, '1')) return { status: 'claimed', reward };
+    const reward = itemDto(item);
+    if (dailyMallLimit(gift.purchase_limit, '1')) return { status: 'claimed', reward, goodsId: gift.goods_id };
     if (!dailyMallLimit(gift.purchase_limit, '0')) return { status: 'unconfirmed' };
     if (gift.is_available !== true || gift.is_owned !== false) return { status: 'unavailable' };
-    return { status: 'ready', reward, terms: { goodsType: gift.goods_type, price } };
+    return { status: 'ready', reward, goodsId: gift.goods_id, terms: { goodsType: gift.goods_type, price } };
 }
 
 function mallGiftState(raw, nowMs) {
@@ -349,10 +350,11 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
     if (action === 'claimMallGift') {
         if (Object.keys(input).length) fail('INVALID_ARGUMENT', '每日礼包无需指定商品或数量');
         if (state.mallGift?.status !== 'ready') fail('RANCH_STATE_CHANGED', '当前没有可领取的牧场每日礼包');
-        plan.payload = { goods_id: MALL_GIFT_ID, count: '1' };
+        const offer = mallGiftOffer(raw.mallGift, raw.mallGiftDay);
+        plan.payload = { goods_id: offer.goodsId, count: '1' };
         plan.expectedRewards = [state.mallGift.reward];
         plan.mallGiftDay = raw.mallGiftDay;
-        plan.mallGiftTerms = mallGiftOffer(raw.mallGift, raw.mallGiftDay).terms;
+        plan.mallGiftTerms = offer.terms;
     } else if (action === 'buy') {
         if (input.autoPlace === true || input.auto_add === true) fail('INVALID_ARGUMENT', '请先购买入包再放养');
         const shopId = positiveId(input.shopId); const id = positiveId(input.goodsId); const count = positiveCount(input.count);
@@ -493,4 +495,4 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
 }
 
 module.exports = { decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
-    eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, mallGiftOffer, dailyMallLimit, mallGiftReward };
+    eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, nextRanchDay, mallGiftOffer, dailyMallLimit, mallGiftReward };

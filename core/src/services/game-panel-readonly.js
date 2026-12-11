@@ -84,14 +84,14 @@ async function getCollectionReadPanel() {
   return { fetchedAt, currentScore, claimedScore, items, displays, writesEnabled: false };
 }
 
-async function getDogReadPanel() {
+async function getDogReadPanel({ record = true } = {}) {
   const request = Buffer.alloc(0);
   const { body } = await sendMsgAsync('gamepb.dogpb.DogService', 'GetDogInfo', request);
   const replyType = type('DogPanelReply'), reply = replyType.decode(body);
   if (!reply.dogs.length && !own(reply, 'current_dog_id') && !own(reply, 'pending_gift_count')) throw new Error('守卫犬状态不完整');
   const dogs = reply.dogs.map(row => ({ id: identifier(row.id), name: row.name || `守卫犬 ${row.id}`, levelDec: decimal(row.level) }));
   const currentId = own(reply, 'current_dog_id') ? decimal(reply.current_dog_id) : null;
-  const fetchedAt = recordEvidence('dog', request, body, reply, replyType);
+  const fetchedAt = record ? recordEvidence('dog', request, body, reply, replyType) : Date.now();
   const protectionSeconds = Number(decimal(reply.protection_seconds));
   const capacitySeconds = Number(decimal(reply.capacity_seconds));
   const protectionKnown = Number.isSafeInteger(protectionSeconds) && Number.isSafeInteger(capacitySeconds)
@@ -100,7 +100,9 @@ async function getDogReadPanel() {
   let foodInventoryKnown = false, foods = [], inventoryError = '';
   try {
     const warehouse = require('./warehouse');
-    const items = warehouse.getBagItems(await warehouse.getBag());
+    const bag = await warehouse.getBag();
+    if (!Array.isArray(bag?.item_bag?.items) && !Array.isArray(bag?.items)) throw new Error('背包状态不完整');
+    const items = warehouse.getBagItems(bag);
     const available = items.filter(row => row.locked !== true && row.is_locked !== true
       && (!Number(row.expire_time) || Number(row.expire_time) > Date.now() / 1000));
     foods = [90004, 90005, 90006].map(id => ({ id, durationSeconds: DOG_FOOD_SECONDS[id], name: getItemById(id)?.name || `狗粮 ${id}`, image: getItemImageById(id) || '',

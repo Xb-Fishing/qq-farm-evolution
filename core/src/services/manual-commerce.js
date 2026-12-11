@@ -286,7 +286,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
       if (options.manualBagSale && serverCode === AUTO_SALE_LOCK_CODE) throw fail('游戏提示所选物品已锁定，请解锁后刷新背包', 'COMMERCE_REJECTED');
       throw fail('服务端拒绝了交易；已暂停该目标，待新鲜价格或额度变化后重新确认', 'COMMERCE_REJECTED');
     }
-    const unsent = definitelyUnsent(error) || ((options.automaticSale || options.manualBagSale) && bagSaleNotSent(error));
+    const unsent = definitelyUnsent(error) || ((options.automaticSale || options.manualBagSale || options.dogFeed) && bagSaleNotSent(error));
     if (unsent) {
       for (const key of keys) {
         if (priorLockClaims.has(key)) journal.targets[key] = priorLockClaims.get(key);
@@ -296,6 +296,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
     }
     if (!options.automaticSale || owner.valid()) invalidate?.();
     if (options.automaticSale && unsent) throw error;
+    if (options.dogFeed && unsent) throw fail('本次投喂尚未发出，请稍后重试', 'COMMERCE_PAUSED');
     if (options.manualBagSale && unsent) throw fail('本次出售尚未发送，请稍后刷新背包再试', 'COMMERCE_PAUSED');
     throw fail('交易结果未确认，已停止；请刷新或在游戏内核对，不会自动重试', 'COMMERCE_UNKNOWN');
   }
@@ -514,33 +515,46 @@ async function withAutomaticBagSale(task) {
 }
 // Feeding shares the existing durable declaration, mutex and connection ownership.
 async function guardedDogFeeding(request, options = {}) {
-  assertConfirmation(request);
-  const itemId = Number(assertPositiveInt(request.itemId, '狗粮', 90006));
-  if (![90004, 90005, 90006].includes(itemId)) throw fail('请选择现有狗粮', 'COMMERCE_ARGS');
-  if (request.count !== 1) throw fail('本地每次投喂 1 份', 'COMMERCE_ARGS');
+  const automatic = options.automatic === true;
+  if (!automatic || request) {
+    assertConfirmation(request);
+    const id = Number(assertPositiveInt(request.itemId, '狗粮', 90006));
+    if (![90004, 90005, 90006].includes(id)) throw fail('请选择现有狗粮', 'COMMERCE_ARGS');
+    if (request.count !== 1) throw fail('本地每次投喂 1 份', 'COMMERCE_ARGS');
+  }
   const owner = ownership();
-  const allowed = () => options.automatic !== true || (require('../models/store').getAutomation().dog_auto_feed === true
-    && require('../models/store').getPauseRemainMs() <= 0 && !require('./own-quiet-priority').isActive());
+  const allowed = () => !automatic || dogAutoFeedingAllowed();
+  const paused = () => Object.assign(fail('自动喂狗已暂停', 'COMMERCE_PAUSED'), { isLocalRequestRejection: true });
   return exclusive(async () => {
-    if (!allowed()) throw fail('自动喂狗已暂停', 'COMMERCE_OWNER');
+    if (!allowed()) throw paused();
     const panel = require('./game-panel-readonly');
-    const before = await panel.getDogReadPanel();
-    if (!allowed()) throw fail('自动喂狗已暂停', 'COMMERCE_OWNER');
-    if (options.automatic === true && before.protectionKnown && before.protectionSeconds >= 6 * 3600)
+    const before = await panel.getDogReadPanel({ record: !automatic });
+    if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+    if (!allowed()) throw paused();
+    if (automatic && before.protectionKnown && before.protectionSeconds >= 6 * 3600)
       return { skipped: true, reason: 'protection_sufficient' };
-    const food = before.foods.find(row => row.id === itemId);
-    if (!before.feedingEnabled || !food?.canFeed || food.quoteFingerprint !== request.quoteFingerprint)
+    if (automatic && !before.feedingEnabled) {
+      return { skipped: true, reason: !before.foodInventoryKnown ? 'inventory_unknown'
+        : !before.protectionKnown ? 'protection_unknown' : 'no_dog' };
+    }
+    const food = request ? before.foods.find(row => row.id === Number(request.itemId))
+      : before.foods.filter(row => row.canFeed).sort((a, b) => a.durationSeconds - b.durationSeconds)[0];
+    if (!request && !food) {
+      return { skipped: true, reason: before.foods.every(row => row.countDec === '0') ? 'no_food' : 'no_capacity' };
+    }
+    if (!before.feedingEnabled || !food?.canFeed || (request && food.quoteFingerprint !== request.quoteFingerprint))
       throw fail('狗粮、容量或守卫犬状态已变化，请刷新后确认', 'COMMERCE_STALE');
-    const payload = { itemId, count: 1, quote: request.quoteFingerprint };
-    const reply = await guardedWrite(owner, ['bag:dog-feed'], payload, request.operationId, async () => {
-      if (!allowed()) throw fail('自动喂狗已暂停', 'COMMERCE_OWNER');
+    const itemId = food.id;
+    const payload = { itemId, count: 1, quote: food.quoteFingerprint };
+    const reply = await guardedWrite(owner, ['bag:dog-feed'], payload, request?.operationId || crypto.randomUUID(), async () => {
+      if (!allowed()) throw paused();
       const { types } = require('../utils/proto');
       const { body } = await require('../utils/network').sendMsgAsync('gamepb.dogpb.DogService', 'AddFood',
         types.AddFoodRequest.encode({ item_id: itemId, count: 1 }).finish());
       if (!owner.valid()) throw fail('投喂后连接已变化，结果需核对', 'COMMERCE_OWNER');
       const raw = types.AddFoodReply.decode(body);
       const remaining = Number(raw.protect_time);
-      const after = await panel.getDogReadPanel();
+      const after = await panel.getDogReadPanel({ record: !automatic });
       if (!owner.valid()) throw fail('对账期间连接已变化，结果需核对', 'COMMERCE_OWNER');
       const elapsed = Math.ceil(Math.max(0, after.fetchedAt - before.fetchedAt) / 1000) + 2;
       const expected = before.protectionSeconds + food.durationSeconds;
@@ -554,25 +568,63 @@ async function guardedDogFeeding(request, options = {}) {
       return { confirmed, remainingSeconds: remaining, itemId, count: 1, state: after };
     }, result => result.confirmed === true, () => {
       require('./warehouse').invalidatePanelBagCache(); require('./dog-skill-gifts').invalidatePanelDogInfoCache();
-    });
+    }, { dogFeed: true });
     if (!reply.replayed && owner.valid()) require('../utils/utils').log('守卫犬', '已投喂 1 份狗粮，库存与护卫时长已核对', {
       module: 'activity', event: 'activity_confirmed', action: 'dog_feed', count: 1, result: 'ok',
     });
     return reply;
   });
 }
-let nextDogAutoAt = 0;
-async function runDogAutoFeeding() {
+function dogAutoFeedingAllowed() {
   const store = require('../models/store');
-  if (store.getAutomation().dog_auto_feed !== true || store.getPauseRemainMs() > 0 || Date.now() < nextDogAutoAt
-    || active || require('./own-quiet-priority').isActive()) return;
+  const account = process.env.FARM_ACCOUNT_ID;
+  return store.getAutomation(account).dog_auto_feed === true && store.getPauseRemainMs(account) <= 0
+    && !require('./own-quiet-priority').isActive();
+}
+const DOG_AUTO_STATUS = {
+  no_food: '背包没有可用狗粮',
+  inventory_unknown: '背包库存暂未确认',
+  protection_unknown: '护卫时长或容量暂未确认',
+  no_dog: '当前未选择可投喂的守卫犬',
+  no_capacity: '护卫容量不足以投喂现有狗粮',
+  COMMERCE_UNKNOWN: '上次投喂结果待核对',
+  COMMERCE_PENDING: '上次投喂结果待核对',
+  COMMERCE_REJECTED: '游戏拒绝本次投喂',
+  read_failed: '守卫犬状态读取失败',
+};
+let lastDogAutoStatus = '';
+let lastDogAutoStatusAt = 0;
+function reportDogAutoStatus(reason) {
+  const detail = DOG_AUTO_STATUS[reason];
+  if (!detail || (detail === lastDogAutoStatus && Date.now() - lastDogAutoStatusAt < 60 * 60_000)) return;
+  lastDogAutoStatus = detail;
+  lastDogAutoStatusAt = Date.now();
+  require('../utils/utils').log('守卫犬', `自动喂狗暂缓 · ${detail}`, {
+    module: 'activity', event: 'dog_auto_feed_status', reason, result: 'skipped',
+  });
+}
+let nextDogAutoAt = 0;
+function getDogAutoFeedingAt(now) {
+  return Math.max(nextDogAutoAt, now + (active ? 3000 : 0));
+}
+async function runDogAutoFeeding() {
+  if (Date.now() < nextDogAutoAt || active || !dogAutoFeedingAllowed()) return;
   nextDogAutoAt = Date.now() + (12 + Math.random() * 3) * 60000;
-  const state = await require('./game-panel-readonly').getDogReadPanel();
-  if (!state.feedingEnabled || state.protectionSeconds >= 6 * 3600) return;
-  const food = state.foods.filter(row => row.canFeed).sort((a, b) => a.durationSeconds - b.durationSeconds)[0];
-  if (!food) return;
-  return guardedDogFeeding({ itemId: food.id, count: 1, quoteFingerprint: food.quoteFingerprint,
-    operationId: crypto.randomUUID() }, { automatic: true });
+  try {
+    const result = await guardedDogFeeding(null, { automatic: true });
+    if (result.confirmed || result.reason === 'protection_sufficient') lastDogAutoStatus = '';
+    else reportDogAutoStatus(result.reason);
+    if (['inventory_unknown', 'protection_unknown'].includes(result.reason)) nextDogAutoAt = Date.now() + 60_000;
+    return result;
+  } catch (error) {
+    if (['COMMERCE_PAUSED', 'COMMERCE_BUSY', 'COMMERCE_OWNER'].includes(error.code)) nextDogAutoAt = Date.now() + 60_000;
+    else if (Object.hasOwn(DOG_AUTO_STATUS, error.code)) reportDogAutoStatus(error.code);
+    else {
+      nextDogAutoAt = Date.now() + 60_000;
+      reportDogAutoStatus('read_failed');
+    }
+    throw error;
+  }
 }
 if (process.env.FARM_SESSION_BUSINESS === '1') {
   const { wrapBusinessFunction } = require('./business-state');
@@ -583,6 +635,6 @@ if (process.env.FARM_SESSION_BUSINESS === '1') {
   reviewBagSale = wrapBusinessFunction('commerce:review-sale', reviewBagSale); // eslint-disable-line no-func-assign
   guardedBagSale = wrapBusinessFunction('commerce:sale', guardedBagSale); // eslint-disable-line no-func-assign
 }
-module.exports = { bagSalePanelState, saleHolds, reviewBagSale, runDogAutoFeeding, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
+module.exports = { bagSalePanelState, saleHolds, reviewBagSale, runDogAutoFeeding, getDogAutoFeedingAt, guardedDogFeeding, guardedMallPurchase, guardedShopPurchase, guardedBagSale, withAutomaticBagSale, decimalOf, assertPositiveInt,
   quoteFingerprint, shopGoodsQuote, shopPanelFields, getSaleQualification, bagItemQuote, bagSaleQuote,
   walletBalance, commerceAccountKey, ownership, MAX_COUNT_PER_ORDER };

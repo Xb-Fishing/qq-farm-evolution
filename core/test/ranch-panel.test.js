@@ -1558,9 +1558,10 @@ test('closing and switching accounts cancel missing details and discard late gam
 
 test('首页运行日志的牧场筛选展示名单、调度和已确认动作，实时系统消息不会混入', () => {
   const file = path.join(h.WEB, 'src/utils/automation-observability.ts');
-  const { matchesRuntimeLogFilter, AUTOMATION_LOG_EVENT_GROUPS } = h.evaluateModule(fs.readFileSync(file, 'utf8'), () => undefined);
+  const { matchesRuntimeLogFilter, AUTOMATION_LOG_EVENT_GROUPS, RANCH_LOG_EVENT_LABELS } = h.evaluateModule(fs.readFileSync(file, 'utf8'), () => undefined);
   const filter = { module: 'ranch', event: AUTOMATION_LOG_EVENT_GROUPS.find(g => g.label.endsWith('牧场')).value, isWarn: '', keyword: '' };
   const rows = ['ranch_schedule', 'ranch_roster_scan', 'ranch_automation_action'].map(event => ({ tag: '牧场', msg: '牧场', meta: { module: 'ranch', event } }));
   rows.push({tag: '系统', msg: '登录', meta: {module: 'system'}});
   assert.deepEqual(rows.filter(row => matchesRuntimeLogFilter(row, filter)).map(row => row.meta.event), ['ranch_schedule', 'ranch_roster_scan', 'ranch_automation_action']);
+  assert.deepEqual(rows.slice(0, 3).map(row => RANCH_LOG_EVENT_LABELS[row.meta.event]), ['调度', '名单核对', '操作回执']);
 });

@@ -67,6 +67,42 @@ test('OAuth 回调结果未知时不得重复消费一次性 code', async () => 
   assert.equal(calls, 1);
 });
 
+test('OAuth 回调在 302 已设置凭据时直接换取缓冲，不访问会返回 403 的落地页', async () => {
+  const calls = [];
+  const svc = service(async (url, options) => {
+    const { pathname } = new URL(url);
+    calls.push(pathname);
+    if (pathname.endsWith('/pcyyb_oauth')) {
+      assert.equal(options.headers.has('Cookie'), false);
+      const response = reply({}, 302, ['openid=fixture-openid', 'accesstoken=fixture-access']);
+      response.headers.set('Location', '/forbidden');
+      return response;
+    }
+    if (pathname === '/forbidden') return reply({}, 403);
+    assert.match(options.headers.get('Cookie'), /openid=fixture-openid/);
+    return reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['fixture-buffer'] } } } });
+  });
+  const session = { cookies: new Map(), oauthCode: 'fixture-oauth' };
+  assert.deepEqual({ ...await svc.confirm(session) }, { openid: 'fixture-openid', loginBuffer: 'fixture-buffer' });
+  assert.deepEqual(calls, ['/pc_yyb/pcyyb_oauth', '/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth']);
+});
+
+test('真正拒绝或缺少新凭据的 OAuth 回调不会发送换缓冲请求', async () => {
+  for (const status of [302, 403]) {
+    let calls = 0;
+    const svc = service(async () => {
+      calls++;
+      return reply({ msg: 'fixture-private-upstream' }, status, status === 403
+        ? ['openid=fixture-openid', 'accesstoken=fixture-access'] : []);
+    });
+    const session = { cookies: new Map([['openid', 'stale'], ['accesstoken', 'stale']]), oauthCode: 'fixture-oauth' };
+    await assert.rejects(svc.confirm(session), error => error.wxStage === 'oauth_callback'
+      && error.wxCode === status && /重新获取二维码/.test(error.message) && !error.message.includes('fixture-private'));
+    await assert.rejects(svc.confirm(session), /重新获取二维码/);
+    assert.equal(calls, 1);
+  }
+});
+
 async function setup(createManager) {
   const account = { id: 'fixture-account', username: 'fixture-owner', platform: 'wx',
     loginType: 'wx_qr', wxid: 'fixture-openid', loginBuffer: 'old-buffer', refreshtoken: 'old-refresh' };

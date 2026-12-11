@@ -13,7 +13,7 @@ function field(tag, n) { return [...varint(tag * 8), ...varint(n)]; }
 function fixture() {
   const dir = fs.mkdtempSync(path.join(root, 'case-')); assert.equal(path.dirname(dir), root);
   const state = { remaining: 3600, capacity: 30 * 86400, activeDog: 2, count: 3, writes: [], reads: 0,
-    unknown: false, lost: false, budget: false, enabled: false, paused: false, log: [], ws: {}, epoch: 1 };
+    unknown: false, lost: false, budget: false, enabled: false, paused: false, log: [], ws: {}, epoch: 1, now: Date.now() };
   const env = { ...process.env, FARM_SESSION_BUSINESS: '', FARM_ACCOUNT_ID: 'synthetic-dog', FARM_DATA_DIR: dir };
   const network = { getWs: () => state.ws, isConnected: () => true, getUserState: () => ({ gid: 910000 }),
     sendMsgAsync: async (service, method, body) => {
@@ -27,6 +27,7 @@ function fixture() {
       }
       assert.equal(method, 'AddFood');
       if (state.budget) throw Object.assign(new Error('local budget'), { isGovernedRejection: true, governedReason: 'budget_friend' });
+      if (state.rejectedBeforeSend) throw Object.assign(new Error('local pause'), { code: 'LOCAL_BUSINESS_PAUSED', pauseRemainMs: 2000 });
       const sent = proto.types.AddFoodRequest.decode(body);
       state.writes.push({ itemId: Number(sent.item_id), count: Number(sent.count) });
       state.remaining += { 90004: 86400, 90005: 259200, 90006: 432000 }[Number(sent.item_id)]; state.count--;
@@ -34,20 +35,21 @@ function fixture() {
       if (state.lost) throw new Error('lost response');
       return { body: state.unknown ? Buffer.alloc(0) : proto.types.AddFoodReply.encode({ protect_time: state.remaining }).finish() };
     } };
-  const warehouse = { getBag: async () => proto.types.BagReply.decode(proto.types.BagReply.encode({ item_bag: { items: [{ id: 90004, count: state.count }] } }).finish()),
+  const warehouse = { getBag: async () => state.missingBag ? {} : proto.types.BagReply.decode(proto.types.BagReply.encode({ item_bag: { items: state.count ? [{ id: 90004, count: state.count }] : [] } }).finish()),
     getBagItems: value => value.item_bag.items, invalidatePanelBagCache() {} };
   let panel;
   const mocks = { '../utils/network': network, '../utils/proto': proto, './warehouse': warehouse,
-    '../models/store': { getAutomation: () => ({ dog_auto_feed: state.enabled }), getPauseRemainMs: () => state.paused ? 1000 : 0 },
+    '../models/store': { getAutomation: id => { assert.equal(id, env.FARM_ACCOUNT_ID); return { dog_auto_feed: state.enabled }; }, getPauseRemainMs: () => state.paused ? 1000 : 0 },
     '../utils/utils': { log: (...args) => state.log.push(args) }, './own-quiet-priority': { isActive: () => false },
     './dog-skill-gifts': { invalidatePanelDogInfoCache() {} },
     '../config/runtime-paths': { getDataDir: () => dir, getResourcePath: require('../src/config/runtime-paths').getResourcePath },
   };
   function load(name) {
     const file = path.join(serviceRoot, name + '.js'), mod = { exports: {} }, native = createRequire(file);
-    vm.compileFunction(fs.readFileSync(file, 'utf8'), ['require', 'module', 'exports', 'process', 'globalThis'])(
+    vm.compileFunction(fs.readFileSync(file, 'utf8'), ['require', 'module', 'exports', 'process', 'globalThis', 'Date'])(
       key => key === './game-panel-readonly' ? panel : Object.hasOwn(mocks, key) ? mocks[key] : native(key), mod, mod.exports, { env },
-      { process: { env }, __farmSessionBridge: { readFacts: () => ({ game: { connectionEpoch: state.epoch, loginEpoch: 1 } }) } });
+      { process: { env }, __farmSessionBridge: { readFacts: () => ({ game: { connectionEpoch: state.epoch, loginEpoch: 1 } }) } },
+      class extends Date { static now() { return state.now; } });
     return mod.exports;
   }
   panel = load('game-panel-readonly');
@@ -100,12 +102,42 @@ test('automatic feeding is opt-in, honors pause and the six-hour threshold, and 
   f.state.enabled = true; f.state.paused = true;
   await f.manual.runDogAutoFeeding(); assert.equal(f.state.reads, 0);
   f.state.paused = false;
+  f.state.remaining = 0;
   await f.manual.runDogAutoFeeding();
   assert.equal(f.state.writes.length, 1); const reads = f.state.reads;
+  assert.equal(reads, 2, 'one fresh preflight and one readback');
+  assert.equal(f.state.remaining, 86400);
   await f.manual.runDogAutoFeeding(); assert.equal(f.state.reads, reads); assert.equal(f.state.writes.length, 1);
   const fresh = f.reload(); await fresh.runDogAutoFeeding(); assert.equal(f.state.writes.length, 1, 'fresh state prevents another feed even across reload');
 });
 
+test('expired protection distinguishes empty inventory from an incomplete Bag reply and feeds when stock returns', async () => {
+  const f = fixture();
+  f.state.enabled = true; f.state.remaining = 0; f.state.count = 0; f.state.missingBag = true;
+  assert.equal((await f.manual.runDogAutoFeeding()).reason, 'inventory_unknown');
+  assert.equal(f.manual.getDogAutoFeedingAt(f.state.now), f.state.now + 60000);
+  f.state.now += 60000;
+  f.state.missingBag = false;
+  assert.equal((await f.manual.runDogAutoFeeding()).reason, 'no_food');
+  assert.equal(f.state.writes.length, 0);
+  f.state.now = f.manual.getDogAutoFeedingAt(f.state.now);
+  f.state.count = 1;
+  assert.equal((await f.manual.runDogAutoFeeding()).confirmed, true);
+  assert.deepEqual(f.state.writes, [{ itemId: 90004, count: 1 }]);
+  assert.equal(f.state.count, 0);
+  assert.deepEqual(f.state.log.map(row => row[2].event), ['dog_auto_feed_status', 'dog_auto_feed_status', 'activity_confirmed']);
+});
+
+test('expired protection recovers automatically when the first request was provably stopped before dispatch', async () => {
+  const f = fixture();
+  f.state.enabled = true; f.state.remaining = 0; f.state.rejectedBeforeSend = true;
+  await assert.rejects(f.manual.runDogAutoFeeding(), { code: 'COMMERCE_PAUSED' });
+  assert.equal(f.state.writes.length, 0);
+  f.state.now += 60000;
+  f.state.rejectedBeforeSend = false;
+  assert.equal((await f.manual.runDogAutoFeeding()).confirmed, true);
+  assert.equal(f.state.writes.length, 1);
+});
 
 test('automatic writer rechecks fresh protection inside the shared transaction before consuming', async () => {
   const f = fixture(); f.state.enabled = true; const request = await f.request();

@@ -380,6 +380,10 @@ async function checkQR(uuid, owner) {
         }
     }
     catch (error) {
+        if (error?.wxStage === 'oauth_callback') {
+            wxLogin.destroy(entry.session);
+            wxSessions.delete(sessionId);
+        }
         return { Success: false, Message: `检查登录状态失败: ${errorMessage(error)}` };
     }
 }

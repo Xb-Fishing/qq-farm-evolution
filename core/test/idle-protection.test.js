@@ -161,6 +161,41 @@ test('real unified scheduling converts a long nap to protection and resumes at i
   await scheduled.fn(); assert.equal(ran, 1); assert.equal(scheduled.delay, 8000);
 });
 
+test('auto feeding wakes idle protection at its own deadline and waits for a manual pause', async () => {
+  let now = Date.now(); let alarm; let fed = 0;
+  let due = now + 120_000;
+  let idleUntil = now + 600_000;
+  const manualUntil = now + 150_000;
+  const ctx = {
+    unifiedSchedulerRunning: true, loginReady: true, friendSyncPaused: false, unifiedTickActive: false,
+    Date: { now: () => now }, getAutomation: () => ({ friend: false, dog_auto_feed: true }),
+    nextFarmRunAt: now + 900_000, nextHelpRunAt: now + 900_000, helpRetryAt: 0,
+    nextActivityRewardsAt: () => Infinity, getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
+    pauseRemainMsNow: () => Math.max(0, idleUntil - now, manualUntil - now), getIdleProtectionUntil: () => Math.max(0, idleUntil > now ? idleUntil : 0),
+    setIdleProtectionUntil: value => { idleUntil = value; }, planIdleProtection: protection.planIdleProtection,
+    ownHarvestDueAt: () => 0, ownHarvestIsDue: () => false, armOwnHarvestGuard() {}, markStealDueAt() {},
+    nextIdleHorizonMs: () => 0, effectiveWakeBeforeMs: () => 0,
+    hasPartialFriendStealTimes: () => false, markIdleQuietUntil() {}, pauseAceReports() {}, resumeAceReports() {}, log() {}, formatIdleRemain() {},
+    ranchScheduler: { isRunning: () => false, getRanchSchedule: () => ({ farmAt: Infinity, stealAt: Infinity, helpAt: Infinity }), farmTurnEnded() {} },
+    workerScheduler: { clear() {}, setTimeoutTask: (_key, delay, fn) => { alarm = { at: now + delay, fn }; } },
+    require: name => {
+      assert.equal(name, '../services/manual-commerce');
+      return { getDogAutoFeedingAt: at => Math.max(at, due), runDogAutoFeeding: async () => { fed++; due = now + 720_000; } };
+    },
+  };
+  vm.createContext(ctx);
+  const names = ['farmCheckTimes', 'nextHelpDispatchAt', 'helpExperienceCapped', 'runUnifiedTick', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'];
+  vm.runInContext(names.map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+  ctx.scheduleUnifiedNextTick();
+  assert.equal(idleUntil, due);
+  assert.equal(alarm.at, manualUntil);
+  assert.equal(fed, 0);
+  now = alarm.at;
+  await alarm.fn();
+  assert.equal(fed, 1);
+  assert.equal(alarm.at, due);
+});
+
 test('farm and help rearming cannot postpone the shared unknown-maturity discovery', () => {
   let now = 100000;
   let marked = 0;
@@ -496,4 +531,25 @@ test('ranch retries retain an interrupted help turn across a warm reload and dis
   await current;
   assert.equal(resumed.isRunning(), false);
   assert.deepEqual(calls, ['help', 'help', 'help']);
+});
+
+test('friend ranch clock logs one transition to ready even as the due timestamp advances', () => {
+  const { createRanchScheduler } = require('../src/services/ranch-scheduler');
+  let now = 1000;
+  let knownAt = 5000;
+  const reports = [];
+  const clock = createRanchScheduler({ now: () => now, ready: () => true, pauseMs: () => 0,
+    read: () => ({ steal: true, knownStealAt: knownAt, stealAt: knownAt }), arm() {}, cancel() {},
+    onStatus: (reason, lane, at) => reports.push({ reason, lane, at }) });
+  clock.start();
+  now = knownAt;
+  clock.refresh();
+  knownAt = now += 3000;
+  clock.refresh();
+  knownAt = now += 4000;
+  clock.refresh();
+  assert.deepEqual(reports.map(row => row.at), [5000, 5000]);
+  knownAt += 20_000;
+  clock.refresh();
+  assert.equal(reports.at(-1).at, knownAt);
 });

@@ -145,7 +145,7 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
         <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
         <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
-        <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（不足 6 小时补 1 份现有狗粮）" />
+        <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（护卫不足 6 小时补 1 份背包狗粮）" />
         <div class="min-w-0">
           <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
           <label v-if="settings.automation.sell" class="mt-2 block text-sm text-gray-700 dark:text-gray-200">
