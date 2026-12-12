@@ -7,7 +7,7 @@ import { iconToHTML } from '@iconify/utils'
 // Keep hand-drawn inventory icons separate from the official game assets.
 // Iconify exports the inline artwork as standalone, namespaced SVG images.
 export function seedBadges(): Plugin {
-  const dir = fileURLToPath(new URL('../../core/src/gameConfig/seed_badges/', import.meta.url))
+  const dir = fileURLToPath(new URL('../core/src/gameConfig/seed_badges/', import.meta.url))
   const assets = new Map<string, string>()
   for (const name of readdirSync(dir)) {
     if (!/^\d+_Crop_\d+\.svg$/.test(name))

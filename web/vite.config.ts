@@ -5,7 +5,7 @@ import { visualizer } from 'rollup-plugin-visualizer'
 import UnoCSS from 'unocss/vite'
 import { defineConfig } from 'vite'
 import viteCompression from 'vite-plugin-compression'
-import { seedBadges } from './vite/seed-badges'
+import { seedBadges } from './vite.seed-badges'
 
 const corePackageJson = JSON.parse(readFileSync('../core/package.json', 'utf-8'))
 
