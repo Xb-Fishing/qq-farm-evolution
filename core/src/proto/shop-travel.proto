@@ -1,0 +1,185 @@
+syntax = "proto3";
+
+package farm.panel;
+import "corepb.proto";
+
+// Only the fields used by the panels are decoded. Send through the account's normal game connection.
+message Empty {}
+message RareQuery { int64 shop = 1; }
+message RareSlot {
+  int64 slot = 1;
+  int64 seed = 2;
+  int64 remaining = 3;
+  int64 currency = 4;
+  int64 unit = 5;
+  int64 limit = 7;
+  string discount = 8;
+}
+message Rotation { int64 ends = 4; }
+message RareShop {
+  int64 status = 1;
+  repeated RareSlot slots = 2;
+  Rotation rotation = 4;
+}
+message RareOrder {
+  int64 shop = 1;
+  int64 source = 2;
+  optional int64 slot = 3;
+  int64 quantity = 4;
+}
+message RareReceipt {
+  RareSlot slot = 1;
+  corepb.Item received = 2;
+  corepb.Item paid = 3;
+  Rotation rotation = 4;
+}
+
+message GuardDog { int64 id = 1; }
+message Guard { repeated GuardDog dogs = 1; int64 current = 2; }
+message FoodOrder { int64 goods = 1; int64 quantity = 2; }
+message FoodReceipt {
+  repeated corepb.Item received = 2;
+  repeated corepb.Item paid = 3;
+}
+message TravelLevel { int64 level = 1; int64 exp = 2; }
+message Rest { int64 dog = 1; int64 until = 2; }
+message DogState { int64 dog = 1; int64 state = 2; }
+message Journey {
+  repeated Rest owned = 1;
+  repeated DogState roster = 2;
+  int64 departing = 3;
+  int64 returning = 4;
+  int64 start = 5;
+  int64 end = 6;
+}
+message Luggage {
+  corepb.Item food = 1;
+  corepb.Item toy = 2;
+  int64 dog = 3;
+  optional int64 host = 4;
+  optional int64 companionTrip = 5;
+  optional string invite = 6;
+}
+message Destination { int64 city = 1; int64 end = 2; }
+message Starter { bool pending = 1; repeated corepb.Item items = 2; }
+message RewardPart { corepb.Item item = 1; }
+message RewardBundle { repeated RewardPart items = 2; }
+message PendingTrip {
+  repeated uint32 events = 3;
+  repeated RewardBundle rewards = 4;
+  repeated uint32 cities = 6;
+  repeated uint32 hidden = 7;
+}
+message Settlement {
+  bytes marker = 1;
+  repeated Destination stops = 2;
+}
+message Supplies {
+  int64 goods = 1;
+  int64 bought = 2;
+  int64 price = 3;
+  int64 limit = 4;
+  bool unlocked = 5;
+  int64 food = 6;
+  int64 amount = 7;
+  int64 ends = 10;
+  int64 discount = 11;
+  int64 discountStarts = 12;
+  int64 discountEnds = 13;
+}
+message Letter {
+  int64 uid = 1;
+  int64 id = 2;
+  int64 created = 3;
+  repeated corepb.Item rewards = 4;
+  int64 dog = 5;
+  int64 start = 6;
+}
+message Companion { string nickname = 2; }
+message Travel {
+  TravelLevel progress = 1;
+  Journey trip = 2;
+  int64 serial = 3;
+  Luggage luggage = 4;
+  PendingTrip pending = 5;
+  Settlement settlement = 6;
+  repeated corepb.Item inventory = 7;
+  repeated Supplies supplies = 8;
+  repeated Letter letters = 9;
+  Starter starter = 10;
+  repeated Companion companions = 11;
+}
+message TravelReply { Travel data = 1; PendingTrip claimed = 2; }
+message OpenLetters { int64 letter = 1; }
+message LetterRewards { repeated corepb.Item items = 1; }
+message DiaryQuery { optional int64 cursor = 1; }
+message Diary {
+  int64 created = 2;
+  string content = 3;
+  string city = 4;
+  string title = 5;
+  string dog = 6;
+  repeated bytes awards = 7;
+  int64 cityId = 8;
+  int64 hiddenId = 9;
+  int64 dogId = 10;
+  string date = 12;
+  string weather = 13;
+  string place = 14;
+  string companion = 18;
+}
+message DiaryItem { int64 id = 1; int64 count = 2; }
+message Diaries { repeated Diary entries = 1; }
+
+message Visited {
+  int64 city = 1;
+  int64 at = 2;
+  int64 visits = 3;
+  repeated uint32 cards = 5;
+}
+message TravelMap { repeated Visited cities = 1; }
+message CardQuery { int32 category = 1; optional int32 book = 2; }
+message Card { int64 id = 1; int64 count = 2; int64 acquired = 4; }
+message Album { int32 book = 1; repeated uint32 claimed = 2; }
+message AlbumSnapshot { repeated Card cards = 1; repeated Album albums = 2; }
+message AlbumClaim { int64 reward = 1; int32 book = 2; }
+message AlbumReceipt { repeated corepb.Item items = 1; Album album = 2; }
+
+message ActivityScene { int64 scene = 1; }
+message Season {
+  int64 id = 1;
+  int64 group = 2;
+  string title = 4;
+  int64 starts = 6;
+  int64 ends = 7;
+  int64 client = 8;
+  int32 status = 20;
+}
+message Tier {
+  int32 id = 1;
+  int32 state = 4;
+  repeated corepb.Item free = 5;
+  bool claimed = 6;
+}
+message SeasonPass {
+  repeated Tier tiers = 3;
+  int64 score = 4;
+  int32 level = 5;
+  int32 kind = 6;
+}
+message SeasonNode {
+  Season info = 1;
+  repeated SeasonNode children = 2;
+  SeasonPass pass = 122;
+}
+message SeasonList { repeated SeasonNode groups = 1; }
+message FreeClaim { int64 id = 1; int64 command = 2; }
+message FreeRewards { repeated corepb.Item items = 1; }
+message TierRewards { repeated int32 ids = 1; repeated corepb.Item items = 2; }
+message PassReceipt {
+  int64 id = 1;
+  int64 command = 2;
+  SeasonNode group = 3;
+  FreeRewards free = 104;
+  TierRewards rewards = 176;
+}

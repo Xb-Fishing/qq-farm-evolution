@@ -13,7 +13,8 @@ const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
 const policyTools = require('./ranch-policy');
-const { SUMMARY_MAX_AGE_MS, createFriendPatrol, ownDeadline } = require('./ranch-patrol');
+const { createHusbandryQueue } = require('./ranch-husbandry');
+const { SUMMARY_MAX_AGE_MS, createFriendPatrol, ownDeadline, nextHarvestAt } = require('./ranch-patrol');
 const { gaussianInt, stealRediscoveryDelayMs } = require('../utils/behavior');
 const LOCAL_CODES = new Set(['INVALID_ARGUMENT', 'GOODS_UNAVAILABLE', 'PURCHASE_LIMIT_EXCEEDED', 'INSUFFICIENT_BALANCE']);
 const error = (code, message) => Object.assign(new Error(message), { code });
@@ -39,7 +40,8 @@ const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', cl
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
 const AUTO_STATUS = {
-  full: '栏舍已满', no_facility: '没有可用设施', facility_unconfirmed: '设施或空位未确认',
+  full: '栏舍已满', no_facility: '没有可用设施', facility_inactive: '栏舍尚未启用，已保留补栏设置',
+  facility_unconfirmed: '设施或空位未确认',
   no_inventory: '没有可放养的库存幼崽', inventory_covers_vacancy: '现有库存已覆盖空位',
   inventory_reserve: '购买后仍达不到可放养的库存量', place_daily_limit: '今日放养额度已用完',
   buy_daily_limit: '今日购买额度不足', insufficient_balance: '可用余额不足', shop_limit: '商品达到限购',
@@ -59,7 +61,7 @@ const AUTO_STATUS = {
   result_unconfirmed: '程序正在核验上一笔牧场操作',
   scene_busy: '场景正在处理其他操作',
   mall_gift_claimed: '牧场每日礼包已领取', mall_gift_unavailable: '今日暂不可领取牧场礼包',
-  mall_gift_unconfirmed: '牧场礼包资格待确认',
+  mall_gift_unconfirmed: '商城未返回完整的免费领取条件，稍后自动复查',
 };
 const AUTO_SCAN_REASONS = { RANCH_FARM_PRIORITY: 'farm_priority', RANCH_BUDGET_BUSY: 'request_budget',
   RANCH_SCENE_RECOVERING: 'scene_recovery', RANCH_SHOP_UNAVAILABLE: 'shop_unavailable',
@@ -160,7 +162,13 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let autoRunning = false;
   const rediscoveryDelay = () => stealRediscoveryDelayMs(randomInterval, rediscoveryMinutes());
   const patrol = createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay });
+  const husbandry = createHusbandryQueue();
   let ownStage = { at: Infinity };
+  let harvest;
+  let automaticRevision = 0;
+  function markAutomaticChange() {
+    automaticRevision = Math.max(automaticRevision + 1, wallNow());
+  }
   let mallGiftNextCheckAt = 0;
   let friendRetryAt = 0;
   let rosterRetryAt = 0;
@@ -206,25 +214,61 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       + ((quote.mallGiftChecks || 0) < 3 ? RECEIPT_RECHECK_MS : 600_000) - quoteNow();
     return Math.max(0, Math.min(remaining, model.nextRanchDay(at) - at));
   }
+  // The receipt can outlive both lastOperation and the bounded quote history.
+  // Retain just the original offer, owner and a read-only polling deadline.
+  function trackGift(data) {
+    const attempt = data.mallGiftAttempt;
+    if (!attempt || attempt.outcome !== 'unknown' || attempt.review) return false;
+    const quote = data.quotes.find(row => row.id === attempt.id);
+    const op = quote?.result || data.lastOperation;
+    if (!quote?.plan?.mallGiftDay || (quote.autoRevision === undefined && !quote.mallGiftCheckedAt)
+      || attempt.owner !== stealAudit.ownerOf(quote)
+      || op?.id !== attempt.id || !stealAudit.unsettled(op.outcome)) return false;
+    attempt.review = { id: quote.id, at: quote.at, mallGiftChecks: quote.mallGiftChecks || 0,
+      mallGiftCheckedAt: quote.mallGiftCheckedAt, mallGiftCheckedDay: quote.mallGiftCheckedDay,
+      plan: { mallGiftDay: quote.plan.mallGiftDay, payload: { goods_id: quote.plan.payload.goods_id },
+        expectedRewards: quote.plan.expectedRewards }, operation: op };
+    return true;
+  }
+  function pendingGift(data) {
+    const attempt = data.mallGiftAttempt;
+    if (attempt?.outcome !== 'unknown' || !attempt.review || inFlight.has(attempt.id) || !network.isConnected()
+      || attempt.owner !== String(network.getUserState().gid)) return null;
+    return attempt.review;
+  }
+  function operationReviewDelay(quote, op) {
+    if (!quote || inFlight.has(op.id) || !network.isConnected()
+      || stealAudit.ownerOf(quote) !== String(network.getUserState().gid)) return Infinity;
+    if (quote.plan?.mallGiftDay) return mallGiftReviewDelay(quote);
+    const elapsed = (field, interval) => Math.max(0, (quote[field] ?? quote.at) + interval - quoteNow());
+    if (quote.action === 'cleanFriend') {
+      if (quote.cleanDeferredAt && !canVisitFriend(op.friendGid)) return elapsed('cleanDeferredAt', 300000);
+      return elapsed('cleanCheckedAt', (quote.cleanChecks || 0) < 3 ? RECEIPT_RECHECK_MS : 300000);
+    }
+    if (quote.action === 'stealFriend') return Infinity;
+    if (quote.plan?.upgradeTarget) return elapsed('upgradeCheckedAt', RECEIPT_RECHECK_MS);
+    if (quote.plan?.taskSale && op.taskSaleReceipt) return elapsed('taskSaleCheckedAt', RECEIPT_RECHECK_MS);
+    if (quote.feedBefore || quote.action === 'addGrass') {
+      const age = quoteNow() - (quote.feedBefore?.at ?? quote.at);
+      const slow = age < 0 || age > feedAudit.OBSERVATION_WINDOW_MS || (quote.feedChecks || 0) >= 3;
+      return elapsed('feedCheckedAt', slow ? 600000 : feedAudit.RECHECK_INTERVAL_MS);
+    }
+    return elapsed('autoCheckedAt', RECEIPT_RECHECK_MS);
+  }
   function schedule() {
     scheduleRecord ??= read();
     const state = scheduleRecord.automation;
     const review = nextStealReview(scheduleRecord);
-    const reviewAt = review ? wallNow() + Math.max(0, review.review.nextAt - quoteNow()) : Infinity;
+    const gift = pendingGift(scheduleRecord);
+    const reviewAt = Math.min(review ? wallNow() + Math.max(0, review.review.nextAt - quoteNow()) : Infinity,
+      gift ? wallNow() + mallGiftReviewDelay(gift) : Infinity);
     if (unresolved(scheduleRecord)) {
       const op = scheduleRecord.lastOperation;
       const quote = scheduleRecord.quotes.find(row => row.id === op.id);
-      let due = reviewAt;
-      if (!inFlight.has(op.id) && network.isConnected() && stealAudit.ownerOf(quote) === String(network.getUserState().gid)) {
-        if (quote.autoRevision !== undefined && quote.plan?.mallGiftDay) {
-          due = Math.min(due, wallNow() + mallGiftReviewDelay(quote));
-        } else if (ownAudit.create(quote, op)) {
-          due = Math.min(due, wallNow() + Math.max(0, (quote.autoCheckedAt ?? quote.at) + RECEIPT_RECHECK_MS - quoteNow()));
-        }
-      }
+      const due = Math.min(reviewAt, wallNow() + operationReviewDelay(quote, op));
       return Number.isFinite(due) ? { farm: true, farmAt: due } : { farm: true };
     }
-    if (!state?.policy.enabled) return review ? { farm: true, farmAt: reviewAt } : {};
+    if (!state?.policy.enabled) return (review || gift) ? { farm: true, farmAt: reviewAt } : {};
     updateOwner();
     const { policy } = state;
     const farm = policyTools.SLOTS.some(slot => !slot.friend && policyTools.slotEnabled(policy, slot));
@@ -248,11 +292,15 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       friendDiscoveryAt = at + (cold ? randomInterval(800, 2000) : rediscoveryDelay());
     }
     const offset = wallNow() - at;
+    const supplies = husbandry.next(policy, i => {
+      const expires = manualReviewExpiry(scheduleRecord, policyTools.SLOTS[i]);
+      return expires ? at + Math.max(0, expires - quoteNow()) : 0;
+    }, at);
     const pageAt = timedSteal && readRoster.nextPageAt?.();
     const rosterAt = Math.min(timedSteal ? friendHintAt : Infinity, discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
     const nextSteal = Math.min(shelfAt, Math.max(rosterRetryAt, rosterAt));
-    return { farm: farm || !!review, help: policy.friendClean, steal,
-      farmAt: Math.min(reviewAt, timedFarm ? ownStage.at + offset : Infinity, mallGiftDueAt(scheduleRecord, at) + offset),
+    return { farm: farm || !!review || !!gift, help: policy.friendClean, steal,
+      farmAt: Math.min(reviewAt, supplies.at + offset, timedFarm ? ownStage.at + offset : Infinity, mallGiftDueAt(scheduleRecord, at) + offset),
       knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
   function observeRoster(snapshot) {
@@ -282,10 +330,17 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     patrol.noteHints(rows);
     if (!autoRunning) scheduleChanged();
   }
+  function harvestRemainSec() {
+    if (!harvest || harvest.socket !== network.getWs() || harvest.owner !== String(network.getUserState().gid)
+      || !network.isConnected() || harvest.at == null) return null;
+    return Math.max(0, Math.ceil((harvest.at - now()) / 1000));
+  }
   function observeOwn(snapshot, data) {
+    harvest = { owner: String(network.getUserState().gid), socket: network.getWs(), at: nextHarvestAt(snapshot, now()) };
     if (!data.automation?.policy.enabled) return;
     updateOwner();
     ownStage = ownDeadline(snapshot, data.automation.policy, now());
+    husbandry.observe(snapshot, data.automation, now());
   }
   function updateOwner() {
     const owner = String(network.getUserState().gid);
@@ -293,10 +348,12 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (owner === patrolOwner && socket === patrolSocket) return;
     patrolOwner = owner;
     patrolSocket = socket;
+    automaticRevision = 0;
     reportedStatuses.clear();
     const record = scheduleRecord ??= read();
     patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
     ownStage = { at: Infinity };
+    husbandry.reset();
     mallGiftNextCheckAt = 0;
     friendRetryAt = 0;
     rosterRetryAt = 0;
@@ -380,6 +437,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       for (const slot of policyTools.SLOTS) if (!policyTools.slotEnabled(policy, slot)) delete data.automationStatuses[slot.key];
     }
     ownStage = { at: Infinity };
+    husbandry.reset();
     if (!state.policy.enabled || !state.policy.mallGift || !policy.mallGift) mallGiftNextCheckAt = 0;
     friendRetryAt = 0;
     if (!policy.enabled || !policy.friendSteal) friendDiscoveryAt = 0;
@@ -388,8 +446,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     return getAutomation();
   }
   function manualReviewOwns(data, slot) {
-    if (!slot?.type && !slot?.feed && !slot?.friend && !['sell', 'claimMallGift'].includes(slot?.action)) return false;
-    return data.quotes.some(quote => {
+    return Boolean(manualReviewExpiry(data, slot));
+  }
+  function manualReviewExpiry(data, slot) {
+    if (!slot?.type && !slot?.feed && !slot?.friend && !['sell', 'claimMallGift'].includes(slot?.action)) return 0;
+    const held = data.quotes.findLast(quote => {
       if (quote.autoRevision !== undefined || quote.status !== 'prepared' || quote.expiresAt <= quoteNow()) return false;
       if (['sell', 'claimMallGift'].includes(slot.action)) return quote.action === slot.action && quote.origin === origin();
       if (slot.friend) return friends.actions.has(quote.action) && quote.origin === origin();
@@ -400,6 +461,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         : quote.action === 'place' ? policyTools.targetTypes.cubs[quote.input?.itemId] : undefined;
       return slot.type === targetType && quote.origin === origin();
     });
+    return held?.expiresAt || 0;
   }
   function checkAutomaticAction(data, action, revision, slot, input) {
     const state = autoState(data);
@@ -430,8 +492,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const data = JSON.parse(fs.readFileSync(file(), 'utf8'));
       if (data.version !== 1 || !Array.isArray(data.quotes) || data.quotes.length > 30) throw new Error('invalid');
       // Import saved receipts before a new preview can evict old quotes.
-      if (data.dailyEarnings?.day !== model.ranchDay(now())) dailyEarnings.collect(data, now());
-      if (stealAudit.migrate(data)) save(data);
+      if (data.dailyEarnings?.version !== 2 || data.dailyEarnings.day !== model.ranchDay(now()))
+        dailyEarnings.collect(data, now(), network.isConnected?.() ? network.getUserState()?.gid : undefined);
+      const migratedGift = trackGift(data);
+      if (stealAudit.migrate(data) || migratedGift) save(data);
       return data;
     } catch (failure) {
       if (failure.code === 'ENOENT') return { version: 1, quotes: [], lastOperation: null, lastObservedAt: 0 };
@@ -439,7 +503,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
   }
   function save(data) {
-    dailyEarnings.collect(data, now());
+    trackGift(data);
+    dailyEarnings.collect(data, now(), network.isConnected?.() ? network.getUserState()?.gid : undefined);
     const target = file(); fs.mkdirSync(path.dirname(target), { recursive: true });
     const temporary = `${target}.${crypto.randomUUID()}.tmp`;
     const fd = fs.openSync(temporary, 'wx', 0o600);
@@ -472,6 +537,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   }
   function unresolved(data) {
     const op = data.lastOperation;
+    if (op?.action === 'claimMallGift' && pendingGift(data)?.id === op.id) return false;
     if (op?.action === 'stealFriend' && !inFlight.has(op.id)) {
       const group = Object.values(data.friendStealChecks || {}).find(row => row.review?.id === op.id);
       if (group) return false;
@@ -526,6 +592,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const owner = origin().split(':')[0];
     const data = read();
     const quote = data.quotes.find(row => row.id === id);
+    const attempt = data.mallGiftAttempt;
+    if (attempt?.owner === owner && attempt.id === id && attempt.review?.operation)
+      return visibleOperation({ ...attempt.review.operation, automatic: true });
+    if (quote?.status === 'prepared' && !friends.actions.has(quote.action) && stealAudit.ownerOf(quote) === owner
+      && quote.expiresAt <= quoteNow() && !inFlight.has(id))
+      return { id, action: quote.action, label: quote.plan.label, outcome: 'not_sent', message: '确认单已过期，未提交操作' };
+    if (quote?.result && !friends.actions.has(quote.action) && stealAudit.ownerOf(quote) === owner)
+      return visibleOperation(quote.result, quote);
     if (stealAudit.ownerOf(quote) === owner && (quote.action === 'stealFriend' || quote.autoRevision !== undefined)) {
       if (quote.result) return visibleOperation({ ...quote.result, friendGid: quote.result.friendGid || quote.input?.hostGid }, quote);
       if (quote.status === 'prepared') {
@@ -842,7 +916,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   }
   async function getState(view = 'animals', shopId = '5', scan, manualOpen = false) {
     if (!Object.hasOwn(READ_CALLS, view)) throw error('RANCH_INVALID_ARGUMENT', '牧场页面无效');
-    const observedId = read().lastOperation?.id;
+    const original = read();
+    const observedId = original.lastOperation?.id;
+    const observedGift = pendingGift(original)?.id;
     const state = await withScene(async ({ initial, assertCurrent }) => {
       const raw = await loadRaw(initial, view, shopId, manualOpen); assertCurrent();
       let snapshot = await stage('state', 'normalize', () => model.normalizeState(raw, now()));
@@ -856,8 +932,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const data = read();
       observeOwn(snapshot, data);
       const reconciled = reconcileObserved(data, raw, observedId);
-      const giftReconciled = reconcileMallGift(data, raw, observedId);
-      reconcileAutomaticTargets(data, observedId, raw, snapshot);
+      const giftReconciled = reconcileMallGift(data, raw, observedGift || observedId);
+      const replanned = reconcileAutomaticTargets(data, observedId, raw, snapshot);
       // An upgrade receipt may be lost on the same connection. Use the current
       // facility for subsequent husbandry without replaying or inferring a debit.
       const upgradeQuote = data.quotes.find(row => row.id === observedId && row.plan?.upgradeTarget);
@@ -889,7 +965,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         data.lastObservedOperationId = data.lastOperation?.id === observedId ? observedId || null : null;
       }
       save(data);
-      logFeedCheck(reconciled);
+      if (replanned && (replanned.reconciliation || replanned.taskSaleReceipt)) automationLog(replanned.message, { event: 'ranch_operation_replanned',
+        logKind: 'status', action: replanned.action, result: 'replanned' });
+      else logFeedCheck(reconciled);
       if (giftReconciled) automationLog(giftReconciled.message, { event: 'ranch_mall_gift_reconciled',
         action: 'claimMallGift', result: giftReconciled.outcome });
       const operation = data.lastOperation;
@@ -898,7 +976,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const visible = playerOrigin ? (operation.action === 'stealFriend'
         ? stealAudit.ownerOf(quote) === playerOrigin.split(':')[0] : ownsCleanQuote(quote, playerOrigin) || storedCleanReceipt(data, operation.id, playerOrigin))
         : !(quote?.autoRevision !== undefined || operation?.automatic) || stealAudit.ownerOf(quote) === String(network.getUserState().gid);
-      return { ...snapshot, view, dailyEarnings: dailyEarnings.summary(data, network.getUserState().gid, snapshot.serverTime),
+      if ((reconciled || giftReconciled || replanned) && quote?.autoRevision !== undefined) markAutomaticChange();
+      return { ...snapshot, view, automaticRevision, dailyEarnings: dailyEarnings.summary(data, network.getUserState().gid, snapshot.serverTime),
         lastOperation: visible ? visibleOperation(operation, quote) : null };
     }, READ_CALLS[scan ? 'shop' : view]);
     if (state.mallGift && model.ranchDay(state.serverTime) !== model.ranchDay(now()))
@@ -1097,7 +1176,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         throw error('RANCH_STATE_CHANGED', '牧场礼包领取状态或日期已变化，请刷新后再核对');
       assertCurrent();
       const baseline = feedAudit.capture(plan, before, quoteNow());
-      if (quote.autoRevision !== undefined && !baseline && !friend) quote.reviewLimits = ownAudit.capture(plan, before);
+      if (!baseline && !friend) quote.reviewLimits = ownAudit.capture(plan, before);
       if (!baseline && plan.action === 'addGrass') throw error('RANCH_STATE_CHANGED', '牧草机数据尚未完整，待刷新后再投喂');
       if (baseline) quote.feedBefore = { ...baseline, owner: String(network.getUserState().gid) };
       const pending = { id, action: quote.action, label: plan.label, outcome: 'pending', at: now(), requested: plan.count,
@@ -1230,9 +1309,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         if (plan.action !== 'stealFriend' || data.lastOperation?.id === id) data.lastOperation = result;
         if (plan.mallGiftDay && data.mallGiftAttempt?.id === id) {
           if (result.outcome === 'not_sent') delete data.mallGiftAttempt;
-          else if (result.outcome === 'confirmed') data.mallGiftAttempt.outcome = 'confirmed';
+          else if (result.outcome === 'confirmed') {
+            data.mallGiftAttempt.outcome = 'confirmed';
+            delete data.mallGiftAttempt.review;
+          } else if (data.mallGiftAttempt.review) data.mallGiftAttempt.review.operation = result;
         }
         if (snapshot) observeOwn(snapshot, data);
+        if (!friend && quote?.autoRevision !== undefined && !['not_sent', 'rejected'].includes(result.outcome))
+          markAutomaticChange();
         if (friend && plan.action === 'stealFriend' && ['confirmed', 'partial'].includes(result.outcome)) {
           const taken = new Set(result.stealReceipt?.keys || []);
           patrol.consume(friend.host, plan.action, plan.friendOffers.filter(row => taken.has(`${row.ranchId}:${row.slot}`)));
@@ -1357,24 +1441,43 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const op = data.lastOperation;
     if (!op || op.id !== observedId || inFlight.has(observedId) || !unresolved(data)) return;
     const quote = data.quotes.find(row => row.id === observedId);
-    if (quote?.autoRevision === undefined || stealAudit.ownerOf(quote) !== owner || feedAudit.legacyFeed(quote, owner)) return;
-    const guard = ownAudit.create(quote, op);
+    if (!quote || stealAudit.ownerOf(quote) !== owner) return;
+    const guard = ownAudit.create(quote, op) || ownAudit.stalled(quote, op, quoteNow());
     if (!guard) return;
     if (guard.action === 'buy' && !guard.limits) guard.limits = ownAudit.capture(quote.plan, raw);
     const keys = ownAudit.outstanding(guard, snapshot, raw);
     if (!keys) return;
     if (keys.length) (data.autoOperationHolds ||= {})[op.id] = { ...guard, keys };
-    const result = { ...op, automatic: true, outcome: 'replanned', message: keys.length
+    const result = { ...op, automatic: quote.autoRevision !== undefined, outcome: 'replanned',
+      ...(op.reconciliation && { reconciliation: { ...op.reconciliation, checking: false } }),
+      message: keys.length
       ? '已自动核验当前目标，原目标继续防重，其他操作恢复巡查'
       : '已自动核验当前目标，按最新状态恢复巡查' };
     quote.status = result.outcome;
     data.lastOperation = quote.result = result;
+    return result;
   }
   function reconcileMallGift(data, raw, observedId) {
     if (!raw.mallGiftDay || raw.mallGiftDay !== model.ranchDay(now())) return null;
+    const tracked = pendingGift(data);
+    if (tracked && tracked.id === observedId) {
+      const offer = model.mallGiftOffer(raw.mallGift, raw.mallGiftDay);
+      const changedDay = tracked.plan.mallGiftDay < raw.mallGiftDay;
+      if (!changedDay && !(tracked.plan.mallGiftDay === raw.mallGiftDay && offer.status === 'claimed'
+        && offer.goodsId === tracked.plan.payload.goods_id && model.mallGiftReward([offer.reward], tracked.plan.expectedRewards[0])))
+        return null;
+      const result = { ...tracked.operation, automatic: true, outcome: changedDay ? 'replanned' : 'acknowledged',
+        message: changedDay ? '昨日礼包已结束，今日按新目录领取' : '已从商城限购确认今日已领，未收到回执的物品不计入收益' };
+      const stored = data.quotes.find(row => row.id === tracked.id);
+      if (stored) { stored.status = result.outcome; stored.result = result; }
+      if (data.lastOperation?.id === tracked.id) data.lastOperation = result;
+      tracked.operation = result;
+      data.mallGiftAttempt.outcome = changedDay ? 'ended' : 'confirmed';
+      return result;
+    }
     const entry = data.lastOperation;
     const quote = data.quotes.find(row => row.id === observedId);
-    if (quote?.plan?.mallGiftDay && quote.autoRevision !== undefined && quote.plan.mallGiftDay < raw.mallGiftDay
+    if (quote?.plan?.mallGiftDay && quote.plan.mallGiftDay < raw.mallGiftDay
       && stealAudit.ownerOf(quote) === String(network.getUserState().gid) && entry?.id === observedId
       && !inFlight.has(observedId) && unresolved(data)) {
       const result = { ...entry, automatic: true, outcome: 'replanned', message: '已读取新一天的礼包，昨日原单结束，按实际回执保留收益' };
@@ -1486,8 +1589,16 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         deferCleanRecheck(quote.id, currentOrigin);
         return { skipped: true };
       }
-      if (!canVisitFriend(host) || at - (quote.cleanCheckedAt ?? quote.at) < (checks < 3 ? RECEIPT_RECHECK_MS : 5 * 60000))
+      if (at - (quote.cleanCheckedAt ?? quote.at) < (checks < 3 ? RECEIPT_RECHECK_MS : 5 * 60000))
         return { skipped: true };
+      if (!canVisitFriend(host)) {
+        if (!quote.cleanDeferredAt) {
+          quote.cleanDeferredAt = at;
+          save(data);
+        } else if (at - quote.cleanDeferredAt >= 300000) deferCleanRecheck(quote.id, currentOrigin);
+        return { skipped: true };
+      }
+      delete quote.cleanDeferredAt;
       quote.cleanChecks = checks + 1;
       quote.cleanCheckedAt = at;
       save(data);
@@ -1499,11 +1610,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       return { skipped: true };
     }
     const giftDay = model.ranchDay(now());
-    const automaticGift = quote.plan?.mallGiftDay && quote.autoRevision !== undefined
-      && stealAudit.ownerOf(quote) === String(network.getUserState().gid);
-    if (automaticGift || quote.plan?.mallGiftDay && mallGiftAttempt(data, giftDay)?.id === quote.id) {
+    if (quote.plan?.mallGiftDay && stealAudit.ownerOf(quote) === String(network.getUserState().gid)) {
       const checks = quote.mallGiftChecks || 0;
-      if ((checks >= 3 && quote.autoRevision === undefined) || mallGiftReviewDelay(quote) > 0) return { skipped: true };
+      if (mallGiftReviewDelay(quote) > 0) return { skipped: true };
       quote.mallGiftChecks = checks + 1;
       quote.mallGiftCheckedAt = quoteNow();
       quote.mallGiftCheckedDay = giftDay;
@@ -1513,17 +1622,19 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     }
     if (quote.plan?.taskSale && data.lastOperation?.taskSaleReceipt === true) {
       if (quoteNow() - (quote.taskSaleCheckedAt || quote.at) < 30000) return { skipped: true };
-      quote.taskSaleCheckedAt = quoteNow(); save(data);
+      quote.taskSaleCheckedAt = quoteNow();
+      quote.taskSaleChecks = (quote.taskSaleChecks || 0) + 1;
+      save(data);
       await getState('tasks');
       return { skipped: true };
     }
     const at = quoteNow();
     const gid = String(network.getUserState().gid);
     const legacy = feedAudit.legacyFeed(quote, gid);
-    if (!legacy && !quote.feedBefore && quote.autoRevision !== undefined && stealAudit.ownerOf(quote) === gid) {
+    if (!legacy && !quote.feedBefore && !friends.actions.has(quote.action) && stealAudit.ownerOf(quote) === gid) {
       if (at - (quote.autoCheckedAt ?? quote.at) < RECEIPT_RECHECK_MS) return { skipped: true };
       quote.autoCheckedAt = at; save(data);
-      await getState(viewFor(quote.action, quote.input), quote.input.shopId);
+      await getState(viewFor(quote.action, quote.input), quote.input?.shopId);
       return { skipped: true };
     }
     if (!legacy && (!quote.feedBefore || quote.feedBefore.owner !== gid)) return { skipped: true };
@@ -1542,6 +1653,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (!quote || quote.status !== 'prepared') return { cancelled: false, alreadyDispatched: !!quote && quote.status !== 'prepared' };
     quote.status = 'cancelled'; quote.result = { id, action: quote.action, label: quote.plan.label, outcome: 'not_sent',
       completed: 0, requested: quote.plan.count, message: '已取消尚未发送的操作', at: now() }; save(data);
+    if (!autoRunning) scheduleChanged();
     return { cancelled: true };
   }
   async function safe(callback, logReadFailure = true, exposeBudget = !logReadFailure) {
@@ -1791,6 +1903,16 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (autoRunning || !canAutomate()) return { skipped: true, deferred: true };
     updateOwner();
     const data = read(); const state = autoState(data);
+    const gift = lane === 'farm' && pendingGift(data);
+    if (gift && mallGiftReviewDelay(gift) <= 0) {
+      gift.mallGiftChecks = Math.min(3, gift.mallGiftChecks + 1);
+      gift.mallGiftCheckedAt = quoteNow();
+      gift.mallGiftCheckedDay = model.ranchDay(now());
+      save(data);
+      autoRunning = true;
+      try { await getState('mallGift'); return { skipped: true }; }
+      finally { autoRunning = false; }
+    }
     const review = lane === 'farm' && nextStealReview(data);
     if (review && review.review.nextAt <= quoteNow()) {
       stealAudit.postpone(review.review, quoteNow());
@@ -1833,7 +1955,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const regularSlot = eligibleSlots.find(i => i >= state.cursor % SLOTS.length) ?? eligibleSlots[0];
       const timedSlot = ownStage.at <= at ? eligibleSlots.find(i => SLOTS[i].key === ownStage.key) : undefined;
       ownStage = { at: Infinity };
-      const cursor = timedSlot ?? (giftDue ? MALL_GIFT_SLOT : regularSlot);
+      const supplies = husbandry.next(state.policy, i => eligibleSlots.includes(i) ? 0 : Infinity, at);
+      const stockSlot = supplies.at <= at ? supplies.index : undefined;
+      const cursor = timedSlot ?? (giftDue ? MALL_GIFT_SLOT : stockSlot ?? regularSlot);
       if (cursor === regularSlot) state.cursor = (cursor + 1) % SLOTS.length;
       data.automation = state; save(data);
       viewedSlot = SLOTS[cursor];
@@ -1856,11 +1980,13 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (feedFirst) slots.unshift(feedSlot);
       for (const slot of slots) {
         const { selected, reason } = policyTools.inspectAction(state.policy, snapshot, slot, fresh.usage);
+        husbandry.attempted(slot, now());
         if (slot === cursor) noteAutoStatus(viewedSlot, reason, state.revision);
         if (!selected) continue;
         if (slot !== cursor) noteAutoStatus(SLOTS[slot], undefined, state.revision);
         attemptingAction = true;
         const result = await performAutomatic(selected, state.revision, slot, automationTarget(selected, snapshot), markOperationNotSent);
+        if (checkingGift && result.outcome === 'not_sent') mallGiftNextCheckAt = now() + RECEIPT_RECHECK_MS;
         if (selected.action === 'harvest' && result.snapshot?.inventory?.some(row => row.canSell))
           scheduleProductSale(state.revision, result);
         if (SLOTS[slot].key === 'eggSale' && result.outcome === 'confirmed' && state.policy.tasks) {
@@ -1889,7 +2015,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (viewedSlot && canAutomate() && (!attemptingAction || AUTO_SCAN_REASONS[failure.code] || failure.isGovernedRejection)) {
         const reason = AUTO_SCAN_REASONS[failure.code] || (failure.isGovernedRejection ? 'request_budget' : 'read_failed');
         noteAutoStatus(viewedSlot, reason, state.revision, { failure });
+        if (['read_failed', 'shop_unavailable'].includes(reason)) husbandry.attempted(policyTools.SLOTS.indexOf(viewedSlot), now());
         if (['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason)) {
+          if (viewedSlot.key === 'mallGift') mallGiftNextCheckAt = 0;
           const latest = read();
           if (latest.automation?.revision === state.revision) {
             latest.automation.cursor = policyTools.SLOTS.indexOf(viewedSlot);
@@ -1900,11 +2028,19 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       throw failure;
     } finally { autoRunning = false; }
   }
+  function claimedGiftDay() {
+    if (!scheduleRecord || !network.isConnected()) return null;
+    const day = model.ranchDay(now());
+    return mallGiftAttempt(scheduleRecord, day)?.outcome === 'confirmed' ? day : null;
+  }
   function currentDailyEarnings() {
     if (!scheduleRecord || !network.isConnected()) return null;
     return dailyEarnings.summary(scheduleRecord, network.getUserState().gid, now());
   }
-  return { schedule, observeRoster, currentDailyEarnings, getFriends: () => safe(getFriends, true, true), getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)),
+  function stateRevision() {
+    return patrolOwner === String(network.getUserState().gid) && patrolSocket === network.getWs() && network.isConnected() ? automaticRevision : 0;
+  }
+  return { schedule, observeRoster, claimedGiftDay, currentDailyEarnings, harvestRemainSec, stateRevision, getFriends: () => safe(getFriends, true, true), getState: (view, shopId) => safe(() => getState(view, shopId, undefined, true)),
     getFriend: (host, lookup) => safe(() => getFriend(host, lookup), true, lookup === true),
     getCleanOperation: id => safe(() => getCleanOperation(id), false), getOperation: id => safe(() => getOperation(id), false),
     reportFriendPanel: () => safe(reportFriendPanel),
@@ -1947,7 +2083,10 @@ module.exports = { createRanchService, planIdentity, sumItems,
     require('./friend-api').setRanchRosterListener(snapshot => instance?.observeRoster(snapshot));
   },
   getRanchSchedule: () => service().schedule(),
+  getRanchClaimedGiftDay: () => instance?.claimedGiftDay() ?? null,
+  getRanchStateRevision: () => instance?.stateRevision() ?? 0,
   getRanchDailyEarnings: () => instance?.currentDailyEarnings() ?? null,
+  getRanchHarvestRemainSec: () => instance?.harvestRemainSec() ?? null,
   runRanchAutomation: lane => service().automate(lane), getRanchAutomation: () => service().getAutomation(),
   setRanchAutomation: value => service().setAutomation(value),
   getRanchState: (...args) => service().getState(...args), getRanchFriends: () => service().getFriends(), getRanchFriend: (...args) => service().getFriend(...args), prepareRanchAction: (...args) => service().prepare(...args),

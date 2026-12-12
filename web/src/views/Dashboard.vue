@@ -5,6 +5,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
 import AccountModal from '@/components/AccountModal.vue'
 import CheckCountdowns from '@/components/CheckCountdowns.vue'
+import DailyEarnings from '@/components/DailyEarnings.vue'
 import SessionRuntimeStatus from '@/components/SessionRuntimeStatus.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -1062,6 +1063,11 @@ useIntervalFn(updateRuntimeCounters, 1000)
 
       <div class="min-w-0 flex flex-col gap-5">
         <CheckCountdowns />
+        <DailyEarnings
+          v-if="currentStatusReady && status?.farmDailyEarnings"
+          :data="status.farmDailyEarnings"
+          class="ui-card rounded-xl p-4"
+        />
 
         <div class="ui-card flex-1 rounded-lg p-5">
           <h3 class="mb-3 flex items-center gap-2 text-lg font-medium">

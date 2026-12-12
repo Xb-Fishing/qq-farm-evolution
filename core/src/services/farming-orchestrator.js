@@ -381,7 +381,7 @@ async function harvestScheduledLand(landId, { crop, checkCurrent, beforeDispatch
 async function harvestOwnAtMaturity() {
   const dueAt = getNextMatureDueAtMs();
   if (!isAutomationOn('farm') || !isAutomationOn('harvest') || !isConnected()) return { harvestedCount: 0 };
-  if (isCheckingFarm) throw new Error('自己农场事务仍在执行');
+  if (isCheckingFarm) throw Object.assign(new Error('自己农场事务仍在执行'), { code: 'OWN_FARM_BUSY' });
   if (dueAt > Date.now() + 100) return { harvestedCount: 0 };
   isCheckingFarm = true;
   let outcome = { harvestedCount: 0, landIds: [], reply: null, dueAt };
@@ -810,6 +810,15 @@ function getNextMatureInMs() {
   return due ? Math.max(0, due - Date.now()) : 0;
 }
 
+// Display crop maturity only. Discovery, capacity and retry timers are not harvests.
+function getHarvestRemainSec() {
+  let next = Infinity;
+  for (const sec of ownMatureSchedule.values()) {
+    if (sec > 0 && sec < next) next = sec;
+  }
+  return Number.isFinite(next) ? Math.max(0, Math.ceil(next - getServerTimeMs() / 1000)) : null;
+}
+
 /** 最近一块自己作物的绝对成熟墙钟；到期后仍保留，直到确认发出收获。 */
 function getNextMatureDueAtMs() {
   if (!ownQuietState.initialized && farmLoopRunning && getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return ownQuietState.retryAt || Date.now();
@@ -890,6 +899,7 @@ module.exports = {
   flushOwnPriorityDeferred,
   getNextMatureInMs,
   getNextMatureDueAtMs,
+  getHarvestRemainSec,
   serverMatureSecToLocalMs,
   startFarmCheckLoop,
   stopFarmCheckLoop,

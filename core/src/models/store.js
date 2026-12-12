@@ -274,6 +274,7 @@ const DEFAULT_AUTOMATION = {
     friend_golden_bug: false,
     task: true,
     dog_auto_feed: false,
+    dog_auto_supply: false,
     milk_tea_auto_rewards: false,
     // 奶茶自主动作（购种/班次工作/升级/制作/雇佣/开店/喇叭）独立开关，默认全关；
     // 策略见 milk_tea_seed_policy / milk_tea_hire_policy
@@ -657,7 +658,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
             auto[key] = normalizeFertilizerLandTypes(srcAuto[key], DEFAULT_FERTILIZER_LAND_TYPES);
             continue;
         }
-        if (['dog_auto_feed', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+        if (['dog_auto_feed', 'dog_auto_supply', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
             auto[key] = srcAuto[key] === true;
             continue;
         }
@@ -792,7 +793,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
         for (const [key, value] of Object.entries(input.automation)) {
             if (!ALLOWED_AUTOMATION_KEYS.has(key)) continue;
 
-            if (['dog_auto_feed', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+            if (['dog_auto_feed', 'dog_auto_supply', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
                 cfg.automation[key] = value === true;
             } else if (key === 'milk_tea_seed_policy') {
                 cfg.automation[key] = milkTeaPolicy.normalizeSeedPolicy(value, cfg.automation[key]);
@@ -1381,7 +1382,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.automation && typeof patch.automation === 'object') {
         for (const [key, value] of Object.entries(patch.automation)) {
             if (cfg.automation[key] === undefined) continue;
-            if (['dog_auto_feed', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+            if (['dog_auto_feed', 'dog_auto_supply', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
                 cfg.automation[key] = value === true;
             } else if (key === 'milk_tea_seed_policy') {
                 cfg.automation[key] = milkTeaPolicy.normalizeSeedPolicy(value, cfg.automation[key]);

@@ -112,9 +112,12 @@ function compare(plan, proof, receipt, after, at) {
     if (matches && receiptMatches) report.confirmedDebit = receipt.consumed;
   }
   const value = n => n == null ? '未读到' : n;
+  if (matches && !purchase && !receiptMatches) report.balanceVerified = true;
   const message = purchase
     ? `牧草预计入包 ${expected}，实际 ${value(report.observedGrass)}；金券预计扣除 ${report.expectedTickets}，实际 ${value(report.observedTickets)}`
-    : `本次预计投喂 ${expected}；牧草扣除回执 ${report.confirmedDebit ?? '未确认'}；前后刷新净变化：背包牧草 ${value(report.grassNetChange)}，牧草机 ${value(report.observedMachine)}`;
+    : report.balanceVerified
+      ? `已通过背包与牧草机核对，背包扣除 ${expected}，牧草机净增加 ${value(report.observedMachine)}`
+      : `本次预计投喂 ${expected}；牧草扣除回执 ${report.confirmedDebit ?? '未确认'}；前后刷新净变化：背包牧草 ${value(report.grassNetChange)}，牧草机 ${value(report.observedMachine)}`;
   return { matches, report, message };
 }
 

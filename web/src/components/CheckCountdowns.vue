@@ -34,6 +34,13 @@ function countdown(seconds: number, enabled: boolean | undefined, steal = false)
   }
   return left ? formatDuration(left) : '检查中...'
 }
+const nextHarvest = computed(() => {
+  const seconds = checks.value?.harvestRemainSec
+  if (!status.value?.connection?.connected || seconds == null || !Number.isFinite(seconds))
+    return ''
+  const left = remaining(seconds)
+  return left ? formatDuration(left) : '已到收获时间'
+})
 const nextFarmCheck = computed(() => countdown(checks.value?.farmRemainSec, checks.value?.farmEnabled))
 const nextHelpCheck = computed(() => countdown(checks.value?.helpRemainSec, checks.value?.helpEnabled))
 const nextStealCheck = computed(() => {
@@ -58,6 +65,12 @@ const nextStealKnown = computed(() => {
       <div class="i-carbon-hourglass" />
       <span>下次检查倒计时</span>
     </h3>
+    <div v-if="nextHarvest" class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-50 px-3 py-2.5 text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">
+      <span class="flex items-center gap-2 text-sm font-medium">
+        <span class="i-carbon-crop-growth text-lg" />最近收获
+      </span>
+      <strong class="text-lg tabular-nums">{{ nextHarvest }}</strong>
+    </div>
     <div class="flex flex-col justify-center gap-4">
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">

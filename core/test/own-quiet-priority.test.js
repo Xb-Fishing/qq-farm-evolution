@@ -88,7 +88,11 @@ test('own replant keeps friend yield after harvest and across quiet end; reentry
   assert.equal(priority.isActive(), true); assert.equal(behavior.ownHarvestIsDue(), true);
   h.quiet(0); assert.equal(behavior.ownHarvestIsImminent(), true);
   const count = h.calls.length; await h.farm.runFarmOperation('all', { automatic: true }); assert.equal(h.calls.length, count);
-  await assert.rejects(h.strike(), /事务仍在执行/); release(); await task; assert.equal(priority.isActive(), false);
+  await assert.rejects(h.strike(), { code: 'OWN_FARM_BUSY', message: /事务仍在执行/ });
+  release();
+  await task;
+  assert.equal(priority.isActive(), false);
+  assert.equal(h.calls.filter(call => call[0] === 'Harvest').length, 1);
 });
 test('multi-season growth and disabled plant never remove or plant; disabled harvest never reads', async () => {
   const h = harness({ multiSeason: true }); await h.strike(); assert.equal(h.calls.some(c => c[0] === 'Plant'), false);

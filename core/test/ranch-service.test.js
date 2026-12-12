@@ -2012,21 +2012,26 @@ test('an unavailable coop slot does not displace the shed turn, and either type 
     else {
       assert.equal(result.action, 'place');
       assert.equal(f.facilities[2].ranch.animal_count, 1);
-      if (coop) assert.equal((await stockRound(f)).skipped, true);
+      // The observed vacancy gets a timed follow-up without an empty coop turn.
       const purchase = await stockRound(f);
       assert.equal(purchase.action, 'buy');
       assert.deepEqual(purchase.rewards.map(item => [item.id, item.count]), [['70001', '2']]);
+      assert.equal((await stockRound(f)).action, 'place');
+      assert.equal(f.facilities[2].ranch.animal_count, 3);
+      assert.equal((await stockRound(f)).skipped, true);
+      assert.equal(f.calls.filter(method => method === 'BuyGoods').length, 1);
     }
     assert.equal(f.cubs.get('60001'), 3);
   }
 });
 
 test('stock scheduler ignores unknown occupancy and missing compatible offers', async () => {
-  for (const failure of ['missing ranch', 'missing occupants', 'upgrade', 'no compatible goods', 'duplicate offer']) {
+  for (const failure of ['missing ranch', 'missing occupants', 'unknown stage', 'conflicting capacity', 'no compatible goods', 'duplicate offer']) {
     const f = fixture();
     if (failure === 'missing ranch') delete f.facilities[0].ranch;
     if (failure === 'missing occupants') f.facilities[0].ranch.animals = [];
-    if (failure === 'upgrade') f.facilities[0].upgrade_state = 1;
+    if (failure === 'unknown stage') f.facilities[0].upgrade_state = 9;
+    if (failure === 'conflicting capacity') Object.assign(f.facilities[0], { upgrade_state: 2, capacity: 5 });
     if (failure === 'no compatible goods') f.goods = () => [sheep];
     if (failure === 'duplicate offer') f.goods = () => [chick, { ...chick, price: '1' }];
     await startStock(f);
@@ -2144,10 +2149,11 @@ test('confirmed purchases exhaust the shared spend allowance before another stoc
   f.goods = () => [chick, sheep];
   await startStock(f, { stockShed: true, currencyDailyLimit: 20 });
   assert.equal((await stockRound(f)).completed, 2);
-  assert.equal((await stockRound(f)).skipped, true);
   assert.equal((await stockRound(f)).action, 'place');
   assert.equal((await stockRound(f)).skipped, true);
   assert.equal((await stockRound(f)).skipped, true);
+  assert.equal((await stockRound(f)).skipped, true);
+  assert.equal(f.calls.filter(method => method === 'BuyGoods').length, 1);
   assert.deepEqual((await f.service.getAutomation()).data.usage, { 'buy:1007': '20', 'place:60001': '2' });
 });
 
@@ -3117,4 +3123,234 @@ test('牧场名单限额只推迟补查，已知好友仍按全局成熟倒计�
   await f.service.automate('steal');
   assert.deepEqual(f.friendVisits, ['73', '73']);
   assert.ok(f.service.schedule().stealAt > f.time(), 'the consumed deadline cannot spin while the roster is held');
+});
+
+test('农场优先退让后按短重试检查礼包，不会将尚未读取的商城推迟一轮', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER);
+  f.realScene = true; f.wallNow = f.time; f.mallGoods = [fiveCanGift()];
+  await setOnlyAutomation(f, { mallGift: true, harvest: true });
+  f.farmPriority = true;
+  assert.equal((await f.service.automate()).code, 'RANCH_FARM_PRIORITY');
+  assert.equal(f.writes, 0);
+  assert.equal(f.service.schedule().farmAt, f.time());
+  f.farmPriority = false;
+  f.advance(4000);
+  const claimed = (await f.service.automate()).data;
+  assert.equal(claimed.action, 'claimMallGift');
+  assert.equal((await f.make().getOperation(claimed.id)).data.outcome, 'confirmed');
+  assert.equal(f.writes, 1);
+});
+
+test('旧礼包丢回执时保留单独核验记录，商城离线也不阻塞收获，后续限购可结案', async () => {
+  const f = fixture(false, MALL_GIFT_CUTOVER);
+  f.wallNow = f.time; f.mallGoods = [fiveCanGift()];
+  await setOnlyAutomation(f, { mallGift: true, harvest: true });
+  f.timeout();
+  const { data: gift } = await f.service.automate();
+  assert.equal(gift.outcome, 'unknown');
+  const saved = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  delete saved.mallGiftAttempt.review;
+  fs.writeFileSync(f.file, JSON.stringify(saved));
+  f.timeout(false);
+  f.advance(31000);
+  f.onRead = name => { if (name === 'GetMallListBySlotType') throw new Error('fixture offline'); };
+  const svc = f.make();
+  assert.equal((await svc.automate()).ok, false);
+  const next = (await svc.automate()).data;
+  assert.equal(next.action, 'harvest');
+  assert.equal(next.outcome, 'confirmed');
+  assert.equal(f.writes, 2);
+  f.onRead = undefined;
+  f.mallGoods[0].purchase_limit.bought_count = '1';
+  f.advance(31000);
+  const restart = f.make();
+  await restart.automate();
+  const result = (await restart.getOperation(gift.id)).data;
+  assert.equal(result.outcome, 'acknowledged');
+  assert.deepEqual(result.rewards, []);
+  assert.equal((await restart.getState('animals')).data.lastOperation.id, next.id);
+  assert.equal((await restart.execute(gift.id)).data.replayed, true);
+  assert.equal(f.writes, 2);
+});
+
+test('unknown manual purchase gets a read-only deadline and later protects its item without stopping husbandry', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  const id = await quoteBuy(f);
+  f.timeout();
+  assert.equal((await f.service.execute(id)).data.outcome, 'unknown');
+  assert.equal(f.service.schedule().farmAt, f.time() + 30000);
+  f.advance(30000);
+  f.timeout(false);
+  const restored = f.make();
+  assert.equal((await restored.automate()).data.skipped, true);
+  assert.equal((await restored.getOperation(id)).data.outcome, 'replanned');
+  assert.equal((await restored.prepare('produce', { all: true })).ok, true);
+  const original = JSON.parse(fs.readFileSync(f.file)).quotes.find(row => row.id === id);
+  assert.equal((await restored.prepare('buy', original.input)).code, 'RANCH_TARGET_HELD');
+  assert.equal(f.writes, 1);
+  f.cubs.set(original.plan.expectedRewards[0].id, Number(original.plan.expectedRewards[0].count));
+  await restored.getState();
+  assert.equal((await restored.prepare('buy', original.input)).ok, true);
+});
+
+test('a prolonged quiet period defers the original cleanup without visiting or blocking the farm', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  const id = await unknownClean(f);
+  f.friendQuiet = true;
+  const visits = f.friendVisits.length;
+  f.advance(30000);
+  await f.service.automate();
+  assert.equal(f.service.schedule().farmAt, f.time() + 300000);
+  f.advance(300000);
+  const restored = f.make();
+  await restored.automate();
+  assert.equal(f.friendVisits.length, visits);
+  assert.equal((await restored.getCleanOperation(id)).data.cleanReview, 'deferred');
+  assert.equal((await restored.prepare('produce', { all: true })).ok, true);
+});
+
+test('verified egg sales with stale task counters do not stall production or sell the same task gap twice', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  const task = { id: '300006', desc: '出售鸡蛋', progress: '1', total_progress: '3', task_type: 4, is_unlocked: true };
+  f.tasks.push(task);
+  f.products.push(ranchProduct('9007199254741001', '15', '1'));
+  const policy = (await f.service.getAutomation()).data.policy;
+  await f.service.setAutomation({ ...policy, enabled: true, eggSale: true });
+  f.advance(31000);
+  const { data } = await f.service.automate();
+  assert.equal(data.taskSaleReceipt, true);
+  assert.equal(f.service.schedule().farmAt, f.time() + 30000);
+  for (let i = 0; i < 4; i++) {
+    f.advance(30000);
+    await f.service.automate();
+  }
+  assert.equal((await f.service.getOperation(data.id)).data.outcome, 'replanned');
+  assert.equal((await f.service.prepare('produce', { all: true })).ok, true);
+  const original = JSON.parse(fs.readFileSync(f.file)).quotes.find(row => row.id === data.id);
+  assert.equal((await f.service.prepare('sell', original.input)).code, 'RANCH_TARGET_HELD');
+  assert.equal(f.calls.filter(method => method === 'Sell').length, 1);
+  task.progress = '3';
+  await f.service.getState('tasks');
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(f.file)).autoOperationHolds).length, 0);
+});
+
+test('confirmed vacancies trigger both stock turns even when sales or other chores keep resetting the patrol cursor', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.facilities[0] = stockRoom('11', 1, 5);
+  f.facilities.push(stockRoom('12', 2, 3));
+  f.goods = () => [chick, sheep];
+  await startStock(f, { harvest: true, clean: true, tasks: true, sellProducts: true, stockShed: true });
+  assert.equal(f.service.schedule().farmAt, f.time() + 30_000);
+  assert.equal((await f.service.getState()).ok, true);
+  assert.equal(f.writes, 0);
+  const cursor = (await f.service.getAutomation()).data.cursor;
+  const actions = [];
+  let revision = 0;
+  for (let i = 0; i < 4; i++) {
+    const due = f.service.schedule().farmAt;
+    assert.equal(due, f.time() + 15_000);
+    f.advance(5000);
+    await f.service.getState();
+    assert.equal(f.service.schedule().farmAt, due, 'panel refresh neither postpones nor accelerates the turn');
+    assert.equal(f.service.stateRevision(), revision, 'reading the panel must not invalidate the cache');
+    f.advance(10000);
+    const turn = await f.service.automate();
+    assert.equal(turn.data.outcome, 'confirmed');
+    actions.push(turn.data.action);
+    assert.ok(f.service.stateRevision() > revision);
+    revision = f.service.stateRevision();
+  }
+  assert.equal((await f.service.getState()).data.automaticRevision, revision);
+  assert.deepEqual(actions.sort(), ['buy', 'buy', 'place', 'place']);
+  assert.equal((await f.service.getAutomation()).data.cursor, cursor, 'the regular turn is preserved');
+  assert.deepEqual([f.facilities[0].ranch.animal_count, f.facilities[2].ranch.animal_count], [5, 3]);
+  assert.equal(f.service.schedule().farmAt, Infinity);
+  assert.equal(f.writes, 4);
+});
+
+test('a missing listing cannot cause an endless timed shop scan and fresh cubs still wake the worker', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.goods = () => [sheep];
+  await startStock(f, { clean: true });
+  await f.service.getState();
+  f.advance(15000);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.calls.filter(name => name === 'ShopInfo').length, 1);
+  await f.service.getState();
+  assert.equal(f.service.schedule().farmAt, Infinity);
+  f.cubs.set('60001', 3);
+  await f.service.getState();
+  assert.equal(f.service.schedule().farmAt, f.time() + 15000);
+  f.advance(15000);
+  assert.equal((await f.service.automate()).data.action, 'place');
+  assert.equal(f.service.schedule().farmAt, Infinity);
+  assert.equal(f.writes, 1);
+});
+
+test('queued husbandry rechecks manual holds, player identity, disabled budgets and occupancy before purchase', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  await startStock(f, { clean: true });
+  await f.service.getState();
+  const manual = await quoteBuy(f);
+  const before = f.calls.length;
+  assert.equal(f.service.schedule().farmAt, f.time() + 60_000);
+  assert.equal((await f.service.cancel(manual)).data.cancelled, true);
+  assert.equal(f.service.schedule().farmAt, f.time() + 15000);
+  f.reconnect();
+  assert.equal(f.service.schedule().farmAt, f.time() + 30000);
+  await f.service.getState();
+  f.advance(15000);
+  f.facilities[0].ranch.capacity = 1;
+  f.facilities[0].capacity = 1;
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.service.schedule().farmAt, Infinity);
+  assert.equal(f.calls.slice(before).includes('ShopInfo'), false);
+  f.facilities[0] = stockRoom('11', 1, 3);
+  await f.service.getState();
+  assert.ok(Number.isFinite(f.service.schedule().farmAt));
+  await f.service.setAutomation({ ...stockPolicy, buyMissingCubs: false });
+  await f.service.getState();
+  assert.equal(f.service.schedule().farmAt, Infinity);
+  assert.equal(f.writes, 0);
+});
+
+test('an active coop or shed keeps its current stalls when the upgrade timer is absent, running or awaiting confirmation', async () => {
+  for (const type of [1, 2]) {
+    for (const [stage, end] of [[1, '0'], [1, '1800000600'], [2, '0'], [2, '-1']]) {
+      const f = fixture();
+      f.facilities[0] = { ...stockRoom('11', type, 2), upgrade_state: stage, upgrade_end_time: end };
+      f.goods = () => [chick, sheep];
+      await startStock(f, { stockCoop: type === 1, stockShed: type === 2 });
+      const observed = await f.service.getState();
+      assert.equal(observed.data.facilities[0].upgrade.canComplete, false);
+      const buy = await stockRound(f);
+      assert.equal(buy.action, 'buy');
+      assert.equal(buy.completed, 2);
+      const placed = await stockRound(f);
+      assert.equal(placed.action, 'place');
+      assert.equal(placed.completed, 2);
+      assert.equal((await stockRound(f)).skipped, true);
+      assert.equal(f.facilities[0].ranch.animal_count, 2);
+      assert.equal(f.writes, 2, 'neither starts nor completes an upgrade');
+    }
+  }
+});
+
+test('a disabled room with apparent vacancies is not mistaken for a running upgrade', async () => {
+  for (const state of [2, 3]) {
+    const f = fixture();
+    f.facilities[0] = { ...stockRoom('11', 1, 2), state, upgrade_state: 2 };
+    f.cubs.set('60001', 2);
+    await startStock(f);
+    assert.equal((await stockRound(f)).skipped, true);
+    assert.equal(JSON.parse(fs.readFileSync(f.file)).automationStatuses.stockCoop, 'facility_inactive');
+    assert.equal(f.service.schedule().farmAt, Infinity);
+    assert.equal(f.writes, 0);
+  }
 });

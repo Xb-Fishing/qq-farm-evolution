@@ -6,6 +6,31 @@ function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
   const routeContext = { getAccountIdFromRequest, canAccessAccount };
   const panelReads = createActivityReadCache();
+  const actions = [
+    ['get', '/api/shop/rare', 'getRareSeedShop'],
+    ['post', '/api/shop/rare/policy', 'setRareSeedPolicy'],
+    ['get', '/api/activity/pet-travel', 'getPetTravel'],
+    ['get', '/api/activity/pet-travel/diaries', 'getPetDiaries'],
+    ['post', '/api/activity/pet-travel/policy', 'setPetTravelPolicy'],
+    ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
+  ];
+  for (const [verb, url, method] of actions) {
+    app[verb](url, async (req, res) => {
+      const id = getAuthorizedAccountId(req, res, routeContext);
+      if (!id) return;
+      try {
+        if (!requireConnectedAccount(res, provider, id, '账号未连接，请先登录')) return;
+        const scope = provider.getGamePanelReadScope(id);
+        if (!scope) throw new Error('账号尚未就绪，请稍后重试');
+        const result = verb === 'get' ? await provider[method](id) : await provider[method](id, req.body);
+        if (id !== getAccountIdFromRequest(req) || !canAccessAccount(req, id))
+          return res.status(403).json({ ok: false, error: '无权访问此账号' });
+        if (scope !== provider.getGamePanelReadScope(id))
+          return res.status(409).json({ ok: false, error: '账号连接已变化，请重新读取状态' });
+        return res.json({ ok: true, data: result });
+      } catch (error) { return sendProviderError(res, error); }
+    });
+  }
   const panelScopes = new Map();
   for (const [kind, method] of [['dog-state', 'getDogReadPanel'], ['collection-state', 'getCollectionReadPanel']]) {
     app.get(`/api/activity/${kind}`, async (req, res) => {

@@ -1,0 +1,154 @@
+'use strict';
+
+const { items } = require('./pet-travel-model');
+const progress = require('./pet-travel-progress');
+
+const labels = { initial: '初始行囊', letter: '旅途来信', settle: '归家结算', start: '出发', buy: '购买食物',
+  album: '图册奖励', pass: '纪行奖励' };
+
+function stock(state, id) {
+  return state.foods.find(row => row.id === id)?.count || 0;
+}
+
+function initialStock(state) {
+  return [...state.foods, ...state.toys].reduce((sum, row) => sum + row.count, 0);
+}
+
+function rememberLetter(record, key) {
+  record.seenLetters = [...new Set([...record.seenLetters, key])].slice(-100);
+}
+
+function stopUnverified(record, key, hold) {
+  if (key === 'letter') rememberLetter(record, hold.key);
+  if (key === 'initial') record.stoppedInitial = { at: hold.at, total: hold.total };
+  if (key === 'settle') record.stoppedTrip = { key: hold.key, at: hold.at };
+  if (key === 'start') {
+    // Protect a possibly consumed pack until the trip or supplies change.
+    record.stoppedStart = { key: hold.target, at: hold.at };
+    if (!record.policy.smart && record.policy.autoDepart) {
+      record.policy.autoDepart = false;
+      record.revision++;
+    }
+  }
+  if (key === 'pass' || key === 'album') {
+    record.finished[key] = [...new Set(record.finished[key].concat(hold.ids))].slice(-200);
+  }
+}
+
+function checkedReceipt(record, state, key, hold, reply) {
+  if (key === 'album' || key === 'pass') return progress.receipt(record, key, hold, reply);
+  if (key === 'letter') {
+    const rewards = items(reply?.items);
+    if (rewards.length || !state.letters.some(row => row.ready && row.key === hold.key)) {
+      rememberLetter(record, hold.key);
+      record.progress.checked.pass = 0;
+      return { message: rewards.length ? '已领取来信奖励' : '原来信已不在可领列表，未重复领取', rewards };
+    }
+  }
+  if (key === 'settle') {
+    const rewards = items((reply?.claimed?.rewards || []).flatMap(group => group.items?.map(row => row.item) || []));
+    if (rewards.length || (state.settlementKey !== hold.key && state.stage !== 'returning')) {
+      record.settled = hold.key;
+      record.progress.checked = {};
+      return { message: '归家结算已更新，可以查看游历日记', rewards };
+    }
+  }
+  if (key === 'initial' && (!state.starter || initialStock(state) > hold.total)) {
+    record.initialChecked = true;
+    record.progress.checked = {};
+    return { message: initialStock(state) > hold.total ? '初始行囊已到账' : '初始行囊已不在可领列表' };
+  }
+  if (key === 'start') {
+    const inTrip = state.stage === 'preparing' ||
+      (state.stage === 'traveling' && state.end > state.start && state.start >= hold.at - 30);
+    if (inTrip && (state.travelingId === hold.dog || (!state.travelingId && state.luggage.some(row => row.id === hold.food)))) {
+      record.lastDog = hold.dog;
+      return { message: state.stage === 'preparing' ? '行囊已装好，宠物正在准备出发' : '宠物已出发，行程时间已更新' };
+    }
+    if (state.stage === 'settle' || (state.start > hold.at && state.travelingId && state.travelingId !== hold.dog))
+      return { message: '行程已经变化，未重复派出' };
+  }
+  if (key === 'buy') {
+    const received = items(reply?.received);
+    const paid = items(reply?.paid);
+    if (received.length === 1 && paid.length === 1 && received[0].id === hold.food
+      && Number(received[0].count) === hold.count && paid[0].id === 1001 && Number(paid[0].count) === hold.cost)
+      return { rewards: received, message: `已购入游历食物，消耗 ${hold.cost} 金币` };
+    if (stock(state, hold.food) >= hold.before + hold.count)
+      return { message: '行囊食物已增加，未再次购买' };
+  }
+  return null;
+}
+
+// Silence is never a receipt. If the previous goal is still relevant after
+// a whole cycle, require two more independent snapshots at least a minute
+// apart, then let the *next* tick replan from scratch with today's limits.
+function reconsider(record, state, name, delay, eligible) {
+  const fence = record[name];
+  if (!fence || !record.policy.smart || state.now - fence.at < delay) return '';
+  if (!eligible) {
+    if (!fence.checked) return '';
+    delete fence.checked;
+    return 'changed';
+  }
+  if (!fence.checked || fence.checked > state.now) {
+    fence.checked = state.now;
+    return 'changed';
+  }
+  if (state.now - fence.checked < 60) return '';
+  delete record[name];
+  record.seq++;
+  record.recent = { message: '已重新核实行程与行囊，下一轮按当前需要重新安排', rewards: [], at: state.now };
+  return 'resolved';
+}
+
+// Each action is reconciled independently. Missing replies never grant credit.
+// Retire ambiguous attempts after independent reads, preserving the target fence.
+function reconcile(ctx, state, direct) {
+  const { record } = ctx;
+  let changed = false;
+  let resolved = false;
+  const purchase = record.replenishment;
+  if (purchase && (stock(state, purchase.food) > purchase.before || state.start > purchase.at)) {
+    delete record.replenishment;
+    changed = true;
+  }
+  for (const [key, hold] of Object.entries(record.holds)) {
+    const age = state.now - hold.at;
+    const reply = direct?.key === key ? direct.reply : null;
+    let result = checkedReceipt(record, state, key, hold, reply);
+    if (!result && age >= 30 && state.now - (hold.checked || 0) >= 30) {
+      hold.checks++;
+      hold.checked = state.now;
+      changed = true;
+      if (age >= 120 && hold.checks >= 2) {
+        stopUnverified(record, key, hold);
+        result = { message: `${labels[key]}未取得完成凭据，已停止重复提交并保留其他任务` };
+      }
+    }
+    if (!result) continue;
+    delete record.holds[key];
+    record.seq++;
+    record.recent = { rewards: [], ...result, at: state.now };
+    changed = true;
+    resolved = true;
+  }
+  if (!direct && !Object.keys(record.holds).length) {
+    const home = state.guardKnown && state.stage === 'home' && !state.starter
+      && state.dogs.some(d => d.state === 'idle');
+    const hasFood = state.foods.some(row => row.unlocked && row.count > 0);
+    const checks = [
+      reconsider(record, state, 'stoppedInitial', 1800, state.starter && state.stage === 'home'
+        && initialStock(state) === record.stoppedInitial?.total),
+      reconsider(record, state, 'replenishment', 86400, record.replenishment?.automatic && home && !hasFood),
+      reconsider(record, state, 'stoppedStart', 6 * 3600, home && hasFood),
+      reconsider(record, state, 'stoppedTrip', 1800, state.hasSettlement && state.settlementKey === record.stoppedTrip?.key),
+    ];
+    if (checks.some(Boolean)) changed = true;
+    if (checks.includes('resolved')) resolved = true;
+  }
+  if (changed) ctx.save();
+  return resolved;
+}
+
+module.exports = { labels, reconcile, initialStock, stock };

@@ -143,6 +143,7 @@ test('real unified scheduling converts a long nap to protection and resumes at i
     ranchScheduler: { isRunning: () => ranchBusy, getRanchSchedule: () => ({ farmAt: Infinity, helpAt: Infinity, stealAt: Infinity }), farmTurnEnded() {} },
     pauseRemainMsNow: () => Math.max(0, protectedUntil - now),
     getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
+    getIdleProtectionUntil: () => protectedUntil, friendSyncPaused: false,
     setIdleProtectionUntil: n => { protectedUntil = n; }, planIdleProtection: protection.planIdleProtection,
     ownHarvestDueAt: () => 0, resolveStealDueAt: () => now + 3600_000,
     nextIdleHorizonMs: () => 3600_000, effectiveWakeBeforeMs: () => 600_000,
@@ -159,6 +160,17 @@ test('real unified scheduling converts a long nap to protection and resumes at i
   assert.equal(scheduled.delay, 180_000); assert.equal(protectedUntil, now + 180_000);
   assert.equal(ran, 0); now += 180_000;
   await scheduled.fn(); assert.equal(ran, 1); assert.equal(scheduled.delay, 8000);
+  let trip = 0;
+  protectedUntil = now + 180000;
+  const arrival = now + 3000;
+  ctx.nextActivityRewardsAt = () => trip ? Infinity : arrival;
+  ctx.onTimer_shop_travel = async () => { trip++; };
+  ctx.scheduleUnifiedNextTick();
+  assert.equal(scheduled.delay, 3000);
+  now = arrival;
+  await scheduled.fn();
+  assert.equal(trip, 1);
+  assert.equal(scheduled.delay, 8000);
 });
 
 test('auto feeding wakes idle protection at its own deadline and waits for a manual pause', async () => {

@@ -188,7 +188,7 @@ test('local client version evidence compares configured and authoritative connec
   try {
     fs.writeFileSync(path.join(h.dir,'store.json'),JSON.stringify({systemConfig:{clientVersion:target},unrelatedPrivateNote:'fixture-do-not-export'}),{mode:0o600});
     config.clientVersion='1.13.0.5_20260723';const old=await h.read();assert.equal(h.calls.length,6);
-    assert.equal(old.sources.clientVersion.currentVersion,'1.13.0.5_20260723');assert.equal(old.sources.clientVersion.configuredVersion,target);assert.equal(old.sources.clientVersion.synchronized,false);assert.equal(old.sources.clientVersion.outdated,true);assert.equal(old.sources.clientVersion.latestVersion,'1.18.0.6_20261201');
+    assert.equal(old.sources.clientVersion.currentVersion,'1.13.0.5_20260723');assert.equal(old.sources.clientVersion.configuredVersion,target);assert.equal(old.sources.clientVersion.synchronized,false);assert.equal(old.sources.clientVersion.outdated,true);assert.equal(old.sources.clientVersion.latestVersion,target);
     assert.doesNotMatch(JSON.stringify(old),/fixture-do-not-export/);
     const pending=digestService.recordUpdateDigest(h.dir,{scannedAt:1800000000000,online:{gameUpdateEvidence:old}},'a'.repeat(32));
     assert.ok(pending.unreviewed.some(row=>row.source==='clientVersion'));

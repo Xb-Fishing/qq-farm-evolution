@@ -42,7 +42,7 @@ function logActivityAction(action, count) {
 }
 const queryTimes = new Map();
 const CONTROL_LABELS = {
-  dog_auto_feed: '守卫犬自动喂食', farm: '农场巡查', harvest: '自动收获', plant: '自动种植', task: '任务领奖', sell: '自动出售',
+  dog_auto_feed: '守卫犬自动喂食', dog_auto_supply: '狗粮礼包补购', farm: '农场巡查', harvest: '自动收获', plant: '自动种植', task: '任务领奖', sell: '自动出售',
   friend: '好友巡查', friend_steal: '好友偷菜', friend_help: '好友帮助', friend_bad: '好友捣乱',
   friend_golden_bug: '好友黄金虫', friend_help_exp_limit: '帮助经验限制', farm_push: '土地推送响应',
   land_upgrade: '土地升级', golden_bug_clear: '清理黄金虫', fertilizer_gift: '化肥道具填充',

@@ -13,7 +13,7 @@ test('strict version envelope rejects unrelated data, stale changed versions and
  for(const value of [{...envelope(),accountId:'other'},{...envelope(),platform:'qq'},{...envelope(),schema:2},{...envelope(),serverUrl:'untrusted'},{...envelope(),revision:-1},{...envelope(),clientVersion:'arbitrary'}]) assert.throws(()=>prepareClientRuntime(value,context),/校验/);
  assert.throws(()=>prepareClientRuntime(envelope(1,'1.17.0.1_20261108'),context),{code:'SESSION_CLIENT_VERSION_STALE'});
  assert.equal(prepareClientRuntime(undefined,context),null);
- assert.equal(prepareClientRuntime(envelope(21),{...context,currentVersion:'1.18.0.8_20300101'}).apply,false,'server upgrade is not downgraded');
+ assert.equal(prepareClientRuntime(envelope(21),{...context,currentVersion:'1.19.0.1_20300101'}).apply,false,'server upgrade is not downgraded');
  assert.ok(compareClientVersions('1.16.3.8_20261028',old)>0);assert.equal(compareClientVersions('1.16.3_20261028','1.16.3.0_20261028'),0);
 });
 async function adapterFixture(savedVersion=old, platform='wx'){
@@ -27,7 +27,7 @@ async function adapterFixture(savedVersion=old, platform='wx'){
  const adapter=await mod.exports.createSessionGameAdapter({account});return{adapter,config,calls,socket,fail:value=>{fail=value;},network};
 }
 test('native adapter loads saved version before login and normal config_sync updates only version after successful store application',async()=>{
- const newer='1.18.1.1_20261210';
+ const newer='1.19.0.1_20300101';
  const f=await adapterFixture('1.15.0.1_20261001');assert.equal(f.config.CONFIG.clientVersion,target);f.calls.length=0;
  try{f.fail(true);assert.throws(()=>f.adapter.syncConfig({__clientRuntime:envelope(10)}),/store failure/);assert.equal(f.config.CONFIG.clientVersion,target);
  f.fail(false);const applied=f.adapter.syncConfig({__clientRuntime:envelope(9,newer),automation:{task:false}});assert.equal(f.config.CONFIG.clientVersion,newer);assert.deepEqual(f.calls.map(row=>row[0]),['store','version']);assert.equal(f.network.getWs(),f.socket);assert.equal(f.adapter.syncConfig({__clientRuntime:envelope(10,newer),automation:{task:false}}).__revision,applied.__revision,'metadata-only refresh does not invalidate ordinary game requests');
@@ -48,9 +48,12 @@ test('real manager snapshot includes configured version bound to the account; no
 
 test('version rejection and platform-specific defaults are kept distinct', () => {
  const { configuredClientVersion, isVersionKickout } = require('../src/runtime/client-runtime-version');
- assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.0.6_20261201');
- // 微信界面显示 1.18.0.7，连接参数必须换成带构建日期的协议串。
- assert.equal(configuredClientVersion('wx', {platform:'wx',clientVersion:'1.18.0.7'}), '1.18.0.6_20261201');
+ assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.1.14_20261210');
+ for (const platform of ['qq', 'wx']) {
+  assert.equal(configuredClientVersion(platform, { platform, clientVersion: '1.18.0.6_20261201' }), '1.18.1.14_20261210');
+ }
+ // 兼容旧版设置中保存的界面版本。
+ assert.equal(configuredClientVersion('wx', {platform:'wx',clientVersion:'1.18.0.7'}), '1.18.1.14_20261210');
  assert.equal(configuredClientVersion('qq', {platform:'wx',clientVersion:'1.18.0.7'}), platformVersion('qq'));
  assert.equal(isVersionKickout(10,''), true);
  assert.equal(isVersionKickout(undefined,'客户端版本过低，请升级到最新版本。'), true);
@@ -59,7 +62,8 @@ test('version rejection and platform-specific defaults are kept distinct', () =>
 
 test('QQ first login upgrades old installations and honors a newer QQ build across manager and physical host', async () => {
  const { configuredClientVersion } = require('../src/runtime/client-runtime-version');
- const current = '1.18.0.6_20261201', newer = '1.18.1.1_20261210';
+ const current = '1.18.1.14_20261210';
+ const newer = '1.19.0.1_20300101';
  for (const saved of [null, { clientVersion: old }, { platform: 'qq', clientVersion: '1.17.0.4_20261117' },
    { platform: 'qq', clientVersion: '1.18.0.7' }, { platform: 'wx', clientVersion: newer }])
    assert.equal(configuredClientVersion('qq', saved), current);

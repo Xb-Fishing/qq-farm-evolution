@@ -68,7 +68,8 @@ function registerFixture(t, load) {
     getAccountIdFromRequest: req => req.accountId,
     canAccessAccount: (_req, id) => status.authorized && ['fixture-a', 'fixture-b'].includes(id),
     provider: {
-      getStatus: () => ({ connection: { connected: status.connected } }),
+      getStatus: id => ({ connection: { connected: status.connected }, ranchClaimedGiftDay: status.claimed,
+        ranchStateRevision: status.revisions?.[id] }),
       isAccountRunning: () => status.running,
       getGamePanelReadScope: id => resolveScope(id),
       getRanchFriend: (...args) => {
@@ -412,4 +413,47 @@ test('cancel validates the account and confirmation and delegates only to its ru
   f.status.connected = true;
   assert.equal((await f.state(id)).body.upstreamCached, false);
   assert.equal((await f.state('fixture-b')).body.upstreamCached, true);
+});
+
+test('current owner claim immediately supersedes a ready cache without changing the cached snapshot', async t => {
+  const { ranchDay } = require('../src/services/ranch-model');
+  const offer = { ok: true, data: { serverTime: Date.now(), mallGift: { status: 'ready', reward: { count: '5' } } } };
+  const f = registerFixture(t, () => offer);
+  const read = () => f.state('fixture-a', { view: 'mallGift' });
+  assert.equal((await read()).body.data.mallGift.status, 'ready');
+  f.status.claimed = ranchDay(offer.data.serverTime);
+  assert.equal((await read()).body.data.mallGift.status, 'claimed');
+  f.status.claimed = ranchDay(offer.data.serverTime - 86400000);
+  assert.equal((await read()).body.data.mallGift.status, 'ready');
+  assert.equal(f.reads.length, 1);
+});
+
+test('automatic stocking retires stale lists and in-flight results for only the updated account', async t => {
+  const started = deferred();
+  const pending = deferred();
+  let delay = false;
+  const f = registerFixture(t, async (id) => {
+    if (delay) {
+      delay = false;
+      started.resolve();
+      return pending.promise;
+    }
+    return { ok: true, data: { count: f.status.revisions?.[id] ? 5 : 0 } };
+  });
+  const read = (id = 'fixture-a', view = 'animals') => f.state(id, { view });
+  assert.equal((await read()).body.data.count, 0);
+  assert.equal((await read('fixture-b')).body.data.count, 0);
+  assert.equal((await read()).body.upstreamCached, true);
+  delay = true;
+  const old = read('fixture-a', 'shop');
+  await started.promise;
+  f.status.revisions = { 'fixture-a': 12345 };
+  assert.equal((await read()).body.data.count, 5);
+  assert.equal((await read('fixture-a', 'shop')).body.data.count, 5);
+  pending.resolve({ ok: true, data: { count: 0 } });
+  assert.equal((await old).status, 409);
+  assert.equal((await read('fixture-a', 'shop')).body.data.count, 5);
+  assert.equal((await read()).body.upstreamCached, true);
+  assert.equal((await read('fixture-b')).body.upstreamCached, true);
+  assert.equal(f.reads.length, 5);
 });

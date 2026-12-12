@@ -139,8 +139,10 @@ function vacancies(state, type) {
     if (!room.active || !ranch || ranch.husbandryType !== type || !Number.isSafeInteger(ranch.capacity)
       || !Number.isSafeInteger(ranch.count) || ranch.capacity <= 0 || ranch.count < 0 || ranch.count > ranch.capacity
       || ranch.animals.length !== ranch.count || new Set(ranch.animals.map(animal => animal.id)).size !== ranch.count) return null;
-    if ([1, 2].includes(room.upgradeState) && !room.upgrade?.canComplete) continue;
-    if (!room.upgrade?.canComplete && (room.upgradeState !== 0 || (room.upgradeEndTime !== '0' && room.upgradeEndTime !== null))) return null;
+    // Upgrade eligibility governs changing levels, not using an active room.
+    // Only count the live stalls. Never project the next level's capacity.
+    if (![0, 1, 2].includes(room.upgradeState)) return null;
+    if (room.upgradeState !== 0 && room.capacity > 0 && room.capacity !== ranch.capacity) return null;
     ready = true;
     if (ranch.capacity > ranch.count) open.push({ id: room.id, count: BigInt(ranch.capacity - ranch.count) });
   }
@@ -159,7 +161,8 @@ function cubNeed(policy, state, type, useLiveBudget = false) {
   const occupancy = vacancies(state, type);
   if (!occupancy) return { reason: 'facility_unconfirmed' };
   const { open: rooms, ready } = occupancy;
-  if (!rooms.length) return { reason: ready ? 'full' : 'no_facility' };
+  if (!rooms.length) return { reason: ready ? 'full'
+    : state.facilities.some(room => room.moduleType === type + 5) ? 'facility_inactive' : 'no_facility' };
   const amounts = availableCubs(state, type);
   const free = rooms.reduce((total, room) => total + room.count, 0n);
   const reserve = id => !useLiveBudget && (stockEnabled(policy, type) || policy.placeEnabled && policy.cubId === id)
@@ -293,10 +296,10 @@ function emptyFeedMachines(machines) {
   const deficits = [];
   let ready = false;
   for (const machine of machines) {
-    if (machine.state === 2 || machine.state === 3 || ([1, 2].includes(machine.upgradeState) && !machine.upgrade?.canComplete)) continue;
+    if (machine.state === 2 || machine.state === 3) continue;
     const feed = machine.feed;
     // A default-decoded empty submessage also has count zero. Require a real status before refilling zero.
-    if (!machine.active || (machine.upgradeState !== 0 && !machine.upgrade?.canComplete) || !feed
+    if (!machine.active || ![0, 1, 2].includes(machine.upgradeState) || !feed
       || !Number.isSafeInteger(machine.capacity) || machine.capacity <= 0
       || !Number.isSafeInteger(feed.count) || feed.count < 0 || feed.count > machine.capacity
       || (feed.count === 0 && (!Number.isSafeInteger(feed.status) || feed.status <= 0)))

@@ -539,6 +539,18 @@ async function onTimer_sweet_potato_automation() {
         }
     }
 }
+async function onTimer_shop_travel() {
+    const ws = getWs();
+    const current = () => {
+        const auto = getAutomation();
+        return canRunRanchAutomation() && ws === getWs() && ws?.readyState === 1
+            && !farmTaskRunning && !stealTaskRunning && !isFarmSummaryReadActive()
+            && !(auto.farm && auto.harvest && ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS))
+            && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
+    };
+    await require('../services/shop-travel-actions').tick(current);
+}
+
 function startRanchAutomationTimer() {
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     retireRanchInterval();
@@ -928,6 +940,13 @@ async function runOwnHarvestStrike() {
         // 快照在执行前已被其他收获更新：只按新的墙钟重新武装，不报假成功。
         armOwnHarvestGuard();
     } catch (err) {
+        // A normal farm check can already own this harvest. No second RPC was
+        // sent. Keep the backoff unless its result already moved the deadline.
+        if (err?.code === 'OWN_FARM_BUSY') {
+            if (ownHarvestDueAt() === dueAt) scheduleOwnHarvestRetry();
+            else armOwnHarvestGuard();
+            return;
+        }
         const now = Date.now();
         if (now - lastOwnHarvestFailureLogAt > 5000) {
             lastOwnHarvestFailureLogAt = now;
@@ -1188,7 +1207,7 @@ function pauseRemainMsNow() {
 }
 
 function nextActivityRewardsAt() {
-    return Infinity; // The expired season has no automatic deadline.
+    return require('../services/shop-travel-actions').nextAt?.() ?? Infinity;
 }
 
 async function runUnifiedTick(onPatrol) {
@@ -1261,8 +1280,9 @@ function scheduleUnifiedNextTick() {
     const activityAt = nextActivityRewardsAt(now);
     const checks = farmCheckTimes(now);
     const helpAt = nextHelpDispatchAt(checks);
-    if (checks.dogAt < Infinity && checks.dogAt < getIdleProtectionUntil(now)) {
-        setIdleProtectionUntil(checks.dogAt);
+    const earlier = Math.min(checks.dogAt, activityAt);
+    if (earlier < getIdleProtectionUntil(now)) {
+        setIdleProtectionUntil(earlier);
     }
     let pauseRemain = pauseRemainMsNow();
     if (pauseRemain <= 0 && getFriendQuietHours().idleProtectionEnabled === true) {
@@ -1738,6 +1758,7 @@ async function handleApiCall(msg) {
 
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
+        || ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
         || method === 'getSweetPotatoActivity'
         || method === 'getSweetPotatoReadScope' || method === 'runSweetPotatoTrade'
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
@@ -1773,6 +1794,16 @@ async function handleApiCall(msg) {
                 break;
             case 'feedDog':
                 result = await require('../services/manual-commerce').guardedDogFeeding(args[0]);
+                break;
+            case 'getRareSeedShop':
+            case 'setRareSeedPolicy':
+            case 'getPetTravel':
+            case 'getPetDiaries':
+            case 'setPetTravelPolicy':
+            case 'runPetTravelAction':
+                result = await require('../services/shop-travel-actions').invoke(method, args[0]);
+                if (unifiedSchedulerRunning && !unifiedTickActive && (method.startsWith('set') || method === 'runPetTravelAction'))
+                    scheduleUnifiedNextTick();
                 break;
             case 'getDogReadPanel':
                 result = await require('../services/game-panel-readonly').getDogReadPanel();
@@ -2350,7 +2381,14 @@ function syncStatus() {
     const pauseMs = pauseRemainMsNow();
     stats.nextChecks = nextCheckStatus(now, checks, pauseMs);
     stats.ranchNextChecks = nextCheckStatus(now, checks.ranch, pauseMs);
-    if (connected) stats.ranchDailyEarnings = require('../services/ranch-service').getRanchDailyEarnings();
+    if (connected) {
+        const ranch = require('../services/ranch-service');
+        stats.ranchDailyEarnings = ranch.getRanchDailyEarnings();
+        stats.ranchClaimedGiftDay = ranch.getRanchClaimedGiftDay();
+        stats.ranchStateRevision = ranch.getRanchStateRevision();
+        stats.nextChecks.harvestRemainSec = require('../services/farm').getHarvestRemainSec();
+        stats.ranchNextChecks.harvestRemainSec = ranch.getRanchHarvestRemainSec();
+    }
     stats.automation = getAutomation();
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;
@@ -2447,7 +2485,9 @@ async function onLoginReady() {
         accountId,
         Number(userState.gold || 0),
         Number(userState.exp || 0),
-        Number(userState.coupon || 0)
+        Number(userState.coupon || 0),
+        userState.gid,
+        userState.goldBean
     );
     resetSessionGains();
 
@@ -2581,8 +2621,11 @@ async function onTimer_own_harvest_guard() {
 async function onTimer_unified_next_tick() {
     if (unifiedTickActive) return;
     unifiedTickActive = true;
-    try { await runUnifiedTick(ranchScheduler.offer); }
-    finally {
+    try {
+        await runUnifiedTick(ranchScheduler.offer);
+        if (unifiedSchedulerRunning && loginReady && !friendSyncPaused && nextActivityRewardsAt() <= Date.now())
+            await onTimer_shop_travel();
+    } finally {
         unifiedTickActive = false;
         scheduleUnifiedNextTick();
         ranchScheduler.farmTurnEnded();

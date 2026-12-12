@@ -109,7 +109,7 @@ async function collectGameUpdateEvidence(options = {}) {
       const currentVersion = require('../config/config').CONFIG.clientVersion;
       const platform = require('../config/config').CONFIG.platform || 'qq';
       const versions = require('../runtime/client-runtime-version');
-      const latestVersion = require('../gameConfig/GameClientReference.json').version;
+      const latestVersion = versions.platformVersion(platform);
       let configuredVersion = versions.platformVersion(platform);
       try {
         const file = safeTarget(getDataDir(), path.join(getDataDir(), 'store.json'));

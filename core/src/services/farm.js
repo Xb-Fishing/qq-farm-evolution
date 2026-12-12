@@ -17,6 +17,7 @@ const {
   flushOwnPriorityDeferred,
   getNextMatureInMs,
   getNextMatureDueAtMs,
+  getHarvestRemainSec,
 } = require('./farming-orchestrator');
 
 module.exports = {
@@ -31,6 +32,7 @@ module.exports = {
   flushOwnPriorityDeferred,
   getNextMatureInMs,
   getNextMatureDueAtMs,
+  getHarvestRemainSec,
 
   // 土地分析
   getCurrentPhase,

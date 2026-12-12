@@ -1,0 +1,141 @@
+'use strict';
+
+const { cities, foods } = require('./pet-travel-model');
+const { isInt } = require('./feature-journal');
+
+const rewardsAt = [5, 10, 20, 30, 40];
+const specialties = [140101011, 140101021, 140102011, 140102021, 140103021, 140103011, 140104011, 140104021, 140105021, 140105011];
+const speeds = { 90001: 1, 90002: 1, 90003: 2, 90011: 2, 90021: 5, 90031: 5 };
+const travelPass = 2026122501;
+const hidden = 4010601;
+
+const routes = foods.map(([id, , city], i) => {
+  const start = 1700001 + Math.floor(i / 2) * 4;
+  const side = i % 2;
+  const cards = [specialties[i], specialties[i] + 1, start + side, start + 1 + side, start + 2 + side];
+  return { id, city, cards, side, start, adjacent: foods[i ^ 1][2] };
+});
+const bookIds = new Set(routes.flatMap(row => row.cards));
+
+function mapOf(data) {
+  const visits = {};
+  for (const row of data?.cities || []) {
+    const id = Number(row.city);
+    if (!cities[id]) continue;
+    const visited = Number(row.visits) || (Number(row.at) > 0 ? 1 : 0);
+    if (isInt(visited)) visits[id] = visited;
+  }
+  return visits;
+}
+
+function albumOf(data) {
+  const album = data?.albums?.find(row => Number(row.book) === 1);
+  const cards = [...new Set((data?.cards || []).filter(row => Number(row.count) > 0 || Number(row.acquired) > 0)
+    .map(row => Number(row.id)).filter(id => bookIds.has(id)))];
+  const claimed = (album?.claimed || []).map(Number);
+  const pending = album && Array.isArray(album.claimed)
+    ? rewardsAt.map((target, i) => ({ target, id: i + 1 })).filter(row => row.target <= cards.length && !claimed.includes(row.id))
+    : [];
+  return { cards, pending, claimed, known: !!album };
+}
+
+function passOf(data, now) {
+  const group = data?.groups?.find(row => Number(row.info?.id) === 2026122500);
+  const node = group?.children?.find(row => Number(row.info?.id) === travelPass);
+  if (!node?.pass) return null;
+  const info = node.info;
+  const starts = Number(info.starts);
+  const ends = Number(info.ends);
+  if (Number(info.group) !== 2026122500 || Number(node.pass.kind) !== 2 || ![1, 3].includes(Number(info.status))
+    || !isInt(starts, 1) || !isInt(ends, starts + 1) || now < starts || now >= ends) return null;
+  const tiers = node.pass.tiers || [];
+  const pending = tiers.filter(tier => Number(tier.state) === 2 && !tier.claimed && tier.free?.length)
+    .map(tier => Number(tier.id)).filter(id => isInt(id, 1));
+  return { id: travelPass, level: Number(node.pass.level || 0), score: String(node.pass.score || '0'), ends,
+    pending, claimed: tiers.filter(t => t.claimed || Number(t.state) === 3).map(t => Number(t.id)) };
+}
+
+// The city-specific cards and event cards overlap between paired destinations.
+// Use the food weights for route priority, not as a promised arrival percentage.
+function preferredFood(options, progress) {
+  const cards = new Set(progress?.album?.cards || []);
+  const visits = progress?.visits || {};
+  const needs = new Map(routes.map(route => {
+    const missing = route.cards.filter(id => !cards.has(id)).length;
+    const count = visits[route.city] || 0;
+    return [route.city, { missing, count, priority: (!count ? 100 : 0) + missing * 10 + 6 / (1 + count) }];
+  }));
+  return options.map(food => {
+    const route = routes.find(row => row.id === food.id);
+    const city = needs.get(route.city);
+    const other = needs.get(route.adjacent);
+    const score = 7 * city.priority + 3 * other.priority + (route.side ? 2 : 0) + Math.min(10, food.count) / 10;
+    return { food, route, score, missing: city.missing, visits: city.count };
+  }).sort((a, b) => b.score - a.score || a.food.id - b.food.id)[0];
+}
+
+function chooseToy(toys, route, progress) {
+  const available = id => toys.find(toy => toy.id === id && toy.count > 0);
+  if (progress?.visits && !progress.visits[hidden] && available(70110000)) return available(70110000);
+  const cards = new Set(progress?.album?.cards || []);
+  const exclusive = route.side ? 70110001 : 70110008;
+  if (!cards.has(route.start + (route.side ? 3 : 0)) && available(exclusive)) return available(exclusive);
+  if (!cards.has(route.start + 1) || !cards.has(route.start + 2)) {
+    const shared = available(70110004) || available(70110003);
+    if (shared) return shared;
+  }
+  return [exclusive, 70110004, 70110003].map(available).find(Boolean) || null;
+}
+
+function chooseDog(dogs, toy, level, lastDog) {
+  function rating(dog) {
+    const hiddenTrip = toy?.id === 70110000;
+    const hiddenSkill = dog.id === 90031 && hiddenTrip;
+    const earnsExp = [90002, 90011, 90031].includes(dog.id) && level < 21;
+    const improvesEvents = dog.id === 90021 && !!toy && !hiddenTrip;
+    return (speeds[dog.id] || 0) * 2 + (hiddenSkill ? 30 : 0) + (improvesEvents ? 12 : 0)
+      + (earnsExp ? 4 : 0) + (dog.id === lastDog ? 0 : 1);
+  }
+  return dogs.filter(dog => dog.state === 'idle').sort((a, b) => rating(b) - rating(a) || a.id - b.id)[0];
+}
+
+function smartPlan(record, panel, gold) {
+  const progress = record.progress;
+  const wait = reason => ({ reason });
+  if (panel.canInitial) return { action: 'initial', reason: '先领取免费的初始行囊' };
+  if (panel.starter) return wait('正在核对免费初始行囊，领取前不会购买补给或派出宠物');
+  if (panel.canClaim) return { action: 'letter', reason: '有新来信，先收取奖励' };
+  if (panel.canSettle) return { action: 'settle', reason: '宠物已归家，先结算本次游历' };
+  if (panel.stage === 'preparing') return wait('已收拾好行囊，正在等待启程');
+  if (panel.stage === 'traveling') return wait('途中自动收信，归家后结算并安排下一趟');
+  if (panel.stage === 'returning') return wait('正在同步归家行程');
+  if (!panel.guardKnown) return wait('稍后核对守卫犬，保留当前守卫');
+  if (!panel.canStart) return wait('正在核对上一趟行程与行囊');
+  if (!panel.dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
+  const options = panel.foods.filter(row => row.unlocked && row.count > 0);
+  if (!options.length) {
+    const cheap = panel.foods.filter(row => row.order && row.unlocked);
+    if (!cheap.length) return wait('行囊已空，等候金币食物上架');
+    if (!panel.canBuy || record.replenishment) return wait('正在核对自动补给，暂不重复下单');
+    const affordable = cheap.filter(row => row.order.price <= record.policy.dailyGold - record.spent);
+    if (!affordable.length) return wait('今日金币补给额度不足，有库存或明日额度恢复后继续');
+    const wallet = gold();
+    const safe = affordable.filter(row => wallet.known && BigInt(wallet.amount) >= BigInt(row.order.price));
+    if (!safe.length) return wait('金币余额不足或暂时不可读，稍后再检查');
+    const { food } = preferredFood(safe, progress);
+    return { action: 'buy', foodId: food.id, count: 1, cost: food.order.price, city: food.destination,
+      reason: `行囊已空，用 ${food.order.price} 金币补充一份${food.name}，优先探索${food.destination}` };
+  }
+  const { food, route, missing, visits } = preferredFood(options, progress);
+  const toy = chooseToy(panel.toys, route, progress);
+  const dog = chooseDog(panel.dogs, toy, panel.level, record.lastDog);
+  const secret = toy?.id === 70110000;
+  const city = secret ? cities[hidden] : food.destination;
+  const goal = secret ? '用绣花探索秘密地点'
+    : progress?.visits && !visits ? `优先探索尚未到访的${city}`
+      : progress?.album?.known && missing ? `${city}还缺 ${missing} 张相关明信片` : `用现有食物探索${city}`;
+  return { action: 'start', city, dogId: dog.id, foodId: food.id, toyId: toy?.id || 0, count: 1,
+    reason: `${goal}，派${dog.name}带上${food.name}${toy ? `和${toy.name}` : ''}` };
+}
+
+module.exports = { smartPlan, mapOf, albumOf, passOf, travelPass, rewardsAt };

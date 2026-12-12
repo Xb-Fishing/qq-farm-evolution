@@ -497,7 +497,7 @@ test('an inbound blackhole after a healthy heartbeat reproduces50/75/100s withou
 async function settle(predicate) { for (let i = 0; i < 100 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve)); }
 
 test('client 1.15+ logs in with PlayerLogin and enters the farm scene before business', () => fixture(async h => {
-  h.config.clientVersion = '1.18.0.6_20261201';
+  h.config.clientVersion = require('../src/runtime/client-runtime-version').platformVersion('wx');
   h.setReplies(frame => {
     if (frame.meta.method_name === 'PlayerLogin') {
       return h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 }, time_now_millis: baseNow });
@@ -516,7 +516,7 @@ test('client 1.15+ logs in with PlayerLogin and enters the farm scene before bus
   // 微信独立 Code 不携带入口场景，渠道标记保持微信小游戏。
   assert.equal(login.scene_id, undefined);
   assert.equal(login.report_data.minigame_channel, 'other');
-  assert.equal(login.device_info.client_version, '1.18.0.6_20261201');
+  assert.equal(login.device_info.client_version, '1.18.1.14_20261210');
   const scene = h.protoCalls.find(call => call.name === 'PlayerSceneLoginRequest').value;
   assert.equal(scene.global_scene_id, 1);
   assert.ok(h.logs.some(row => /农场场景登录完成/.test(row.message)), 'scene login is confirmed before business');
@@ -555,7 +555,7 @@ test('QQ reuses the upgraded build in the socket URL, PlayerLogin and heartbeat 
   h.config.platform = 'qq';
   h.config.tsdkAceEnabled = true;
   h.config.clientVersion = configuredClientVersion('qq', { platform: 'qq', clientVersion: '1.17.0.4_20261117' });
-  const build = '1.18.0.6_20261201';
+  const build = '1.18.1.14_20261210';
   h.setDeviceProtocol({ enabled: true, deviceBrand: 'fixture', deviceModel: 'fixture' });
   h.network.connect('SYNTHETIC_ONLY', () => {});
   const socket = h.getSockets().at(-1);

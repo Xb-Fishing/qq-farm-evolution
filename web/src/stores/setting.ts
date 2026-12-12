@@ -33,6 +33,7 @@ export interface AutomationConfig {
   land_upgrade?: boolean
   friend?: boolean
   dog_auto_feed?: boolean
+  dog_auto_supply?: boolean
   task?: boolean
   milk_tea_auto_rewards?: boolean
   milk_tea_auto_seeds?: boolean

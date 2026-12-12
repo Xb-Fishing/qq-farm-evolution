@@ -7,6 +7,7 @@ import ConfirmModal from '@/components/ConfirmModal.vue'
 import MallGoodsCard from '@/components/shop/MallGoodsCard.vue'
 import MysteryGoodsCard from '@/components/shop/MysteryGoodsCard.vue'
 import PurchaseQuantityModal from '@/components/shop/PurchaseQuantityModal.vue'
+import RareSeedPanel from '@/components/shop/RareSeedPanel.vue'
 import ShopAccountHeader from '@/components/shop/ShopAccountHeader.vue'
 import ShopTabToolbar from '@/components/shop/ShopTabToolbar.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -25,7 +26,8 @@ const router = useRouter()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const { status } = storeToRefs(statusStore)
 const { seeds, pets, decorations, mallGoods, mysteryOffer, monthCard, recharge } = storeToRefs(shop)
-const tab = ref<'seed' | 'pet' | 'decoration' | 'mall' | 'mystery'>('seed')
+const rarePanel = ref<InstanceType<typeof RareSeedPanel> | null>(null)
+const tab = ref<'seed' | 'rare' | 'pet' | 'decoration' | 'mall' | 'mystery'>('seed')
 const zone = ref('featured')
 const ascending = ref(true)
 const busy = ref(false)
@@ -41,10 +43,10 @@ const gold = computed(() => status.value?.status?.gold ?? null)
 const coupon = computed(() => status.value?.status?.coupon ?? null)
 const bean = computed(() => status.value?.status?.goldBean ?? shop.userGoldBean)
 const diamond = computed(() => status.value?.status?.diamond ?? shop.userDiamond)
-const loading = computed(() => shop.loading || shop.petLoading || shop.decorationLoading || shop.mallLoading || shop.mysteryLoading || shop.extraLoading)
+const loading = computed(() => tab.value === 'rare' ? !!rarePanel.value?.busy : shop.loading || shop.petLoading || shop.decorationLoading || shop.mallLoading || shop.mysteryLoading || shop.extraLoading)
 const rows = computed<any[]>(() => tab.value === 'seed' ? [...seeds.value].sort((a, b) => ascending.value ? a.seedLevel - b.seedLevel : b.seedLevel - a.seedLevel) : tab.value === 'pet' ? pets.value : decorations.value)
 const mallRows = computed(() => mallGoods.value.filter(item => (item.zone || 'unknown') === zone.value && (!item.endTime || nowSeconds.value < item.endTime)))
-const error = computed(() => tab.value === 'seed' ? shop.error : tab.value === 'pet' ? shop.petError : tab.value === 'decoration' ? shop.decorationError : tab.value === 'mall' ? ['monthcard', 'recharge'].includes(zone.value) ? shop.extraError : shop.mallError : shop.mysteryError)
+const error = computed(() => tab.value === 'rare' ? '' : tab.value === 'seed' ? shop.error : tab.value === 'pet' ? shop.petError : tab.value === 'decoration' ? shop.decorationError : tab.value === 'mall' ? ['monthcard', 'recharge'].includes(zone.value) ? shop.extraError : shop.mallError : shop.mysteryError)
 const zones = computed(() => [{ key: 'featured', title: '特惠（限时）' }, { key: 'packages', title: '礼包' }, { key: 'monthcard', title: '月卡' }, { key: 'recharge', title: '充值' }, ...(mallGoods.value.some(row => !row.zone) ? [{ key: 'unknown', title: '未核实分类' }] : [])])
 function invalidate() {
   generation++
@@ -71,6 +73,10 @@ async function refresh() {
   const account = String(currentAccountId.value || '')
   if (!account)
     return
+  if (tab.value === 'rare') {
+    await rarePanel.value?.refresh()
+    return
+  }
   if (tab.value === 'mall' && ['monthcard', 'recharge'].includes(zone.value))
     await shop.fetchMallExtra(account, zone.value as 'monthcard' | 'recharge')
   else
@@ -161,7 +167,7 @@ watch(currentAccountId, () => {
   refreshSettings(String(currentAccountId.value || ''))
 })
 watch(() => route.query.tab, (value) => {
-  if (['seed', 'pet', 'decoration', 'mall', 'mystery'].includes(String(value)))
+  if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(value)))
     tab.value = value as typeof tab.value
 })
 onMounted(() => {
@@ -170,7 +176,7 @@ onMounted(() => {
     if (selection.value?.item.endTime && nowSeconds.value >= selection.value.item.endTime)
       invalidate()
   }, 1000)
-  if (['seed', 'pet', 'decoration', 'mall', 'mystery'].includes(String(route.query.tab)))
+  if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(route.query.tab)))
     tab.value = route.query.tab as typeof tab.value
   refresh()
   refreshSettings(String(currentAccountId.value || ''))
@@ -195,10 +201,11 @@ onUnmounted(() => {
         <p v-if="error" role="alert" class="break-words rounded-lg bg-red-50 p-3 text-red-700 dark:bg-red-900/30 dark:text-red-200">
           {{ error }}；可刷新，保留上次可用数据。
         </p>
-        <p v-if="loading" role="status" class="text-sm text-gray-500 dark:text-gray-300">
+        <p v-if="loading && tab !== 'rare'" role="status" class="text-sm text-gray-500 dark:text-gray-300">
           正在读取商品状态…
         </p>
-        <template v-if="tab === 'mall'">
+        <RareSeedPanel v-if="tab === 'rare'" :key="String(currentAccountId)" ref="rarePanel" :account-id="String(currentAccountId)" />
+        <template v-else-if="tab === 'mall'">
           <nav aria-label="商城分类" class="flex flex-wrap gap-2">
             <BaseButton v-for="entry in zones" :key="entry.key" :variant="zone === entry.key ? 'primary' : 'outline'" :aria-pressed="zone === entry.key" @click="zone = entry.key">
               {{ entry.title }}

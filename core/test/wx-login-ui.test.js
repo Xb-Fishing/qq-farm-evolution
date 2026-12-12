@@ -308,7 +308,7 @@ function dashboardHarness() {
         } },
         '@/components/ui/BaseButton.vue': stub, '@/components/ui/BaseInput.vue': stub,
         '@/components/ui/BaseSelect.vue': stub, '@/components/AccountModal.vue': stub,
-        '@/components/SessionRuntimeStatus.vue': stub, '@/components/CheckCountdowns.vue': stub,
+        '@/components/SessionRuntimeStatus.vue': stub, '@/components/CheckCountdowns.vue': stub, '@/components/DailyEarnings.vue': stub,
         '@/utils/duration': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/duration.ts'), 'utf8'), {}),
         '@/stores/account': { useAccountStore },
         '@/stores/bag': { useBagStore },

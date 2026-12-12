@@ -24,7 +24,8 @@ async function openDog() {
   await store.loadUpdate('dog', props.accountId)
 }
 watch(() => [props.openGuardDog, props.accountId] as const, ([open, account]) => {
-  if (open && account) void openDog()
+  if (open && account)
+    void openDog()
 }, { immediate: true })
 const feeding = ref<{ account: string, itemId: number, name: string, quoteFingerprint: string, operationId: string } | null>(null)
 let feedingTrigger: HTMLElement | null = null

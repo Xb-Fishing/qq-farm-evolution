@@ -77,11 +77,13 @@ test('the ranch tab distinguishes balances, progress and daily receipts, includi
   const show = (snapshot, liveEarnings = null) => h.render(h.vue.h(component, { snapshot, liveEarnings }), root);
   const snap = { level: 3, exp: '160', currentExp: '0', neededExp: '125',
     currencies: [{ id: '1007', total: '9007199254740993' }, { id: '1008', total: '41' }],
-    dailyEarnings: { day: '2026-12-10', revision: 4, amounts: { 1001: '19', 1005: '0', 1007: '1', 1008: '2', 7002: '3' } } };
+    dailyEarnings: { day: '2026-12-10', revision: 4, amounts: { 1001: '19', 1005: '0', 1007: '1', 1008: '2', 1102: '30601', 7002: '3' },
+      yesterday: { day: '2026-12-09', revision: 2, amounts: { 1102: '9010' } } } };
   show(snap);
   const text = h.textOf(root).replace(/\s+/g, '');
-  for (const expected of ['0/125', '金券余额9007199254740993', '松果余额41', '2026-12-10', '金币19', '金豆0', '金券1', '松果2', '便便3'])
+  for (const expected of ['0/125', '金券余额9007199254740993', '松果余额41', '2026-12-10', '今日经验30,601昨日9,010', '金券1', '松果2', '便便3'])
     assert.ok(text.includes(expected), expected);
+  assert.doesNotMatch(text, /金币|金豆/);
   const bar = h.findAll(root, node => node.tag === 'progress')[0];
   assert.equal(bar.props.max, 125);
   assert.equal(bar.props.value, 0);
@@ -102,8 +104,8 @@ test('the ranch tab distinguishes balances, progress and daily receipts, includi
 test('农场和牧场倒计时使用各自的时间及成熟提示，并与当前账号同步', async () => {
   const store = h.vue.reactive({ currentStatusReady: true, statusReceivedAt: Date.now(), status: {
     connection: { connected: true }, status: { platform: 'qq' },
-    nextChecks: { farmRemainSec: 32, helpRemainSec: 410, stealRemainSec: 266, stealEnabled: true },
-    ranchNextChecks: { farmRemainSec: 19, helpRemainSec: 410, stealRemainSec: 83, stealTimePartial: true, stealEnabled: true },
+    nextChecks: { harvestRemainSec: 3723, farmRemainSec: 32, helpRemainSec: 410, stealRemainSec: 266, stealEnabled: true },
+    ranchNextChecks: { harvestRemainSec: 0, farmRemainSec: 19, helpRemainSec: 410, stealRemainSec: 83, stealTimePartial: true, stealEnabled: true },
   } });
   const resolve = spec => spec === 'vue' ? h.vue : spec === '@/stores/status' ? { useStatusStore: () => store }
     : spec === '@vueuse/core' ? { useIntervalFn() {} } : undefined;
@@ -112,6 +114,8 @@ test('农场和牧场倒计时使用各自的时间及成熟提示，并与当�
   assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Ranch.vue'), 'utf8'), /<CheckCountdowns ranch\s*\/>/);
   const farm = h.makeNode('root'), ranch = h.makeNode('root'); roots.push(farm, ranch);
   h.render(h.vue.h(card), farm); h.render(h.vue.h(card, { ranch: true }), ranch);
+  assert.match(h.textOf(farm), /最近收获.*01:02:03/s);
+  assert.match(h.textOf(ranch), /最近收获.*已到收获时间/s);
   assert.match(h.textOf(farm), /农场.*00:00:32.*帮助.*00:06:50.*偷菜.*00:04:26/s);
   assert.doesNotMatch(h.textOf(farm), /部分好友|偷产物/);
   assert.match(h.textOf(ranch), /牧场.*00:00:19.*帮助.*00:06:50.*偷产物.*00:01:23.*部分好友成熟时刻不可见/s);
@@ -218,7 +222,7 @@ test('每日礼包切换账号及卸载重进时忽略旧目录和确认，取�
   await h.flush();
   oldRead.resolve(giftState({ status: 'ready', reward: giftReward }));
   await h.flush();
-  assert.match(h.textOf(f.root), /礼包状态待确认/);
+  assert.match(h.textOf(f.root), /商城暂未返回完整的领取条件/);
   assert.doesNotMatch(h.textOf(f.root), /无机罐头/);
   assert.equal(giftBadge(f.root), 0);
   assert.equal(button(f.root, '免费领取').props.disabled, true);
@@ -1564,4 +1568,35 @@ test('首页运行日志的牧场筛选展示名单、调度和已确认动作�
   rows.push({tag: '系统', msg: '登录', meta: {module: 'system'}});
   assert.deepEqual(rows.filter(row => matchesRuntimeLogFilter(row, filter)).map(row => row.meta.event), ['ranch_schedule', 'ranch_roster_scan', 'ranch_automation_action']);
   assert.deepEqual(rows.slice(0, 3).map(row => RANCH_LOG_EVENT_LABELS[row.meta.event]), ['调度', '名单核对', '操作回执']);
+});
+
+test('manual timeout follows its own receipt, ignores a mismatched reply and never rolls back a completed check to a cached pending state', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  await h.flush();
+  const held = { id: 'manual-buy', action: 'buy', label: '购买', outcome: 'unknown' };
+  let reads = 0;
+  f.read(async (url, config) => {
+    if (!url.endsWith('/operation'))
+      return { data: { ok: true, data: { ...state(), lastOperation: held } } };
+    assert.equal(config.params.operationId, held.id);
+    assert.equal(config.headers['x-account-id'], 'account-a');
+    reads++;
+    return { data: { ok: true, data: { ...held, id: reads === 1 ? 'different' : held.id, outcome: 'replanned' } } };
+  });
+  await f.store.refresh();
+  await h.flush();
+  t.mock.timers.tick(15000);
+  await h.flush();
+  assert.equal(f.store.blocked, true);
+  t.mock.timers.tick(30000);
+  await h.flush();
+  assert.equal(f.store.blocked, false);
+  assert.equal(f.store.result.outcome, 'replanned');
+  await f.store.refresh();
+  t.mock.timers.tick(600000);
+  await h.flush();
+  assert.equal(f.store.result.outcome, 'replanned');
+  assert.equal(reads, 2);
+  assert.equal(f.posts.length, 0);
 });

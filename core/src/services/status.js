@@ -130,7 +130,7 @@ function updateStatus(changes) {
   if (dirty) {
     if (statusEnabled) renderStatusBar();
     // 通知 stats 层更新金币/经验
-    if (recordGoldExpHook && (changes.gold !== undefined || changes.exp !== undefined)) {
+    if (recordGoldExpHook && changes.gid === undefined && (changes.gold !== undefined || changes.exp !== undefined)) {
       try {
         recordGoldExpHook(statusData.gold, statusData.exp);
       } catch {}

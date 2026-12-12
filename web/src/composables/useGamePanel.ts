@@ -1,0 +1,47 @@
+import type { Ref } from 'vue'
+import { onBeforeUnmount, ref, shallowRef } from 'vue'
+import api from '@/api'
+
+// The parent keys the panel by account. Ignore all callbacks after that panel closes.
+export function useGamePanel<T>(account: string, path: string) {
+  const data = shallowRef<T | null>(null) as Ref<T | null>
+  const busy = ref(false)
+  const error = ref('')
+  const message = ref('')
+  let closed = false
+  const controller = new AbortController()
+  onBeforeUnmount(() => {
+    closed = true
+    controller.abort()
+  })
+  async function request<U = T>(suffix = '', body?: object): Promise<U | null> {
+    if (!account || busy.value || closed)
+      return null
+    error.value = ''
+    message.value = ''
+    busy.value = true
+    const config = {
+      headers: { 'x-account-id': account },
+      signal: controller.signal,
+      timeout: body ? 60000 : 35000,
+      errorFeedback: 'consumer' as const,
+    }
+    try {
+      const response = body ? await api.post(path + suffix, body, config) : await api.get(path + suffix, config)
+      if (closed)
+        return null
+      if (!response.data?.ok || !response.data.data)
+        throw new Error(response.data?.error || '暂时无法获取最新状态，请稍后刷新')
+      return response.data.data
+    }
+    catch (cause: any) {
+      if (!closed)
+        error.value = cause?.response?.data?.error || (cause?.code === 'ECONNABORTED' ? '响应超时，请刷新读取最新状态' : cause.message || '操作失败，请稍后刷新')
+      return null
+    }
+    finally {
+      busy.value = false
+    }
+  }
+  return { data, busy, error, message, request }
+}

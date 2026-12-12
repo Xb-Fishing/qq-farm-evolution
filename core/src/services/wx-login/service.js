@@ -180,7 +180,7 @@ class WxLoginService {
                 redirect: "manual",
                 headers: {
                     "User-Agent": "YYBAppClient/5.10.8200.6949",
-                    "Referer": new URL(QR_CONNECT_URL).origin + "/",
+                    "Referer": `${new URL(QR_CONNECT_URL).origin}/`,
                     "Ual-Access-Guid": guid,
                 },
             }).catch(() => {

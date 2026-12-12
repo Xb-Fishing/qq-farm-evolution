@@ -20,6 +20,18 @@ function firstFuture(values, now) {
   return earliest;
 }
 
+function nextHarvestAt(snapshot, now) {
+  if (snapshot.facilities.some(room => room.ranch?.shelves?.some(row => row.canCollect))) return now;
+  let next = Infinity;
+  for (const animal of snapshot.animals) {
+    if (animal.canHarvest) return now;
+    if (animal.grassBlocked) continue;
+    const at = firstFuture([animal.matureReadyAtMs, animal.deliveringUntilMs], now);
+    if (at > now) next = Math.min(next, at);
+  }
+  return Number.isFinite(next) ? next : null;
+}
+
 function ownDeadline(snapshot, policy, now) {
   let next = { at: Infinity };
   function consider(key, value) {
@@ -258,4 +270,4 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
   return { observe, consume, unavailable, retain, select, detailSummary, knownHelpTarget, noteHints, hasStealHint, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
 }
 
-module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, createFriendPatrol };
+module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, nextHarvestAt, createFriendPatrol };

@@ -9,13 +9,37 @@ function getStatsFilePath(accountId) {
   return path.join(baseDir, 'stats', `${accountId  }.json`);
 }
 
-/** 获取 YYYY-MM-DD 格式的当天日期键 */
-function getTodayKey() {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+const DAY_MS = 86400000;
+
+function getTodayKey(at = Date.now()) {
+  return new Date(at + 8 * 3600000).toISOString().slice(0, 10);
+}
+
+const earningsKeys = ['exp', 'gold', 'coupon', 'goldBean'];
+function amounts(input) {
+  return Object.fromEntries(earningsKeys.map(key => {
+    const n = Number(input?.[key]);
+    return [key, Number.isSafeInteger(n) && n > 0 ? n : 0];
+  }));
+}
+
+// Earnings are observed credits. Session net changes and operation counts are separate.
+let daily = amounts();
+let yesterday = null;
+let currentOwner = '';
+function restoreEarnings(record, day) {
+  daily = amounts(record?.date === day ? record.earnings : null);
+  const previous = getTodayKey(Date.parse(day) - DAY_MS);
+  const before = record?.date === previous ? { day: previous, amounts: record.earnings } : record?.yesterday;
+  yesterday = before?.day === previous && before.amounts ? { day: previous, amounts: amounts(before.amounts) } : null;
+}
+
+function earningsSnapshot() {
+  return {
+    day: currentDateKey,
+    amounts: { ...daily },
+    yesterday: yesterday && { day: yesterday.day, amounts: { ...yesterday.amounts } }
+  };
 }
 
 function loadPersistedStats(accountId) {
@@ -64,7 +88,8 @@ let currentDateKey = null;
 const lastState = {
   gold: -1,
   exp: -1,
-  coupon: -1
+  coupon: -1,
+  goldBean: -1
 };
 
 /** 初始值（会话开始时记录） */
@@ -126,6 +151,8 @@ function checkAndResetDailyStats() {
     console.warn(`[统计] 检测到跨天，重置每日统计 (${currentDateKey} -> ${todayKey})`);
     Object.keys(operations).forEach(k => { operations[k] = 0; });
     tongQiGiftCount = 0;
+    restoreEarnings({ date: currentDateKey, earnings: daily }, todayKey);
+    scheduleSave();
   }
   currentDateKey = todayKey;
 }
@@ -138,15 +165,19 @@ function scheduleSave() {
     saveTimer = null;
     doSave();
   }, 2000);
+  saveTimer.unref?.();
 }
 
 function doSave() {
   if (!currentAccountId) return;
-  const todayKey = getTodayKey();
   const ops = { ...operations };
   const init = { ...initialState };
   const data = {
-    date: todayKey,
+    // A deferred write can land just after midnight. Keep the observation's day.
+    date: currentDateKey,
+    owner: currentOwner,
+    earnings: { ...daily },
+    yesterday,
     operations: ops,
     tongQiGiftCount,
     initialState: init,
@@ -180,7 +211,13 @@ function initStats(gold, exp, coupon = 0) {
  * @param {number} exp - 经验
  * @param {number} coupon - 点券（默认 0）
  */
-function initStatsWithPersistence(accountId, gold, exp, coupon = 0) {
+function initStatsWithPersistence(accountId, gold, exp, coupon = 0, owner = '', goldBean) {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    doSave();
+  }
+  currentOwner = String(owner || '');
   currentAccountId = accountId;
   const todayKey = getTodayKey();
   currentDateKey = todayKey;
@@ -200,7 +237,9 @@ function initStatsWithPersistence(accountId, gold, exp, coupon = 0) {
   session.lastGoldGain = 0;
 
   // 尝试恢复今日持久化数据
-  const persisted = loadPersistedStats(accountId);
+  const record = loadPersistedStats(accountId);
+  const persisted = record?.owner && record.owner !== currentOwner ? null : record;
+  restoreEarnings(persisted, todayKey);
   if (persisted && persisted.date === todayKey) {
     Object.keys(persisted.operations || {}).forEach(k => {
       if (operations[k] !== undefined) {
@@ -216,6 +255,8 @@ function initStatsWithPersistence(accountId, gold, exp, coupon = 0) {
     console.warn('[统计] 新账号初始化，无历史数据');
   }
   initStats(gold, exp, coupon);
+  lastState.goldBean = goldBean != null && Number.isSafeInteger(Number(goldBean)) ? Number(goldBean) : -1;
+  scheduleSave();
 }
 
 /**
@@ -223,33 +264,23 @@ function initStatsWithPersistence(accountId, gold, exp, coupon = 0) {
  * @param {number} gold - 当前金币
  * @param {number} exp - 当前经验
  */
-function updateStats(gold, exp) {
-  if (lastState.gold === -1) lastState.gold = gold;
-  if (lastState.exp === -1) lastState.exp = exp;
-
-  // 金币增量
-  if (gold > lastState.gold) {
-    session.lastGoldGain = gold - lastState.gold;
-  } else if (gold < lastState.gold) {
-    session.lastGoldGain = 0;
-  }
-  lastState.gold = gold;
-
-  // 经验增量（带同值去重，避免短时间内重复计算）
-  if (exp > lastState.exp) {
-    const gain = exp - lastState.exp;
-    const now = Date.now();
-    // 如果和上次增量相同且时间间隔 < 5s，跳过（去重）
-    if (gain === session.lastExpGain && now - (session.lastExpTime || 0) < 5000) {
-      // skip duplicate
-    } else {
-      session.lastExpGain = gain;
-      session.lastExpTime = now;
+function updateStats(gold, exp, coupon, goldBean) {
+  checkAndResetDailyStats();
+  const values = { gold, exp, coupon, goldBean };
+  for (const key of earningsKeys) {
+    const next = Number(values[key]);
+    if (values[key] == null || !Number.isSafeInteger(next) || next < 0) continue;
+    const before = lastState[key];
+    lastState[key] = next;
+    if (before < 0 || before === next) continue;
+    const gain = Math.max(0, next - before);
+    if (key === 'gold') session.lastGoldGain = gain;
+    if (key === 'exp') session.lastExpGain = gain;
+    if (gain && currentAccountId) {
+      daily[key] += gain;
+      scheduleSave();
     }
-  } else {
-    session.lastExpGain = 0;
   }
-  lastState.exp = exp;
 }
 
 function recordGoldExp(gold, exp) {
@@ -308,7 +339,11 @@ function getStats(farmUser, userState, connected, limits) {
 
   // 如果已连接，更新内部追踪并重新计算会话增益
   if (connected) {
-    updateStats(g, e);
+    const owner = String(us.gid || fu.gid || '');
+    if (currentOwner && owner && owner !== currentOwner) {
+      initStatsWithPersistence(currentAccountId, g, e, c, owner, goldBean);
+    }
+    updateStats(gold, exp, coupon, goldBean);
     recomputeSessionTotals(g, e, c);
   }
 
@@ -331,6 +366,7 @@ function getStats(farmUser, userState, connected, limits) {
     },
     uptime: process.uptime(),
     operations: ops,
+    farmDailyEarnings: currentDateKey ? earningsSnapshot() : null,
     tongQiGiftCount,
     tongQiGiftLimit: null,
     sessionExpGained: session.expGained,

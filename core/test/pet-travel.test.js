@@ -1,0 +1,533 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const process = require('node:process');
+const { createPetTravel } = require('../src/services/pet-travel');
+const { snapshot, guardId } = require('../src/services/pet-travel-model');
+const { rpc, type } = require('../src/services/shop-travel-rpc');
+
+function setup(t) {
+  const previous = process.env.FARM_DATA_DIR;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-travel-'));
+  process.env.FARM_DATA_DIR = dir;
+  t.after(() => {
+    if (previous == null) delete process.env.FARM_DATA_DIR;
+    else process.env.FARM_DATA_DIR = previous;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const f = { calls: [], writes: [], now: Date.parse('2026-12-12T04:10:00Z') / 1000, valid: true,
+    owner: 'a', guard: 90001, gold: 100000, data: {
+      progress: { level: 3, exp: 1023 },
+      trip: { owned: [{ dog: 90001 }, { dog: 90002 }, { dog: 90003 }], roster: [{ dog: 90003, state: 3 }] },
+      inventory: [{ id: 8010011, count: 3 }, { id: 70110001, count: 2 }, { id: 90004, count: 8 }],
+      supplies: [{ food: 8010011, price: 10000, unlocked: 1, goods: 30001 }],
+      companions: [{ uid: '12345678', nickname: '伙伴', avatar: 'untrusted' }],
+      letters: [],
+    } };
+  const handler = async (method, input) => {
+    f.calls.push(method);
+    if (f.unavailable && ['GetTravelInfo', 'GetDiaries'].includes(method))
+      throw Object.assign(new Error('not released'), { isServerBusinessError: true, serverErrorCode: 1000026 });
+    if (method === 'GetTravelInfo') {
+      if (f.readError) throw new Error('delayed');
+      return { data: structuredClone(f.data) };
+    }
+    if (method === 'GetDogInfo') return { current: f.guard, dogs: [{ id: 90001 }] };
+    if (method === 'GetDiaries' && f.diaryError) throw f.diaryError;
+    if (method === 'GetDiaries') return { entries: [{ title: '沿江散步', place: '成都', companion_uid: '12345678',
+      companion: '同游', rewards: [{ id: 1103, count: '21' }] }] };
+    if (['GetMap', 'GetCardBook', 'List'].includes(method)) {
+      if (f.readProgress) return f.readProgress(method, input);
+      return structuredClone(f[method] || {});
+    }
+    f.writes.push([method, input]);
+    if (f.rejected) throw f.rejected;
+    if (f.response) return f.response(method, input);
+    if (method === 'PlaceItem') {
+      f.data.trip.roster.push({ dog: input.dog, state: 2 });
+      f.data.luggage = input;
+      f.data.serial = 3;
+      f.data.trip.start = f.now;
+      f.data.trip.end = f.now + 14000;
+      f.data.inventory[0].count -= input.food.count;
+      if (f.timeout) throw new Error('timeout');
+    }
+    if (method === 'ClaimInitialItem') {
+      f.data.inventory[0].count++;
+      delete f.data.starter;
+    }
+    if (method === 'ClaimLetter') {
+      // Leave the letter in this simulated, eventually consistent read.
+      if (f.timeout) throw new Error('timeout');
+      return { items: [{ id: 1005, count: '20' }] };
+    }
+    if (method === 'ClaimSettle') {
+      f.data.serial = 0;
+      f.data.settlement.marker = [101];
+    }
+    if (method === 'BuyGoods') {
+      f.data.inventory[0].count += input.quantity;
+      return { received: [{ id: 8010011, count: input.quantity }], paid: [{ id: 1001, count: 10000 * input.quantity }] };
+    }
+    return { data: structuredClone(f.data) };
+  };
+  f.make = () => createPetTravel({ ownership: () => ({ account: f.owner, valid: () => f.valid }),
+    now: () => f.now * 1000, rpc: handler, gold: () => ({ known: true, amount: String(f.gold) }) });
+  f.api = f.make();
+  f.act = async input => f.api.action({ stamp: (await f.api.panel()).travel.stamp, ...input });
+  f.configure = async input => {
+    const { policy, revision } = await f.api.panel();
+    return f.api.configure({ revision, policy: { ...policy, ...input } });
+  };
+  f.depart = { action: 'start', dogId: 90002, foodId: 8010011, count: 1, toyId: 0 };
+  return f;
+}
+
+test('travel uses game field numbers, supports no toy and never decodes friend identifiers in diary results', async () => {
+  const request = async (method, input, bytes, body) => rpc(method, input, async (service, name, encoded) => {
+    assert.equal(service, 'gamepb.travelpb.TravelService');
+    assert.equal(name, method);
+    assert.equal(Buffer.from(encoded).toString('hex'), bytes);
+    return { body: Buffer.from(body, 'hex') };
+  });
+  assert.deepEqual(await request('ClaimLetter', { letter: 1 }, '0801', '0a0508ed071014'), { items: [{ id: '1005', count: '20', mutant_types: [] }] });
+  await request('BuyGoods', { goods: 30001, quantity: 1 }, '08b1ea011001', '');
+  const luggage = type('Luggage');
+  const encoded = luggage.encode(luggage.fromObject({ food: { id: 8010011, count: 1 }, dog: 90002 })).finish();
+  const message = luggage.decode(encoded);
+  assert.equal(Number(message.dog), 90002);
+  assert.equal(Number(message.food.id), 8010011);
+  assert.equal(Object.hasOwn(message, 'toy'), false);
+  assert.equal(guardId({}), null);
+  assert.equal(guardId({ dogs: [{ id: 90001 }] }), 0);
+});
+
+test('read-only panel, metadata, inventory separation, actor checks and diary privacy', async t => {
+  const f = setup(t);
+  assert.equal(await f.api.tick(() => true), null);
+  assert.equal(f.calls.length, 0);
+  const { travel, revision, policy } = await f.api.panel();
+  assert.deepEqual(travel.dogs.map(d => d.state), ['guard', 'idle', 'rest']);
+  assert.equal(travel.foods[0].count, 3);
+  assert.equal(travel.toys[0].count, 2);
+  assert.equal(travel.foods.some(row => row.id === 90004), false);
+  assert.deepEqual(travel.companions, ['伙伴']);
+  const diaries = await f.api.diaries();
+  assert.equal(diaries.entries[0].rewards[0].name, '探险经验');
+  assert.doesNotMatch(JSON.stringify({ travel, diaries }), /12345678|untrusted/);
+  f.owner = 'b';
+  await assert.rejects(f.api.configure({ revision, policy }), /变化/);
+  await assert.rejects(f.api.action({ stamp: travel.stamp, ...f.depart }), /变化/);
+  assert.deepEqual(f.writes, []);
+});
+
+test('freshly validated single departure blocks guard, fatigue, stale inventory, excessive quantity, missing toy and a repeated request', async t => {
+  const f = setup(t);
+  for (const change of [{ dogId: 90001 }, { dogId: 90003 }, { foodId: 90004 }, { toyId: 70110000 }, { count: 0 }, { count: 4 }, { count: 10 }])
+    await assert.rejects(f.act({ ...f.depart, ...change }));
+  assert.equal(f.writes.length, 0);
+  const { stamp } = (await f.api.panel()).travel;
+  f.data.inventory[0].count--;
+  await assert.rejects(f.api.action({ stamp, ...f.depart }), /变化/);
+  const request = { ...f.depart, toyId: 70110001, stamp: (await f.api.panel()).travel.stamp };
+  const after = await f.api.action(request);
+  assert.equal(after.travel.stage, 'traveling');
+  assert.equal(after.travel.end - f.now, 14000);
+  assert.equal(after.travel.canStart, false);
+  assert.deepEqual(f.writes, [['PlaceItem', { dog: 90002, food: { id: 8010011, count: 1 }, toy: { id: 70110001, count: 1 } }]]);
+  await assert.rejects(f.api.action(request), /变化/);
+  assert.equal(f.writes.length, 1);
+});
+
+test('auto claim prioritizes real letters, then a single settlement, then rotates available dogs using existing food only', async t => {
+  const f = setup(t);
+  f.data.serial = 7;
+  f.data.trip.start = f.now - 4200;
+  f.data.trip.end = f.now - 10;
+  f.data.letters = [{ uid: 1, id: 5, created: f.now - 100, dog: 90001 }];
+  f.data.settlement = { stops: [{ city: 4010101, end: f.now - 10 }] };
+  await f.configure({ autoClaim: true, autoDepart: true });
+  const letter = await f.api.tick(() => true);
+  assert.equal(letter.travel.recent.rewards[0].count, '20');
+  assert.equal(letter.travel.canSettle, true);
+  const settled = await f.make().tick(() => true);
+  assert.equal(settled.travel.canSettle, false);
+  delete f.data.settlement.marker;
+  assert.equal((await f.api.panel()).travel.canSettle, false, 'a stale city list without a live serial is not a claim');
+  f.timeout = true;
+  await f.make().tick(() => true);
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(row => row[0]), ['ClaimLetter', 'ClaimSettle', 'PlaceItem']);
+  assert.deepEqual(f.writes[0][1], { letter: '1' });
+  assert.equal(f.writes[2][1].dog, 90002);
+  assert.equal(Object.hasOwn(f.writes[2][1], 'toy'), false);
+  assert.equal((await f.api.panel()).travel.reviews.length, 0);
+});
+
+test('failed read after a lost launch reply survives restart and is reconciled without consuming twice', async t => {
+  const f = setup(t);
+  await f.configure({ autoDepart: true });
+  f.response = () => { f.readError = true; throw new Error('timeout'); };
+  await f.api.tick(() => true);
+  f.readError = false;
+  f.data.trip.roster.push({ dog: 90002, state: 2 });
+  f.data.trip.start = f.now;
+  f.data.trip.end = f.now + 14400;
+  f.now += 60;
+  assert.equal((await f.make().tick(() => true)).travel.reviews.length, 0);
+  assert.equal(f.writes.length, 1);
+});
+
+test('an unsubstantiated launch is retired on repeated independent reads and auto departure pauses without blocking letters', async t => {
+  const f = setup(t);
+  await f.configure({ autoDepart: true, autoClaim: true });
+  f.response = () => ({ data: {} });
+  const attempt = await f.api.tick(() => true);
+  assert.equal(attempt.travel.reviews.length, 1);
+  f.now += 60;
+  f.response = null;
+  f.data.letters = [{ uid: 1, id: 44, created: f.now }];
+  await f.make().tick(() => true);
+  f.now += 65;
+  const updated = await f.make().tick(() => true);
+  assert.equal(updated.policy.autoDepart, false);
+  assert.equal(updated.travel.reviews.length, 0);
+  assert.deepEqual(f.writes.map(v => v[0]), ['PlaceItem', 'ClaimLetter']);
+});
+
+test('initial pack and explicit gold purchases use the travel inventory, actual price, balance and receipt', async t => {
+  const f = setup(t);
+  assert.equal((await f.api.panel()).travel.canInitial, false);
+  f.data.starter = { pending: true };
+  const first = await f.act({ action: 'initial' });
+  assert.equal(first.travel.canInitial, false);
+  assert.equal(first.travel.foods[0].count, 4);
+  await assert.rejects(f.act({ action: 'initial' }));
+  const buy = { action: 'buy', foodId: 8010011, count: 2, cost: 20000 };
+  f.gold = 0;
+  await assert.rejects(f.act(buy), /金币/);
+  f.gold = 20000;
+  await assert.rejects(f.act({ ...buy, foodId: 8010014 }), /价格/);
+  await assert.rejects(f.act({ ...buy, cost: 10000 }), /价格/);
+  const result = await f.act(buy);
+  assert.equal(result.travel.foods[0].count, 6);
+  assert.match(result.message, /20000 金币/);
+  assert.deepEqual(f.writes.at(-1), ['BuyGoods', { goods: 30001, quantity: 2 }]);
+  assert.equal(f.writes.length, 2);
+});
+
+test('travel stage uses current trip, not the serial, and settlement markers cannot revive old claims', t => {
+  const f = setup(t);
+  const data = f.data;
+  data.serial = 4;
+  data.trip.start = f.now - 100;
+  data.trip.end = f.now + 500;
+  data.settlement = { stops: [{ city: 4010101 }] };
+  assert.equal(snapshot(data, f.now, 0).stage, 'traveling');
+  assert.equal(snapshot(data, f.now + 501, 0).stage, 'settle');
+  data.settlement.marker = Buffer.from([101]);
+  assert.equal(snapshot(data, f.now + 501, 0).stage, 'home');
+  assert.equal(snapshot(data, f.now + 501, null).dogs[1].state, 'unknown');
+});
+
+async function smart(f, dailyGold = 60000) {
+  const { policy, revision } = await f.api.panel();
+  return f.api.configure({ policy: { ...policy, smart: true, dailyGold }, revision, acceptGold: true });
+}
+
+function season(f) {
+  return { groups: [{ info: { id: 2026122500 }, children: [{ info: { group: 2026122500, id: 2026122501, status: 1,
+    starts: f.now - 60, ends: f.now + 86400 }, pass: { kind: 2, level: 7, tiers: [
+      { id: 1, state: 3, claimed: true }, { id: 2, state: 2, free: [{ id: 1002, count: 100 }] },
+      { id: 3, state: 1, free: [{ id: 1002, count: 100 }] }, { id: 4, state: 2 },
+    ] } }] }] };
+}
+
+test('one switch refills only an empty pack, travels, reads each letter once, settles, then waits at the daily cap', async t => {
+  const f = setup(t);
+  f.data.inventory = [{ id: 8010011, count: 0 }];
+  await assert.rejects(f.configure({ smart: true }), /上限/);
+  await smart(f, 10000);
+  const tick = async () => f.make().tick(() => true);
+  assert.equal((await tick()).spent, 10000);
+  assert.equal((await tick()).travel.stage, 'traveling');
+  f.data.letters.push({ uid: '9007199254740994', id: 5, created: f.now + 1, dog: 90002 });
+  f.now += 50;
+  await tick();
+  f.data.letters.push({ uid: '9007199254740995', id: 5, created: f.now + 1, dog: 90002 });
+  await tick();
+  assert.equal((await tick()).travel.canClaim, false);
+  f.now += 15000;
+  f.data.trip.roster = [];
+  f.data.settlement = { stops: [{ city: 4010101 }] };
+  await tick();
+  assert.match((await tick()).travel.plan.reason, /额度/);
+  assert.deepEqual(f.writes.map(row => row[0]), ['BuyGoods', 'PlaceItem', 'ClaimLetter', 'ClaimLetter', 'ClaimSettle']);
+  assert.deepEqual(f.writes.slice(2, 4).map(row => row[1].letter), ['9007199254740994', '9007199254740995']);
+  f.now = Date.parse('2026-12-12T16:00:02Z') / 1000;
+  assert.equal((await tick()).spent, 10000);
+  assert.deepEqual(f.writes.at(-1), ['BuyGoods', { goods: 30001, quantity: 1 }]);
+});
+
+test('city and album gaps choose the route, pet skill and available toy without consuming guard supplies', async t => {
+  const f = setup(t);
+  f.GetMap = { cities: [{ city: 4010101, visits: 9 }, { city: 4010102, visits: 1 }, { city: 4010601, visits: 1 }] };
+  f.GetCardBook = { albums: [{ book: 1, claimed: [1] }], cards: [140101011, 140101012, 1700001, 1700002, 1700003].map(id => ({ id, count: 1 })) };
+  f.data.inventory.push({ id: 8010024, count: 2 }, { id: 70110000, count: 1 });
+  f.data.trip.owned.push({ dog: 90021 }, { dog: 90031 });
+  await smart(f);
+  const { travel } = await f.api.panel();
+  assert.equal(travel.progress.cards, 5);
+  assert.match(travel.plan.reason, /宜宾/);
+  assert.equal(travel.plan.dogId, 90021);
+  assert.equal(travel.plan.toyId, 70110001);
+  assert.equal(f.calls.filter(k => k === 'GetMap').length, 1);
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes, [['PlaceItem', { food: { id: 8010024, count: 1 }, dog: 90021, toy: { id: 70110001, count: 1 } }]]);
+});
+
+test('the panda route uses embroidery and a suitable pet, and excludes resting and guarding pets', async t => {
+  const f = setup(t);
+  f.GetMap = { cities: [] };
+  f.data.inventory.push({ id: 70110000, count: 1 });
+  f.data.trip.owned.push({ dog: 90031 }, { dog: 90021, until: f.now + 600 });
+  await smart(f);
+  assert.equal((await f.api.panel()).travel.plan.city, '熊猫基地');
+  await f.api.tick(() => true);
+  assert.equal(f.writes[0][1].dog, 90031);
+  assert.equal(f.writes[0][1].toy.id, 70110000);
+});
+
+test('preparation counts as a successful launch, a pending trip with no red dots still settles', async t => {
+  const f = setup(t);
+  await smart(f, 0);
+  f.response = () => {
+    f.data.trip.roster = [{ dog: 90002, state: 1 }];
+    f.data.trip.returning = f.now + 60;
+    return {};
+  };
+  const started = await f.api.tick(() => true);
+  assert.equal(started.travel.stage, 'preparing');
+  assert.equal(started.travel.preparedAt, f.now + 60);
+  assert.deepEqual(started.travel.reviews, []);
+  f.now += 16000;
+  f.data.trip.roster = [{ dog: 90002, state: 3 }];
+  f.data.pending = { cities: [4010201], rewards: [{ items: [{ item: { id: 1103, count: 5 } }] }] };
+  f.response = () => {
+    const claimed = f.data.pending;
+    delete f.data.pending;
+    return { claimed };
+  };
+  const settled = await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(row => row[0]), ['PlaceItem', 'ClaimSettle']);
+  assert.equal(settled.travel.recent.rewards[0].name, '探险经验');
+});
+
+test('free season and album claims are independently re-read and never unlock paid rewards or replay stale tiers', async t => {
+  const f = setup(t);
+  f.List = season(f);
+  f.GetCardBook = { albums: [{ book: 1, claimed: [] }], cards: [140101011, 140101012, 1700001, 1700002, 1700003, 1700003].map(id => ({ id, count: 3 })) };
+  await smart(f, 0);
+  f.response = method => method === 'Operate' ? { id: '2026122501', command: '76', rewards: { ids: [2], items: [{ id: 1002, count: 100 }] } }
+    : { album: { book: 1, claimed: [1] }, items: [{ id: 1002, count: 200 }] };
+  const album = await f.api.tick(() => true);
+  assert.equal(album.travel.recent.rewards[0].count, '200');
+  const pass = await f.make().tick(() => true);
+  assert.equal(pass.travel.recent.rewards[0].count, '100');
+  assert.deepEqual(f.writes, [
+    ['ClaimBookProgressReward', { reward: 1, book: 1 }],
+    ['Operate', { id: 2026122501, command: 76 }],
+  ]);
+  assert.equal((await f.api.panel()).travel.plan.action, 'start');
+  await assert.rejects(rpc('Operate', { id: 2026122501, command: 75 }, () => assert.fail('unlock reached wire')), /不支持/);
+  await assert.rejects(rpc('Operate', { id: 2026122501, command: 100 }, () => assert.fail('purchase reached wire')), /不支持/);
+});
+
+test('a stale season cache cannot authorize a reward, missing map data and no toys do not block departure', async t => {
+  const f = setup(t);
+  f.List = season(f);
+  f.data.inventory.splice(1);
+  await smart(f, 0);
+  f.List.groups[0].children[0].pass.tiers[1].claimed = true;
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 0);
+  f.now += 1801;
+  f.readProgress = () => { throw new Error('temporarily offline'); };
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes, [['PlaceItem', { dog: 90002, food: { id: 8010011, count: 1 } }]]);
+});
+
+test('late or absent food receipt is budgeted once and never spent twice across refreshes and restart', async t => {
+  const f = setup(t);
+  f.data.inventory = [];
+  await smart(f);
+  f.response = () => { throw new Error('timeout'); };
+  for (const dt of [0, 30, 120, 1800, 3600]) {
+    f.now += dt;
+    const result = await f.make().tick(() => true);
+    assert.equal(result.spent, 10000);
+  }
+  assert.equal(f.writes.length, 1);
+  const stopped = await f.api.panel();
+  assert.equal(stopped.travel.canBuy, false);
+  assert.deepEqual(stopped.travel.reviews, []);
+  f.data.inventory = [{ id: 8010011, count: 1 }];
+  f.response = null;
+  await f.make().tick(() => true);
+  assert.equal(f.writes[1][0], 'PlaceItem');
+});
+
+test('smart refill checks inventory limits, level, discount window, price, guard and balance before spending', async t => {
+  const f = setup(t);
+  f.data.inventory = [];
+  await smart(f);
+  const offer = f.data.supplies[0];
+  for (const change of [{ amount: 2 }, { unlocked: 0 }, { price: 10001 }, { limit: 1, bought: 1 }, { goods: 30002 },
+    { ends: f.now + 20 }, { discountEnds: f.now + 20, discount: 5000 }]) {
+    f.data.supplies = [{ ...offer, ...change }];
+    await f.make().tick(() => true);
+  }
+  f.data.supplies = [offer];
+  f.gold = 9999;
+  await f.make().tick(() => true);
+  f.gold = 50000;
+  f.guard = 90002;
+  f.data.trip.owned.shift();
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 0);
+});
+
+test('a stale free reward followed by a failed verification defers just that source, never the next departure', async t => {
+  const f = setup(t);
+  f.List = season(f);
+  await smart(f, 0);
+  f.readProgress = () => { throw new Error('offline'); };
+  const delayed = await f.api.tick(() => true);
+  assert.equal(delayed.changed, true);
+  assert.equal(delayed.travel.plan.action, 'start');
+  f.now += 30;
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(row => row[0]), ['PlaceItem']);
+  assert.equal(f.calls.filter(method => method === 'List').length, 2);
+  f.readProgress = null;
+  f.now += 1800;
+  await f.make().tick(() => true);
+  assert.equal(f.writes[1][0], 'Operate');
+});
+
+test('missing or malformed luggage and duplicated live offers cannot trigger a gold refill', async t => {
+  const f = setup(t);
+  await smart(f);
+  for (const inventory of [undefined, [{ id: 8010011, count: -1 }], [{ id: 8010011 }], [{ id: 8010011, count: '100000000000000000' }]]) {
+    f.data.inventory = inventory;
+    const value = await f.api.tick(() => true);
+    assert.ok(value.notice);
+  }
+  f.data.inventory = [];
+  f.data.supplies.push({ ...f.data.supplies[0], price: 9000 });
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 0);
+});
+
+test('a missing refill, launch or settlement does not disable smart travel forever, and the review turn never resends', async t => {
+  for (const [method, delay] of [['BuyGoods', 86400], ['PlaceItem', 21600], ['ClaimSettle', 1800]]) {
+    const f = setup(t);
+    const start = f.now;
+    if (method === 'BuyGoods') f.data.inventory = [{ id: 8010011, count: 0 }];
+    if (method === 'ClaimSettle') f.data.pending = { cities: [4010101] };
+    await smart(f);
+    f.response = () => { throw new Error('timeout'); };
+    for (const offset of [0, 60, 125, delay - 1, delay, delay + 59, delay + 60]) {
+      f.now = start + offset;
+      await f.make().tick(() => true);
+      assert.deepEqual(f.writes.map(row => row[0]), [method], method);
+    }
+    f.now += 5;
+    await f.make().tick(() => true);
+    assert.deepEqual(f.writes.map(row => row[0]), [method, method], method);
+  }
+});
+
+test('accounts awaiting rollout can save a policy and start automatically after the first successful check', async t => {
+  const f = setup(t);
+  f.unavailable = true;
+  assert.equal((await f.api.panel()).unavailable, true);
+  const diary = await f.api.diaries();
+  assert.equal(diary.unavailable, true);
+  assert.deepEqual(diary.entries, []);
+  await smart(f, 0);
+  const waiting = await f.make().tick(() => true);
+  assert.equal(waiting.policy.smart, true);
+  assert.match(waiting.notice, /30 分钟/);
+  assert.equal((await f.api.action({ ...f.depart, stamp: 'stale' })).failed, true);
+  assert.deepEqual(f.writes, []);
+  f.unavailable = false;
+  f.readError = true;
+  const issue = await f.api.tick(() => true);
+  assert.equal(issue.unavailable, undefined);
+  assert.match(issue.notice, /暂时无法读取/);
+  f.readError = false;
+  f.now += 1800;
+  assert.equal((await f.make().tick(() => true)).travel.stage, 'traveling');
+  assert.deepEqual(f.writes.map(row => row[0]), ['PlaceItem']);
+});
+
+test('new travel accounts see a free starter pack before maps, purchases, departures and diaries', async t => {
+  const f = setup(t);
+  f.data.starter = { pending: true, items: [{ id: 8010011, count: 3 }, { id: 70110003, count: 3 }] };
+  f.data.inventory = [{ id: 8010011, count: 0 }];
+  f.diaryError = Object.assign(new Error('initial pack required'), { isServerBusinessError: true, serverErrorCode: 1049016 });
+  const diary = await f.api.diaries();
+  assert.equal(diary.needsInitial, true);
+  assert.deepEqual(diary.entries, []);
+  assert.match(diary.notice, /初始行囊/);
+  f.diaryError = new Error('unrelated 1049016');
+  await assert.rejects(f.api.diaries(), /unrelated/);
+  const { travel } = await f.api.panel();
+  assert.deepEqual(travel.starterItems.map(row => row.count), ['3', '3']);
+  assert.equal(travel.canStart, false);
+  assert.equal(travel.canBuy, false);
+  assert.equal(travel.plan.action, 'initial');
+  await assert.rejects(f.act(f.depart));
+  await assert.rejects(f.act({ action: 'buy', foodId: 8010011, count: 1, cost: 10000 }));
+  await smart(f);
+  assert.equal(f.calls.includes('GetMap'), false);
+  assert.equal(f.calls.includes('GetCardBook'), false);
+  assert.deepEqual(f.writes, []);
+  const pack = await f.make().tick(() => true);
+  assert.equal(pack.travel.starter, false);
+  assert.equal(pack.travel.canStart, true);
+  f.diaryError = null;
+  assert.equal((await f.api.diaries()).entries.length, 1);
+  f.now += 5;
+  await f.make().tick(() => true);
+  assert.ok(f.calls.indexOf('GetMap') > f.calls.indexOf('ClaimInitialItem'));
+  assert.ok(f.calls.indexOf('GetCardBook') > f.calls.indexOf('ClaimInitialItem'));
+  assert.deepEqual(f.writes.map(row => row[0]), ['ClaimInitialItem', 'PlaceItem']);
+});
+
+test('a missing free starter receipt never causes a paid fallback and can recover after two independent checks', async t => {
+  const f = setup(t);
+  f.data.inventory = [{ id: 8010011, count: 0 }];
+  f.data.starter = { pending: true };
+  f.response = () => { throw new Error('no reply'); };
+  await smart(f);
+  await f.api.tick(() => true);
+  for (const delta of [30, 90, 1680, 60]) {
+    f.now += delta;
+    const result = await f.make().tick(() => true);
+    assert.equal(result.travel.canBuy, false);
+    assert.equal(result.travel.canStart, false);
+    assert.deepEqual(f.writes.map(row => row[0]), ['ClaimInitialItem']);
+  }
+  f.now += 5;
+  f.response = null;
+  const current = await f.make().tick(() => true);
+  assert.equal(current.travel.canInitial, false);
+  assert.deepEqual(f.writes.map(row => row[0]), ['ClaimInitialItem', 'ClaimInitialItem']);
+  assert.equal(current.spent, 0);
+});

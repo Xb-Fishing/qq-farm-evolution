@@ -107,11 +107,14 @@ function registerAdminRanchRoutes(context) {
     if (!RANCH_VIEWS.includes(view) || !RANCH_SHOPS.includes(shop)) return res.status(400).json({ ok: false, error: '牧场页面或商店参数无效' });
     if (!stillAuthorized(req, id)) return denyAccess(res);
     const scope = readScope(id);
+    // A worker can fill an empty pen or sell its products between two reads.
+    // Retire all views for this account together, including stale in-flight reads.
+    const revision = provider.getStatus(id)?.ranchStateRevision || 0;
     let entry = readScopes.get(id);
-    if (entry?.scope !== scope) {
+    if (entry?.scope !== scope || entry.revision !== revision) {
       clearScope(id, entry);
       if (!scope) return unavailable(res);
-      entry = { scope };
+      entry = { scope, revision };
       readScopes.set(id, entry);
     }
     const key = stateKey(id, scope, view, shop);
@@ -152,6 +155,12 @@ function registerAdminRanchRoutes(context) {
       const recoveryRequired = result.value?.ok === true
         ? result.value.data?.sceneRecoveryRequired : result.value?.sceneRecoveryRequired;
       if (recoveryRequired === true) activityReader.clear(key);
+      const data = result.value?.data;
+      if (giftDay && data?.mallGift && provider.getStatus(id)?.ranchClaimedGiftDay === giftDay) {
+        // An automatic claim can complete while the 60-second shop listing is cached.
+        return respond(res, { ...result.value, upstreamCached: result.upstreamCached,
+          data: { ...data, mallGift: { ...data.mallGift, status: 'claimed' } } });
+      }
       return respond(res, { ...result.value, upstreamCached: result.upstreamCached });
     } catch (error) {
       if (!stillAuthorized(req, id)) return denyAccess(res);

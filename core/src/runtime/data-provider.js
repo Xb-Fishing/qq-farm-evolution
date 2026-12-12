@@ -87,6 +87,12 @@ function createDataProvider(deps) {
                 facts?.host?.hostId || '', facts?.game?.connectionEpoch || '', facts?.game?.loginEpoch || '', facts?.business?.epoch || '']);
         },
         feedDog: (ref, request) => callWorkerApi(resolveAccountId(ref), 'feedDog', request),
+        getRareSeedShop: (ref) => callWorkerApi(resolveAccountId(ref), 'getRareSeedShop', { _timeoutMs: 18000 }),
+        setRareSeedPolicy: (ref, request) => callWorkerApi(resolveAccountId(ref), 'setRareSeedPolicy', request, { _timeoutMs: 10000 }),
+        getPetTravel: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetTravel', { _timeoutMs: 30000 }),
+        getPetDiaries: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetDiaries', { _timeoutMs: 18000 }),
+        setPetTravelPolicy: (ref, request) => callWorkerApi(resolveAccountId(ref), 'setPetTravelPolicy', request, { _timeoutMs: 10000 }),
+        runPetTravelAction: (ref, request) => callWorkerApi(resolveAccountId(ref), 'runPetTravelAction', request, { _timeoutMs: 55000 }),
         getDogReadPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getDogReadPanel'),
         getCollectionReadPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getCollectionReadPanel'),
         prepareWxRestart: deps.prepareWxRestart,

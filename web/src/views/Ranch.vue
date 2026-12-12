@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, watch, watchEffect } from 'vue'
 import { RouterLink } from 'vue-router'
 import RanchPanel from '@/components/activity/RanchPanel.vue'
 import RanchStats from '@/components/activity/RanchStats.vue'
@@ -32,6 +32,28 @@ const saleBatches = computed(() => inventory.value.filter(row => row.canSell ===
 const cubTotal = computed(() => cubs.value.reduce((n, row) => n + Number(row.count || 0), 0))
 const grass = computed(() => snapshot.value?.grass ?? '—')
 const level = computed(() => snapshot.value?.level || 0)
+watchEffect(() => {
+  const data = snapshot.value
+  const day = status.currentStatusReady && status.status?.ranchClaimedGiftDay
+  if (day && day === data?.dailyEarnings?.day && data?.mallGift && data.mallGift.status !== 'claimed')
+    data.mallGift = { ...data.mallGift, status: 'claimed' }
+})
+// Let the operation review finish before refreshing. A manual quote belongs
+// to the user and must not be cancelled by an unrelated automation update.
+let refreshed = ''
+watch(() => {
+  const revision = status.currentStatusReady && status.status?.ranchStateRevision
+  if (!snapshot.value || !revision || revision <= (snapshot.value.automaticRevision ?? 0))
+    return ''
+  if (ranch.blocked || ranch.quote || ranch.reviewNotice || ranch.savingAutomation)
+    return ''
+  return `${currentAccountId.value}:${revision}`
+}, (key) => {
+  if (key && key !== refreshed) {
+    refreshed = key
+    void panel.value?.refresh()
+  }
+})
 const giftReady = computed(() => snapshot.value?.mallGift?.status === 'ready')
 const connected = computed(() => !!(snapshot.value && !ranch.error))
 

@@ -16,6 +16,7 @@ const defaultAutomation = {
   plant: false,
   task: false,
   dog_auto_feed: false,
+  dog_auto_supply: false,
   milk_tea_auto_rewards: false,
   milk_tea_auto_seeds: false,
   milk_tea_auto_work: false,

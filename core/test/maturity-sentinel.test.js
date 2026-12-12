@@ -618,3 +618,33 @@ test('own-farm nudge detection ignores replant boundaries and trusts same-crop d
   schedule = [{ landId: 1, matureAtSec: base + 21000 }, { landId: 2, matureAtSec: base + 3960 }];
   assert.equal(farm.noteOwnFarmNudgeForTests(lands, base + 21000 - 60, schedule), true, '同茬墙钟前移+施肥次数下降必须报');
 });
+
+test('normal farm work holding the maturity guard defers silently, only a real error is logged', async () => {
+  const strike = src.slice(src.indexOf('async function runOwnHarvestStrike'), src.indexOf('// ==================== 好友成熟哨兵'));
+  const calls = [];
+  let due = 123;
+  let next = 123;
+  let code = 'OWN_FARM_BUSY';
+  const context = {
+    ownHarvestStrikeRunning: false, ownHarvestDueAt: () => due, getAutomation: () => ({ farm: true, harvest: true }),
+    loginReady: true, getWs: () => ({ readyState: 1 }), friendSyncPaused: false,
+    ownHarvestRetryAttempt: 0, lastOwnHarvestFailureLogAt: 0,
+    armOwnHarvestGuard: () => calls.push('arm'), scheduleOwnHarvestRetry: () => calls.push('retry'),
+    log: (module, text) => calls.push(text),
+    harvestOwnAtMaturity: async () => {
+      due = next;
+      throw Object.assign(new Error('synthetic'), { code });
+    },
+  };
+  const run = vm.runInNewContext(`${strike}\nrunOwnHarvestStrike`, context);
+  await run();
+  next = 456;
+  await run();
+  assert.deepEqual(calls, ['retry', 'arm']);
+  assert.equal(context.lastOwnHarvestFailureLogAt, 0);
+  code = 'FAILED';
+  await run();
+  assert.match(calls[2], /失败.*synthetic/);
+  assert.equal(calls[3], 'retry');
+  assert.equal(context.ownHarvestStrikeRunning, false);
+});

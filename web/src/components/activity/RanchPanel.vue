@@ -179,7 +179,7 @@ const resultHeading = computed(() => {
   if (cleanNotAdmitted.value) return '清理确认单待处理'
   if (cleanReview.value && ranch.uncertain) return '程序正在核对清理结果'
   if (feedReview.value && ranch.uncertain) return '程序正在自动核账'
-  return result.automatic ? '程序正在自动核验' : '操作结果待核对'
+  return '程序正在自动核验'
 })
 const mallGift = computed(() => ranch.state?.mallGift)
 async function refreshForReview() {
@@ -198,9 +198,16 @@ async function refreshForReview() {
     await refresh(eggReview.value ? 'tasks' : giftReview.value ? 'mallGift' : ranch.view)
   }
 }
-watch([() => props.accountId, () => ranch.result?.id, () => ranch.result?.stealReview === 'checking' ? 'receipt'
-  : ranch.uncertain && (cleanReview.value ? !cleanNotAdmitted.value && 'clean' : feedReview.value ? 'feed' : ranch.result?.automatic && 'receipt')
-] as const, ([id, operation, mode], _, onCleanup) => {
+const reviewMode = computed(() => {
+  if (ranch.result?.stealReview === 'checking' || (giftReview.value && ['unknown', 'pending'].includes(ranch.result?.outcome)))
+    return 'receipt'
+  if (!ranch.uncertain)
+    return false
+  if (cleanReview.value)
+    return !cleanNotAdmitted.value && 'clean'
+  return feedReview.value ? 'feed' : 'receipt'
+})
+watch([() => props.accountId, () => ranch.result?.id, reviewMode] as const, ([id, operation, mode], _, onCleanup) => {
   if (!id || !operation || !mode)
     return
   let closed = false
@@ -212,13 +219,13 @@ watch([() => props.accountId, () => ranch.result?.id, () => ranch.result?.stealR
         return
       if (mode === 'clean')
         await ranch.refreshCleanOperation()
-      else if (mode === 'receipt')
+      else if (mode === 'receipt' || (mode === 'feed' && index >= delays.length))
         await ranch.refreshAutomaticReceipt()
       else if (!ranch.operating && !ranch.loading && !ranch.quote)
         await ranch.refresh()
-      if (!closed && (mode === 'receipt' || index + 1 < delays.length))
-        schedule(Math.min(index + 1, delays.length - 1))
-    }, delays[index])
+      if (!closed && (mode !== 'clean' || index + 1 < delays.length))
+        schedule(Math.min(index + 1, delays.length))
+    }, delays[index] || 60000)
   }
   schedule(0)
   onCleanup(() => {
@@ -433,7 +440,12 @@ defineExpose({ refresh })
         </template>
         <template v-else>
           <div><dt>本次预计投喂</dt><dd>{{ ranch.result.reconciliation.expectedGrass }}</dd></div>
-          <div><dt>牧草扣除回执</dt><dd>{{ ranch.result.reconciliation.confirmedDebit ?? '未确认' }}</dd></div>
+          <div v-if="ranch.result.reconciliation.balanceVerified">
+            <dt>背包核对扣除</dt><dd>{{ ranch.result.reconciliation.observedGrass }}</dd>
+          </div>
+          <div v-else>
+            <dt>牧草扣除回执</dt><dd>{{ ranch.result.reconciliation.confirmedDebit ?? '未确认' }}</dd>
+          </div>
           <div><dt>背包牧草前后净变化</dt><dd>{{ grassNetChange }}</dd></div>
           <div><dt>牧草机前后净变化</dt><dd>{{ ranch.result.reconciliation.observedMachine ?? '未读到' }}</dd></div>
         </template>
@@ -524,6 +536,9 @@ defineExpose({ refresh })
                   完成升级
                 </BaseButton>
               </template>
+              <p v-if="facility.active && [1, 2].includes(facility.upgradeState) && (facility.ranch || facility.feed)" class="my-1 text-emerald-800 dark:text-emerald-200">
+                升级期间仍按当前容量{{ facility.ranch ? '放养' : '补草' }}，完成后再使用新增容量。
+              </p>
               <p v-if="facility.upgrade.reason && facility.upgrade.status !== 'in_progress'" class="text-gray-600 dark:text-gray-300">
                 {{ facility.upgrade.reason }}
               </p>

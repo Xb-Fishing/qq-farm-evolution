@@ -6,8 +6,8 @@ const mallGiftLabels: Record<string, string> = {
   ready: '今日可领取',
   claimed: '今日已领取',
   unavailable: '今日暂无可领礼包',
-  unknown: '本次领取待核对，今日暂停再次领取',
-  unconfirmed: '礼包状态待确认，请刷新',
+  unknown: '正在核对限购记录，今天不会重复领取',
+  unconfirmed: '商城暂未返回完整的领取条件',
 }
 
 export const useRanchStore = defineStore('ranch', () => {
@@ -59,11 +59,14 @@ export const useRanchStore = defineStore('ranch', () => {
   const reads = new Map<string, Promise<any>>()
   let optionsSequence = 0
   const uncertain = computed(() => ['pending', 'unknown', 'partial'].includes(result.value?.outcome || '')
+    && !(result.value?.action === 'claimMallGift' && result.value?.automatic)
     && result.value?.stealReview !== 'checking'
     && !(result.value?.action === 'cleanFriend' && result.value?.cleanReview === 'deferred'))
   const mallGiftLabel = computed(() => {
-    if (loading.value) return '查询中…'
-    if (readError.value) return '重新查询'
+    if (loading.value)
+      return '查询中…'
+    if (readError.value)
+      return '重新查询'
     return mallGiftLabels[state.value?.mallGift?.status] || '查看今日礼包'
   })
   const blocked = computed(() => !state.value || readError.value || loading.value || preparing.value || operating.value || acknowledging.value || uncertain.value || !!state.value?.sceneRecoveryRequired)
@@ -203,7 +206,10 @@ export const useRanchStore = defineStore('ranch', () => {
   async function refreshAutomaticReceipt() {
     const id = accountId.value
     const operation = result.value
-    if (!id || !operation?.id || !(operation.automatic || operation.stealReview)) return
+    if (!id || !operation?.id || operation.action === 'cleanFriend' || operating.value || acknowledging.value
+      || !['pending', 'unknown', 'partial'].includes(operation.outcome)) {
+      return
+    }
     const token = generation
     const request = requestConfig(id, token)
     try {
@@ -212,6 +218,10 @@ export const useRanchStore = defineStore('ranch', () => {
         || data.data.action !== operation.action || data.data.friendGid !== operation.friendGid) return
       result.value = data.data
       outcomes.set(id, data.data)
+      if (!uncertain.value && !data.data.stealReview && data.data.outcome !== 'unknown') {
+        error.value = ''
+        errorCode.value = ''
+      }
     }
     catch { /* The worker continues the readback after a panel disconnect. */ }
     finally { controllers.delete(request.controller) }
@@ -397,8 +407,8 @@ export const useRanchStore = defineStore('ranch', () => {
           controllers.delete(request.controller)
         }
       }
-      else if (!(previous?.id && (['reconciled', 'replanned'].includes(previous.outcome)
-        || previous.action === 'cleanFriend' && (['acknowledged', 'not_sent'].includes(previous.outcome) || previous.cleanReview === 'deferred'))
+      else if (!(previous?.id && (['confirmed', 'reconciled', 'replanned', 'acknowledged', 'not_sent', 'connection_closed'].includes(previous.outcome)
+        || (previous.action === 'cleanFriend' && previous.cleanReview === 'deferred'))
         && observed?.id === previous.id && ['pending', 'unknown', 'partial'].includes(observed.outcome))) {
         result.value = previous?.outcome === 'unknown' && !previous.automatic && !previous.stealReview
           && previous.cleanReview !== 'deferred' && observed?.id !== previous.id ? previous : observed || null
@@ -549,7 +559,7 @@ export const useRanchStore = defineStore('ranch', () => {
       const feedOperation = action === 'addGrass' || (action === 'buy' && String(selected.intent?.input?.goodsId) === '10001' && String(selected.intent?.input?.shopId) === '6')
       const message = action === 'cleanFriend' ? '程序将自动核对清理结果'
         : action === 'stealFriend' ? '程序将自动核验好友货架'
-        : feedOperation ? '牧草操作状态暂未确认，程序会自动读取库存，不会重发原单' : '请求状态暂未确认，请刷新核对；不会自动重试'
+          : feedOperation ? '牧草操作状态暂未确认，程序会自动读取库存，不会重发原单' : '正在自动核对操作记录，原单不会重发'
       const uncertain = { id: selected.id, action, feedOperation, ...(action === 'stealFriend' && { stealReview: 'checking' }),
         friendGid: selected.intent?.input?.hostGid, outcome: 'unknown', label: selected.label, message }
       outcomes.set(id, uncertain)
@@ -572,7 +582,7 @@ export const useRanchStore = defineStore('ranch', () => {
     const id = accountId.value
     if (!selected || typeof operationId !== 'string' || !operationId || !uncertain.value || operating.value || loading.value || acknowledging.value)
       return false
-    if (selected.automatic || selected.stealReview || selected.action === 'cleanFriend' && (selected.cleanReview !== 'not_admitted' || readingCleanOperation.value))
+    if (selected.automatic || selected.stealReview || (selected.action === 'cleanFriend' && (selected.cleanReview !== 'not_admitted' || readingCleanOperation.value)))
       return false
     const token = generation
     const request = requestConfig(id, token)

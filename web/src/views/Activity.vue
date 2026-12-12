@@ -3,6 +3,7 @@ import { storeToRefs } from 'pinia'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
+import PetTravelPanel from '@/components/activity/PetTravelPanel.vue'
 import SweetPotatoActivityPanel from '@/components/activity/SweetPotatoActivityPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useAccountStore } from '@/stores/account'
@@ -11,7 +12,12 @@ import { useActivityStore } from '@/stores/activity'
 const accountStore = useAccountStore()
 const activityStore = useActivityStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
+const travelPanel = ref<InstanceType<typeof PetTravelPanel> | null>(null)
 const sweetPotatoPanel = ref<InstanceType<typeof SweetPotatoActivityPanel> | null>(null)
+function refreshActivities() {
+  void travelPanel.value?.refresh()
+  void sweetPotatoPanel.value?.refresh()
+}
 onBeforeUnmount(() => activityStore.cancelActivityReads())
 watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync' })
 </script>
@@ -32,7 +38,7 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
             </div>
           </div>
         </div>
-        <BaseButton variant="primary" :loading="sweetPotatoPanel?.loading" :disabled="!currentAccountId" @click="sweetPotatoPanel?.refresh()">
+        <BaseButton variant="primary" :loading="sweetPotatoPanel?.loading || travelPanel?.busy" :disabled="!currentAccountId" @click="refreshActivities">
           刷新
         </BaseButton>
       </div>
@@ -42,15 +48,14 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
     </div>
     <template v-else>
       <nav class="activity-nav" aria-label="活动快速导航">
+        <a href="#pet-travel"><span class="i-fas-paw mr-1.5 text-amber-600" />宠物游历</a>
         <a v-if="sweetPotatoPanel?.available" href="#sweet-potato">以薯换福</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
+      <PetTravelPanel :key="`travel-${currentAccountId}`" ref="travelPanel" :account-id="String(currentAccountId)" />
       <SweetPotatoActivityPanel ref="sweetPotatoPanel" :account-id="String(currentAccountId)" />
-      <GameUpdatePanel :open-guard-dog="$route?.query.panel === 'dog'" :key="`update-${currentAccountId}`" :account-id="String(currentAccountId || '')" />
+      <GameUpdatePanel :key="`update-${currentAccountId}`" :open-guard-dog="$route?.query.panel === 'dog'" :account-id="String(currentAccountId || '')" />
       <FestivalSignInPanel :key="`festival-${currentAccountId}`" :account-id="String(currentAccountId)" />
-      <p v-if="!sweetPotatoPanel?.active" class="rounded-lg bg-white p-8 text-center text-sm text-gray-500 dark:bg-gray-800">
-        当前暂无可显示的专属活动；节令日历与游戏动态可独立查询。
-      </p>
     </template>
   </section>
 </template>

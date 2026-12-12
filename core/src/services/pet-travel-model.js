@@ -1,0 +1,167 @@
+'use strict';
+
+const { getItemById } = require('../config/gameConfig');
+const { fingerprint, isInt } = require('./feature-journal');
+
+// City preferences, not guaranteed destinations. Prices are checked against
+// the current travel supplies before offering a manual gold purchase.
+const cities = { 4010101: '成都', 4010102: '都江堰', 4010201: '自贡', 4010202: '宜宾', 4010301: '广元',
+  4010302: '南充', 4010401: '绵阳', 4010402: '康定', 4010501: '稻城', 4010502: '攀枝花', 4010601: '熊猫基地' };
+const foods = [
+  [8010011, '宠物香肠', 4010101, 30001], [8010014, '麻婆豆腐', 4010102],
+  [8010021, '红薯干', 4010201, 30005], [8010024, '钵钵鸡', 4010202],
+  [8010031, '大鸡腿', 4010301, 30009], [8010034, '张飞牛肉', 4010302],
+  [8010041, '奶酪', 4010401, 30013], [8010044, '担担面', 4010402],
+  [8010051, '肉干', 4010501, 30017], [8010054, '回锅肉', 4010502],
+];
+const toys = [[70110001, '茶杯'], [70110003, '小铜锅'], [70110004, '麻将'], [70110008, '火把'], [70110000, '绣花']];
+const breeds = {
+  90001: ['田园犬', '导航仪'], 90002: ['牧羊犬', '长见识'], 90003: ['斑点狗', '导航仪'],
+  90011: ['柯基', '长见识'], 90021: ['护主犬', '导航仪 · 不白来'], 90031: ['比熊犬', '长见识 · 伴手礼'],
+};
+const names = { 1009: '纪行之证', 1010: '卡牌碎片·川蜀', 1103: '探险经验',
+  ...Object.fromEntries([...foods, ...toys].map(([id, name]) => [id, name])) };
+const time = value => {
+  const n = Number(value);
+  return isInt(n, 1) ? n > 1000000000000 ? Math.floor(n / 1000) : n : 0;
+};
+const text = (value, max = 60) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+const dogName = id => breeds[id]?.[0] || getItemById(id)?.name || `宠物犬 ${id}`;
+
+function items(rows) {
+  return (rows || []).flatMap(row => {
+    const id = Number(row?.id);
+    if (!isInt(id, 1) || !/^[1-9]\d{0,18}$/.test(String(row.count))) return [];
+    return [{ id, count: String(row.count), name: names[id] || getItemById(id)?.name || `道具 ${id}` }];
+  });
+}
+
+function diaryRewards(entry) {
+  if (entry.rewards) return items(entry.rewards);
+  return (entry.awards || []).flatMap(bytes => {
+    const { type } = require('./shop-travel-rpc');
+    try {
+      // Older stacks store the quantity as a varint. Current diaries nest reward items.
+      const reader = require('protobufjs').Reader.create(bytes);
+      while (reader.pos < reader.len) {
+        const tag = reader.uint32();
+        if ((tag >>> 3) === 2) {
+          if ((tag & 7) === 0) return items([type('DiaryItem').decode(bytes)]);
+          if ((tag & 7) === 2) return items(type('RewardBundle').decode(bytes).items.map(row => row.item));
+          return [];
+        }
+        reader.skipType(tag & 7);
+      }
+    } catch { /* Unknown reward encoding does not invalidate the rest of the diary. */ }
+    return [];
+  });
+}
+
+function diaries(reply) {
+  return (reply?.entries || []).slice(0, 50).map(entry => ({
+    title: text(entry.title), body: text(entry.content, 3000).replace(/<\/?(?:b|color|size|i)(?:=[^<>]*)?>/gi, ''),
+    place: text(entry.city) || cities[entry.cityId] || text(entry.place),
+    weather: text(entry.weather), date: text(entry.date), created: time(entry.created),
+    dog: text(entry.dog) || (Number(entry.dogId) > 0 ? dogName(Number(entry.dogId)) : ''),
+    companion: text(entry.companion), rewards: diaryRewards(entry),
+  }));
+}
+
+function countInventory(rows, id, now) {
+  let count = 0;
+  for (const row of rows || []) {
+    if (Number(row.id) !== id || row.is_locked || (time(row.expire_time) && time(row.expire_time) <= now + 30)) continue;
+    const n = Number(row.count);
+    if (!isInt(n) || !isInt(count + n)) throw new Error('游历行囊数量异常');
+    count += n;
+  }
+  return count;
+}
+
+function guardId(reply) {
+  if (!reply || (!Object.hasOwn(reply, 'current') && !reply.dogs?.some(row => Number(row.id) > 0))) return null;
+  const id = Number(reply.current ?? 0);
+  return isInt(id) ? id : null;
+}
+
+function snapshot(data, now, guard) {
+  if (!Array.isArray(data?.inventory) || !data?.trip || !Array.isArray(data.trip.owned) || !Array.isArray(data.trip.roster))
+    throw new Error('游历尚未开放或宠物名单不完整');
+  const trip = data.trip;
+  const preparing = trip.roster.find(row => Number(row.state) === 1);
+  const start = time(trip.start) || time(trip.departing);
+  const end = time(trip.end);
+  const traveling = trip.roster.find(d => Number(d.state) === 2);
+  const travelingId = Number(traveling?.dog || preparing?.dog) || 0;
+  const arrival = [...(data.pending?.cities || []), ...(data.pending?.hidden || [])];
+  const stops = (arrival.length ? arrival.map(city => ({ city, end })) : data.settlement?.stops || []).map(row => ({
+    id: Number(row.city), name: cities[row.city] || '旅途驿站', end: time(row.end),
+  })).filter(row => isInt(row.id, 1));
+  const hasSettlement = arrival.length > 0 || !!data.pending?.rewards?.length || !!data.pending?.events?.length;
+  const serial = String(data.serial || '0');
+  const settled = !hasSettlement && (!!data.settlement?.marker?.length || serial === '0');
+  const onRoad = end > now || (!!traveling && !end && !hasSettlement);
+  const awaiting = trip.roster.some(d => Number(d.state) === 3) && serial !== '0' && start > 0;
+  const settlement = !onRoad && !preparing && !settled && (hasSettlement || awaiting || stops.length > 0);
+  const dogs = trip.owned.filter(d => isInt(Number(d.dog), 1)).map(d => {
+    const id = Number(d.dog);
+    const rest = time(d.until);
+    const code = Number(trip.roster.find(row => Number(row.dog) === id)?.state ?? 0);
+    const state = id === guard ? 'guard' : code === 2 || code === 1 ? 'away' : code === 3 || code === 4 || rest > now ? 'rest'
+      : guard == null || code !== 0 ? 'unknown' : 'idle';
+    return { id, name: dogName(id), skill: breeds[id]?.[1] || '', state, rest };
+  });
+  if (new Set(dogs.map(d => d.id)).size !== dogs.length) throw new Error('游历宠物名单异常');
+  const stock = id => countInventory(data.inventory, id, now);
+  const provisions = foods.map(([id, name, city, goods]) => {
+    const offers = data.supplies?.filter(entry => Number(entry.food) === id) || [];
+    const offer = offers[0];
+    const limit = Number(offer?.limit || 0);
+    const bought = Number(offer?.bought || 0);
+    const amount = Number(offer?.amount ?? 1);
+    const remaining = limit ? limit - bought : 99;
+    const expires = time(offer?.ends);
+    const discounted = time(offer?.discountEnds) > now && time(offer?.discountStarts) <= now;
+    const price = Number(discounted ? offer.discount : offer?.price);
+    const uniqueOffer = offers.length === 1 && data.supplies.filter(entry => Number(entry.goods) === goods).length === 1;
+    const order = goods && uniqueOffer && Number(offer?.unlocked) === 1 && Number(offer.goods) === goods && amount === 1
+      && isInt(limit) && isInt(bought) && isInt(remaining, 1) && isInt(price, 1, 10000)
+      && (!expires || expires > now + 60) && (!discounted || time(offer.discountEnds) > now + 60)
+      ? { goods, price, remaining } : null;
+    return { id, name, count: stock(id), city, destination: cities[city], order,
+      unlocked: !offer || Number(offer.unlocked) === 1 };
+  });
+  const letters = (data.letters || []).map(row => ({
+    key: fingerprint([String(row.uid), String(row.id), time(row.created), Number(row.dog), time(row.start)]),
+    ref: String(row.uid ?? 0),
+    dog: dogName(Number(row.dog)),
+    ready: /^[1-9]\d{0,18}$/.test(String(row.uid)), created: time(row.created), rewards: items(row.rewards),
+  }));
+  const stage = preparing ? 'preparing' : onRoad ? 'traveling' : settlement ? 'settle' : traveling || (!settled && start > 0) ? 'returning' : 'home';
+  return {
+    hasSettlement, starter: data.starter?.pending === true,
+    starterItems: items(data.starter?.items),
+    pendingRewards: items((data.pending?.rewards || []).flatMap(group => group.items?.map(row => row.item) || [])),
+    now, stage, start, end, preparedAt: preparing ? time(trip.returning) : 0, travelingId, travelingName: travelingId ? dogName(travelingId) : '',
+    level: Number(data.progress?.level || 0), exp: String(data.progress?.exp ?? '0'),
+    guardKnown: guard != null, dogs, foods: provisions, toys: toys.map(([id, name]) => ({ id, name, count: stock(id) })),
+    luggage: items([data.luggage?.food, data.luggage?.toy]), letters, stops,
+    companions: (data.companions || []).map(row => text(row.nickname)).filter(Boolean),
+    settlementKey: settlement ? fingerprint([serial, start, end, stops]) : '',
+    letterKey: fingerprint(letters.filter(row => row.ready).map(row => row.key).sort()),
+  };
+}
+
+function loadout(input, state) {
+  if (state.stage !== 'home') throw new Error('请先等待宠物归家并完成结算');
+  if (!state.guardKnown) throw new Error('暂时无法核对守卫犬，请稍后刷新');
+  const dog = state.dogs.find(row => row.id === input.dogId && row.state === 'idle');
+  if (!dog) throw new Error('这只宠物正在守卫、游历或休息，请选择空闲宠物');
+  const food = state.foods.find(row => row.id === input.foodId);
+  if (!food?.unlocked || !isInt(input.count, 1, 9) || food.count < input.count) throw new Error('请选择行囊中已有的食物，每次可带 1 至 9 份');
+  const toy = state.toys.find(row => row.id === input.toyId && row.count > 0);
+  if (input.toyId !== 0 && !toy) throw new Error('玩具数量不足，请重新选择');
+  return { dog: dog.id, food: { id: food.id, count: input.count }, ...(toy && { toy: { id: toy.id, count: 1 } }) };
+}
+
+module.exports = { items, diaries, guardId, snapshot, loadout, foods, toys, cities };
