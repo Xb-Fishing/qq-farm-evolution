@@ -1,27 +1,12 @@
 'use strict';
-const { AsyncLocalStorage } = require('node:async_hooks');
-const context = new AsyncLocalStorage();
-let activeCount = 0;
+const priority = require('./own-priority-scope');
+const { run, withoutScope, setPurchase, isActive, inScope } = priority;
 const failure = () => Object.assign(new Error('Own harvest priority scope is no longer eligible'), { code: 'OWN_PRIORITY_CANCELLED' });
 
-async function run(scope, callback) {
-  const value = { ...scope, active: true, phase: 'harvest', purchase: null };
-  activeCount++;
-  try { return await context.run(value, () => callback(value)); }
-  finally { value.active = false; activeCount--; }
-}
-// A named new producer must not inherit a previous harvest transaction.
-// This does not revoke the owner or make its late continuations eligible.
-function withoutScope(callback) { return context.exit(() => callback()); }
-
-function setPurchase(plan) {
-  const scope = context.getStore();
-  if (scope?.active) scope.purchase = { goodsId: Number(plan.goodsId), seedId: Number(plan.seedId), count: Number(plan.count), price: Number(plan.price) };
-}
 function wrapSend(original) {
   return function (...args) {
     const [service, method, body, timeout, options] = args;
-    const scope = context.getStore();
+    const scope = priority.current();
     if (!scope) return Reflect.apply(original, this, args);
     const store = require('../models/store');
     if (!scope.active || !store.isAutomationOn('farm') || !store.isAutomationOn('harvest')
@@ -35,4 +20,4 @@ function wrapSend(original) {
     return Reflect.apply(original, this, [service, method, body, timeout, { ...options, ownFarmQuietPriority: marker }]);
   };
 }
-module.exports = { run, withoutScope, wrapSend, setPurchase, isActive: () => activeCount > 0, inScope: () => !!context.getStore()?.active };
+module.exports = { run, withoutScope, wrapSend, setPurchase, isActive, inScope };

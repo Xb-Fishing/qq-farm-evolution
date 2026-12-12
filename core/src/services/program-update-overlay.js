@@ -5,37 +5,21 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const cp = require('node:child_process');
+const { offlineEnv, linkDependencies } = require('./program-build');
 const { logicSnapshot, runEvolutionValidation } = require('./evolution-validation');
-const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
-function read(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-function within(root, relative) {
-    if (typeof relative !== 'string' || !relative || path.isAbsolute(relative) || relative.split(/[\\/]/).some(p => !p || p === '.' || p === '..')) throw new Error('overlay_path_invalid');
-    const target = path.resolve(root, relative);
-    if (!target.startsWith(path.resolve(root) + path.sep)) throw new Error('overlay_path_invalid');
-    return target;
-}
-function walk(root, prefix = '') {
-    return fs.readdirSync(path.join(root, prefix), { withFileTypes: true }).filter(e => !e.name.startsWith('.fuse')).flatMap(e => {
-        const file = path.join(prefix, e.name);
-        if (e.isDirectory()) return walk(root, file);
-        if (!e.isFile()) throw new Error('overlay_non_regular');
-        return [file];
-    });
-}
-function verifyPackage(root) {
-    const manifestFile = path.join(root, 'manifest.json');
-    const manifest = read(manifestFile);
-    if (manifest.version !== 1 || manifest.localOnly !== true || !Array.isArray(manifest.modules) || !Array.isArray(manifest.assets)) throw new Error('overlay_manifest_invalid');
-    for (const entry of [...manifest.modules.map(m => ({ file: m.override, sha256: m.sha256 })), ...manifest.assets,
-        { file: 'acceptance.json', sha256: manifest.acceptanceSha256 }, { file: 'preload.cjs', sha256: manifest.privatePreloadSha256 }]) {
-        const full = within(root, entry.file);
-        if (!fs.lstatSync(full).isFile() || fs.realpathSync(full) !== full || sha(fs.readFileSync(full)) !== entry.sha256) throw new Error('overlay_content_drift');
+const { sha, read, within, walk, verifyPackage } = require('./program-package');
+function validationEnv({ owner, taskRoot, artifactsRoot }) {
+    const env = { ...offlineEnv(), CAPTURE_PROXY_BIND: '127.0.0.1', FARM_SESSION_LOG_DIR: path.join(artifactsRoot, 'session-host-logs') };
+    const registered = path.join(owner, 'tmp/local-bark-reminder');
+    if (fs.existsSync(registered)) {
+        const root = fs.realpathSync(registered);
+        verifyPackage(root);
+        const preload = path.join(root, 'preload.cjs');
+        const profile = require(preload).configureEvolutionFixtures(taskRoot);
+        if (!profile.passed) throw new Error('private_fixture_profile_unavailable');
+        Object.assign(env, { TMPDIR: profile.root, FARM_LOG_HISTORY_TEST_DIR: profile.root, FARM_PRIVATE_BARK_PRELOAD_TEMPLATE: preload });
     }
-    const acceptance = read(path.join(root, 'acceptance.json'));
-    const full = acceptance.state === 'passed' && acceptance.checks?.join(',') === 'backend,frontend';
-    const release = acceptance.kind === 'published-release' && acceptance.state === 'published';
-    if ((!full && !release) || acceptance.fingerprint !== manifest.sourceFingerprint) throw new Error('overlay_acceptance_invalid');
-    return { manifest, digest: sha(fs.readFileSync(manifestFile)) };
+    return env;
 }
 function verifyOverlay(record) {
     if (!record) return;
@@ -76,7 +60,7 @@ async function prepareOverlay({ owner, taskRoot, artifactsRoot, executeFactory, 
     const checkDir = path.join(artifactsRoot, 'private-validation'); fs.mkdirSync(checkDir, { mode: 0o700 });
     const isolatedData = path.join(checkDir, 'resource-data'); fs.mkdirSync(isolatedData, { mode: 0o700 });
     require('./evolution-publish').wireRuntimeResources(owner, privateRoot, isolatedData);
-    require('./program-update').linkDependencies(taskRoot, privateRoot);
+    linkDependencies(taskRoot, privateRoot);
     for (const file of old.privateFiles) {
         const target = within(privateRoot, file); const base = within(old.publicBaseSourceRoot, file); const source = within(old.privateSourceRoot, file);
         if (!fs.lstatSync(source).isFile()) throw new Error('overlay_source_invalid');
@@ -99,7 +83,7 @@ async function prepareOverlay({ owner, taskRoot, artifactsRoot, executeFactory, 
     let reused = false;
     let result;
     if (installOnly) {
-        const env = { ...require('./program-update').offlineEnv(), PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH };
+        const env = { ...offlineEnv(), PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH };
         const changes = cp.execFileSync('git', ['diff', '--name-only', '-z', old.baselineHead, head], { cwd: taskRoot, encoding: 'utf8' }).split('\0').filter(Boolean);
         const buildNeeded = changes.some(file => file.startsWith('web/') || ['core/package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'docs/CHANGELOG.md'].includes(file));
         if (buildNeeded) await executeFactory(checkDir)('npm', ['run', 'build', '--', '--outDir', dist, '--emptyOutDir'], { cwd: path.join(privateRoot, 'web'), env });
@@ -107,7 +91,7 @@ async function prepareOverlay({ owner, taskRoot, artifactsRoot, executeFactory, 
         result = require('./program-update-cache').recordPublishedRelease({ dataDir: checkDir, sourceRoot: privateRoot, commit: head, runId });
     } else {
         result = await runEvolutionValidation({ repoRoot: privateRoot, dataDir: checkDir, force: true,
-            env: require('./program-update').validationEnv({ owner, taskRoot: privateRoot, artifactsRoot: checkDir }), execute: executeFactory(checkDir, out => fs.cpSync(out, dist, { recursive: true })) });
+            env: validationEnv({ owner, taskRoot: privateRoot, artifactsRoot: checkDir }), execute: executeFactory(checkDir, out => fs.cpSync(out, dist, { recursive: true })) });
     }
     const root = path.join(artifactsRoot, `overlay-${head.slice(0, 12)}`); fs.mkdirSync(root, { mode: 0o700 });
     const put = (relative, bytes) => { const target = within(root, relative); fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 }); fs.writeFileSync(target, bytes, { mode: 0o600 }); };
@@ -156,4 +140,4 @@ function commitOverlay(record) {
     const temporary = `${record.link}.${crypto.randomUUID()}.next`;
     fs.symlinkSync(record.root, temporary, 'dir'); fs.renameSync(temporary, record.link);
 }
-module.exports = { verifySourceSnapshots, prepareOverlay, verifyOverlay, verifyPackage, pinEnvironment, commitOverlay, restoreOverlay };
+module.exports = { validationEnv, verifySourceSnapshots, prepareOverlay, verifyOverlay, verifyPackage, pinEnvironment, commitOverlay, restoreOverlay };

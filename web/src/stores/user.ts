@@ -72,9 +72,14 @@ export const useUserStore = defineStore('user', () => {
     return Date.now() > userInfo.value.card.expiresAt
   })
 
+  let sessionChange = 0
   async function login(username: string, password: string): Promise<LoginResult> {
+    const attempt = ++sessionChange
+    const previousToken = token.value
     try {
       const res = await api.post('/api/login', { username, password })
+      if (attempt !== sessionChange || token.value !== previousToken)
+        return { ok: false, error: '登录会话已变化' }
       if (res.data.ok) {
         token.value = res.data.data.token
         userInfo.value = {
@@ -84,9 +89,6 @@ export const useUserStore = defineStore('user', () => {
           accountLimit: res.data.data.accountLimit ?? 2,
           mustChangePassword: res.data.data.mustChangePassword,
         }
-        const { useWxLoginStore } = await import('./wx-login')
-        const wxLoginStore = useWxLoginStore()
-        await wxLoginStore.loadConfigFromServer()
       }
       return res.data
     }
@@ -105,18 +107,26 @@ export const useUserStore = defineStore('user', () => {
   }
 
   async function logout() {
+    const attempt = ++sessionChange
+    const previousToken = token.value
     try {
       await api.post('/api/logout')
     }
     finally {
-      token.value = ''
-      userInfo.value = null
+      if (attempt === sessionChange && token.value === previousToken) {
+        token.value = ''
+        userInfo.value = null
+      }
     }
   }
 
   async function fetchUserInfo() {
+    const requestToken = token.value
+    const attempt = sessionChange
     try {
       const res = await api.get('/api/user/me')
+      if (attempt !== sessionChange || token.value !== requestToken)
+        return { ok: false }
       if (res.data.ok) {
         userInfo.value = res.data.data
       }

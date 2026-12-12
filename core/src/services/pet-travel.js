@@ -8,21 +8,26 @@ const { labels, reconcile, initialStock, stock } = require('./pet-travel-receipt
 const progress = require('./pet-travel-progress');
 const model = require('./pet-travel-model');
 
-const defaultPolicy = { smart: false, dailyGold: 60000, autoClaim: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 };
+const defaultPolicy = { smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 };
 const dayOf = at => new Date(at + 28800000).toISOString().slice(0, 10);
 const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 1000000)
+  && (p.autoRewards === undefined || typeof p.autoRewards === 'boolean')
   && typeof p.autoDepart === 'boolean' && typeof p.autoClaim === 'boolean' && isInt(p.dogId)
   && (p.foodId === 0 || model.foods.some(([id]) => id === p.foodId))
   && (p.toyId === 0 || model.toys.some(([id]) => id === p.toyId)) && isInt(p.count, 1, 9);
+const hasAutomation = p => p.smart || p.autoClaim || p.autoDepart || p.autoRewards === true;
 const schema = {
+  bindConnection: true,
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
     day: '', spent: 0, progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] } }),
   validate: r => validPolicy(r.policy) && isInt(r.seq) && r.holds && !Array.isArray(r.holds)
     && typeof r.day === 'string' && isInt(r.spent) && r.progress?.checked && Array.isArray(r.seenLetters)
     && Array.isArray(r.finished?.album) && Array.isArray(r.finished?.pass) && r.blocked && typeof r.blocked === 'object'
     && typeof r.holds === 'object' && Object.entries(r.holds).every(([key, hold]) =>
-      Object.hasOwn(labels, key) && isInt(hold?.at, 1) && isInt(hold.checks)),
-  active: r => r.policy.smart || r.policy.autoClaim || r.policy.autoDepart || Object.keys(r.holds).length > 0,
+      Object.hasOwn(labels, key) && isInt(hold?.at, 1) && isInt(hold.checks)
+      && (!progress.isReward(key) || (Array.isArray(hold.ids) && hold.ids.length > 0
+        && hold.ids.every(id => isInt(id, 1)) && new Set(hold.ids).size === hold.ids.length))),
+  active: r => hasAutomation(r.policy) || Object.keys(r.holds).some(key => !progress.isReward(key)),
 };
 
 function view(ctx, state, gold) {
@@ -32,7 +37,8 @@ function view(ctx, state, gold) {
     ...letter, ready: letter.ready && !record.seenLetters.includes(letter.key),
   }));
   const held = record.holds;
-  const stamp = fingerprint([ctx.owner, record.seq, record.revision, state.stage, state.start, state.end,
+  const stamp = fingerprint([ctx.owner, record.seq, ctx.revision(), state.stage, state.start, state.end,
+    record.progress.pass, record.progress.album,
     state.dogs, state.foods, state.toys, state.starter, letterKey, settlementKey]);
   const canStart = !state.starter && !held.start && !held.buy && !held.settle && !held.initial && state.stage === 'home' && state.guardKnown;
   const result = { ...safe, letters, stamp, canStart,
@@ -41,7 +47,8 @@ function view(ctx, state, gold) {
     canClaim: !held.letter && letters.some(row => row.ready),
     canInitial: state.starter && !record.initialChecked && !record.stoppedInitial && !held.initial && !held.start && !held.buy && state.stage === 'home',
     reviews: Object.keys(held).map(key => labels[key]), recent: record.recent || null,
-    progress: progress.summary(record, state.now) };
+    pendingTrip: Object.keys(held).some(key => !progress.isReward(key)),
+    progress: progress.summary(record, state.now, state.starter) };
   const ready = key => !(record.blocked[key]?.until > state.now);
   const next = smartPlan(record, { ...result, canInitial: result.canInitial && ready('initial'),
     canClaim: result.canClaim && ready('letter'), canSettle: result.canSettle && ready('settle') }, gold);
@@ -61,9 +68,16 @@ function chooseAuto(record, panel) {
   const p = record.policy;
   if (p.smart) return panel.plan?.action ? panel.plan : null;
   const ready = key => !(record.blocked[key]?.until > panel.now);
-  if (panel.starter) return (p.autoClaim || p.autoDepart) && panel.canInitial && ready('initial') ? { action: 'initial' } : null;
+  if (panel.starter) {
+    if ((p.autoClaim || p.autoDepart) && panel.canInitial && ready('initial')) return { action: 'initial' };
+    return p.autoRewards && panel.progress?.passReady ? { action: 'pass' } : null;
+  }
   if (p.autoClaim && panel.canClaim && ready('letter')) return { action: 'letter' };
   if (p.autoClaim && panel.canSettle && ready('settle')) return { action: 'settle' };
+  if (p.autoRewards) {
+    const free = progress.propose(record, panel.now);
+    if (free) return free;
+  }
   if (!p.autoDepart || !panel.canStart) return null;
   const idle = panel.dogs.filter(d => d.state === 'idle' && (!p.dogId || d.id === p.dogId));
   const dog = idle.find(d => d.id !== record.lastDog) || idle[0];
@@ -106,6 +120,7 @@ function configure(ctx, request) {
   if (input.smart && input.dailyGold && (!record.policy.smart || input.dailyGold > record.policy.dailyGold)
     && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key]]));
+  policy.autoRewards = input.autoRewards === true;
   if (policy.smart) Object.assign(policy, { autoClaim: true, autoDepart: true });
   ctx.update(request, policy);
 }
@@ -113,7 +128,7 @@ function configure(ctx, request) {
 function createPetTravel(deps = {}) {
   const run = createFeatureJournal('travel', deps);
   const gold = deps.gold || (() => walletBalance(1001));
-  const settings = ctx => ({ revision: ctx.revision(), policy: ctx.record.policy, spent: ctx.record.spent });
+  const settings = ctx => ({ revision: ctx.revision(), policy: { autoRewards: false, ...ctx.record.policy }, spent: ctx.record.spent });
 
   async function fetchState(ctx, checkGuard) {
     const { data } = await ctx.read('GetTravelInfo');
@@ -161,7 +176,7 @@ function createPetTravel(deps = {}) {
       ctx.assertCurrent();
       const code = strictServerBusinessError(error)?.code;
       if (code === 1000026) {
-        const notice = record.policy.smart || record.policy.autoClaim || record.policy.autoDepart
+        const notice = hasAutomation(record.policy)
           ? '该账号暂未开放游历，将每 30 分钟自动检查，开放后按已保存设置执行。'
           : '该账号暂未开放游历。可以预先设置托管，开放前不会消耗道具或金币。';
         return { ...settings(ctx), unavailable: true, notice,
@@ -171,8 +186,22 @@ function createPetTravel(deps = {}) {
       const detail = code ? `（${code}）` : '';
       return { ...settings(ctx), notice: `暂时无法读取行程${detail}，稍后自动重查。` };
     }
-    await progress.sync(ctx, state.now, command === 'panel' || (auto && record.policy.smart), state.starter);
-    const resolved = reconcile(ctx, state);
+    const beforeSync = record.seq;
+    if (command === 'panel' || (auto && (record.policy.smart || record.policy.autoRewards))) {
+      const mode = !auto ? 'panel' : record.policy.smart ? 'smart' : 'rewards';
+      // Only the account ledger survives a new login. A previous socket's
+      // claimability and errors must not satisfy this connection's first read.
+      if (record.progress.readScope !== ctx.readScope) {
+        record.progress.readScope = ctx.readScope;
+        record.progress.checked = {};
+        record.progress.failed = {};
+        delete record.progress.album;
+        delete record.progress.pass;
+      }
+      await progress.sync(ctx, state.now, mode, state.starter);
+      state.now = Math.floor(ctx.now() / 1000);
+    }
+    const resolved = reconcile(ctx, state) || record.seq !== beforeSync;
     const payload = () => ({ ...settings(ctx), travel: view(ctx, state, gold) });
     if (command === 'panel' || (auto && resolved)) return payload();
     let panel = view(ctx, state, gold);
@@ -181,7 +210,9 @@ function createPetTravel(deps = {}) {
     if (!auto && (!input || input.stamp !== panel.stamp)) throw new Error('行程、行囊或账号已变化，请刷新后重新确认');
     const key = input.action;
     if (auto && record.blocked[key]?.until > state.now) return payload();
-    const seasonal = key === 'pass' || key === 'album';
+    const seasonal = progress.isReward(key);
+    if (seasonal && !auto && Object.keys(input).some(k => !['stamp', 'action'].includes(k)))
+      throw new Error('请使用当前页面的免费领奖入口');
     if (auto && (key === 'buy' || key === 'start')) {
       // The map, album and season may have taken time to load. Recheck the actual
       // bag, offer and guard immediately before spending or dispatching a pet.
@@ -190,8 +221,12 @@ function createPetTravel(deps = {}) {
       input = chooseAuto(record, panel);
       if (input?.action !== key) return { ...payload(), changed: true };
     }
-    const plan = auto && seasonal ? await progress.prepare(ctx, key, state.now) : planFor(input, panel, state, gold);
-    if (!plan) return { ...payload(), changed: true };
+    const plan = seasonal && !(key === 'album' && state.starter)
+      ? await progress.prepare(ctx, key) : seasonal ? null : planFor(input, panel, state, gold);
+    if (seasonal) state.now = Math.floor(ctx.now() / 1000);
+    if (!plan || (key === 'pass' && record.progress.pass.ends <= state.now + 30)) {
+      return { ...payload(), changed: true, failed: true, message: '领取条件已变化或暂时无法核实，本次未提交' };
+    }
     if (key === 'buy') {
       if (auto && (!record.policy.smart || input.count !== 1 || input.cost > record.policy.dailyGold - record.spent
         || dayOf(ctx.now() + 30000) !== day)) return payload();
@@ -216,16 +251,23 @@ function createPetTravel(deps = {}) {
       ctx.save();
       return { ...payload(), message, attempted: true, failed: !noSettlement };
     }
+    if (seasonal) {
+      progress.receipt(ctx, key, reply);
+      if (record.holds[key]) {
+        await progress.refresh(ctx, key);
+        ctx.save();
+      }
+      state.now = Math.floor(ctx.now() / 1000);
+      const pending = !!record.holds[key];
+      const message = pending ? `正在核对${labels[key]}，不会重复提交` : record.recent.message;
+      return { ...payload(), attempted: true, pending, message };
+    }
     if (key === 'buy') require('./warehouse').invalidatePanelBagCache?.();
     // Keep explicit credit even if the independent read fails.
     if (reply) reconcile(ctx, state, { key, reply });
     try {
-      if (seasonal) {
-        if (record.holds[key]) await progress.sync(ctx, state.now, false);
-      } else {
-        state = await fetchState(ctx, guard && key !== 'start');
-        if (key === 'start' && state.stage === 'home') state = await fetchState(ctx, true);
-      }
+      state = await fetchState(ctx, guard && key !== 'start');
+      if (key === 'start' && state.stage === 'home') state = await fetchState(ctx, true);
       reconcile(ctx, state, { key, reply });
     } catch {
       ctx.assertCurrent();

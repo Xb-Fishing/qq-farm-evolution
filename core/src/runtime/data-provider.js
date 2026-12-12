@@ -280,9 +280,6 @@ function createDataProvider(deps) {
         acknowledgeRanch: (ref, id) => callWorkerApi(resolveAccountId(ref), 'acknowledgeRanch', id),
 
         // ========== Activity ==========
-        getSweetPotatoReadScope: ref => callWorkerApi(resolveAccountId(ref), 'getSweetPotatoReadScope', { _timeoutMs: 2500 }),
-        getSweetPotatoActivity: (ref, scope) => callWorkerApi(resolveAccountId(ref), 'getSweetPotatoActivity', scope, { _timeoutMs: 45000 }),
-        runSweetPotatoTrade: (ref, action, params, scope) => callWorkerApi(resolveAccountId(ref), 'runSweetPotatoTrade', action, params, scope, { _timeoutMs: 90000 }),
         getActivityDiscoveryList: (ref) => callWorkerApi(resolveAccountId(ref), 'getActivityDiscoveryList'),
         getOfficialAnnouncements: (ref) => callWorkerApi(resolveAccountId(ref), 'getOfficialAnnouncements'),
         // 只读双箱邮件快照与一次有界更新证据采集（Worker 侧 60s 缓存共享）
@@ -290,8 +287,9 @@ function createDataProvider(deps) {
         getGameUpdateEvidence: (ref, options) => callWorkerApi(resolveAccountId(ref), 'getGameUpdateEvidence', options || {}, { _timeoutMs: 120000 }),
         getActivityGroupSnapshot: (ref, activityId, uid = '') => callWorkerApi(resolveAccountId(ref), 'getActivityGroupSnapshot', activityId, uid),
         // 奶茶热销中（S4）：默认只读快照 + 显式查询 + 面板手动操作
-        getSolarCalendar: (ref) => callWorkerApi(resolveAccountId(ref), 'getSolarCalendar'),
-        operateSolarCalendar: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateSolarCalendar', action, input),
+        getCalendarConnection: ref => callWorkerApi(resolveAccountId(ref), 'getCalendarConnection'),
+        getSolarCalendar: (ref, connection) => callWorkerApi(resolveAccountId(ref), 'getSolarCalendar', connection),
+        operateSolarCalendar: (ref, action, input, connection) => callWorkerApi(resolveAccountId(ref), 'operateSolarCalendar', action, input, connection),
         // S3 萌宠 / 秋祈良愿 / 快乐不独享已随 S4 轮换下架（2026-10-15 退役）：
         // getBearActivity/getWishActivity/getHappyShareActivity/operatePetDiary/
         // operateSeasonWish 转发与对应 Worker case 一并移除，旧链路不可达。

@@ -1,11 +1,11 @@
 'use strict';
-const test = require('node:test'), assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+const test = require('node:test'); const assert = require('node:assert/strict'); const fs = require('node:fs'); const path = require('node:path');
 const axios = require(path.resolve(__dirname, '../../web/node_modules/axios'));
 const h = require('./activity-availability.test');
 const { WEB, vue, pinia, evaluateModule } = h;
-function fixture() {
-  const selected = vue.ref('synthetic-A'), storageSelected = vue.ref('synthetic-A'), token = vue.ref('synthetic-authorization');
-  const writes = [], configs = [];
+function fixture({ delay = true } = {}) {
+  const selected = vue.ref('synthetic-A'); const storageSelected = vue.ref('synthetic-A'); const token = vue.ref('synthetic-authorization');
+  const writes = []; const configs = [];
   const api = evaluateModule(fs.readFileSync(path.join(WEB, 'src/api/index.ts'), 'utf8'), name => ({
     '@vueuse/core': { useStorage: key => key === 'current_account_id' ? storageSelected : token },
     axios: { __esModule: true, default: axios }, '@/stores/toast': { useToastStore: () => ({ error() {}, warning() {} }) },
@@ -15,7 +15,7 @@ function fixture() {
   let release, waiting;
   const gate = new Promise(resolve => { release = resolve; });
   const entered = new Promise(resolve => { waiting = resolve; });
-  api.interceptors.request.use(async config => { if (config.method === 'post') { waiting(); await gate; } return config; });
+  if (delay) api.interceptors.request.use(async config => { if (config.method === 'post') { waiting(); await gate; } return config; });
   api.defaults.adapter = async config => {
     configs.push(config);
     if (config.method === 'post') writes.push({ account: config.headers['x-account-id'], body: JSON.parse(config.data) });
@@ -26,7 +26,7 @@ function fixture() {
     pinia, vue, '@/api': { __esModule: true, default: api }, '@/stores/account': { useAccountStore: () => ({ currentAccountId: selected }) },
     '@/utils/request-policy': policy,
   })[name], 'setting.ts');
-  return { store: mod.useSettingStore(pinia.createPinia()), selected, storageSelected, writes, configs, release, entered };
+  return { api, token, store: mod.useSettingStore(pinia.createPinia()), selected, storageSelected, writes, configs, release, entered };
 }
 test('actual Axios shared interceptor cannot retarget a settings write after account switch before dispatch', async () => {
   const f = fixture(); const pending = f.store.saveSettings('synthetic-A', { requestPolicy: { enabled: false, total60s: 80, friend60s: 40, method60s: 30 } });
@@ -42,4 +42,30 @@ test('saved policy is frozen at click and final account pin survives an overridi
   assert.equal(f.writes.length, 1); assert.equal(f.writes[0].account, 'synthetic-A');
   assert.equal(f.writes[0].body.requestPolicy.enabled, false); assert.equal(f.writes[0].body.requestPolicy.friend60s, 50);
   assert.equal(f.writes[0].body.requestPolicy.rosterBonusPer100, 60);
+});
+
+test('共用请求拦截器在切号后仍尊重明确目标，不区分账号头大小写', async () => {
+  for (const header of ['x-account-id', 'X-Account-Id']) {
+    const f = fixture();
+    const request = f.api.post('/api/fixture-write', {}, { headers: { [header]: 'synthetic-A' } });
+    await f.entered;
+    f.storageSelected.value = 'synthetic-B';
+    f.release();
+    await request;
+    assert.equal(f.configs[0].headers.get('x-account-id'), 'synthetic-A');
+    await f.api.get('/api/fixture-read', { headers: { [header]: 'synthetic-A' } });
+    assert.equal(f.configs[1].headers.get('x-account-id'), 'synthetic-A');
+    await f.api.get('/api/fixture-default');
+    assert.equal(f.configs[2].headers.get('x-account-id'), 'synthetic-B');
+  }
+});
+
+test('未指定目标时在发起请求时绑定当时的账号和面板会话', async () => {
+  const f = fixture({ delay: false });
+  const request = f.api.post('/api/fixture-write', {});
+  f.storageSelected.value = 'synthetic-B';
+  f.token.value = 'different-authorization';
+  await request;
+  assert.equal(f.configs[0].headers.get('x-account-id'), 'synthetic-A');
+  assert.equal(f.configs[0].headers.get('x-admin-token'), 'synthetic-authorization');
 });

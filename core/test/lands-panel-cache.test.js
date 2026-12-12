@@ -113,6 +113,21 @@ test('面板土地读取合并并发并复用 60 秒本地缓存', async () => {
   }
 });
 
+test('场景恢复中暂缓读取土地，恢复后立即返回真实土地', async () => {
+  let paused = true;
+  const fixture = loadLandsFixture(async () => {
+    if (paused) throw Object.assign(new Error('deferred'), { code: 'RANCH_SCENE_RECOVERING' });
+    return landReply([{ id: 1, unlocked: false, level: 1 }]);
+  });
+  try {
+    await assert.rejects(fixture.service.getLandsDetailForPanel(), { code: 'RANCH_SCENE_RECOVERING' });
+    paused = false;
+    assert.equal((await fixture.service.getLandsDetailForPanel()).lands[0].id, 1);
+  } finally {
+    fixture.restore();
+  }
+});
+
 test('面板操作失效后重新读取，内部 getLandsDetail 仍新鲜', async () => {
   let upstreamCalls = 0;
   const replies = [

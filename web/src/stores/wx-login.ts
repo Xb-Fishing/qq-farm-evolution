@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
 import { useUserStore } from './user'
 
 // Confirmed native sessions outlive the unconfirmed QR refresh interval.
@@ -7,65 +7,26 @@ const CONFIRMED_SESSION_TTL_MS = 300_000
 
 export interface WxLoginConfig {
   enabled: boolean
-  apiBase: string
-  appId: string
   autoAddAccount: boolean
   userIsolation: boolean
 }
 
+// An explicit native rejection takes priority over legacy compatibility fields.
+function successfulData(result: Record<string, any>) {
+  if (result?.Success === true)
+    return result.Data
+  if (result?.Success === undefined && result?.code === 0)
+    return result.data ?? result.Data
+}
+
 export const useWxLoginStore = defineStore('wx-login', () => {
-  // 默认配置
+  const userStore = useUserStore()
   const defaultConfig: WxLoginConfig = {
     enabled: true,
-    apiBase: 'https://code.z74d.top/api',
-    appId: 'wx5306c5978fdb76e4',
-    autoAddAccount: true,
+    autoAddAccount: false,
     userIsolation: true,
   }
-
-  // 获取当前用户ID
-  const userStore = useUserStore()
-  const currentUserId = computed(() => userStore.username || 'default')
-
-  // 使用 ref 存储配置
-  const rawConfig = ref<WxLoginConfig>({ ...defaultConfig })
-
-  // 初始化时从服务器加载
-  async function loadConfig() {
-    await loadConfigFromServer()
-  }
-
-  // 从服务器加载配置
-  async function loadConfigFromServer() {
-    try {
-      const response = await fetch('/api/user/wxlogin-config', {
-        headers: {
-          'x-admin-token': localStorage.getItem('admin_token') || '',
-        },
-      })
-      const result = await response.json()
-      if (result.ok && result.config) {
-        // 合并服务器配置（服务器配置优先）
-        rawConfig.value = { ...defaultConfig, ...result.config }
-      }
-      else {
-        rawConfig.value = { ...defaultConfig }
-      }
-    }
-    catch (e) {
-      console.error('从服务器加载配置失败:', e)
-      rawConfig.value = { ...defaultConfig }
-    }
-  }
-
-  // 初始化加载
-  loadConfig()
-
-  // 合并配置：确保新字段有默认值
-  const config = computed<WxLoginConfig>(() => ({
-    ...defaultConfig,
-    ...rawConfig.value,
-  }))
+  const config = ref<WxLoginConfig>({ ...defaultConfig })
 
   // 扫码登录状态
   const isLoading = ref(false)
@@ -81,9 +42,6 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     return farmCodeRetryable.value && status.value === 'error' && !isLoading.value
       && !!wxid.value && !!uuid.value && !!qrCreatedAt.value && Date.now() - qrCreatedAt.value < CONFIRMED_SESSION_TTL_MS
   }
-
-  // 获取二维码接口地址
-  const qrEndpoint = 'LoginGetQRCar'
 
   let generation = 0
   const requests = new Set<AbortController>()
@@ -105,15 +63,13 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     errorMessage.value = ''
   }
 
-  // 微信协议统一经当前服务端调用；未配置 apiKey 时由进程内应用宝协议处理。
-  const useProxyMode = computed(() => true)
-
-  function buildProxyHeaders() {
-    return {
-      'Content-Type': 'application/json',
-      'x-admin-token': localStorage.getItem('admin_token') || '',
-    }
+  function invalidateSession() {
+    resetState()
+    config.value = { ...defaultConfig }
   }
+
+  watch(() => userStore.token, invalidateSession, { flush: 'sync' })
+  onScopeDispose(invalidateSession)
 
   async function requestJson(url: string, init: RequestInit, timeoutMs: number) {
     const controller = new AbortController()
@@ -135,14 +91,30 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   async function requestProxy(body: Record<string, any>) {
     return requestJson('/api/proxy', {
       method: 'POST',
-      headers: buildProxyHeaders(),
+      headers: { 'Content-Type': 'application/json', 'x-admin-token': userStore.token },
       body: JSON.stringify(body),
     }, body.action === 'getqr' ? 90_000 : 120_000)
   }
 
-  async function requestPublicApi(path: string, init?: RequestInit) {
-    const base = String(config.value.apiBase || defaultConfig.apiBase).replace(/\/+$/, '')
-    return requestJson(`${base}${path}`, init || {}, path.includes(qrEndpoint) ? 90_000 : 120_000)
+  // Read only the three capabilities exposed by the current server. A failed
+  // configuration read never opts a new account into automatic registration.
+  async function readCapabilities(): Promise<WxLoginConfig> {
+    try {
+      const result = await requestJson('/api/user/wxlogin-config', {
+        headers: { 'x-admin-token': userStore.token },
+      }, 10_000)
+      if (result.ok && result.config) {
+        return {
+          enabled: result.config.enabled !== false,
+          autoAddAccount: result.config.autoAddAccount === true,
+          userIsolation: result.config.userIsolation !== false,
+        }
+      }
+    }
+    catch {
+      // The server enforces account access even when preferences are unavailable.
+    }
+    return { ...defaultConfig }
   }
 
   // 获取二维码
@@ -155,39 +127,16 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     errorMessage.value = ''
 
     try {
-      let data: any
-
-      if (useProxyMode.value) {
-        const result = await requestProxy({ action: 'getqr' })
-        if (result.Success !== undefined) {
-          data = result
-        }
-        else if (result.code === 0 && result.data) {
-          data = {
-            Success: true,
-            Data: {
-              Uuid: result.data.Uuid || result.data.uuid,
-              QrBase64: result.data.QrBase64 || result.data.qrBase64,
-            },
-          }
-        }
-        else {
-          data = { Success: false, Message: result.msg || '获取二维码失败' }
-        }
-      }
-      else {
-        data = await requestPublicApi(`/Login/${qrEndpoint}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-        })
-      }
-
+      const [capabilities, result] = await Promise.all([readCapabilities(), requestProxy({ action: 'getqr' })])
       if (requestGeneration !== generation)
         return false
-      if (data.Success && data.Data) {
-        uuid.value = data.Data.Uuid
-        qrCode.value = data.Data.QrBase64 || data.Data.qrBase64 || ''
+      config.value = capabilities
+      const data = successfulData(result)
+      const id = data?.Uuid || data?.uuid
+      const image = data?.QrBase64 || data?.qrBase64
+      if (typeof id === 'string' && id.trim() && typeof image === 'string' && image.trim()) {
+        uuid.value = id
+        qrCode.value = image
         qrCreatedAt.value = Date.now()
         status.value = 'qr_ready'
         statusMessage.value = '请使用微信扫码登录'
@@ -196,7 +145,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       else {
         status.value = 'error'
         qrCreatedAt.value = 0
-        errorMessage.value = data.Message || '获取二维码失败'
+        errorMessage.value = result.Message || result.msg || '获取二维码失败，请刷新后重试'
         return false
       }
     }
@@ -216,7 +165,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
 
   // 检查登录状态
   async function checkLogin(): Promise<{ success: boolean, wxid?: string, nickname?: string, avatar?: string }> {
-    if (!uuid.value) {
+    if (!uuid.value || isLoading.value || status.value === 'scanning' || wxid.value) {
       return { success: false }
     }
 
@@ -225,77 +174,33 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     statusMessage.value = '正在检查登录状态...'
 
     try {
-      let data: any
-
-      if (useProxyMode.value) {
-        const result = await requestProxy({
-          action: 'checkqr',
-          uuid: uuid.value,
-        })
-        // 尝试从不同字段获取wxid
-        const resultData = result.data || result.Data || {}
-        const wxid = resultData.wxid || resultData.Wxid || resultData.userName || resultData.UserName || ''
-        const nickname = resultData.nickname || resultData.Nickname || resultData.nickName || resultData.NickName || '微信用户'
-        const avatar = resultData.avatar || resultData.Avatar || resultData.avatarUrl || resultData.AvatarUrl || resultData.headImgUrl || resultData.HeadImgUrl || ''
-
-        if (result.Success !== undefined) {
-          data = result
-        }
-        else if (result.code === 0 && wxid) {
-          // 真正登录成功（有wxid）
-          data = {
-            Success: true,
-            Data: {
-              acctSectResp: {
-                userName: wxid,
-                nickName: nickname,
-                avatar,
-              },
-            },
-          }
-        }
-        else if (result.code === -1 || result.code === -2 || (result.code === 0 && !wxid)) {
-          // 等待扫码或等待确认，不是错误
-          // 注意：有些API在code===0但wxid为空时也表示等待中
-          data = {
-            Success: true,
-            Data: {
-              status: result.code === -2 ? 1 : 0, // -2表示已扫码待确认，-1表示等待扫码
-            },
-          }
-        }
-        else {
-          data = { Success: false, Message: result.msg || '登录检查失败' }
-        }
-      }
-      else {
-        data = await requestPublicApi(`/Login/LoginCheckQR?uuid=${encodeURIComponent(uuid.value)}`, {
-          method: 'POST',
-        })
-      }
-
+      const result = await requestProxy({ action: 'checkqr', uuid: uuid.value })
       if (requestGeneration !== generation)
         return { success: false }
-      const acctResp = data?.Data?.acctSectResp || data?.Data?.AcctSectResp
-      const userName = acctResp?.userName || acctResp?.UserName
-      const nickName = acctResp?.nickName || acctResp?.NickName || '微信用户'
-      const avatar = acctResp?.avatar || acctResp?.Avatar || acctResp?.avatarUrl || acctResp?.AvatarUrl || acctResp?.headImgUrl || acctResp?.HeadImgUrl || ''
-      const qrStatus = data?.Data?.status
+      const legacy = result.Success === undefined
+      const data = successfulData(result)
+      const account = legacy ? data : data?.acctSectResp || data?.AcctSectResp
+      const userName = account?.userName || account?.UserName || account?.wxid || account?.Wxid
+      const nickName = account?.nickName || account?.NickName || account?.nickname || account?.Nickname || '微信用户'
+      const avatar = account?.avatar || account?.Avatar || account?.avatarUrl || account?.AvatarUrl || account?.headImgUrl || account?.HeadImgUrl || ''
+      const qrStatus = legacy
+        ? (result.code === -2 ? 1 : [-1, 0].includes(result.code) ? 0 : undefined)
+        : data?.status
 
-      if (data.Success && userName) {
+      if (typeof userName === 'string' && userName.trim()) {
         wxid.value = userName
         status.value = 'success'
         statusMessage.value = `登录成功！欢迎 ${nickName}`
         return { success: true, wxid: userName, nickname: nickName, avatar }
       }
-      else if (data.Success && (qrStatus === 1 || qrStatus === 0)) {
+      else if (qrStatus === 1 || qrStatus === 0) {
         status.value = qrStatus === 1 ? 'confirming' : 'qr_ready'
         statusMessage.value = qrStatus === 1 ? '已扫码，请在手机确认登录' : '等待扫码中'
         return { success: false }
       }
       else {
         status.value = 'error'
-        errorMessage.value = data.Message || '登录检查失败'
+        errorMessage.value = result.Message || result.msg || '登录检查失败'
         return { success: false }
       }
     }
@@ -311,7 +216,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   // 获取QQ农场Code
   async function getFarmCode(wxidParam?: string): Promise<{ success: boolean, code?: string }> {
     const targetWxid = wxidParam || wxid.value
-    if (!targetWxid) {
+    if (!uuid.value || !targetWxid || isLoading.value || status.value === 'scanning' || (wxid.value && wxid.value !== targetWxid)) {
       return { success: false }
     }
 
@@ -323,53 +228,21 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     errorMessage.value = ''
 
     try {
-      let data: any
-
-      if (useProxyMode.value) {
-        const result = await requestProxy({
-          action: 'jslogin',
-          wxid: targetWxid,
-          sessionId: uuid.value,
-        })
-        const resultData = result.data || result.Data || {}
-        if (result.Success !== undefined) {
-          data = result
-        }
-        else if (result.code === 0 && resultData) {
-          data = {
-            Success: true,
-            Data: {
-              code: resultData.code || resultData.Code,
-            },
-          }
-        }
-        else {
-          data = { Success: false, Message: result.msg || '获取Code失败', definitive: result.definitive }
-        }
-      }
-      else {
-        data = await requestPublicApi('/Wxapp/JSLogin', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            Wxid: targetWxid,
-            Appid: config.value.appId || defaultConfig.appId,
-          }),
-        })
-      }
-
+      const result = await requestProxy({ action: 'jslogin', wxid: targetWxid, sessionId: uuid.value })
       if (requestGeneration !== generation)
         return { success: false }
-      if (data.Success && data.Data && data.Data.code) {
+      const data = successfulData(result)
+      const code = data?.code || data?.Code
+      if (typeof code === 'string' && code.trim()) {
         status.value = 'success'
         statusMessage.value = '已获取QQ农场Code'
-        return { success: true, code: data.Data.code }
+        return { success: true, code }
       }
       else {
-        const errMsg = data.Data?.jsapiBaseresponse?.errmsg || data.Message || '获取Code失败'
+        const errMsg = result.Data?.jsapiBaseresponse?.errmsg || result.Message || result.msg || '获取Code失败'
         status.value = 'error'
-        farmCodeRetryable.value = data.definitive !== true
-        errorMessage.value = data.definitive === true ? `${errMsg}，请刷新二维码重新授权` : errMsg
+        farmCodeRetryable.value = result.definitive !== true
+        errorMessage.value = result.definitive === true ? `${errMsg}，请刷新二维码重新授权` : errMsg
         return { success: false }
       }
     }
@@ -397,14 +270,10 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     status,
     statusMessage,
     errorMessage,
-    qrEndpoint,
-    currentUserId,
-    useProxyMode,
     resetState,
     getQRCode,
     checkLogin,
     getFarmCode,
     canRetryFarmCode,
-    loadConfigFromServer,
   }
 })

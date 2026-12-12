@@ -1,11 +1,14 @@
 'use strict';
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
 function sceneError(code, message) {
   return Object.assign(new Error(message), { code, isLocalRequestRejection: true, outcome: 'not_sent' });
 }
 const SCENE_SERVICE = 'gamepb.globalscenepb.GlobalSceneService';
 const SCENE_METHOD = 'PlayerSceneLogin';
+const INITIAL_RECOVERY_DELAY = 1000;
+const nextRecoveryDelay = delay => Math.min(30000, delay * 2);
 const maintenance = (service, method) => (service === 'gamepb.userpb.UserService' && method === 'Heartbeat')
   || (service === 'gamepb.acepb.AceService' && method === 'AntiData');
 const priorityMethod = (service, method) => service === 'gamepb.plantpb.PlantService' && ['Harvest', 'Steal', 'AllLands'].includes(method);
@@ -21,7 +24,7 @@ function createGameSceneCoordinator(options) {
   let waitingFarm = 0;
   let scene = 1;
   let recovery = null;
-  let recoveryAttempts = 0;
+  let recoveryDelay = INITIAL_RECOVERY_DELAY;
   let connection = '';
   let taskDirty = false;
   let storageWarning = false;
@@ -29,7 +32,7 @@ function createGameSceneCoordinator(options) {
   function syncIdentity() {
     const current = identity();
     if (connection && connection !== current.key) {
-      scene = 1; taskDirty = false; recoveryAttempts = 0;
+      scene = 1; taskDirty = false; recoveryDelay = INITIAL_RECOVERY_DELAY;
       options.cancelRecovery?.();
     }
     connection = current.key;
@@ -48,8 +51,7 @@ function createGameSceneCoordinator(options) {
   }
   function scheduleRecovery() {
     if (scene === 1 || lease || recovery || !identity().connected) return;
-    const delay = Math.min(30000, 1000 * 2 ** Math.min(5, recoveryAttempts++));
-    options.scheduleRecovery?.(() => recover().catch(() => {}), delay);
+    if (options.scheduleRecovery?.(recoveryDelay) === true) recoveryDelay = nextRecoveryDelay(recoveryDelay);
   }
   async function restore(expected) {
     let lastError;
@@ -59,24 +61,28 @@ function createGameSceneCoordinator(options) {
       if (!current.connected) { lastError = localError(); break; }
       try {
         const response = await options.send(SCENE_SERVICE, SCENE_METHOD, options.encodeScene(1), rpcMs, {}, true);
+        if (syncIdentity().key !== expected) return true;
         const decoded = options.decodeScene(response.body);
         if (Number(decoded.global_scene_id) !== 1 || !decoded.farm_scene_ext_data?.length) throw localError();
         scene = 1;
         try { save(1); storageWarning = false; } catch { storageWarning = true; }
-        recoveryAttempts = 0; options.cancelRecovery?.();
+        recoveryDelay = INITIAL_RECOVERY_DELAY; options.cancelRecovery?.();
         if (taskDirty) { taskDirty = false; try { options.onFarmRestored?.(); } catch { /* Observation cannot undo confirmed restoration. */ } }
         return true;
       } catch (error) { lastError = error; }
     }
+    if (syncIdentity().key !== expected) return true;
     scene = 0;
     throw lastError || localError();
   }
-  async function recover() {
+  async function recover(scheduledDelay) {
     if (lease) return false;
     if (recovery) return recovery;
     const current = syncIdentity();
     if (scene === 1) return true;
     if (!current.connected) throw localError();
+    // A checkpoint can restore a later retry than this coordinator registered on startup.
+    if (scheduledDelay !== undefined) recoveryDelay = nextRecoveryDelay(scheduledDelay);
     const pending = restore(current.key);
     recovery = pending;
     try { return await pending; }
@@ -149,6 +155,13 @@ function createGameSceneCoordinator(options) {
         let response;
         try { response = await send(SCENE_SERVICE, SCENE_METHOD, options.encodeScene(2), rpcMs); }
         catch (failure) {
+          if (failure.code === 'LOCAL_BUSINESS_PAUSED' && Number.isFinite(failure.pauseRemainMs)
+              && failure.pauseRemainMs > 0 && getGameRequestDeferral(failure) && syncIdentity().key === active.identity.key) {
+            // The host stopped scene entry before sending. The confirmed farm scene is still current.
+            changed = false;
+            scene = 1;
+            try { save(1); storageWarning = false; } catch { storageWarning = true; }
+          }
           if (failure.isServerBusinessError === true && failure.serverErrorCode === 1045002) {
             throw Object.assign(new Error('当前游戏连接暂未开放牧场，农场连接已保留；待下次正常登录后再检查'), {
               code: 'RANCH_SESSION_UPDATE_REQUIRED', isServerBusinessError: true, serverErrorCode: 1045002,
@@ -186,7 +199,12 @@ function createGameSceneCoordinator(options) {
     if (saved && saved.identity === current.key && saved.scene !== 1) scene = 0;
   } catch { syncIdentity(); scene = 0; }
   scheduleRecovery();
-  return { send, run, recover, acceptsEvent,
+  function adoptRecoverySchedule() {
+    const current = syncIdentity();
+    scene = 0;
+    return current.key;
+  }
+  return { send, run, recover, acceptsEvent, adoptRecoverySchedule,
     snapshot: () => ({ scene, busy: !!lease, recoveryRequired: scene !== 1 && !lease, storageWarning }) };
 }
 module.exports = { createGameSceneCoordinator, sceneError, SCENE_SERVICE, SCENE_METHOD };

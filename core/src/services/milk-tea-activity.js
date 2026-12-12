@@ -2398,8 +2398,8 @@ async function runAutomaticMilkTea(deps = {}) {
   const dirtyIsDue = validInteger(automaticState.dirtyAt, 1) && automaticState.dirtyAt <= nowMs();
   if (dirtyIsDue) delete automaticState.dirtyAt;
   try {
-    const warehouse = require('./warehouse');
-    deps = { getBag: warehouse.getBag, getBagItems: warehouse.getBagItems, ...deps };
+    const { getBag, getBagItems } = require('./bag-reader');
+    deps = { getBag, getBagItems, ...deps };
     loadAutomaticState();
     const saved = ensureActionState().schedule;
     if (saved) {

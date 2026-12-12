@@ -517,39 +517,17 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
 // ---- 面板目录读取：60s 缓存 + 在途合并 + 失败冷却（写成功后失效） ----
 
 const MALL_PANEL_CACHE_MS = 60 * 1000;
-let regularPanelCache = {};
-const regularPanelInFlight = new Map();
-let regularOwner = null;
-function invalidateRegularShopPanels() { regularPanelCache = {}; regularPanelInFlight.clear(); }
+const { shops, catalog: mallCatalog } = require('./commerce-panels');
+const invalidateRegularShopPanels = shops.clear;
 async function getRegularShopForPanel(shopId) {
-  if (![1, 2, 3].includes(Number(shopId))) throw new Error('未核实的商店入口');
-  const owner = require('./manual-commerce').ownership();
-  if (regularOwner?.key !== owner.key || regularOwner?.connection !== owner.connection) invalidateRegularShopPanels();
-  regularOwner = owner;
-  const key = String(shopId); const entry = regularPanelCache[key];
-  if (entry?.value && entry.until > Date.now()) return entry.value;
-  if (regularPanelInFlight.has(key)) return regularPanelInFlight.get(key);
-  if (entry?.retryAfter > Date.now()) throw new Error('商店读取冷却中，请稍后再试');
-  const pending = (async () => {
-    try {
-      const raw = await require('./farm-api').getShopInfo(Number(shopId));
-      if (!owner.valid()) throw new Error('账号连接已变更，请刷新');
-      const value = types.ShopInfoReply.toObject(raw, { longs: String, defaults: true });
-      if (regularPanelInFlight.get(key) === pending) regularPanelCache[key] = { value, until: Date.now() + MALL_PANEL_CACHE_MS };
-      return value;
-    } catch (error) {
-      if (regularPanelInFlight.get(key) === pending && owner.valid()) regularPanelCache[key] = { retryAfter: Date.now() + MALL_PANEL_CACHE_MS };
-      throw error;
-    } finally { if (regularPanelInFlight.get(key) === pending) regularPanelInFlight.delete(key); }
-  })();
-  regularPanelInFlight.set(key, pending);
-  return pending;
+  const id = Number(shopId);
+  if (![1, 2, 3].includes(id)) throw new Error('未核实的商店入口');
+  const owner = require('./commerce-ledger').ownership();
+  return shops.read(String(id), owner, MALL_PANEL_CACHE_MS, async () => {
+    const raw = await require('./farm-api').getShopInfo(id);
+    return types.ShopInfoReply.toObject(raw, { longs: String, defaults: true });
+  });
 }
-let panelCatalogCache = null;
-let panelCatalogCacheAt = 0;
-let panelCatalogInFlight = null;
-let panelCatalogRetryAfter = 0;
-let panelCatalogOwner = null;
 
 async function buildMallPanelCatalog() {
   const goodsList = await getMallGoodsList(1);
@@ -578,46 +556,21 @@ async function buildMallPanelCatalog() {
 }
 
 function getMallCatalogForPanel() {
-  const owner = require('./manual-commerce').ownership();
-  if (panelCatalogOwner?.key !== owner.key || panelCatalogOwner?.connection !== owner.connection) invalidateMallPanelCatalog();
-  panelCatalogOwner = owner;
-  const now = Date.now();
-  if (panelCatalogCache && now - panelCatalogCacheAt < MALL_PANEL_CACHE_MS) {
-    return Promise.resolve(panelCatalogCache);
-  }
-  if (panelCatalogInFlight) return panelCatalogInFlight;
-  if (now < panelCatalogRetryAfter) {
-    return Promise.reject(new Error('商城目录读取冷却中，请稍后再试'));
-  }
-  const pending = (async () => {
-    try {
-      const value = await buildMallPanelCatalog();
-      if (!owner.valid()) throw new Error('账号连接已变更，请刷新');
-      if (panelCatalogInFlight === pending && owner.valid()) {
-        panelCatalogCache = value;
-        panelCatalogCacheAt = Date.now();
-        panelCatalogRetryAfter = 0;
-      }
-      return value;
-    } catch (err) {
-      if (panelCatalogInFlight === pending) {
-        panelCatalogRetryAfter = Date.now() + MALL_PANEL_CACHE_MS;
-      }
-      throw err;
-    }
-  })();
-  panelCatalogInFlight = pending;
-  return pending.finally(() => {
-    if (panelCatalogInFlight === pending) panelCatalogInFlight = null;
-  });
+  const owner = require('./commerce-ledger').ownership();
+  return mallCatalog.read('catalog', owner, MALL_PANEL_CACHE_MS, buildMallPanelCatalog);
 }
+const invalidateMallPanelCatalog = mallCatalog.clear;
 
-/** 面板商城写成功后调用：缓存失效，下一次读取重新穿透拿最新价格/余量 */
-function invalidateMallPanelCatalog() {
-  panelCatalogCache = null;
-  panelCatalogCacheAt = 0;
-  panelCatalogRetryAfter = 0;
-  panelCatalogInFlight = null;
+// Keep the existing state format for workers upgraded in place. Cached quotes
+// are never reused until the current account and connection have been checked.
+function capturePanelCaches() {
+  const entry = mallCatalog.snapshot().catalog;
+  return {
+    regularPanelCache: shops.snapshot(),
+    panelCatalogCache: entry?.value ?? null,
+    panelCatalogCacheAt: entry?.until ? entry.until - MALL_PANEL_CACHE_MS : 0,
+    panelCatalogRetryAfter: entry?.retryAfter ?? 0,
+  };
 }
 
 // ---- 自动购买 ----
@@ -1049,7 +1002,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState } = require('./business-state');
   // panelCatalog* 为 2026-11-02 新增字段：旧 8a 检查点缺省走 optionalKeys 懒迁移
   //（恢复为空缓存，下一次面板读取重新拉取），不新增业务域、不影响 32 域总数。
-  registerDataState('services/mall.js', () => ({ lastBuyAt, buyDoneDateKey, buyLastSuccessAt, buyPausedNoGoldDateKey, freeGiftDoneDateKey, freeGiftLastAt, freeGiftLastCheckAt, panelCatalogCache, panelCatalogCacheAt, panelCatalogRetryAfter, regularPanelCache }), value => {
+  registerDataState('services/mall.js', () => ({ lastBuyAt, buyDoneDateKey, buyLastSuccessAt, buyPausedNoGoldDateKey, freeGiftDoneDateKey, freeGiftLastAt, freeGiftLastCheckAt, ...capturePanelCaches() }), value => {
       lastBuyAt = value.lastBuyAt;
       buyDoneDateKey = value.buyDoneDateKey;
       buyLastSuccessAt = value.buyLastSuccessAt;
@@ -1057,9 +1010,11 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       freeGiftDoneDateKey = value.freeGiftDoneDateKey;
       freeGiftLastAt = value.freeGiftLastAt;
       freeGiftLastCheckAt = value.freeGiftLastCheckAt;
-      regularPanelCache = value.regularPanelCache ?? {};
-      panelCatalogCache = value.panelCatalogCache ?? null;
-      panelCatalogCacheAt = value.panelCatalogCacheAt ?? 0;
-      panelCatalogRetryAfter = value.panelCatalogRetryAfter ?? 0;
-  }, { optionalKeys: ['panelCatalogCache', 'panelCatalogCacheAt', 'panelCatalogRetryAfter', 'regularPanelCache'], idle: () => !panelCatalogInFlight && regularPanelInFlight.size === 0 });
+      shops.restore(value.regularPanelCache);
+      mallCatalog.restore({ catalog: {
+        value: value.panelCatalogCache ?? null,
+        until: value.panelCatalogCache ? Number(value.panelCatalogCacheAt || 0) + MALL_PANEL_CACHE_MS : 0,
+        retryAfter: value.panelCatalogRetryAfter ?? 0,
+      } });
+  }, { optionalKeys: ['panelCatalogCache', 'panelCatalogCacheAt', 'panelCatalogRetryAfter', 'regularPanelCache'], idle: () => mallCatalog.idle() && shops.idle() });
 }

@@ -11,6 +11,7 @@ const isolatedDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-feedback-htt
 process.env.FARM_DATA_DIR = isolatedDataDir;
 const { createDailyFeedbackStore } = require('../src/services/daily-feedback');
 const { createFeedbackMiddleware, registerAdminFeedbackRoutes } = require('../src/controllers/admin-feedback-routes');
+const { createAdminRouteHelpers } = require('../src/controllers/admin-route-helpers');
 test.after(() => fs.rmSync(isolatedDataDir, { recursive: true, force: true }));
 
 async function fixture(t) {
@@ -111,6 +112,31 @@ test('successful polling without valid click correlation stays quiet; failed rea
     await f.call('/api/failed-read');
     assert.equal(f.rows().length, 2);
     assert.equal(f.rows().at(-1).outcome, 'failed');
+});
+
+test('deferred and failed panel reads preserve their HTTP outcomes without storing returned messages', async (t) => {
+    const f = await fixture(t);
+    const { sendProviderError } = createAdminRouteHelpers({});
+    const paused = '当前处于重点防护，业务请求已暂停，请到点后重试';
+    const recovery = '正在恢复农场场景，请稍后刷新；已发送操作不会自动重放';
+    let failure = new Error(paused);
+    f.app.get('/api/bag', (req, res) => sendProviderError(res, failure));
+    for (const [message, code] of [
+        [paused, 'LOCAL_BUSINESS_PAUSED'],
+        [recovery, 'RANCH_SCENE_RECOVERING'],
+        ['背包读取冷却中，请稍后再试', 'PANEL_READ_COOLDOWN'],
+    ]) {
+        failure = new Error(message);
+        const response = await f.call('/api/bag');
+        assert.equal(response.status, 409);
+        assert.deepEqual(response.body, { ok: false, code, error: message });
+    }
+    assert.deepEqual(f.rows().map(row => row.outcome), ['rejected', 'rejected', 'rejected']);
+    await f.call('/api/bag', { headers: { 'x-feedback-id': crypto.randomUUID() } });
+    failure = new Error(`${paused  }，额外错误`);
+    assert.equal((await f.call('/api/bag')).status, 500);
+    assert.deepEqual(f.rows().slice(-2).map(row => [row.httpStatus, row.outcome]), [[409, 'rejected'], [500, 'failed']]);
+    assert.doesNotMatch(JSON.stringify(f.rows()), /额外错误|重点防护|恢复农场场景|背包读取冷却/);
 });
 
 test('unauthenticated callers cannot write; browser input cannot forge backend or runtime events', async (t) => {

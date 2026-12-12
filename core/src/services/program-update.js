@@ -12,6 +12,8 @@ const { getDataDir } = require('../config/runtime-paths');
 const pub = require('./evolution-publish');
 const { resolveKnowledgeDir } = require('./evolution-knowledge');
 const versions = require('./program-version');
+const { bindWxRestartIpc, relayWxRestartIpc, supportsWxRestart } = require('./wx-restart-ipc');
+const { offlineEnv, linkDependencies } = require('./program-build');
 const ROOT = path.resolve(__dirname, '../../..');
 const STATE = 'program-update.json';
 const LOCK = 'program-update-lock';
@@ -25,17 +27,10 @@ function put(file, value) {
     fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)  }\n`, { mode: 0o600, flag: 'wx' });
     fs.renameSync(temporary, file);
 }
-function starttime(pid) {
-    try { const s = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); return s.slice(s.lastIndexOf(')') + 2).split(/\s+/)[19]; }
-    catch { return ''; }
-}
+const { readStat, processStarttime: starttime, aliveNonZombie } = require('../runtime/process-inspection');
 function identityLive(pid, expected) {
-    if (!Number.isSafeInteger(pid) || pid < 1 || !/^\d+$/.test(String(expected || ''))) return false;
-    try {
-        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/);
-        return fields[19] === expected && !['Z', 'X'].includes(fields[0]);
-    } catch { return false; }
+    return Number.isSafeInteger(pid) && pid > 0 && /^\d+$/.test(String(expected || ''))
+        && aliveNonZombie(pid, expected);
 }
 function lockHeld(dataDir) { return fs.existsSync(path.join(dataDir, LOCK)); }
 function acquire(dataDir, runId) {
@@ -74,7 +69,7 @@ function paneFor(pid) {
         const [pane, ancestor] = line.split(/\s+/); let at = pid;
         for (let n = 0; at > 1 && n < 64; n++) {
             if (at === Number(ancestor)) return pane;
-            const s = fs.readFileSync(`/proc/${at}/stat`, 'utf8'); at = Number(s.slice(s.lastIndexOf(')') + 2).split(/\s+/)[1]);
+            at = readStat(at)?.ppid || 0;
         }
     }
     throw new Error('update_requires_existing_tmux');
@@ -99,7 +94,7 @@ function safeState(dataDir = getDataDir(), root = ROOT) {
                 && pub.verifyRunningRuntime({ record: approved.target, repoRoot: ROOT, cwd: path.join(ROOT, 'core'), entry: path.join(ROOT, 'core/client.js'), dataDir }).ok
                 && receipt.sessionPreservation?.verified === true
                 && receipt.sessionPreservation.outcomes?.every(item => item.state === 'preserved')) {
-                s = { ...s, phase: 'applied', currentCommit: s.targetCommit, connectionPreserved: true, reason: '更新完成，已核对本轮正式回执', updatedAt: Date.now() };
+                s = { ...s, phase: 'applied', currentCommit: s.targetCommit, ...preservation(receipt), updatedAt: Date.now() };
                 put(path.join(dataDir, STATE), s);
                 if (lockHeld(dataDir) && read(path.join(dataDir, LOCK, 'owner.json')).runId === s.runId) release(dataDir, s.runId);
                 return safeState(dataDir, root);
@@ -117,7 +112,7 @@ function safeState(dataDir = getDataDir(), root = ROOT) {
     // status shown to a user always describes this actual running source root.
     const staleCheck = ['idle', 'current', 'available', 'applied'].includes(s.phase) && s.currentCommit && s.currentCommit !== running;
     return { phase: staleCheck ? 'idle' : s.phase, runId: s.runId || '', currentCommit: running, targetCommit: staleCheck ? '' : s.targetCommit || '',
-        updatedAt: staleCheck ? 0 : s.updatedAt || 0, latestVersion: staleCheck ? null : s.latestVersion || null, reason: staleCheck ? '程序版本已变化，请重新检查上游新版本。' : s.reason || '', connectionPreserved: s.connectionPreserved === true, source: 'origin/main' };
+        updatedAt: staleCheck ? 0 : s.updatedAt || 0, latestVersion: staleCheck ? null : s.latestVersion || null, reason: staleCheck ? '程序版本已变化，请重新检查上游新版本。' : s.reason || '', connectionPreserved: !staleCheck && s.phase === 'applied' && s.connectionPreserved === true, source: 'origin/main' };
 }
 function currentCommit(root = ROOT) { return cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
 function remoteHeadAsync(root) {
@@ -133,9 +128,9 @@ async function publishedRelease() {
         const endpoint = formatUrl({ protocol: 'https:', hostname: 'api.github.com', pathname: `/repos/${OFFICIAL_PROJECT}/releases/latest` });
         const response = await fetch(endpoint,
             { redirect: 'error', signal: AbortSignal.timeout(10000), headers: { Accept: 'application/vnd.github+json' } });
-        if (!response.ok) throw new Error();
+        if (!response.ok) throw new Error('release_request_failed');
         const release = await response.json();
-        if (release.draft || release.prerelease || !/^v\d/.test(release.tag_name)) throw new Error();
+        if (release.draft || release.prerelease || !/^v\d/.test(release.tag_name)) throw new Error('release_not_stable');
         return versions.parseVersion(JSON.stringify({ version: release.tag_name.slice(1) }));
     } catch { throw new Error('remote_unreadable'); }
 }
@@ -176,7 +171,62 @@ function publicState({ dataDir = getDataDir(), root = ROOT, state } = {}) {
         updateAvailable: !!currentVersion && !!latestVersion && status.phase === 'available' && !!status.targetCommit && status.targetCommit !== status.currentCommit,
         updatedAt: status.updatedAt || 0, message: currentVersion ? messages[status.phase] || '' : messages.unavailable };
 }
-function begin({ root = ROOT, dataDir = getDataDir(), spawn = cp.spawn, resolvePane = paneFor, ownerPid = process.pid, publishedTarget = null, sourceCommit = '' } = {}) {
+function restartIdentity(state) {
+    return { targetCommit: state.targetCommit, oldPid: state.botPid, oldStartTicks: state.botStarttime };
+}
+function workerStdio(fd, state) {
+    return state.restartIpc ? ['ignore', fd, fd, 'ipc'] : ['ignore', fd, fd];
+}
+function preservation(receipt) {
+    const connectionPreserved = Boolean(receipt.sessionPreservation?.outcomes?.length)
+        && receipt.sessionPreservation.outcomes.every(item => item.state === 'preserved');
+    return { connectionPreserved, reason: connectionPreserved ? '更新完成，原游戏连接已核验保留' : '更新完成，已核对新版本及登录状态' };
+}
+function startUpdateWorker(state, runnerRoot, spawn, wxRestart) {
+    const { artifactsRoot, dataDir, root, runId } = state;
+    const file = path.join(dataDir, STATE);
+    const fd = fs.openSync(path.join(artifactsRoot, 'worker.log'), 'a', 0o600);
+    let child;
+    try { child = spawn(process.execPath, [path.join(runnerRoot, 'core/scripts/program-update-worker.js'), dataDir, runId], {
+        cwd: root, detached: true, stdio: workerStdio(fd, state), env: { ...process.env, NODE_OPTIONS: '' },
+    }); } finally { fs.closeSync(fd); }
+    child.once('spawn', () => {
+        const current = read(file);
+        if (current.runId === runId && current.phase === 'queued') put(file, { ...current,
+            workerPid: child.pid, workerStarttime: starttime(child.pid), workerHost: os.hostname() });
+    });
+    const failQueued = () => {
+        const current = read(file);
+        if (current.runId === runId && current.phase === 'queued') {
+            put(file, { ...current, phase: 'failed', reason: '更新准备进程启动失败' });
+            release(dataDir, runId);
+        }
+    };
+    child.once('error', failQueued);
+    child.once('exit', failQueued);
+    if (state.restartIpc) {
+        bindWxRestartIpc(child, restartIdentity(state), {
+            provider: wxRestart,
+            isCurrent() {
+                const current = read(file);
+                const owner = read(path.join(dataDir, LOCK, 'owner.json'));
+                if (current.runId !== runId || owner.runId !== runId || current.phase !== 'applying'
+                    || current.targetCommit !== state.targetCommit || current.botPid !== process.pid
+                    || current.botStarttime !== state.botStarttime || current.workerPid !== child.pid
+                    || owner.pid !== child.pid || owner.starttime !== current.workerStarttime
+                    || !identityLive(child.pid, current.workerStarttime) || !identityLive(current.helperPid, current.helperStarttime)) return false;
+                if (!state.sourceCommit) return true;
+                const app = read(path.join(dataDir, 'activity-evolve-state.json'));
+                return app.sourceProgramUpdateId === runId && app.status === 'applying' && app.commit === state.sourceCommit
+                    && (app.applyingSource !== 'autonomous' || (app.autonomousEvolutionEnabled === true && app.evolutionEnabled !== false));
+            },
+        });
+        child.channel?.unref();
+    }
+    child.unref();
+}
+
+function begin({ wxRestart, root = ROOT, dataDir = getDataDir(), spawn = cp.spawn, resolvePane = paneFor, ownerPid = process.pid, publishedTarget = null, sourceCommit = '' } = {}) {
     assertTrustedOrigin(root); safeState(dataDir, root);
     let previous;
     if (publishedTarget && /^[a-f0-9]{40}$/.test(publishedTarget.commit || '')) previous = { phase: 'available', currentCommit: currentCommit(root), targetCommit: publishedTarget.commit, latestVersion: publishedTarget.version };
@@ -194,45 +244,16 @@ function begin({ root = ROOT, dataDir = getDataDir(), spawn = cp.spawn, resolveP
         const tmuxTarget = resolvePane(ownerPid);
         const artifactsRoot = path.join(resolveKnowledgeDir({ dataDir }), 'program-updates', runId);
         fs.mkdirSync(artifactsRoot, { recursive: true, mode: 0o700 });
-        const state = { version: 1, ...previous, phase: 'queued', runId, root, dataDir, artifactsRoot, tmuxTarget, sourceCommit: sourceCommit === previous.targetCommit ? sourceCommit : '',
+        const state = { version: 1, ...previous, phase: 'queued', restartIpc: supportsWxRestart(wxRestart), runId, root, dataDir, artifactsRoot, tmuxTarget, sourceCommit: sourceCommit === previous.targetCommit ? sourceCommit : '',
             workerPid: process.pid, workerStarttime: starttime(process.pid), workerHost: os.hostname(),
             botPid: ownerPid, botStarttime: starttime(ownerPid), adminPort: Number(process.env.ADMIN_PORT) || 3007, updatedAt: Date.now() };
         put(path.join(dataDir, STATE), state);
-        const fd = fs.openSync(path.join(artifactsRoot, 'worker.log'), 'a', 0o600);
-        let child;
-        try { child = spawn(process.execPath, [path.join(root, 'core/scripts/program-update-worker.js'), dataDir, runId], {
-            cwd: root, detached: true, stdio: ['ignore', fd, fd], env: { ...process.env, NODE_OPTIONS: '' },
-        }); } finally { fs.closeSync(fd); }
-        child.once('spawn', () => {
-            const current = read(path.join(dataDir, STATE));
-            if (current.runId === runId && current.phase === 'queued') put(path.join(dataDir, STATE), { ...current,
-                workerPid: child.pid, workerStarttime: starttime(child.pid), workerHost: os.hostname() });
-        });
-        const failQueued = () => {
-            const s = read(path.join(dataDir, STATE));
-            if (s.runId === runId && s.phase === 'queued') { put(path.join(dataDir, STATE), { ...s, phase: 'failed', reason: '更新准备进程启动失败' }); release(dataDir, runId); }
-        };
-        child.once('error', failQueued);
-        child.once('exit', failQueued);
-        child.unref();
+        startUpdateWorker(state, root, spawn, wxRestart);
         return safeState(dataDir, root);
     } catch (error) { release(dataDir, runId); throw error; }
 }
-function offlineEnv(env = process.env) {
-    return Object.fromEntries(Object.entries({ ...env, NODE_OPTIONS: '' }).filter(([key]) => !/^(?:FARM_|QQ_|BARK_)/.test(key)));
-}
-function validationEnv({ owner, taskRoot, artifactsRoot }) {
-    const env = { ...offlineEnv(), CAPTURE_PROXY_BIND: '127.0.0.1', FARM_SESSION_LOG_DIR: path.join(artifactsRoot, 'session-host-logs') };
-    const registered = path.join(owner, 'tmp/local-bark-reminder');
-    if (fs.existsSync(registered)) {
-        const root = fs.realpathSync(registered);
-        require('./program-update-overlay').verifyPackage(root);
-        const preload = path.join(root, 'preload.cjs');
-        const profile = require(preload).configureEvolutionFixtures(taskRoot);
-        if (!profile.passed) throw new Error('private_fixture_profile_unavailable');
-        Object.assign(env, { TMPDIR: profile.root, FARM_LOG_HISTORY_TEST_DIR: profile.root, FARM_PRIVATE_BARK_PRELOAD_TEMPLATE: preload });
-    }
-    return env;
+function validationEnv(options) {
+    return require('./program-update-overlay').validationEnv(options);
 }
 function makeExecutor(logDir, onBuild) {
     let sequence = 0;
@@ -249,16 +270,6 @@ function makeExecutor(logDir, onBuild) {
         }); } finally { fs.closeSync(fd); }
         if (args.includes('build') && args.includes('--outDir') && onBuild) onBuild(args[args.indexOf('--outDir') + 1]);
     };
-}
-function linkDependencies(source, target) {
-    for (const relative of ['node_modules', 'core/node_modules', 'web/node_modules']) {
-        const from = path.join(source, relative); const to = path.join(target, relative);
-        if (!fs.existsSync(from)) continue;
-        if (fs.existsSync(to) || (() => { try { return fs.lstatSync(to).isSymbolicLink(); } catch { return false; } })()) {
-            if (!fs.lstatSync(to).isSymbolicLink()) throw new Error('dependency_destination_not_link'); fs.unlinkSync(to);
-        }
-        fs.symlinkSync(fs.realpathSync(from), to, 'dir');
-    }
 }
 async function prepareDependencies({ sourceRoot, taskRoot, artifactsRoot, execute = makeExecutor(artifactsRoot) }) {
     const cache = require('./program-update-cache');
@@ -331,12 +342,15 @@ async function runWorker(dataDir, runId) {
         for (const name of names) put(path.join(dataDir, name), read(path.join(proofDir, name)));
         const script = path.join(taskRoot, 'core/scripts/evolution-apply-process.js');
         await new Promise((resolve, reject) => {
+            if (state.restartIpc && !process.connected) throw new Error('update_manager_disconnected');
             const fd = fs.openSync(path.join(state.artifactsRoot, 'apply.log'), 'a', 0o600);
-            const helper = cp.spawn(process.execPath, [script, '--bot-pid', String(state.botPid), '--bot-starttime', state.botStarttime,
+            let helper;
+            try { helper = cp.spawn(process.execPath, [script, '--bot-pid', String(state.botPid), '--bot-starttime', state.botStarttime,
                 '--expected-head', state.targetCommit, '--tmux-target', state.tmuxTarget, '--data-dir', dataDir,
                 '--admin-port', String(state.adminPort), '--node-bin-dir', path.dirname(process.execPath), '--target-root', runtime.runtimeRoot,
-                '--program-update', runId, '--proof-dir', proofDir], { cwd: state.root, stdio: ['ignore', fd, fd], env: { ...process.env, NODE_OPTIONS: '' } });
-            fs.closeSync(fd);
+                '--program-update', runId, '--proof-dir', proofDir], { cwd: state.root, stdio: workerStdio(fd, state), env: { ...process.env, NODE_OPTIONS: '' } });
+            } finally { fs.closeSync(fd); }
+            if (state.restartIpc) relayWxRestartIpc(helper, restartIdentity(state));
             helper.once('spawn', () => set('applying', { helperPid: helper.pid, helperStarttime: starttime(helper.pid) }));
             helper.once('error', reject); helper.once('exit', code => code === 0 ? resolve() : reject(new Error('apply_failed')));
         });
@@ -345,7 +359,7 @@ async function runWorker(dataDir, runId) {
             || receipt.oldStarttime !== state.botStarttime || receipt.programUpdateId !== runId
             || receipt.sessionPreservation?.outcomes?.some(item => item.state !== 'preserved')) throw new Error('apply_receipt_mismatch');
         const dispatcherUpdated = upgradeOwnerDispatcher({ owner, oldRoot: state.root, targetRoot: taskRoot, dataDir, runId });
-        set('applied', { dispatcherUpdated, currentCommit: state.targetCommit, connectionPreserved: true, reason: '更新完成，原游戏连接已核验保留' });
+        set('applied', { dispatcherUpdated, currentCommit: state.targetCommit, ...preservation(receipt) });
     } catch (error) {
         // Raw child output stays in the private log; the API exposes stable stages.
         let receipt;

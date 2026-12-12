@@ -31,7 +31,12 @@ test('500 QQ friends with sparse proto3 counters resolve to 13 cleanable friends
 });
 test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and replaces stale status', async () => {
   const ids = Array.from({length: 149}, (_, index) => String(9007199254740993n + BigInt(index)));
-  let scope = 'first', scene = 1, failed = false, steal = true, leases = 0, calls = [];
+  let scope = 'first';
+  let scene = 1;
+  let failed = false;
+  let steal = true;
+  let leases = 0;
+  const calls = [];
   const failAt = ids[70];
   const types = proto.types;
   const network = {
@@ -48,7 +53,7 @@ test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and re
       calls.push([method, idsInRequest]);
       if (!failed && idsInRequest[0] === failAt) { failed = true; throw new Error('interrupted'); }
       const rows = method === 'GetAll' ? [{gid: ids.at(-1)}, {gid: '42'}] : idsInRequest.map(gid => ({
-        gid, name: '好友' + ids.indexOf(gid),
+        gid, name: `好友${ids.indexOf(gid)}`,
         ...(gid !== ids[10] && { big_farm_status: {steal_lot_count: Number(steal && [0,55,148].includes(ids.indexOf(gid))),
           help_count: Number([4,7,88,91,130].includes(ids.indexOf(gid))) } }),
       }));
@@ -111,8 +116,8 @@ test('500 ranch friends advance one slice per turn, keep the denied page past 90
   let now = 100000;
   const ids = Array.from({length: 500}, (_, i) => String(10000 + i));
   const { types } = proto;
-  const attempts = [], seen = [], reports = [];
-  let refused = false, enumerations = 0, connected = true;
+  const attempts = []; const seen = []; const reports = [];
+  let refused = false; let enumerations = 0; let connected = true;
   const origin = () => {
     if (!connected) throw Object.assign(new Error('offline'), { code: 'RANCH_OFFLINE' });
     return 'fixture';
@@ -167,13 +172,13 @@ test('500 ranch friends advance one slice per turn, keep the denied page past 90
 test('a manual refresh joining an automatic slice returns the full QQ list once, including via SyncAll', async () => {
   const {types} = proto;
   const ids = Array.from({length: 180}, (_, i) => String(22000 + i));
-  let release, enumerations = 0, syncs = 0;
+  let release; let enumerations = 0; let syncs = 0;
   const batches = [];
   const waiting = new Promise(resolve => { release = resolve; });
   const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'fixture', knownFriends: () => [],
     network: { getUserState: () => ({gid: '1'}), withRanchScene: fn => fn({assertCurrent() {}}),
       async sendMsgAsync(_, method, body) {
-        let rows = [], reply = types.GetAllFriendsReply;
+        let rows = []; let reply = types.GetAllFriendsReply;
         if (method === 'GetAll') { enumerations++; await waiting; }
         else if (method === 'SyncAll') {
           assert.equal(types.SyncAllFriendsRequest.decode(body).global_scene_id, 2);
@@ -197,4 +202,30 @@ test('a manual refresh joining an automatic slice returns the full QQ list once,
   assert.equal(full.friends.at(-1).ranchSummary.canHelp, true);
   assert.deepEqual(batches, ids);
   assert.deepEqual([enumerations, syncs], [1, 1]);
+});
+
+test('牧场缓存和进行中的查询只移除已确认删除的好友，新查询仍允许重新加入', async () => {
+  const { types } = proto;
+  let release;
+  let reads = 0;
+  const get = createRanchFriendRoster({ types, platform: () => 'wx', origin: () => 'account', knownFriends: () => [],
+    network: { getUserState: () => ({ gid: '1' }), withRanchScene: fn => fn({ assertCurrent() {} }),
+      async sendMsgAsync() {
+        if (++reads === 2) await new Promise(resolve => { release = resolve; });
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({
+          game_friends: [{ gid: '11' }, { gid: '22' }, { gid: '33' }],
+        })).finish() };
+      } },
+  });
+  const ids = roster => roster.friends.map(row => row.gid);
+  const first = await get();
+  const pending = get(false, true);
+  get.remove(22);
+  release();
+  assert.deepEqual(ids(first), ['11', '22', '33']);
+  assert.deepEqual(ids(await pending), ['11', '33']);
+  get.remove('11');
+  assert.deepEqual(ids(await get(true)), ['33']);
+  assert.equal(reads, 2);
+  assert.deepEqual(ids(await get(false, true)), ['11', '22', '33']);
 });

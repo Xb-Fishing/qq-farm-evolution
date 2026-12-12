@@ -1,5 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const codec = require('../src/services/ranch-codec');
 const { createGameSceneCoordinator } = require('../src/runtime/game-scene-coordinator');
 const deferred = () => { let resolve; let reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
@@ -13,7 +16,8 @@ function fixture(extra = {}) {
     profile: () => ({ totalLimit: 80, perMethodLimit: 30, windowCount: 0, top: [] }),
     encodeScene: id => codec.encode('PlayerSceneLoginRequest', { global_scene_id: id }),
     decodeScene: body => codec.decode('PlayerSceneLoginReply', body),
-    save: value => saved.push(value), scheduleRecovery: (fn, delay) => scheduled.push({ fn, delay }), cancelRecovery() {},
+    save: value => saved.push(value),
+    scheduleRecovery: delay => { scheduled.push(delay); return true; }, cancelRecovery() {},
     send: async (service, method, body, timeout, options, restore) => {
       const id = method === 'PlayerSceneLogin' ? codec.decode('PlayerSceneLoginRequest', body).global_scene_id : null;
       calls.push({ service, method, id, restore });
@@ -123,6 +127,271 @@ test('disabled communication budgets permit ranch admission but preserve harvest
   assert.equal(f.calls.length, before);
 });
 
+for (const outcome of ['confirmed', 'failed']) {
+  test(`delayed ${outcome} restoration cannot change the new connection scene`, async () => {
+    const entered = deferred();
+    const oldReply = deferred();
+    const farmReads = [];
+    let restoreCalls = 0;
+    const f = fixture({
+      load: () => ({ identity: 'synthetic-connection', scene: 0 }),
+      send: async (_service, method, _body, _timeout, _options, restoring) => {
+        if (!restoring) {
+          farmReads.push(method);
+          return { body: Buffer.alloc(0) };
+        }
+        if (++restoreCalls === 1 && outcome === 'failed') throw new Error('first synthetic failure');
+        entered.resolve();
+        return oldReply.promise;
+      },
+    });
+    const oldRecovery = f.scene.recover().then(value => ({ value }), error => ({ error: error.message }));
+    await entered.promise;
+
+    f.identity.key = 'new-synthetic-connection';
+    const readFarm = () => f.scene.send('gamepb.plantpb.PlantService', 'AllLands', Buffer.alloc(0));
+    await readFarm();
+    if (outcome === 'confirmed') {
+      oldReply.resolve({ body: codec.encode('PlayerSceneLoginReply', {
+        global_scene_id: 1, farm_scene_ext_data: Buffer.from([1]),
+      }) });
+    } else {
+      oldReply.reject(new Error('last synthetic failure'));
+    }
+
+    assert.deepEqual(await oldRecovery, { value: true });
+    assert.equal(f.scene.snapshot().scene, 1);
+    assert.deepEqual(f.saved, []);
+    await readFarm();
+    assert.deepEqual(farmReads, ['AllLands', 'AllLands']);
+  });
+}
+
+for (const session of [false, true]) {
+  test(`bound ranch recovery keeps its deadline and retries without replay (${session ? 'session' : 'legacy'})`, async t => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'ranch-scene-recovery-'));
+    const env = { FARM_DATA_DIR: root, FARM_ACCOUNT_ID: 'synthetic-scene-recovery' };
+    const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+    const { bindRanchScene } = require('../src/runtime/ranch-scene-binding');
+    const { createScheduler, getSchedulerRegistrySnapshot } = require('../src/services/scheduler');
+    const { setBusinessGate } = require('../src/services/business-state');
+    const { createBusinessGate } = require('../src/runtime/business-gate');
+    const timers = require('../src/services/session-scheduler');
+    let gate = session ? createBusinessGate('synthetic-scene-business') : null;
+    setBusinessGate(gate);
+    t.after(() => {
+      timers.pauseSessionSchedulers();
+      createScheduler('ranch_scene').clearAll();
+      setBusinessGate(null);
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const calls = [];
+    const identity = { key: 'connection-1', connected: true, level: 30, revision: 1 };
+    const pendingRestore = deferred();
+    let restoreCount = 0;
+    let restoreWorks = false;
+    const empty = Buffer.alloc(0);
+    const farm = 'gamepb.plantpb.PlantService';
+    const animal = 'gamepb.animalpb.AnimalService';
+    const shop = 'gamepb.mallpb.MallService';
+    const options = {
+      identity: () => identity,
+      profile: () => ({ totalLimit: 80, perMethodLimit: 30, windowCount: 0, top: [] }),
+      send: async (_service, method, body, _timeout, _extra, restoration) => {
+        const id = method === 'PlayerSceneLogin' ? codec.decode('PlayerSceneLoginRequest', body).global_scene_id : null;
+        calls.push({ action: id || method, at: Date.now(), connection: identity.key, restoration });
+        if (id === 1 && ++restoreCount === 3) return pendingRestore.promise;
+        if (id === 1 && !restoreWorks) throw new Error('synthetic restoration failure');
+        if (!id) return { body: empty };
+        return { body: codec.encode('PlayerSceneLoginReply', { global_scene_id: id,
+          ...(id === 2 ? { big_farm_scene_ext_data: Buffer.from([1]) } : { farm_scene_ext_data: Buffer.from([1]) }) }) };
+      },
+    };
+    let scene = bindRanchScene(options);
+    if (session) { gate.activate(); timers.resumeSessionSchedulers(); }
+    const recoveryTask = () => getSchedulerRegistrySnapshot('ranch_scene').schedulers[0]?.tasks[0];
+    const advance = async ms => { t.mock.timers.tick(ms); await tick(); };
+    const blocked = { code: 'RANCH_SCENE_RECOVERING', outcome: 'not_sent', isLocalRequestRejection: true };
+    const unexpectedRanchCallback = () => assert.fail('blocked ranch callback ran');
+    const startRanch = () => scene.run(async () => {
+      await scene.send(animal, 'BuyAnimal', empty);
+      return { outcome: 'confirmed' };
+    });
+
+    assert.deepEqual(await startRanch(), { outcome: 'confirmed', sceneRecoveryRequired: true });
+    assert.equal(recoveryTask().nextRunAt, 11000);
+    for (let i = 0; i < 2; i++) {
+      await advance(400);
+      await assert.rejects(scene.send(farm, 'AllLands', empty), blocked);
+      await assert.rejects(scene.run(unexpectedRanchCallback), blocked);
+    }
+    await assert.rejects(scene.send(shop, 'BuyGoods', empty), blocked);
+    await scene.send('gamepb.userpb.UserService', 'Heartbeat', empty);
+    assert.equal(recoveryTask().nextRunAt, 11000);
+    assert.deepEqual(calls.map(call => call.action), [2, 'BuyAnimal', 1, 1, 'Heartbeat']);
+
+    await advance(200);
+    assert.equal(calls.at(-1).at, 11000);
+    assert.equal(calls.at(-1).restoration, true);
+    const manual = assert.rejects(scene.recover(), /synthetic restoration failure/);
+    await assert.rejects(scene.send(farm, 'AllLands', empty), blocked);
+    assert.equal(restoreCount, 3);
+    pendingRestore.reject(new Error('synthetic restoration failure'));
+    await manual;
+    assert.equal(restoreCount, 4);
+    assert.equal(recoveryTask().nextRunAt, 13000);
+
+    if (session) {
+      timers.pauseSessionSchedulers();
+      await gate.quiesce();
+      const saved = timers.captureSessionSchedulers();
+      assert.equal(saved.namespaces.find(scope => scope.name === 'ranch_scene').identity, identity.key);
+      await advance(500);
+      assert.equal(restoreCount, 4);
+      gate = createBusinessGate('synthetic-replacement-business');
+      setBusinessGate(gate);
+      scene = bindRanchScene(options);
+      timers.restoreSessionSchedulers(saved);
+      gate.activate();
+      timers.resumeSessionSchedulers();
+      assert.equal(recoveryTask().nextRunAt, 13000);
+    }
+    await advance(12999 - Date.now());
+    await assert.rejects(scene.send(farm, 'AllLands', empty), blocked);
+    assert.equal(restoreCount, 4);
+    await advance(1);
+    assert.equal(restoreCount, 6);
+    assert.equal(recoveryTask().nextRunAt, 17000);
+    restoreWorks = true;
+    await advance(4000);
+    assert.equal(scene.snapshot().scene, 1);
+    assert.equal(recoveryTask(), undefined);
+    await scene.send(farm, 'Harvest', empty);
+    await scene.send(farm, 'Steal', empty);
+    assert.deepEqual(calls.map(call => call.action), [2, 'BuyAnimal', 1, 1, 'Heartbeat', 1, 1, 1, 1, 1, 'Harvest', 'Steal']);
+
+    restoreWorks = false;
+    await startRanch();
+    assert.equal(recoveryTask().nextRunAt, 18000);
+    identity.key = 'connection-2';
+    await scene.send(farm, 'AllLands', empty);
+    assert.equal(recoveryTask(), undefined);
+    const before = calls.length;
+    await advance(30000);
+    assert.equal(calls.length, before);
+    assert.deepEqual(calls.at(-1), { action: 'AllLands', at: 17000, connection: 'connection-2', restoration: false });
+
+    await startRanch();
+    assert.equal(recoveryTask().nextRunAt, 48000);
+    restoreWorks = true;
+    await scene.recover();
+    assert.equal(recoveryTask(), undefined);
+    const afterManual = calls.length;
+    await advance(1000);
+    assert.equal(calls.length, afterManual);
+
+    if (session) {
+      const capture = async () => {
+        timers.pauseSessionSchedulers();
+        await gate.quiesce();
+        return timers.captureSessionSchedulers();
+      };
+      const resume = () => { gate.activate(); timers.resumeSessionSchedulers(); };
+      const transfer = (checkpoint, key) => {
+        identity.key = key;
+        gate = createBusinessGate(key);
+        setBusinessGate(gate);
+        scene = bindRanchScene(options);
+        timers.restoreSessionSchedulers(checkpoint);
+        resume();
+      };
+      const ranchScope = checkpoint => checkpoint.namespaces.find(scope => scope.name === 'ranch_scene');
+      assert.equal(ranchScope(await capture()), undefined);
+      resume();
+
+      restoreWorks = false;
+      await startRanch();
+      const oldCheckpoint = await capture();
+      const oldDeadline = recoveryTask().nextRunAt;
+      assert.equal(ranchScope(oldCheckpoint).timers[0].nextRunAt, oldDeadline);
+      const legacyCheckpoint = structuredClone(oldCheckpoint);
+      delete ranchScope(legacyCheckpoint).identity;
+      transfer(legacyCheckpoint, identity.key);
+      assert.equal(recoveryTask().nextRunAt, oldDeadline);
+      await capture();
+      transfer(oldCheckpoint, 'connection-3');
+      assert.equal(ranchScope(await capture()), undefined);
+      resume();
+      await advance(400);
+      await startRanch();
+      const newDeadline = Date.now() + 1000;
+      assert.equal(recoveryTask().nextRunAt, newDeadline);
+      restoreWorks = true;
+      const beforeStaleDeadline = calls.length;
+      await advance(oldDeadline - Date.now());
+      assert.equal(calls.length, beforeStaleDeadline);
+      await advance(newDeadline - Date.now());
+      assert.equal(scene.snapshot().scene, 1);
+      assert.equal(calls.length, beforeStaleDeadline + 1);
+
+      restoreWorks = false;
+      await startRanch();
+      const staleCheckpoint = await capture();
+      transfer(staleCheckpoint, 'connection-4');
+      const beforeOldTimeout = calls.length;
+      await advance(1000);
+      assert.equal(recoveryTask(), undefined);
+      assert.equal(calls.length, beforeOldTimeout);
+      await startRanch();
+      assert.equal(recoveryTask().delayMs, 1000);
+
+      await advance(400);
+      const priorCheckpoint = await capture();
+      const priorDeadline = recoveryTask().nextRunAt;
+      const markerName = fs.readdirSync(root).find(name => name.startsWith('ranch-scene-'));
+      assert.ok(markerName);
+      const marker = path.join(root, markerName);
+      assert.equal(path.dirname(fs.realpathSync(marker)), root);
+      fs.writeFileSync(marker, 'synthetic unreadable marker');
+      transfer(priorCheckpoint, 'connection-5');
+      const bootstrapDeadline = Date.now() + 1000;
+      assert.equal(recoveryTask().nextRunAt, bootstrapDeadline);
+      assert.equal(ranchScope(await capture()).identity, 'connection-5');
+      resume();
+      restoreWorks = true;
+      const beforePriorDeadline = calls.length;
+      await advance(priorDeadline - Date.now());
+      assert.equal(calls.length, beforePriorDeadline);
+      await advance(bootstrapDeadline - Date.now());
+      assert.equal(calls.length, beforePriorDeadline + 1);
+      assert.equal(scene.snapshot().scene, 1);
+
+      restoreWorks = false;
+      await startRanch();
+      await advance(400);
+      const sameConnectionCheckpoint = await capture();
+      const sameConnectionDeadline = recoveryTask().nextRunAt;
+      assert.equal(path.dirname(fs.realpathSync(marker)), root);
+      fs.unlinkSync(marker);
+      transfer(sameConnectionCheckpoint, identity.key);
+      assert.equal(scene.snapshot().recoveryRequired, true);
+      assert.equal(recoveryTask().nextRunAt, sameConnectionDeadline);
+      await assert.rejects(scene.send(farm, 'AllLands', empty), blocked);
+      const beforeSameConnectionDeadline = calls.length;
+      restoreWorks = true;
+      await advance(sameConnectionDeadline - Date.now());
+      assert.equal(calls.length, beforeSameConnectionDeadline + 1);
+      assert.equal(scene.snapshot().scene, 1);
+    }
+  });
+}
+
 test('stale steal due yields only while stealing can actually run', () => {
   const { ranchPriorityReasons } = require('../src/runtime/ranch-scene-binding');
   const behavior = { ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false,
@@ -134,6 +403,8 @@ test('stale steal due yields only while stealing can actually run', () => {
   // 自己的成熟收获在暂停期间仍然受保护。
   const ownDue = { ...behavior, ownHarvestIsDue: () => true };
   assert.deepEqual(ranchPriorityReasons({ behavior: ownDue, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_due']);
+  const ownSoon = { ...behavior, stealIsDue: () => false, ownHarvestIsImminent: ms => ms === 22000 };
+  assert.deepEqual(ranchPriorityReasons({ behavior: ownSoon, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_imminent']);
 });
 
 test('farm work waiting for a ranch lease cannot cross into a replacement connection', async () => {

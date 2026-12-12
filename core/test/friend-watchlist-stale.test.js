@@ -85,6 +85,7 @@ function assertWriteInsidePrivateDir(target) {
 const CANDIDATE_SOURCES = [
     'core/src/services/friend-api.js',
     'core/src/services/friend-visit.js',
+    'core/src/services/friend-watchlist-state.js',
     'core/src/services/friend-orchestrator.js',
     'core/src/core/worker.js',
     'core/src/models/store.js',
@@ -305,8 +306,7 @@ test('暂停门只拦普通基线：在线/活跃证据/自然成熟窗放行，
 // ==================== 4. 真实进门路径记账（visitFriendForSteal） ====================
 
 // require-cache 替换 friend-api 后重载真实 friend-visit（既有测试技法）：
-// 其余依赖全部为真实模块，惰性 require('./friend-orchestrator') 落到
-// 本文件已加载的真实状态机实例上。
+// 其余依赖使用真实模块，进门路径与调度器共享同一个暂停状态机。
 function withVisitStubApi(enterImpl, fn) {
     const visitPath = require.resolve('../src/services/friend-visit');
     const apiPath = require.resolve('../src/services/friend-api');
@@ -1257,4 +1257,32 @@ test('真实 startBot 重启链（更新恢复意图已保存）：播种旧暂�
         const pumped = await ask({ type: 't:pump', gid });
         assert.equal(pumped.enters, 1, '首次允许的实际访问必须发起 Enter');
     });
+});
+
+test('同一次进门的重复或相互冲突的回包只处理一次', () => {
+    watch.setPriorityGids([931]);
+    const attempt = orchestrator.noteWatchlistEnterAttempt(931);
+    orchestrator.applyWatchlistEnterError(attempt, staleRejection());
+    orchestrator.applyWatchlistEnterError({ ...attempt }, staleRejection());
+    orchestrator.applyWatchlistEnterSuccess(attempt);
+    assert.equal(snapshotRow(931).trailingFailures, 1);
+    const recovery = orchestrator.noteWatchlistEnterAttempt(931);
+    orchestrator.applyWatchlistEnterSuccess(recovery);
+    orchestrator.applyWatchlistEnterError(recovery, staleRejection());
+    assert.equal(snapshotRow(931).trailingFailures, 0);
+});
+
+test('首次进门途中批量替换名单，旧响应不能创建已移除目标的暂停记录', () => {
+    const id = process.env.FARM_ACCOUNT_ID;
+    watch.setPriorityGids([932]);
+    store.setWatchlistConfig(id, [932], []);
+    const attempt = orchestrator.noteWatchlistEnterAttempt(932);
+    assert.ok(attempt);
+    assert.equal(snapshotRow(932), null);
+    store.setWatchlistConfig(id, [933], [933]);
+    watch.setPriorityGids([933]);
+    orchestrator.reconcileWatchlistIntents();
+    watch.setPriorityGids([932, 933]);
+    orchestrator.applyWatchlistEnterError(attempt, staleRejection());
+    assert.equal(snapshotRow(932), null);
 });

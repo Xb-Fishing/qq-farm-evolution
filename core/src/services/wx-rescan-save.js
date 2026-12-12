@@ -101,23 +101,21 @@ async function startSavedWxScanAccount({ accountId, provider, reminder, isCurren
   }
   if (!guard()) return { ok: false, superseded: true };
 
-  const reminderService = reminder
-    || require('./wx-login-reminder').getSharedWxLoginReminder();
   // 检查点只更新自己代次的阶段/错误（迟到旧任务不能改写新授权的检查点）；
   // 属主/微信/守卫显式绑定，临界区内复验后才写入/清除。
   const markPending = async (stage, error) => {
-    if (!reminderService || typeof reminderService.noteScanCodePending !== 'function') return;
+    if (!reminder || typeof reminder.noteScanCodePending !== 'function') return;
     try {
-      await reminderService.noteScanCodePending(key, {
+      await reminder.noteScanCodePending(key, {
         generation, stage, error: shortError(error),
         owner: ownerName, wxid: openid, guard,
       });
     } catch { /* 状态展示失败不影响主流程 */ }
   };
   const resolveCheckpoint = async () => {
-    if (!reminderService || typeof reminderService.noteScanCodeResolved !== 'function') return;
+    if (!reminder || typeof reminder.noteScanCodeResolved !== 'function') return;
     try {
-      await reminderService.noteScanCodeResolved(key, {
+      await reminder.noteScanCodeResolved(key, {
         generation, owner: ownerName, wxid: openid, guard,
       });
     } catch { /* 同上 */ }
@@ -258,6 +256,11 @@ async function completeOwnedWxRescan({ accountId, sessionId, openid, owner, isCu
     return { ok: false, error: '服务端尚未接入账号运行时，无法完成保存', stage: 'runtime_missing' };
   }
 
+  // Only the reminder instance that owns the QR can advance its generation.
+  if (typeof reminder?.noteAcceptedScan !== 'function') {
+    return { ok: false, error: '本次扫码的登录会话未就绪，无法完成保存', stage: 'runtime_missing' };
+  }
+
   // 锁前初查：账号仍在、仍属该用户、wxid 未变。后续在锁内再验一次。
   const mismatch = ensureAccountMatches(readAccount(key), ownerName, targetOpenid);
   if (mismatch) return { ok: false, error: mismatch, stage: 'binding_mismatch' };
@@ -328,13 +331,11 @@ async function completeOwnedWxRescan({ accountId, sessionId, openid, owner, isCu
   if (postLockMismatch) {
     return { ok: false, stage: 'binding_mismatch', error: postLockMismatch };
   }
-  const reminderService = reminder
-    || require('./wx-login-reminder').getSharedWxLoginReminder();
-  try { reminderService.noteSessionConsumed(sessionKey, key); } catch { /* 状态展示失败不影响保存 */ }
+  try { reminder.noteSessionConsumed(sessionKey, key); } catch { /* 状态展示失败不影响保存 */ }
   // noteAcceptedScan：显式携带属主/微信/守卫绑定，临界区内复验通过才推进
   // 代次并返回新代次；已被更新请求取代则返回 false（不取消新请求、不推进
   // 代次，也不伪报已接受）。
-  const accepted = await reminderService.noteAcceptedScan(key, {
+  const accepted = await reminder.noteAcceptedScan(key, {
     keepSessionId: sessionKey,
     owner: ownerName,
     wxid: targetOpenid,
@@ -344,9 +345,9 @@ async function completeOwnedWxRescan({ accountId, sessionId, openid, owner, isCu
   const scanGeneration = Number.isFinite(Number(accepted)) && Number(accepted) > 0
     ? Number(accepted) : undefined;
   if (!guard()) return { ok: false, superseded: true };
-  if (typeof reminderService.noteScanCodePending === 'function') {
+  if (typeof reminder.noteScanCodePending === 'function') {
     try {
-      await reminderService.noteScanCodePending(key, {
+      await reminder.noteScanCodePending(key, {
         generation: scanGeneration, stage: 'code_pending', error: '',
         owner: ownerName, wxid: targetOpenid, guard,
       });
@@ -365,7 +366,7 @@ async function completeOwnedWxRescan({ accountId, sessionId, openid, owner, isCu
   // 临时失败时凭据已安全落盘：持久检查点 + scheduleRescanRecovery 沿既有
   // 重登预算排程自动接管；预算耗尽时保留显式手动重试。
   return startSavedWxScanAccount({
-    accountId: key, provider: runtimeProvider, reminder: reminderService,
+    accountId: key, provider: runtimeProvider, reminder,
     isCurrent: guard, generation: scanGeneration,
   });
 }

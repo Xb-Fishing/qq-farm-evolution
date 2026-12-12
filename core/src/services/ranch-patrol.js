@@ -86,7 +86,7 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
   }
 
   function hasStealHint() {
-    const at = now(), local = wallNow();
+    const at = now(); const local = wallNow();
     for (const gid of hints.keys()) if (stealSignaled(gid, at, local)) return true;
     return false;
   }
@@ -154,6 +154,11 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
 
   function unavailable(gid) {
     visits.set(gid, { checkedAt: now(), wallAt: wallNow(), revisitAt: now() + rediscoveryDelay(), maturesAt: Infinity, shelves: new Map(), canHelp: false });
+  }
+
+  function remove(gid) {
+    visits.delete(gid);
+    hints.delete(gid);
   }
 
   function retain(candidates) {
@@ -267,7 +272,7 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
     const rows = (gids || []).filter(allowed).map(gid => ({ gid }));
     return select(rows, cursor, { help: true, discover: false });
   }
-  return { observe, consume, unavailable, retain, select, detailSummary, knownHelpTarget, noteHints, hasStealHint, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
+  return { observe, consume, unavailable, remove, retain, select, detailSummary, knownHelpTarget, noteHints, hasStealHint, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
 }
 
 module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, nextHarvestAt, createFriendPatrol };

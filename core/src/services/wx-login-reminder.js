@@ -1431,7 +1431,7 @@ function createWxLoginReminderService(deps = {}) {
       && pendingByAccount.get(String(accountId))?.sessionId === sessionId;
     try {
       return await completeRescan({
-        accountId, sessionId, openid, owner: snapshot.owner, isCurrent,
+        accountId, sessionId, openid, owner: snapshot.owner, isCurrent, reminder: self,
       });
     } catch (error) {
       return { ok: false, error: sanitizeErrorText(error && error.message) || '保存扫码凭据失败' };

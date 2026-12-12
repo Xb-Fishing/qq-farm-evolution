@@ -94,7 +94,7 @@ test('successful preparation transfers cleanup, while coordinator failure always
 
 test('zombie owner/blocked identities neither retain nor create a live barrier', () => {
   const f = fixture(); f.begin(); let liveChecks = 0;
-  const isolated = vmModule('runtime/session-handoff-barrier.js', { './session-registry': { ...registry,
+  const isolated = vmModule('runtime/session-handoff-barrier.js', { './session-records': { ...registry,
     processIsLive: () => { liveChecks++; return false; } } });
   assert.equal(isolated.readSessionBarrier(f.dataDir), null);
   assert.equal(f.begin().nonce, f.request.nonce, 'the actual live owner remains valid');
@@ -104,12 +104,19 @@ test('zombie owner/blocked identities neither retain nor create a live barrier',
 });
 
 test('a deleted account with a reaped or zombie host does not block final readiness', async () => {
-  const f = fixture(); let liveChecks = 0;
-  const isolated = vmModule('runtime/session-update.js', { './session-registry': { ...registry,
-    processIsLive: () => { liveChecks++; return false; }, processStarttime: () => 'synthetic-old-start' } });
-  const result = await isolated.verifySessionProofs({ dataDir: f.dataDir, final: true, expectedBusinessCommit: head,
-    proofs: [{ accountId: 'synthetic-deleted', pid: 12345, starttime: 'synthetic-old-start', binding: 'synthetic-old-binding' }] });
-  assert.equal(result.ok, true); assert.equal(result.outcomes[0].state, 'changed_by_account_action'); assert.equal(liveChecks, 1);
+  const f = fixture();
+  const observed = [];
+  let alive = true;
+  const isolated = vmModule('runtime/session-update.js', { './session-records': { ...require('../src/runtime/session-records'),
+    processIsLive: (pid, start) => { observed.push([pid, start]); return alive; } } });
+  const request = { dataDir: f.dataDir, final: true, expectedBusinessCommit: head,
+    proofs: [{ accountId: 'synthetic-deleted', pid: 12345, starttime: 'synthetic-old-start', binding: 'synthetic-old-binding' }] };
+  assert.equal((await isolated.verifySessionProofs(request)).ok, false, 'deletion alone cannot release a live host');
+  alive = false;
+  const result = await isolated.verifySessionProofs(request);
+  assert.equal(result.ok, true);
+  assert.equal(result.outcomes[0].state, 'changed_by_account_action');
+  assert.deepEqual(observed, [[12345, 'synthetic-old-start'], [12345, 'synthetic-old-start']]);
 });
 
 test('the actual helper finalizer removes its private environment after a post-ready early return', () => {

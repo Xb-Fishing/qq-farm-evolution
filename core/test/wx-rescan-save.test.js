@@ -134,6 +134,18 @@ const acceptedNotes = () => calls.notes.filter(note => note.type === 'accepted')
 const pendingNotes = () => calls.notes.filter(note => note.type === 'pending');
 const resolvedNotes = () => calls.notes.filter(note => note.type === 'resolved');
 
+test('扫码保存未绑定原提醒服务时提前停止，凭据及一次性会话都保留', async () => {
+  resetCalls();
+  const args = baseArgs({ reminder: undefined });
+  const before = readAccount();
+  const result = await completeOwnedWxRescan(args);
+  assert.equal(result.ok, false);
+  assert.equal(result.stage, 'runtime_missing');
+  assert.deepEqual(readAccount(), before);
+  assert.equal(calls.peek.length + calls.consume.length + calls.farmCode.length, 0);
+  assert.equal(args.provider.counts.invalidate, 0);
+});
+
 test('守卫入口即失效 → 不读会话、不换码、不写、不启动（superseded）', async () => {
   resetCalls();
   const args = baseArgs({ isCurrent: () => false });
@@ -470,7 +482,10 @@ test('真实服务工厂 + 真实保存链端到端：守望完成扫码 → pen
     fetchImpl: async (url, init) => { sent.push({ url, init }); return { ok: true, status: 200, json: async () => ({ code: 200 }) }; },
     watcherPollMs: 5,
     adapter: hybridAdapter,
-    completeRescan: opts => completeOwnedWxRescan({ ...opts, provider, reminder: service }),
+    completeRescan: opts => {
+      assert.equal(opts.reminder, service, '保存与重试都使用创建此二维码的服务实例');
+      return completeOwnedWxRescan({ ...opts, provider });
+    },
     registryFile: () => registryFile,
   });
   await service.setUserConfig('ownerX', {

@@ -19,6 +19,29 @@ function fixture(options = {}) {
   });
   return { api, page: mountActivityPage(api) };
 }
+test('活动页刷新只读取当前账号，切号后释放旧面板，未选账号时保留页头并禁用刷新', async () => {
+  const { api, page } = fixture();
+  const header = () => findAll(page.root, node => node.tag === 'header')[0];
+  const travelReads = () => api.calls.get.filter(call => call.url === '/api/activity/pet-travel').map(call => call.accountId);
+  try {
+    await flush();
+    assert.match(textOf(header()), /活动中心.*账号A/s);
+    assert.deepEqual(travelReads(), ['acc-1']);
+    click(button(header(), '刷新'));
+    await flush();
+    assert.deepEqual(travelReads(), ['acc-1', 'acc-1']);
+    page.accountRef.value = 'acc-2';
+    await flush();
+    click(button(header(), '刷新'));
+    await flush();
+    assert.deepEqual(travelReads(), ['acc-1', 'acc-1', 'acc-2', 'acc-2']);
+    page.accountRef.value = '';
+    await flush();
+    assert.equal(button(header(), '刷新').props.disabled, true);
+    assert.match(textOf(page.root), /请先选择账号/);
+    assert.equal(api.calls.post.length, 0);
+  } finally { render(null, page.root); }
+});
 test('actual page opens read-only mail and searchable collection catalog; star selection changes materials with zero writes', async () => {
   const { api, page } = fixture(); await flush();
   assert.equal(api.calls.get.some(row => row.url === '/api/activity/emails'), false);

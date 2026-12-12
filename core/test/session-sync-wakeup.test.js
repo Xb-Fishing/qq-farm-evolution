@@ -23,7 +23,10 @@ const bridge=require(path.join(root,'runtime/session-business-bridge')).createSe
 bridge.setAppliedRevision(1);globalThis.__farmSessionBridge=bridge;gate.activate();
 (async()=>{let done=false;await gate.run('real-caller',async()=>{
 if(workerData.mode.startsWith('auto-bad')){await require(path.join(root,'utils/proto')).loadProto();require(path.join(root,'models/store')).applyConfigSnapshot({platform:'wx',autoBadFriendGids:[9101],automation:{friend_bad:true},friendQuietHours:{enabled:false,pauseUntil:'',idleProtectionEnabled:false}},{persist:false,accountId:process.env.FARM_ACCOUNT_ID});
-const bad=require(path.join(root,'services/friend-auto-bad'));bad.startAutoBadLoop();if(workerData.mode==='auto-bad-evidence')require(path.join(root,'services/friend-activity')).recordActivity(9101,Date.now(),'at_home','synthetic');await bad.runTickBody();done=bad.getSessionStateForTests(9101).done;
+const bad=require(path.join(root,'services/friend-auto-bad'));
+const scheduler=require(path.join(root,'services/friend-orchestrator'));
+bad.startAutoBadLoop({checking:scheduler.isFriendVisitBusy,badPaused:scheduler.isFriendBadPaused});
+if(workerData.mode==='auto-bad-evidence')require(path.join(root,'services/friend-activity')).recordActivity(9101,Date.now(),'at_home','synthetic');await bad.runTickBody();done=bad.getSessionStateForTests(9101).done;
 }else{bridge.network.getUserState();if(workerData.mode==='command')bridge.command('stats.recordOperation',['steal',1]);else bridge.network.isConnected();}
 });parentPort.postMessage({kind:'result',ok:true,waits,done,trace});})().catch(error=>{Atomics.store(barrier,0,3);parentPort.postMessage({kind:'result',ok:false,waits,error:{code:error.code,message:error.message}});}).finally(()=>parentPort.close());
 `;

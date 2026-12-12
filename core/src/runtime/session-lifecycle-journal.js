@@ -1,5 +1,5 @@
 const path = require('node:path'); const crypto = require('node:crypto');
-const { pathsFor, privateJson, atomicJson, secureDirectory } = require('./session-registry');
+const { pathsFor, privateJson, atomicJson, secureDirectory } = require('./session-records');
 const LIMIT = 256;
 function journalPath(dataDir, accountId) {
   const paths = pathsFor(dataDir, accountId);

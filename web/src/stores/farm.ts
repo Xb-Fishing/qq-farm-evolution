@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import api from '@/api'
+import api, { getPanelReadDeferral } from '@/api'
 import { useAccountStore } from '@/stores/account'
 
 export interface Land {
@@ -67,6 +67,11 @@ export const useFarmStore = defineStore('farm', () => {
         return true
       }
       return false
+    }
+    catch (error) {
+      if (getPanelReadDeferral(error))
+        return false
+      throw error
     }
     finally {
       if (sequence === landsReadSequence && isCurrentAccount(requestedId))

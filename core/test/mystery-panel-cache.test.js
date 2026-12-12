@@ -443,6 +443,21 @@ test('上游传输失败首轮只尝试一次，冷却期内面板读取零新�
   }
 });
 
+test('重点防护暂停读取神秘商人，结束后无需等待失败冷却', async () => {
+  const f = loadMysteryFixture();
+  try {
+    f.transport.routes.GetActiveNPC = () => {
+      throw Object.assign(new Error('deferred'), { code: 'LOCAL_BUSINESS_PAUSED' });
+    };
+    await assert.rejects(f.service.getMysteryShopForPanel(), { code: 'LOCAL_BUSINESS_PAUSED' });
+    f.transport.routes.GetActiveNPC = () => ({ body: activeOffer() });
+    assert.equal((await f.service.getMysteryShopForPanel()).npcId, NPC_ID);
+    assert.deepEqual(f.transport.calls, ['GetActiveNPC', 'GetActiveNPC']);
+  } finally {
+    f.restore();
+  }
+});
+
 test('解码失败与传输失败同样进入冷却，失败不会变成成功或空商品', { timeout: 5000 }, async () => {
   const fixture = loadMysteryFixture();
   fixture.transport.routes.GetActiveNPC = () => ({ body: { __failDecode: true } });

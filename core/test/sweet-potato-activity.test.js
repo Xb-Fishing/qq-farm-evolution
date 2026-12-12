@@ -4,7 +4,6 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
-const Module = require('node:module');
 
 const repo = path.resolve(__dirname, '../..');
 const tmp = fs.realpathSync(os.tmpdir());
@@ -20,26 +19,11 @@ network.sendMsgAsync = (...args) => {
   assert.equal(typeof send, 'function', 'test must stub every network request');
   return send(...args);
 };
-const service = require('../src/services/activity');
+const service = require('./fixtures/retired-sweet-potato/activity');
 network.sendMsgAsync = originalSend;
-const activityRoutes = require.resolve('../src/controllers/admin-activity-routes');
-const originalModuleLoad = Module._load;
-let registerAdminActivityRoutes;
-try {
-  // The optional managed overlay starts recurring jobs when its update routes
-  // register. This fixture exercises the production activity routes, with the
-  // independent update scheduler outside its scope.
-  Module._load = function loadFixtureRoute(request, parent, isMain) {
-    if (request === './admin-activity-update-routes' && parent?.filename === activityRoutes) {
-      return { registerAdminActivityUpdateRoutes() {} };
-    }
-    return originalModuleLoad.call(this, request, parent, isMain);
-  };
-  ({ registerAdminActivityRoutes } = require(activityRoutes));
-} finally {
-  Module._load = originalModuleLoad;
-}
-const { createDataProvider } = require('../src/runtime/data-provider');
+const { registerHistoricalSweetPotatoRoutes } = require('./fixtures/retired-sweet-potato/admin-activity-routes');
+const { createHistoricalDataProvider } = require('./fixtures/retired-sweet-potato/data-provider');
+const { dispatchHistoricalSweetPotatoMethod } = require('./fixtures/retired-sweet-potato/worker');
 const { types, loadProto } = require('../src/utils/proto');
 before(loadProto);
 
@@ -117,7 +101,7 @@ test('field 130 decodes a natural wire snapshot, including zero and empty claims
       pendingDividend: null, seedsClaimed: false, shared: false,
     },
   });
-  const shared = await service.getActivityGroupSnapshot(ROOT);
+  const shared = await require('../src/services/activity').getActivityGroupSnapshot(ROOT);
   assert.doesNotMatch(JSON.stringify(shared), /sweet_potato|coinBalance|seedsClaimed/);
   assert.ok(shared.discoveryEvidence.protocolShape.some(row => row.path === '1.2.130'));
   assert.deepEqual(calls, ['List', 'GetGroup', 'GetGroup']);
@@ -158,12 +142,12 @@ test('field 130 preserves presence and rejects unsafe integers without reading p
 
 test('wrong wire types, duplicate fields, invalid claim flags and overflowing prices stay unknown', async t => {
   fakeClock(t);
-  const overflow = join(varint(5 * 8), Buffer.from([136, ...Array(8).fill(128), 2]));
+  const overflow = join(varint(5 * 8), Buffer.from([136, ...Array.from({length: 8}).fill(128), 2]));
   const states = [field(5, integer(8, 0)), overflow, join(integer(5, 8), integer(5, 9)),
     join(integer(5, 8), field(1, integer(1, 2))),
     join(integer(5, 8), field(1, join(integer(2, 0), integer(2, 1))))];
   upstream(t, states.flatMap(state => [['List', listReply], ['GetGroup', groupReply({ state })]]));
-  for (const _state of states) {
+  for (let index = 0; index < states.length; index++) {
     const result = await service.getSweetPotatoActivity();
     assert.equal(result.status, 'unknown');
     assert.equal(result.personal, null);
@@ -220,7 +204,7 @@ function routeFixture(provider) {
   const calls = { scopes: 0, statuses: 0, reads: [] };
   let load = async () => available;
   let mutate = async () => ({});
-  registerAdminActivityRoutes({
+  registerHistoricalSweetPotatoRoutes({
     app: {
       get(url, handler) { handlers.set(url, handler); },
       post(url, handler) { posts.set(url, handler); },
@@ -342,7 +326,7 @@ test('API discards results after connection replacement, reassignment and expiry
 
 test('provider forwards the read with room for two network timeouts', async () => {
   const calls = [];
-  const provider = createDataProvider({
+  const provider = createHistoricalDataProvider({
     getAccounts: () => ({ accounts: [{ id: 'farm-a' }] }),
     callWorkerApi: (...args) => { calls.push(args); return available; },
   });
@@ -354,40 +338,19 @@ test('provider forwards the read with room for two network timeouts', async () =
   assert.ok(calls[1][3]._timeoutMs > 40_000);
 });
 
-test('real admin and Worker path separates cached results by socket inside the same Worker process', async t => {
+test('historical admin and Worker path separates cached results by socket inside the same Worker process', async t => {
   fakeClock(t);
   assert.equal(typeof service.getSweetPotatoReadScope, 'function');
-  const source = fs.readFileSync(path.join(repo, 'core/src/core/worker.js'), 'utf8');
-  const from = source.indexOf('async function handleApiCall');
-  const to = source.indexOf('// ==================== 每日礼包总览', from);
-  assert.ok(from >= 0 && to > from);
   let socket = { readyState: 1 };
-  let serial = 0;
-  const replies = new Map();
-  const handle = vm.runInNewContext(`${source.slice(from, to)}\nhandleApiCall`, {
-    FRIEND_PANEL_ENTRY_METHODS: new Set(),
-    BAG_PANEL_ENTRY_METHODS: new Set(),
-    isRunning: true,
-    loginReady: true,
-    getWs: () => socket,
-    collectPetDiaryErrorMeta: () => null,
-    require: () => service,
-    sendToMaster: message => replies.set(message.id, message),
-  });
   const worker = { status: { connection: { connected: true } }, process: {} };
-  const provider = createDataProvider({
+  const provider = createHistoricalDataProvider({
     workers: { a: worker },
     getAccounts: () => ({ accounts: [{ id: 'a', platform: 'wx' }] }),
     buildDefaultStatus: () => ({}),
     normalizeStatusForPanel: status => status,
     async callWorkerApi(account, method, ...args) {
       assert.equal(account, 'a');
-      const id = ++serial;
-      await handle({ id, method, args: args.slice(0, -1) });
-      const reply = replies.get(id);
-      replies.delete(id);
-      if (reply.error) throw new Error(reply.error);
-      return reply.result;
+      return dispatchHistoricalSweetPotatoMethod(method, args.slice(0, -1), () => socket);
     },
   });
   const h = routeFixture(provider);
@@ -417,7 +380,7 @@ function mountPanel(t, clock) {
   const vue = require(path.join(modules, 'vue'));
   const compiler = require(path.join(modules, 'vue/compiler-sfc'));
   const ts = require(path.join(modules, 'typescript'));
-  const filename = path.join(repo, 'web/src/components/activity/SweetPotatoActivityPanel.vue');
+  const filename = path.join(__dirname, 'fixtures/retired-sweet-potato/SweetPotatoActivityPanel.vue');
   assert.ok(fs.existsSync(filename), '缺少以薯换福子面板');
   const { descriptor, errors } = compiler.parse(fs.readFileSync(filename, 'utf8'), { filename });
   assert.deepEqual(errors, []);
@@ -459,7 +422,7 @@ function mountPanel(t, clock) {
   vm.compileFunction(code, ['require', 'exports', 'setTimeout', 'clearTimeout'])(
     name => { assert.ok(modulesByName[name], name); return modulesByName[name]; },
     mod.exports,
-    (fn, delay) => { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
+    (fn, delay) => { const id = Symbol('timer'); timers.set(id, { fn, delay }); return id; },
     id => timers.delete(id),
   );
   const el = (tag, text = '') => ({ tag, text, parent: null, props: {}, children: [] });

@@ -30,13 +30,9 @@ function stopUnverified(record, key, hold) {
       record.revision++;
     }
   }
-  if (key === 'pass' || key === 'album') {
-    record.finished[key] = [...new Set(record.finished[key].concat(hold.ids))].slice(-200);
-  }
 }
 
 function checkedReceipt(record, state, key, hold, reply) {
-  if (key === 'album' || key === 'pass') return progress.receipt(record, key, hold, reply);
   if (key === 'letter') {
     const rewards = items(reply?.items);
     if (rewards.length || !state.letters.some(row => row.ready && row.key === hold.key)) {
@@ -114,6 +110,8 @@ function reconcile(ctx, state, direct) {
     changed = true;
   }
   for (const [key, hold] of Object.entries(record.holds)) {
+    // Free rewards are reconciled against the exact claim or a fresh source.
+    if (progress.isReward(key)) continue;
     const age = state.now - hold.at;
     const reply = direct?.key === key ? direct.reply : null;
     let result = checkedReceipt(record, state, key, hold, reply);
@@ -133,7 +131,7 @@ function reconcile(ctx, state, direct) {
     changed = true;
     resolved = true;
   }
-  if (!direct && !Object.keys(record.holds).length) {
+  if (!direct && !Object.keys(record.holds).some(key => !progress.isReward(key))) {
     const home = state.guardKnown && state.stage === 'home' && !state.starter
       && state.dogs.some(d => d.state === 'idle');
     const hasFood = state.foods.some(row => row.unlocked && row.count > 0);

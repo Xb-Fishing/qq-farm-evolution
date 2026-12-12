@@ -4,6 +4,14 @@ const { getItemById, getItemImageById } = require('../config/gameConfig');
 const config = require('../gameConfig/SolarCalendar.json');
 const SERVICE = 'gamepb.solartermspb.SolarTermsV2Service';
 let busy = false;
+const connections = new WeakMap();
+let sequence = 0;
+// A regular Worker can replace its socket without replacing the Worker.
+function calendarConnection(socket) {
+  if (socket?.readyState !== 1) return null;
+  if (!connections.has(socket)) connections.set(socket, ++sequence);
+  return connections.get(socket);
+}
 function reject(code, message) { throw Object.assign(new Error(message), { code: `FESTIVAL_${code}`, business: true }); }
 function guard(deps, connection) {
   if ((deps.getConnection || network.getWs)() !== connection) reject('CONNECTION_CHANGED', '连接已变更，请重新查询');
@@ -90,4 +98,4 @@ async function operateSolarCalendar(action, input = {}, deps = {}) {
     return { ok: true, correct: action === 'answer' ? reply.correct === true : undefined, rewards: granted, message: action === 'answer' ? (reply.correct ? '回答正确，奖励已领取' : '本次回答不正确，请按活动规则稍后再试') : '奖励已领取' };
   } finally { busy = false; }
 }
-module.exports = { getSolarCalendar, operateSolarCalendar, calendarDto };
+module.exports = { getSolarCalendar, operateSolarCalendar, calendarDto, calendarConnection };

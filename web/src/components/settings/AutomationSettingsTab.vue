@@ -162,7 +162,7 @@ const mysteryShopSettingsVisible = ref(false)
             <select
               v-model="settings.automation.sell_fruit_scope"
               aria-describedby="fruit-sale-scope-help"
-              class="mt-1 min-h-11 w-full rounded-md border border-gray-300 bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
+              class="mt-1 min-h-11 w-full border border-gray-300 rounded-md bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
             >
               <option value="normal">仅普通果实</option>
               <option value="golden">仅黄金果实</option>

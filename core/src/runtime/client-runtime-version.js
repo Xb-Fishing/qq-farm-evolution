@@ -20,7 +20,7 @@ function isVersionKickout(code, reason) {
 }
 function validClientVersion(value) { return typeof value === 'string' && value.length <= 64 && CLIENT_VERSION_RE.test(value); }
 function compareClientVersions(a, b) {
-  const parts = value => { const [version, date] = value.split('_'); return [...version.split('.').map(BigInt), ...Array(5 - version.split('.').length).fill(0n), BigInt(date || 0)]; };
+  const parts = value => { const [version, date] = String(value).split('_'); return [...version.split('.').map(BigInt), ...Array.from({length: Math.max(0, 5 - version.split('.').length)}).fill(0n), BigInt(/^\d{8}$/.test(date || '') ? date : '0')]; };
   const left = parts(a); const right = parts(b);
   for (let i = 0; i < left.length; i++) { if (left[i] > right[i]) return 1; if (left[i] < right[i]) return -1; }
   return 0;

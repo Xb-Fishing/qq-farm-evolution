@@ -774,7 +774,7 @@ onUnmounted(() => {
               @keydown.enter.prevent="loadWxQRCode"
               @keydown.space.prevent="loadWxQRCode"
             >
-              <div v-if="wxLoginStore.isLoading" i-svg-spinners-90-ring-with-bg class="text-3xl" :style="{ color: 'var(--theme-primary)' }" />
+              <div v-if="wxLoginStore.isLoading" class="i-svg-spinners-90-ring-with-bg text-3xl" :style="{ color: 'var(--theme-primary)' }" />
               <span v-else class="text-sm" :style="{ color: 'var(--theme-text)' }">点击获取二维码</span>
             </div>
 

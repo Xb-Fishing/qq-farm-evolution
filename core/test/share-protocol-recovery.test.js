@@ -106,3 +106,14 @@ test('corrupt journal blocks new writes and crossing midnight during the read do
   const next = fixture(); next.setResponse(method => { next.clock.now += 86400000; return next.replies[method]; });
   await next.service.performDailyShare(); assert.deepEqual(next.calls.map(row => row.method), ['CheckCanShare']);
 });
+
+test('the share receipt keeps coupons, planting experience and exact counts separate', async () => {
+  const f = fixture();
+  f.setResponse(method => method === 'ClaimShareReward'
+    ? types.ClaimShareRewardReply.encode({ items: [
+      { id: 1002, count: 17 }, { id: 1101, count: 6 }, { id: 500002, count: 7 },
+      { id: 1001, count: '9007199254740993' }, { id: 500, count: 2 },
+    ] }).finish() : f.replies[method]);
+  assert.equal(await f.service.performDailyShare(), true);
+  assert.equal(f.logs.at(-1).text, '领取成功 → 点券17/种植经验6/经验7/金币9007199254740993/点券2');
+});

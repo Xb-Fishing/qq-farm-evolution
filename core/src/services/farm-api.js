@@ -101,7 +101,7 @@ function noLinkedHarvest() {
 async function verifyHarvestedLands(reply, selection) {
   const { cropStamp } = require('./linked-harvest');
   const { PlantPhase } = require('../config/config');
-  const { getCurrentPhase } = require('./farm-land-analyzer');
+  const { getCurrentPhase } = require('./plant-phase');
   const wanted = new Set(selection.ids);
   const confirmed = new Map();
 
@@ -151,7 +151,7 @@ async function harvest(landIds, { all = true, exactCrop, checkCurrent, beforeDis
   let sendOptions;
   if (accountId) {
     const { PlantPhase } = require('../config/config');
-    const { getCurrentPhase } = require('./farm-land-analyzer');
+    const { getCurrentPhase } = require('./plant-phase');
     const supportsGuard = require('../runtime/linked-account-wire').supportsLinkedHarvestGuard();
     if (!supportsGuard && require('../models/store').getHarvestLink(accountId).mainAccountId) return noLinkedHarvest();
     const readForSelection = checkCurrent ? async () => {
@@ -334,7 +334,7 @@ async function buyGoods(goodsId, num, price) {
     price: exactLong(price)
   })).finish();
   const { body } = await sendMsgAsync('gamepb.shoppb.ShopService', 'BuyGoods', payload);
-  require('./mall').invalidateRegularShopPanels();
+  require('./commerce-panels').shops.clear();
   return types.BuyGoodsReply.decode(body);
 }
 

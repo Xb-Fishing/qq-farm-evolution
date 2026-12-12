@@ -116,6 +116,7 @@ require.cache[networkPath] = mockModule(networkPath, {
       const goods = state.shopGoods.find(entry => Number(entry.id) === goodsId);
       const itemSeedId = state.buySeedId ?? (Number(goods && goods.item_id) || SEED_ID);
       const delivered = state.delivered ?? num;
+      state.onPurchase?.();
       if (delivered > 0) {
         // 购买成功真实入包 + 限购计数推进
         state.bag.set(itemSeedId, (state.bag.get(itemSeedId) || 0) + delivered);
@@ -124,7 +125,7 @@ require.cache[networkPath] = mockModule(networkPath, {
       return {
         body: types.BuyGoodsReply.encode(types.BuyGoodsReply.create({
           get_items: delivered ? [{ id: itemSeedId, count: delivered }] : [],
-          cost_items: [{ id: 1, count: price * num }],
+          cost_items: state.costItems ?? [{ id: 1, count: price * num }],
         })).finish(),
       };
     }
@@ -216,6 +217,8 @@ function resetAll(opts = {}) {
   state.bagReads = 0;
   state.purchaseMarkers = [];
   state.walletCorrections = [];
+  state.onPurchase = undefined;
+  state.costItems = undefined;
   resetShop(opts);
 }
 
@@ -549,7 +552,7 @@ test('持久会话钱包经真实购买结果只结算差额，保持原钱包�
     const round = await callShop([1, 2], 1000);
     assert.equal(round.result.plantedCount, 2);
     assert.equal(round.userState.gold, 1000, '会话钱包不由旧本地对象重复扣减');
-    assert.deepEqual(state.walletCorrections, [{ kind: 'seedCost', payload: { amounts: [PRICE] } }]);
+    assert.deepEqual(state.walletCorrections, [{ kind: 'seedCost', payload: { amounts: [PRICE], previousGold: 1000 } }]);
     assert.equal(state.buyCalls[0].num, 1);
   } finally {
     if (previous === undefined) delete process.env.FARM_SESSION_BUSINESS;
@@ -715,4 +718,24 @@ test('an explicit leave-empty choice also applies after the last six permitted s
   assert.deepEqual(state.buyCalls, []);
   assert.equal(result.plantedCount, 6);
   assert.equal(state.bag.get(20533), 8);
+});
+
+test('购买期间收到的余额优先，包括余额变为零时，不重复扣费', async () => {
+  const service = await loadService();
+  for (const live of [0, 1000 - PRICE, 1500]) {
+    resetAll();
+    const wallet = { accountId: state.account, level: state.level, gold: 1000 };
+    state.onPurchase = () => { wallet.gold = live; };
+    const result = await service.plantFromShop([1], wallet, undefined, state.account);
+    assert.equal(result.plantedCount, 1);
+    assert.equal(wallet.gold, live);
+  }
+});
+
+test('购买种子的回包只按金币项校正金币，混合消耗不会叠加到金币', async () => {
+  resetAll();
+  state.costItems = [{ id: 1001, count: PRICE }, { id: 1005, count: 7 }];
+  const { result, userState } = await callShop([1], 1000);
+  assert.equal(result.plantedCount, 1);
+  assert.equal(userState.gold, 1000 - PRICE);
 });

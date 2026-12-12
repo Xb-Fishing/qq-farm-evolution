@@ -2,6 +2,7 @@
 
 const { getItemById } = require('../config/gameConfig');
 const { fingerprint, isInt } = require('./feature-journal');
+const { quantity, uint } = require('./pet-travel-season');
 
 // City preferences, not guaranteed destinations. Prices are checked against
 // the current travel supplies before offering a manual gold purchase.
@@ -19,20 +20,20 @@ const breeds = {
   90001: ['田园犬', '导航仪'], 90002: ['牧羊犬', '长见识'], 90003: ['斑点狗', '导航仪'],
   90011: ['柯基', '长见识'], 90021: ['护主犬', '导航仪 · 不白来'], 90031: ['比熊犬', '长见识 · 伴手礼'],
 };
-const names = { 1009: '纪行之证', 1010: '卡牌碎片·川蜀', 1103: '探险经验',
-  ...Object.fromEntries([...foods, ...toys].map(([id, name]) => [id, name])) };
 const time = value => {
   const n = Number(value);
   return isInt(n, 1) ? n > 1000000000000 ? Math.floor(n / 1000) : n : 0;
 };
 const text = (value, max = 60) => typeof value === 'string' ? value.trim().slice(0, max) : '';
-const dogName = id => breeds[id]?.[0] || getItemById(id)?.name || `宠物犬 ${id}`;
+const dogName = id => breeds[id]?.[0] || getItemById(id)?.name || '宠物犬';
 
 function items(rows) {
-  return (rows || []).flatMap(row => {
-    const id = Number(row?.id);
-    if (!isInt(id, 1) || !/^[1-9]\d{0,18}$/.test(String(row.count))) return [];
-    return [{ id, count: String(row.count), name: names[id] || getItemById(id)?.name || `道具 ${id}` }];
+  if (!Array.isArray(rows)) return [];
+  return rows.flatMap(row => {
+    const id = uint(row?.id);
+    const count = quantity(row?.count);
+    if (!id || !count || count === '0') return [];
+    return [{ id, count, name: getItemById(id)?.name || '未知物品' }];
   });
 }
 

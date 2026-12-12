@@ -1,9 +1,9 @@
-const { getAllLands, harvest } = require('./farm-api');
-const { analyzeLands, invalidatePanelLandsCache } = require('./farm-land-analyzer');
-const { plantSeeds, isReserved2x2Land } = require('./planting-service');
-const { isActive: ownHarvestActive } = require('./own-quiet-priority');
-const { getPrioritize2x2Crops } = require('../models/store');
-const { getBag, getBagItems, invalidatePanelBagCache } = require('./warehouse');
+const { getAllLands, harvest } = require('../../../src/services/farm-api');
+const { analyzeLands, invalidatePanelLandsCache } = require('../../../src/services/farm-land-analyzer');
+const { plantSeeds, isReserved2x2Land } = require('../../../src/services/planting-service');
+const { isActive: ownHarvestActive } = require('../../../src/services/own-quiet-priority');
+const { getPrioritize2x2Crops } = require('../../../src/models/store');
+const { getBag, getBagItems, invalidatePanelBagCache } = require('../../../src/services/warehouse');
 
 const SEED_ID = 20307;
 const CROP_IDS = new Set([1020307, 1120307]);

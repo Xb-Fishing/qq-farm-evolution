@@ -45,7 +45,7 @@ function projectLegacyReply(data, action) {
   throw new Error("Invalid WeChat proxy reply");
 }
 
-function legacyProxyConfig() {
+function legacyProxyConfig(config) {
   const envKey = process.env.WX_PROXY_API_KEY?.trim();
   if (envKey) {
     return {
@@ -54,7 +54,6 @@ function legacyProxyConfig() {
       appId: process.env.WX_PROXY_APP_ID?.trim() || DEFAULT_WX_CONFIG.appId,
     };
   }
-  const config = getGlobalWxConfig();
   const apiKey = config.apiKey?.trim();
   return apiKey ? {
     apiKey,
@@ -100,7 +99,11 @@ function registerAdminProxyRoutes({ app, logger }) {
     }
 
     try {
-      const config = legacyProxyConfig();
+      const settings = getGlobalWxConfig();
+      if (settings.enabled === false && !["admin", "super_admin"].includes(req.currentUser.role)) {
+        return res.status(403).json({ Success: false, Message: "管理员已关闭微信扫码登录" });
+      }
+      const config = legacyProxyConfig(settings);
       if (config) return res.json(await requestLegacyProxy(config, action, body));
 
       let data;
@@ -117,7 +120,7 @@ function registerAdminProxyRoutes({ app, logger }) {
       }
       if (data?.Success === false) {
         const message = String(data.Message || "");
-        const reason = /40188|授权范围|invalid scope/i.test(message) ? "authorization_invalid"
+        const reason = wxLoginAdapter.isWxScopeError(message) ? "authorization_invalid"
           : /过期|会话无效|session.*expired/i.test(message) ? "session_expired"
             : /timeout|超时|无法连接|网络/i.test(message) ? "transport"
               : /callback|授权兑换/i.test(message) ? "oauth_callback"

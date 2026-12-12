@@ -21,6 +21,7 @@ const { sendMsgAsync } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { log, toNum } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
+const { summarizeRewards } = require('./item-amounts');
 
 const DAILY_KEY = 'month_card_gift';
 
@@ -51,31 +52,6 @@ function markDoneToday() {
 
 function isDoneToday() {
   return doneDateKey === getDateKey();
-}
-
-// ---- 奖励摘要 ----
-// 1001→金币, 1002→经验, 200→点券
-
-function getRewardSummary(items) {
-  const list = Array.isArray(items) ? items : [];
-  const parts = [];
-  for (const item of list) {
-    const id = toNum(item.id);
-    const count = toNum(item.count);
-    if (count <= 0) continue;
-    if (id === 1001 || id === 500001) {
-      parts.push(`金币${count}`);
-    } else if (id === 1002 || id === 500002) {
-      parts.push(`经验${count}`);
-    } else if (id === 200) {
-      parts.push(`点券${count}`);
-    } else {
-      const info = getItemById(id);
-      const name = info && info.name ? String(info.name) : `物品#${id}`;
-      parts.push(`${name}x${count}`);
-    }
-  }
-  return parts.join('/');
 }
 
 // ---- RPC 调用 ----
@@ -220,7 +196,7 @@ async function performDailyMonthCardGift(force = false) {
       try {
         const result = await claimMonthCardReward(Number(card.goods_id || 0));
         const items = Array.isArray(result && result.items) ? result.items : [];
-        const summary = getRewardSummary(items);
+        const summary = summarizeRewards(items, getItemById, 200);
         log('月卡',
           summary ? `领取成功 → ${summary}` : '领取成功',
           { module: 'task', event: DAILY_KEY, result: 'ok', goodsId: Number(card.goods_id || 0) }

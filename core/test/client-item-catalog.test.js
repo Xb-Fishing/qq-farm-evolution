@@ -60,6 +60,7 @@ test('official catalog gaps are closed while prior item records and invalid seed
 
 test('real Bag codec displays every catalog addition without enabling transactions', async t => {
   await loadProto();
+  const socket = { readyState: 1 };
   const stacks = audit.addedItemIds.map((id, i) => ({ id, uid: 50000 + i, count: 1 }));
   const calls = [];
   const modulePaths = ['../src/utils/network', '../src/models/store', '../src/services/warehouse'].map(require.resolve);
@@ -68,6 +69,8 @@ test('real Bag codec displays every catalog addition without enabling transactio
   require.cache[modulePaths[0]] = { exports: {
     networkEvents: new EventEmitter(),
     getUserState: () => ({ level: 200, gold: 0 }),
+    getWs: () => socket,
+    isConnected: () => true,
     sendMsgAsync: async (_service, method) => {
       calls.push(method);
       assert.equal(method, 'Bag', 'catalog metadata must never initiate writes');

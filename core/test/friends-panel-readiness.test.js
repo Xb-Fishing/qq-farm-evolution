@@ -70,6 +70,8 @@ function loadRealFriendPanelChain() {
   const previous = new Map(paths.map(file => [file, require.cache[file]]));
 
   // 上游边界：真实链路最终调用的 getAllFriends，永不自动兑现
+  const removals = new Set();
+  const forgotten = [];
   const upstream = { calls: 0, forces: [], pending: [] };
   const getAllFriends = forceRefresh => {
     upstream.calls += 1;
@@ -81,6 +83,7 @@ function loadRealFriendPanelChain() {
 
   require.cache[friendApiPath] = mockModule(friendApiPath, {
     getAllFriends,
+    onFriendRemoved: listener => removals.add(listener),
     extractReplyFriends: reply => (Array.isArray(reply && reply.game_friends)
       ? reply.game_friends : []),
     inFriendQuietHours: () => false,
@@ -128,6 +131,7 @@ function loadRealFriendPanelChain() {
     getDueWatchFriends: () => [],
     getNextWatchDueAt: () => 0,
     unwatchFriend: () => {},
+    forgetFriendMaturity: gid => forgotten.push(gid),
     watchFriend: () => {},
     setPriorityGids: () => {},
     isPriorityGid: () => false,
@@ -178,6 +182,8 @@ function loadRealFriendPanelChain() {
     analyzer,
     orchestrator,
     upstream,
+    forgotten,
+    remove: gid => removals.forEach(listener => listener(gid)),
     restore() {
       if (previousAccountId === undefined) delete process.env.FARM_ACCOUNT_ID;
       else process.env.FARM_ACCOUNT_ID = previousAccountId;
@@ -386,14 +392,13 @@ test('核心巡查/成熟墙钟刷新仍直接调用 getAllFriends，不进入�
 
 // ==================== 2. friend-api 微信分支类型守卫（行为） ====================
 
-function loadFriendApi({ types, sendMsgAsync, removeFriendFromListCache, removeFriendFromCache = () => {} }) {
+function loadFriendApi({ types, sendMsgAsync, removeFriendFromListCache, removeFriendFromCache = () => {}, known = [] }) {
   const servicePath = require.resolve('../src/services/friend-api');
   const networkPath = require.resolve('../src/utils/network');
   const protoPath = require.resolve('../src/utils/proto');
   const storePath = require.resolve('../src/models/store');
   const interactPath = require.resolve('../src/services/interact');
   const paths = [servicePath, networkPath, protoPath, storePath, interactPath];
-  if (removeFriendFromListCache) paths.push(require.resolve('../src/services/friend-land-analyzer'));
   const previous = new Map(paths.map(file => [file, require.cache[file]]));
 
   require.cache[networkPath] = mockModule(networkPath, {
@@ -402,19 +407,17 @@ function loadFriendApi({ types, sendMsgAsync, removeFriendFromListCache, removeF
   });
   require.cache[protoPath] = mockModule(protoPath, { types });
   require.cache[storePath] = mockModule(storePath, {
-    getKnownFriendGids: () => [],
-    applyConfigSnapshot: () => {},
+    getKnownFriendGids: () => known,
+    applyConfigSnapshot: patch => { known.splice(0, known.length, ...patch.knownFriendGids); },
     getFriendBlacklist: () => [],
     removeFriendFromCache,
   });
   require.cache[interactPath] = mockModule(interactPath, {
     getInteractRecords: async () => [],
   });
-  if (removeFriendFromListCache) {
-    const listPath = require.resolve('../src/services/friend-land-analyzer');
-    require.cache[listPath] = mockModule(listPath, { removeFriendFromListCache });
-  }
   delete require.cache[servicePath];
+  const api = require(servicePath);
+  if (removeFriendFromListCache) api.onFriendRemoved?.(removeFriendFromListCache);
 
   const { CONFIG } = require('../src/config/config');
   const previousPlatform = CONFIG.platform;
@@ -431,6 +434,26 @@ function loadFriendApi({ types, sendMsgAsync, removeFriendFromListCache, removeF
     },
   };
 }
+
+test('删除回执同时清理派发目标、摘要时钟和好友缓存，其他到点目标仍有效', () => {
+  const chain = loadRealFriendPanelChain();
+  const { analyzer, orchestrator } = chain;
+  try {
+    const roster = [17, 28].map(gid => ({ gid, plant: { ripe_time_sec: gid * 10 } }));
+    analyzer.setFriendsListCache(roster);
+    orchestrator.applyStealScheduleFromFriends(roster, { myGid: 4321, blacklist: new Set() });
+    const targets = () => orchestrator.getFriendReadStateForTests().actionCache.map(row => row.gid);
+    assert.deepEqual(targets(), [17, 28]);
+    const before = orchestrator.getNextStealDueAtMs();
+    chain.remove(17);
+    assert.deepEqual(targets(), [28]);
+    assert.deepEqual(chain.forgotten, [17]);
+    assert.deepEqual(analyzer.getFriendsListCache().map(row => row.gid), [28]);
+    assert.ok(orchestrator.getNextStealDueAtMs() > before);
+  } finally {
+    chain.restore();
+  }
+});
 
 test('删除只提交指定好友，收到游戏回执后才清两级缓存', async () => {
   const calls = [];
@@ -466,6 +489,60 @@ test('删除只提交指定好友，收到游戏回执后才清两级缓存', as
     restore();
   }
 });
+
+for (const platform of ['wx', 'qq']) {
+  test(`${platform} 删除成功才更新名册，迟到的整表不能让已删除好友复活，重新加回后可再显示`, async () => {
+    let release;
+    let rejectDelete = true;
+    const known = [];
+    const roster = [{ gid: 19, name: '留', big_farm_status: { can_help: true } },
+      { gid: 27, name: '删', big_farm_status: { can_steal: true } }];
+    const { service, restore } = loadFriendApi({
+      types: { GetAllFriendsRequest: makeType(), GetAllFriendsReply: makeType(), GetGameFriendsRequest: makeType(),
+        DelFriendRequest: makeType(), DelFriendReply: makeType(), SyncAllRequest: makeType(), SyncAllReply: makeType() },
+      known,
+      sendMsgAsync: async (_, method) => {
+        if (method === 'DelFriend') {
+          if (rejectDelete) throw new Error('delete failed');
+          return { body: {} };
+        }
+        if (!release) await new Promise(resolve => { release = resolve; });
+        return { body: { game_friends: roster } };
+      },
+    });
+    try {
+      require('../src/config/config').CONFIG.platform = platform;
+      const before = service.recordRosterReply(roster);
+      const reports = [];
+      const delayed = service.getAllFriends(true, info => reports.push(info));
+      await tick();
+      assert.equal(typeof release, 'function');
+      if (platform === 'qq') known.push(19, 27);
+      await assert.rejects(service.delFriend(27), /delete failed/);
+      assert.equal(service.getRosterSnapshot(), before);
+      rejectDelete = false;
+      await service.delFriend(27);
+      release();
+      const obsolete = await delayed;
+      const current = service.getRosterSnapshot();
+      assert.deepEqual(current.gids, [19]);
+      assert.deepEqual(before.gids, [19, 27]);
+      assert.deepEqual(current.names, { 19: '留' });
+      assert.deepEqual(current.ranchSummaries, { 19: before.ranchSummaries[19] });
+      assert.equal(current.at, before.at);
+      assert.deepEqual(obsolete.game_friends, []);
+      assert.equal(reports.length, 1);
+      assert.equal(reports[0].partial, true);
+      if (platform === 'qq') assert.deepEqual(known, [19]);
+      known.length = 0;
+      await service.getAllFriends(true);
+      assert.deepEqual(service.getRosterSnapshot().gids, [19, 27]);
+    } finally {
+      release?.();
+      restore();
+    }
+  });
+}
 
 test('微信分支缺少消息类型时编码前明确失败，零上游请求', async () => {
   const calls = [];
@@ -536,8 +613,10 @@ function loadAnalyzer({ getAllFriends, ripeSnapshot = null, enterFriendFarm, res
   if (restoredRoster !== undefined) paths.push(businessPath);
   const previous = new Map(paths.map(file => [file, require.cache[file]]));
 
+  let notifyRemoval;
   require.cache[friendApiPath] = mockModule(friendApiPath, {
     getAllFriends,
+    onFriendRemoved: listener => { notifyRemoval = listener; },
     enterFriendFarm: enterFriendFarm || (async () => ({ lands: [] })),
     leaveFriendFarm: async () => {},
     getDogName: () => '',
@@ -584,6 +663,7 @@ function loadAnalyzer({ getAllFriends, ripeSnapshot = null, enterFriendFarm, res
   process.env.FARM_ACCOUNT_ID = 'friends-panel-readiness-test';
   return {
     service: require(servicePath),
+    notifyRemoval: gid => notifyRemoval?.(gid),
     restore() {
       if (previousAccountId === undefined) delete process.env.FARM_ACCOUNT_ID;
       else process.env.FARM_ACCOUNT_ID = previousAccountId;
@@ -645,7 +725,7 @@ test('真实好友名单只将有效 last_login 秒或毫秒转成 DTO 时间', 
     [recent, recent * 1000],
     [Long.fromNumber(recent * 1000 + 123), recent * 1000 + 123],
     [(recent + 3) * 1000, (recent + 3) * 1000],
-    [Long.ZERO, null], [undefined, null], [0, null], [NaN, null], [Infinity, null],
+    [Long.ZERO, null], [undefined, null], [0, null], [Number.NaN, null], [Infinity, null],
     [-1, null], [1, null], [12_345, null], [1.5, null], [Long.MAX_VALUE, null], [Number.MAX_SAFE_INTEGER, null],
     [recent + 4, null], [(recent + 3) * 1000 + 1, null], [true, null], [String(recent), null],
   ];
@@ -901,6 +981,40 @@ test('已删除好友不会被在途名单和狗信息回包加回缓存', async
     restore();
   }
 });
+
+for (const reason of ['删除', '强制刷新']) {
+  test(`查询护主犬期间${reason}名单会停止旧批次，不能修改仍在名单里的好友或覆盖新成员`, async () => {
+    const visits = [];
+    let release;
+    const { service, notifyRemoval, restore } = loadAnalyzer({
+      getAllFriends: async () => replyWithGids([17, 35]),
+      enterFriendFarm: async gid => {
+        visits.push(gid);
+        if (gid === 17) await new Promise(resolve => { release = resolve; });
+        return { lands: [], __briefDogInfo: { dogId: 90021 } };
+      },
+    });
+    try {
+      const original = [{ gid: 17, dogId: 0 }, { gid: 26, dogId: 0 }];
+      service.setFriendsListCache(original);
+      const pending = service.fetchFriendsDogInfo();
+      await tick();
+      if (reason === '删除') notifyRemoval(26);
+      else await service.getFriendsList(true);
+      release();
+      const result = await pending;
+      assert.deepEqual(visits, [17]);
+      assert.equal(result.ok, false);
+      assert.equal(original[0].dogId, 0);
+      const rows = service.getFriendsListCache();
+      assert.deepEqual(rows.map(row => row.gid), reason === '删除' ? [17] : [17, 35]);
+      assert.notEqual(rows[0].dogId, 90021);
+    } finally {
+      release?.();
+      restore();
+    }
+  });
+}
 
 test('cached farm roster follows newer server logins and owner sightings independently of crops and the live badge', async () => {
   const activity = require('../src/services/friend-activity');

@@ -1,5 +1,5 @@
 // 模块加载前隔离运行数据；任何创建/写入之前校验临时边界。
-const _fs = require('node:fs'), _path = require('node:path'), _os = require('node:os');
+const _fs = require('node:fs'); const _path = require('node:path'); const _os = require('node:os');
 const _tmpRoot = _fs.realpathSync(_os.tmpdir());
 const _prefix = _path.resolve(_tmpRoot, 'farm-retired-fixture-');
 if (!_prefix.startsWith(_tmpRoot + _path.sep)) throw new Error('fixture boundary');
@@ -11,9 +11,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const activityService = require('../src/services/activity');
-const { normalizeBearActivity, getBearActivity, normalizeDiscoveryActivity, BEAR_GUIDE_MANUAL_ACTIONS } = activityService;
+const { normalizeBearActivity, normalizeDiscoveryActivity, BEAR_GUIDE_MANUAL_ACTIONS } = activityService;
 const { OPERATIONS } = require('../src/services/pet-diary-operate');
-const { registerAdminBearActivityRoutes } = require('../src/controllers/admin-bear-activity-routes');
 const { getItemById, getPlantBySeedId, isSeedItem } = require('../src/config/gameConfig');
 
 function snapshot() {

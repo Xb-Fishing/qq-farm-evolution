@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import { panelTransport } from '@/composables/useGamePanel'
 
 const props = defineProps<{
   accountId: string
@@ -59,7 +60,7 @@ async function refresh() {
   loading.value = true
   error.value = ''
   try {
-    const { data } = await api.get('/api/activity/festival', { headers: { 'x-account-id': id } })
+    const { data } = await api.get('/api/activity/festival', panelTransport(id, () => alive && turn === generation && props.accountId === id))
     if (!alive || turn !== generation || id !== props.accountId)
       return
     if (data?.ok !== true || !data.calendar)
@@ -69,7 +70,7 @@ async function refresh() {
   catch (failure: any) {
     if (alive && turn === generation) {
       calendar.value = null
-      error.value = failure?.response?.data?.error || failure.message || '读取失败'
+      error.value = failure?.response?.data?.error || failure?.message || '读取失败'
     }
   }
   finally {
@@ -108,7 +109,7 @@ async function confirm() {
   notice.value = ''
   resultRewards.value = []
   try {
-    const { data } = await api.post('/api/activity/festival', { action: request.action, input: request.input }, { headers: { 'x-account-id': id } })
+    const { data } = await api.post('/api/activity/festival', { action: request.action, input: request.input }, panelTransport(id, () => alive && turn === generation && props.accountId === id))
     if (!alive || turn !== generation || id !== props.accountId)
       return
     notice.value = data?.message || data?.error || '操作未确认，请重新查询核对'
@@ -130,7 +131,7 @@ async function confirm() {
       operating.value = false
   }
 }
-const time = (value: number) => value > 0 ? new Date(value * 1000).toLocaleString() : '时间未提供'
+const time = (value: number) => value > 0 ? `${new Date(Number(value) * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}（北京时间）` : '时间未提供'
 </script>
 
 <template>

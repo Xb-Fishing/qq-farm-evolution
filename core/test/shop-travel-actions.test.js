@@ -128,3 +128,107 @@ test('unreleased travel sleeps for half an hour and the user can still disable t
   await loop.invoke('setPetTravelPolicy', { smart: false });
   assert.equal(loop.nextAt(), now + 1000);
 });
+
+function travelReader() {
+  const h = { account: 'one', socket: {}, epoch: 1, now: 1000000, calls: [], valid: true };
+  function owner() {
+    const { account, socket, epoch } = h;
+    return { account, connection: socket, key: String(epoch),
+      valid: () => h.valid && h.socket === socket && h.account === account && h.epoch === epoch };
+  }
+  const travel = {
+    panel: async () => {
+      const call = h.calls.push('panel');
+      if (h.load) return h.load();
+      return { call, travel: { now: 1000, progress: { passReady: 1, pass: { status: 'available', ends: h.ends || 1040 } } } };
+    },
+    diaries: async () => { h.calls.push('diary'); return { entries: [] }; },
+    configure: () => h.save?.(),
+    action: () => h.save?.(),
+    tick: () => h.tick?.(),
+  };
+  h.loop = createShopTravelActions({ tick: async () => null }, travel, () => {}, () => h.now, owner);
+  h.panel = () => h.loop.invoke('getPetTravel');
+  h.diaries = () => h.loop.invoke('getPetDiaries');
+  return h;
+}
+
+test('travel and diary reads coalesce by operation, expire promptly and bypass a new session', async () => {
+  const h = travelReader();
+  const [a, b] = await Promise.all([h.panel(), h.panel(), h.diaries(), h.diaries()]);
+  assert.equal(a.call, b.call);
+  assert.deepEqual(h.calls, ['panel', 'diary']);
+  h.now += 10000;
+  const ending = (await h.panel()).travel;
+  assert.equal(ending.now, 1010);
+  assert.equal(ending.progress.passReady, 0);
+  assert.equal(ending.progress.pass.status, 'ending');
+  assert.equal(a.travel.progress.passReady, 1);
+  h.now += 5000;
+  h.ends = 1010;
+  await h.panel();
+  await h.diaries();
+  assert.deepEqual(h.calls, ['panel', 'diary', 'panel', 'diary']);
+  h.now += 10000;
+  assert.equal((await h.panel()).travel.progress.pass.status, 'ended');
+  h.socket = {};
+  assert.equal((await h.panel()).call, 5);
+  h.epoch++;
+  assert.equal((await h.panel()).call, 6);
+  h.account = 'two';
+  assert.equal((await h.panel()).call, 7);
+  h.valid = false;
+  await assert.rejects(h.panel(), /变化/);
+  assert.equal(h.calls.length, 7);
+});
+
+test('travel read errors expire, and old responses cannot replace new entries after a session switch', async () => {
+  const h = travelReader();
+  h.load = () => { throw new Error('deferred'); };
+  await Promise.all([assert.rejects(h.panel(), /deferred/), assert.rejects(h.panel(), /deferred/)]);
+  h.load = null;
+  h.now += 14999;
+  await assert.rejects(h.panel(), /deferred/);
+  assert.equal(h.calls.length, 1);
+  h.now++;
+  assert.equal((await h.panel()).call, 2);
+  h.now += 15000;
+  let resume;
+  h.load = () => new Promise(resolve => { resume = resolve; });
+  const late = h.panel();
+  await new Promise(resolve => setImmediate(resolve));
+  h.load = null;
+  h.socket = {};
+  assert.equal((await h.panel()).call, 4);
+  resume({ call: -1 });
+  await assert.rejects(late, /变化/);
+  assert.equal((await h.panel()).call, 4);
+});
+
+test('settings, failed actions and automation invalidate the panel and diary including a pending read', async () => {
+  for (const mode of ['setPetTravelPolicy', 'runPetTravelAction', 'tick']) {
+    const h = travelReader();
+    await h.diaries();
+    let resume;
+    h.load = () => new Promise(resolve => { resume = resolve; });
+    const late = h.panel();
+    await new Promise(resolve => setImmediate(resolve));
+    if (mode === 'tick') {
+      h.now += 2001;
+      h.tick = () => ({ attempted: true, travel: { reviews: [] } });
+      await h.loop.tick(() => true);
+    } else if (mode === 'runPetTravelAction') {
+      h.save = () => { throw new Error('uncertain'); };
+      await assert.rejects(h.loop.invoke(mode), /uncertain/);
+    } else {
+      await h.loop.invoke(mode);
+    }
+    h.load = null;
+    await h.diaries();
+    assert.equal((await h.panel()).call, 4);
+    resume({ call: -1 });
+    await assert.rejects(late, /变化/);
+    assert.equal((await h.panel()).call, 4);
+    assert.deepEqual(h.calls, ['diary', 'panel', 'diary', 'panel']);
+  }
+});

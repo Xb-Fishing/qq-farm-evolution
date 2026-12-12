@@ -1,7 +1,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const publication = require('../services/evolution-publish');
-const { privateJson, sourceCommit } = require('./session-registry');
+const { privateJson, sourceCommit } = require('./session-records');
 
 const SESSION_CONTRACT_VERSION = 1;
 function acceptedRecords(dataDir) {

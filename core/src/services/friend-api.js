@@ -350,6 +350,7 @@ async function syncKnownFriendGidsFromRecentVisitorsOnce(obs = null) {
     });
 
     const interactRecords = await getInteractRecords();
+    if (obs && obs.generation !== farmScanGeneration) return getEffectiveKnownQqFriendGids();
     const invalidSet = getInvalidKnownFriendGidSet(Date.now());
     const visitorGids = normalizeFriendGids(
       (Array.isArray(interactRecords) ? interactRecords : [])
@@ -633,6 +634,7 @@ async function fetchQqFriendsByKnownGids(obs = null) {
   const end = scan ? Math.min(gids.length, start + AUTO_BATCHES_PER_TURN * QQ_FRIEND_LIST_BATCH_SIZE) : gids.length;
   const allFriends = [];
   for (let i = start; i < end; i += QQ_FRIEND_LIST_BATCH_SIZE) {
+    if (obs && obs.generation !== farmScanGeneration) break;
     const timeout = obs?.requestTimeout?.();
     const next = Math.min(i + QQ_FRIEND_LIST_BATCH_SIZE, gids.length);
     const page = gids.slice(i, next);
@@ -659,7 +661,7 @@ async function fetchQqFriendsByKnownGids(obs = null) {
         if (!obs?.paged || !allFriends.length) throw err;
         break;
       }
-      if (scan && err.isServerBusinessError && /(?:method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口)/i.test(err.message)) {
+      if (scan && err.isServerBusinessError && /method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口/i.test(err.message)) {
         farmSummaryScan = undefined;
         obs.state.sharded = false;
         return []; // This gateway lacks the per-GID method. Use its full enumeration API.
@@ -743,6 +745,13 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
 // 不给其它路径加缓存。
 let rosterSnapshot = null;
 let ranchRosterListener;
+const removalListeners = new Set();
+
+function onFriendRemoved(listener) {
+  removalListeners.add(listener);
+  return () => removalListeners.delete(listener);
+}
+
 // 单调请求序号：并发 getAllFriends 共享同一快照，慢的旧请求成功回包
 // 不得覆盖更新请求的成功结果（如删好友后新请求拿到空表、旧请求的全表
 // 迟到会把已删好友写回）。只和"最新已成功发布序号"比较：更新的请求
@@ -791,6 +800,35 @@ function recordRosterReply(reply, reqSeq) {
   };
   try { ranchRosterListener?.(rosterSnapshot); } catch { /* Ranch scheduling cannot invalidate the farm roster. */ }
   return rosterSnapshot;
+}
+
+// A confirmed deletion is stronger evidence than a missing row in a partial scan.
+// Retain the original observation time so unrelated ranch hints cannot gain a new lifetime.
+function forgetRemovedFriend(gid, accountId) {
+  resetFarmSummaryScan();
+  latestSuccessfulSeq = ++rosterReqSeq;
+  if (rosterSnapshot) {
+    const next = { ...rosterSnapshot, gids: rosterSnapshot.gids.filter(id => id !== gid) };
+    for (const key of ['names', 'ranchSummaries']) {
+      if (!next[key]) continue;
+      next[key] = { ...next[key] };
+      delete next[key][gid];
+    }
+    if (next.ranchExcluded) next.ranchExcluded = next.ranchExcluded.filter(id => id !== gid);
+    rosterSnapshot = next;
+  }
+  if (CONFIG.platform === 'qq') {
+    markKnownFriendGidInvalid(gid);
+    const known = normalizeFriendGids(getKnownFriendGids(accountId));
+    if (known.includes(gid)) {
+      applyConfigSnapshot({ knownFriendGids: known.filter(id => id !== gid) }, { accountId, persist: false });
+      postToMaster({ type: 'known_friend_gid_remove', gid, reason: '删除好友' });
+    }
+  }
+  for (const listener of removalListeners) {
+    try { listener(gid); }
+    catch { logWarn('好友', '好友已删除，关联缓存将在下次更新时核对', { module: 'friend', event: '删除好友缓存' }); }
+  }
 }
 
 function getRosterSnapshot() {
@@ -856,6 +894,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
     // Fallback to legacy methods
     try {
       const fallbackFriends = dedupeFriendsByGid(await fetchQqFriendsByLegacyMethod(obs));
+      if (obs.generation !== farmScanGeneration) { obs.markPartial(); return buildFriendReply([]); }
       obs.requestTimeout?.();
       if (fallbackFriends.length > 0) {
         syncKnownFriendGidsFromFriends(fallbackFriends);
@@ -902,6 +941,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
     obs.requestTimeout?.()
   );
   obs.requestTimeout?.();
+  if (obs.generation !== farmScanGeneration) { obs.markPartial(); return buildFriendReply([]); }
   const reply = types.GetAllFriendsReply.decode(body);
   recordRosterReply(reply, reqSeq);
   return reply;
@@ -940,6 +980,7 @@ async function delFriend(gid) {
   const numericGid = toNum(gid);
   if (!Number.isSafeInteger(numericGid) || numericGid <= 0) throw new Error('无效的好友 GID');
 
+  const accountId = process.env.FARM_ACCOUNT_ID || '';
   const payload = types.DelFriendRequest.encode(
     types.DelFriendRequest.create({ friend_gid: toLong(numericGid) })
   ).finish();
@@ -950,11 +991,8 @@ async function delFriend(gid) {
   );
   const reply = types.DelFriendReply.decode(body);
 
-  require('./friend-land-analyzer').removeFriendFromListCache(numericGid);
-  const accountId = process.env.FARM_ACCOUNT_ID || '';
-  if (accountId) {
-    removeFriendFromCache(accountId, numericGid);
-  }
+  if (accountId === (process.env.FARM_ACCOUNT_ID || '')) forgetRemovedFriend(numericGid, accountId);
+  if (accountId) removeFriendFromCache(accountId, numericGid);
 
   log('好友', `已删除好友 GID: ${numericGid}`, {
     module: 'friend',
@@ -1197,7 +1235,7 @@ module.exports = {
   parseTimeToMinutes,
   inFriendQuietHours,
   getAllFriends,
-  getRosterSnapshot, getNextFarmSummaryPageAt, resetFarmSummaryScan,
+  getRosterSnapshot, getNextFarmSummaryPageAt, resetFarmSummaryScan, onFriendRemoved,
   setRanchRosterListener: listener => { ranchRosterListener = listener; },
   recordRosterReply,
   getApplications,

@@ -69,15 +69,25 @@ function createSessionHostCore({ identity, game, createBusiness, validateTarget 
     if (sequence !== owner.lastSequence + 1) return Promise.reject(sessionError('SESSION_REQUEST_SEQUENCE'));
     owner.lastSequence = sequence;
     const lease = { epoch: owner.id, connectionEpoch: args.connectionEpoch ?? game.snapshot().connectionEpoch, closed: false };
+    const automaticSale = args.service === 'gamepb.itempb.ItemService' && args.method === 'Sell'
+      && args.options?.automaticFruitSaleScope !== undefined;
+    function assertSend() {
+      assertLease(lease);
+      if (!automaticSale) return;
+      const fence = Atomics.load(owner.ownHarvestSaleFence, 0);
+      if (!(fence & 1) && fence === args.saleFence) return;
+      throw Object.assign(new Error('当前自己农场收获事务已变化'), {
+        code: 'COMMERCE_PAUSED', isLocalRequestRejection: true,
+      });
+    }
     owner.requestCount++;
     const promise = Promise.resolve().then(() => {
-      try { assertLease(lease); }
+      try { assertSend(); }
       catch (error) {
-        if (args.service === 'gamepb.itempb.ItemService' && args.method === 'Sell'
-          && args.options?.automaticFruitSaleScope !== undefined) error.isSessionAuthorityRejection = true;
+        if (automaticSale) error.isSessionAuthorityRejection = true;
         throw error;
       }
-      return game.request(args, () => assertLease(lease));
+      return game.request(args, assertSend);
     }).then(value => { assertLease(lease); return { value, facts: facts() }; });
     activeRequests.add(promise); owner.replies.set(sequence, { promise, signature });
     promise.finally(() => {
@@ -110,7 +120,10 @@ function createSessionHostCore({ identity, game, createBusiness, validateTarget 
       })]); } finally { clearTimeout(timer); }
     }
   }
-  function makeEpoch() { return { id: crypto.randomUUID(), allowed: false, lastSequence: 0, requestCount: 0, commandCount: 0, replies: new Map() }; }
+  function makeEpoch() {
+    return { id: crypto.randomUUID(), allowed: false, lastSequence: 0, requestCount: 0, commandCount: 0, replies: new Map(),
+      ownHarvestSaleFence: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)) };
+  }
   function takeEvents() { return queuedEvents.splice(0); }
   async function flushEvents(receiver) {
     for (let batch = 0; queuedEvents.length && batch < 16; batch++) await receiver.deliverEvents(takeEvents());
@@ -137,6 +150,7 @@ function createSessionHostCore({ identity, game, createBusiness, validateTarget 
         config = game.syncConfig(config) || config;
         nextEpoch = makeEpoch();
         candidate = await createBusiness({ target, config, checkpoint, epoch: nextEpoch.id, facts: facts(),
+          ownHarvestSaleFence: nextEpoch.ownHarvestSaleFence.buffer,
           request: (sequence, args) => request(nextEpoch.id, sequence, args),
           command: (method, args, origin) => command(nextEpoch.id, method, args, origin),
           query,

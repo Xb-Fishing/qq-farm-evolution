@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
-import { newOperationId } from '@/utils/commerce-quantity'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useActivityStore } from '@/stores/activity'
+import { newOperationId } from '@/utils/commerce-quantity'
 
 const props = defineProps<{ accountId: string, openGuardDog?: boolean }>()
 const store = useActivityStore()
@@ -30,20 +30,28 @@ watch(() => [props.openGuardDog, props.accountId] as const, ([open, account]) =>
 const feeding = ref<{ account: string, itemId: number, name: string, quoteFingerprint: string, operationId: string } | null>(null)
 let feedingTrigger: HTMLElement | null = null
 function prepareFeeding(food: any, event: MouseEvent) {
-  if (!food.canFeed || store.updateReads.dog.loading) return
+  if (!food.canFeed || store.updateReads.dog.loading)
+    return
   feedingTrigger = event.currentTarget as HTMLElement
   feeding.value = { account: props.accountId, itemId: food.id, name: food.name, quoteFingerprint: food.quoteFingerprint, operationId: newOperationId() }
 }
-function closeFeeding() { feeding.value = null; nextTick(() => feedingTrigger?.focus()) }
+function closeFeeding() {
+  feeding.value = null
+  nextTick(() => feedingTrigger?.focus())
+}
 async function executeFeeding() {
   const selected = feeding.value
   closeFeeding()
-  if (selected?.account === props.accountId) await store.feedDog(selected.account, { itemId: selected.itemId, count: 1, quoteFingerprint: selected.quoteFingerprint, operationId: selected.operationId })
+  if (selected?.account === props.accountId)
+    await store.feedDog(selected.account, { itemId: selected.itemId, count: 1, quoteFingerprint: selected.quoteFingerprint, operationId: selected.operationId })
 }
-watch(() => props.accountId, () => { feeding.value = null })
+watch(() => props.accountId, () => {
+  feeding.value = null
+})
 function duration(seconds: unknown) {
   const n = Number(seconds)
-  if (!Number.isSafeInteger(n) || n < 0) return '未知'
+  if (!Number.isSafeInteger(n) || n < 0)
+    return '未知'
   return `${Math.floor(n / 86400)} 天 ${Math.floor(n % 86400 / 3600)} 小时`
 }
 const collections = computed(() => store.updateReads.collections.data)
@@ -76,7 +84,9 @@ onBeforeUnmount(() => store.cancelUpdateReads())
     <div class="update-heading">
       <div><h2>游戏更新与邮箱</h2><p>查看采集时间、邮件、守卫犬与珍藏室。</p></div>
       <div class="flex flex-wrap gap-2">
-        <BaseButton variant="primary" :disabled="!accountId" @click="openDog">守卫犬与喂食</BaseButton>
+        <BaseButton variant="primary" :disabled="!accountId" @click="openDog">
+          守卫犬与喂食
+        </BaseButton>
         <BaseButton variant="secondary" :disabled="!accountId" :aria-expanded="expanded" @click="open">
           {{ expanded ? '收起更新与邮箱' : '查看更新与邮箱' }}
         </BaseButton>
@@ -94,7 +104,7 @@ onBeforeUnmount(() => store.cancelUpdateReads())
         <p>采集：{{ time(store.updateReads.evidence.data?.collectedAt) }}。缓存状态有时效，不代表此刻没有新奖励。</p>
         <ul v-if="store.updateReads.evidence.data">
           <li v-for="(source, key) in store.updateReads.evidence.data.sources" :key="key">
-            {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 资料参考 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && source.currentVersion === source.latestVersion ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
+            {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 已核 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && !source.outdated ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
           </li>
         </ul>
         <p class="update-muted">
@@ -121,35 +131,63 @@ onBeforeUnmount(() => store.cancelUpdateReads())
         <BaseButton variant="secondary" :loading="store.updateReads.dog.loading" @click="store.loadUpdate('dog', accountId)">
           读取守卫犬状态
         </BaseButton>
-        <p v-if="store.updateReads.dog.error" role="alert">{{ store.updateReads.dog.error }}（上次成功结果不会清空）</p>
+        <p v-if="store.updateReads.dog.error" role="alert">
+          {{ store.updateReads.dog.error }}（上次成功结果不会清空）
+        </p>
         <template v-if="dog">
           <p>{{ dog.currentDogName }} · 采集：{{ time(dog.fetchedAt) }} · 待领技能礼包 {{ exactCount(dog.pendingGiftCountDec) }} 份</p>
-          <p v-if="dog.protectionKnown" class="my-2 text-sm font-medium">护卫剩余 {{ duration(dog.protectionSeconds) }} · 容量 {{ duration(dog.capacitySeconds) }}</p>
-          <ul v-if="dog.foodInventoryKnown" class="my-3 grid gap-2 sm:grid-cols-3">
+          <p v-if="dog.protectionKnown" class="my-2 text-sm font-medium">
+            护卫剩余 {{ duration(dog.protectionSeconds) }} · 容量 {{ duration(dog.capacitySeconds) }}
+          </p>
+          <ul v-if="dog.foodInventoryKnown" class="grid my-3 gap-2 sm:grid-cols-3">
             <li v-for="food in dog.foods" :key="food.id" class="flex items-center justify-between gap-2 border border-slate-200 rounded-lg p-3 dark:border-slate-700">
               <span>{{ food.name }}<strong class="ml-1">{{ exactCount(food.countDec) }}</strong></span>
-              <BaseButton size="sm" :disabled="!food.canFeed || store.updateReads.dog.loading" :title="food.canFeed ? '消耗 1 份现有狗粮' : '库存不足、容量不足或当前不可投喂'" @click="prepareFeeding(food, $event)">喂 1 份</BaseButton>
+              <BaseButton size="sm" :disabled="!food.canFeed || store.updateReads.dog.loading" :title="food.canFeed ? '消耗 1 份现有狗粮' : '库存不足、容量不足或当前不可投喂'" @click="prepareFeeding(food, $event)">
+                喂 1 份
+              </BaseButton>
             </li>
           </ul>
-          <p v-else>{{ dog.inventoryError || '狗粮库存未知' }}</p>
-          <p class="update-muted">{{ dog.feedingReason }}</p>
+          <p v-else>
+            {{ dog.inventoryError || '狗粮库存未知' }}
+          </p>
+          <p class="update-muted">
+            {{ dog.feedingReason }}
+          </p>
         </template>
-        <p v-else>手动读取当前所选账号；不会自动投喂或领取奖励。</p>
+        <p v-else>
+          手动读取当前所选账号；不会自动投喂或领取奖励。
+        </p>
       </section>
       <section aria-label="珍藏室只读状态">
         <h3>珍藏室持有状态</h3>
         <BaseButton variant="secondary" :loading="store.updateReads.collections.loading" @click="store.loadUpdate('collections', accountId)">
           读取珍藏室状态
         </BaseButton>
-        <p v-if="store.updateReads.collections.error" role="alert">{{ store.updateReads.collections.error }}（上次成功结果不会清空）</p>
+        <p v-if="store.updateReads.collections.error" role="alert">
+          {{ store.updateReads.collections.error }}（上次成功结果不会清空）
+        </p>
         <template v-if="collections">
           <p>采集：{{ time(collections.fetchedAt) }} · 当前评分 {{ number(collections.currentScore) }} · 已领奖励评分 {{ number(collections.claimedScore) }}</p>
-          <p v-if="!collections.items.length">当前返回的珍藏室没有藏品条目。</p>
-          <ul><li v-for="item in collections.items" :key="item.id">{{ item.name }} · {{ item.star > 0 ? `${item.star} 星` : '未激活' }} · 持有 {{ exactCount(item.ownedCountDec) }}</li></ul>
-          <ul><li v-for="slot in collections.displays" :key="slot.slotType">展台 {{ slot.slotType }}：{{ slot.name }}</li></ul>
+          <p v-if="!collections.items.length">
+            当前返回的珍藏室没有藏品条目。
+          </p>
+          <ul>
+            <li v-for="item in collections.items" :key="item.id">
+              {{ item.name }} · {{ item.star > 0 ? `${item.star} 星` : '未激活' }} · 持有 {{ exactCount(item.ownedCountDec) }}
+            </li>
+          </ul>
+          <ul>
+            <li v-for="slot in collections.displays" :key="slot.slotType">
+              展台 {{ slot.slotType }}：{{ slot.name }}
+            </li>
+          </ul>
         </template>
-        <p v-else>尚未读取当前账号的持有、星级与展台状态。</p>
-        <p class="update-muted">仅手动查询；激活、升星、评分领奖与摆放请在游戏内完成。</p>
+        <p v-else>
+          尚未读取当前账号的持有、星级与展台状态。
+        </p>
+        <p class="update-muted">
+          仅手动查询；激活、升星、评分领奖与摆放请在游戏内完成。
+        </p>
       </section>
       <section aria-label="本地藏品目录">
         <h3>本地藏品目录</h3>

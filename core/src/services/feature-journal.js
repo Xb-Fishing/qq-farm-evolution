@@ -9,6 +9,15 @@ const { strictBudgetRejection, strictServerBusinessError } = require('./operatio
 
 const fingerprint = data => crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const isInt = (n, min = 0, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= min && n <= max;
+const sockets = new WeakMap();
+
+// Only short-lived confirmations are bound to a live connection. Pending
+// declarations stay keyed to the account across socket and Worker changes.
+function connectionKey(owner) {
+  const socket = owner.connection;
+  if (socket && !sockets.has(socket)) sockets.set(socket, crypto.randomUUID());
+  return [owner.key, socket && sockets.get(socket)];
+}
 
 function files(kind, owner, root) {
   const file = commerce.safeTarget(root, path.join(root, 'game-actions', `${owner}.${kind}.json`));
@@ -51,7 +60,7 @@ function createFeatureJournal(kind, deps = {}) {
     return { record, save: () => io.write(record) };
   };
 
-  return function run({ initial, validate, active }, task, current) {
+  return function run({ initial, validate, active, bindConnection }, task, current) {
     const owner = ownership();
     const assertCurrent = () => {
       if (!owner.valid() || (current && !current())) throw new Error('账号连接或运行状态变化，请刷新');
@@ -61,7 +70,9 @@ function createFeatureJournal(kind, deps = {}) {
     return commerce.exclusive(async () => {
       assertCurrent();
       const { record, save } = context;
-      const revision = () => fingerprint([kind, owner.account, record.revision]);
+      const session = bindConnection ? connectionKey(owner) : [];
+      const readScope = bindConnection ? fingerprint(session) : undefined;
+      const revision = () => fingerprint([kind, owner.account, record.revision, ...session]);
       const update = (request, policy) => {
         if (request?.revision !== revision()) throw new Error('账号或设置已变化，请刷新后再保存');
         assertCurrent();
@@ -92,7 +103,7 @@ function createFeatureJournal(kind, deps = {}) {
         assertCurrent();
         return { reply: result };
       }
-      const result = await task({ record, save, now, revision, update, read, write, assertCurrent, owner: owner.account });
+      const result = await task({ record, save, now, readScope, revision, update, read, write, assertCurrent, owner: owner.account });
       assertCurrent();
       return result;
     });

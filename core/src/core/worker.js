@@ -168,6 +168,7 @@ const {
     pauseAceReports,
     resumeAceReports,
     getBreakerState,
+    getRanchSceneState,
 } = require('../utils/network');
 const { loadProto } = require('../utils/proto');
 const { setLogHook, log, toNum } = require('../utils/utils');
@@ -520,25 +521,8 @@ function onRanchScheduleChanged() {
 }
 // Older warm checkpoints restore this interval before refreshing the unified scheduler.
 function retireRanchInterval() { workerScheduler.clear('ranch_automation'); }
-let lastSweetPotatoAutomationFailureAt = 0;
-async function onTimer_sweet_potato_automation() {
-    const ws = getWs();
-    const current = () => canRunRanchAutomation() && getWs() === ws && ws?.readyState === 1;
-    if (!current()) return;
-    try {
-        await require('../services/sweet-potato-automation').runSweetPotatoAutomation(
-            current,
-            () => require('../services/activity').invalidateSweetPotatoReadScope(ws),
-        );
-    } catch {
-        if (Date.now() - lastSweetPotatoAutomationFailureAt >= 300000) {
-            lastSweetPotatoAutomationFailureAt = Date.now();
-            log('活动', '以薯换福自动任务暂缓，稍后核对状态', {
-                module: 'activity', event: 'sweet_potato_automation_deferred', result: 'paused',
-            });
-        }
-    }
-}
+// Old business capsules require a callback for this exact interval key.
+function retireSweetPotatoInterval() { workerScheduler.clear('sweet_potato_automation'); }
 async function onTimer_shop_travel() {
     const ws = getWs();
     const current = () => {
@@ -554,10 +538,9 @@ async function onTimer_shop_travel() {
 function startRanchAutomationTimer() {
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     retireRanchInterval();
+    retireSweetPotatoInterval();
     if (!loginReady) return;
     ranchScheduler.start();
-    if (!workerScheduler.has('sweet_potato_automation'))
-        workerScheduler.setIntervalTask('sweet_potato_automation', 30000, onTimer_sweet_potato_automation, { preventOverlap: true });
 }
 
 // 神秘商人可能在登录后的任意时间出现；登录后先检查，并持续短周期探测。
@@ -929,6 +912,8 @@ async function runOwnHarvestStrike() {
     }
 
     ownHarvestStrikeRunning = true;
+    const sessionBridge = globalThis.__farmSessionBridge;
+    sessionBridge?.setOwnHarvestActive?.(true);
     try {
         const outcome = await harvestOwnAtMaturity();
         if (Number(outcome && outcome.harvestedCount) > 0) {
@@ -960,6 +945,7 @@ async function runOwnHarvestStrike() {
         }
         scheduleOwnHarvestRetry();
     } finally {
+        sessionBridge?.setOwnHarvestActive?.(false);
         ownHarvestStrikeRunning = false;
     }
 }
@@ -1287,8 +1273,9 @@ function scheduleUnifiedNextTick() {
     let pauseRemain = pauseRemainMsNow();
     if (pauseRemain <= 0 && getFriendQuietHours().idleProtectionEnabled === true) {
         const ranch = ranchScheduler.getRanchSchedule();
+        const scene = getRanchSceneState();
         const until = planIdleProtection({
-            enabled: !ranchScheduler.isRunning(),
+            enabled: !ranchScheduler.isRunning() && !scene.busy && !scene.recoveryRequired,
             now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, activityAt, checks.dogAt),
             helpAt: Math.min(helpAt, ranch.helpAt),
             ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, ranch.knownStealAt ?? Infinity),
@@ -1506,7 +1493,8 @@ async function startBot(config) {
     bindWorkerNetworkEvents();
 
     // 建立连接
-    connect(code, onLoginReady);
+    const { readInitialWallet } = require('../services/wallet-reconciliation');
+    connect(code, onLoginReady, state => readInitialWallet({ getBag, getBagItems }, state));
 
     // 定期同步状态
     workerScheduler.setIntervalTask('status_sync', 5000, syncStatus, { preventOverlap: true });
@@ -1759,8 +1747,6 @@ async function handleApiCall(msg) {
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
-        || method === 'getSweetPotatoActivity'
-        || method === 'getSweetPotatoReadScope' || method === 'runSweetPotatoTrade'
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -1962,15 +1948,32 @@ async function handleApiCall(msg) {
             }
             case 'getShopInfo': {
                 const { getRegularShopForPanel } = require('../services/mall');
-                result = await getRegularShopForPanel(args[0]);
+                if (Number(args[0]) === 2) {
+                    const { readIllustratedPurchaseSnapshot } = require('../services/manual-commerce');
+                    result = await readIllustratedPurchaseSnapshot('seed', () => getRegularShopForPanel(args[0]));
+                } else {
+                    result = await getRegularShopForPanel(args[0]);
+                }
                 break;
             }
             case 'buyGoods': {
-                // 面板手动购买（对象载荷 {shopKind, goodsId, count, quoteFingerprint}）
-                // 走唯一写守护；旧三元组载荷（图鉴购买等既有链路）保持原行为。
                 if (args[0] && !Array.isArray(args[0]) && typeof args[0] === 'object') {
-                    const { guardedShopPurchase } = require('../services/manual-commerce');
-                    result = await guardedShopPurchase(args[0]);
+                    const { guardedShopPurchase, acknowledgeIllustratedPurchase } = require('../services/manual-commerce');
+                    const request = args[0];
+                    if (request.illustratedReceiptDelivery === true) {
+                        result = await acknowledgeIllustratedPurchase(request);
+                    } else if (request.illustrated) {
+                        try {
+                            result = { outcome: 'confirmed', reply: await guardedShopPurchase(request) };
+                        } catch (err) {
+                            const rejected = ['COMMERCE_ARGS', 'COMMERCE_STALE', 'COMMERCE_COND', 'COMMERCE_QUOTE_CHANGED',
+                                'COMMERCE_LIMIT', 'COMMERCE_INSUFFICIENT', 'COMMERCE_BALANCE_UNKNOWN', 'COMMERCE_REJECTED'].includes(err.code)
+                                || err.code === 'COMMERCE_PENDING' && err.knownRejection;
+                            result = { outcome: rejected ? 'rejected' : 'stopped', error: err.message };
+                        }
+                    } else {
+                        result = await guardedShopPurchase(request);
+                    }
                 } else {
                     const { buyGoods } = require('../services/farm');
                     result = await buyGoods(args[0], args[1], args[2]);
@@ -2077,38 +2080,18 @@ async function handleApiCall(msg) {
                 result = await getActivityGroupSnapshot(args[0], args[1]);
                 break;
             }
-            case 'getSweetPotatoReadScope':
-            case 'getSweetPotatoActivity': {
-                const activity = require('../services/activity');
-                const ws = getWs();
-                const scope = activity.getSweetPotatoReadScope(ws);
-                if (method === 'getSweetPotatoReadScope') {
-                    result = scope;
-                    break;
-                }
-                if (scope === null || scope !== args[0]) throw new Error('账号连接已变化，请重新读取');
-                result = await activity.getSweetPotatoActivity(() => isRunning && loginReady && getWs() === ws && ws.readyState === 1);
+            case 'getCalendarConnection':
+                result = isRunning && loginReady ? require('../services/solar-calendar').calendarConnection(getWs()) : null;
                 break;
-            }
-            case 'runSweetPotatoTrade': {
-                const { runSweetPotatoTrade } = require('../services/sweet-potato-trade');
-                const { getSweetPotatoReadScope } = require('../services/activity');
-                const ws = getWs();
-                const scope = getSweetPotatoReadScope(ws);
-                if (scope === null || scope !== args[2]) throw new Error('账号连接已变化，请重新读取');
-                const automation = require('../services/sweet-potato-automation');
-                if (args[0] === 'automation' || args[0] === 'automation-settings') {
-                    result = args[0] === 'automation' ? automation.getSweetPotatoAutomation()
-                        : automation.updateSweetPotatoAutomation(args[1]);
-                    break;
-                }
-                automation.assertSweetPotatoManualAllowed(args[0]);
-                result = await runSweetPotatoTrade(args[0], args[1], () => isRunning && loginReady && getWs() === ws && ws.readyState === 1);
-                break;
-            }
             case 'getSolarCalendar':
             case 'operateSolarCalendar': {
                 const service = require('../services/solar-calendar');
+                const connection = method === 'getSolarCalendar' ? args[0] : args[2];
+                // Periodic discovery also uses this read without a panel scope.
+                if ((method === 'operateSolarCalendar' || connection != null)
+                    && (!connection || connection !== service.calendarConnection(getWs()))) {
+                    throw new Error('账号连接已变化，请重新读取节令状态');
+                }
                 const deps = { isReady: () => loginReady && getWs()?.readyState === 1, getConnection: () => getWs() };
                 result = method === 'getSolarCalendar' ? await service.getSolarCalendar(deps) : await service.operateSolarCalendar(args[0], args[1] || {}, deps);
                 break;
@@ -2119,7 +2102,8 @@ async function handleApiCall(msg) {
             // 旧公开服务入口在任何读取/发包前固定拒绝。
             case 'getIllustratedList': {
                 const { getIllustratedListV2 } = require('../services/illustrated');
-                result = await getIllustratedListV2(args[0], args[1]);
+                const { readIllustratedPurchaseSnapshot } = require('../services/manual-commerce');
+                result = await readIllustratedPurchaseSnapshot('illustrated', () => getIllustratedListV2(args[0], args[1]));
                 break;
             }
             case 'claimIllustratedRewards': {
@@ -2692,7 +2676,7 @@ function bindWorkerSessionState() {
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     workerScheduler.bindIntervalTask('ranch_automation', retireRanchInterval);
     workerScheduler.bindTimeoutTask('ranch_next_tick', onTimer_ranch_next_tick);
-    workerScheduler.bindIntervalTask('sweet_potato_automation', onTimer_sweet_potato_automation);
+    workerScheduler.bindIntervalTask('sweet_potato_automation', retireSweetPotatoInterval);
     workerScheduler.bindTimeoutTask('sentinel_strike', runSentinelStrike);
     workerScheduler.bindTimeoutTask('sentinel_pre_enter', onSentinelPreEnterTimer);
     bindWorkerNetworkEvents();

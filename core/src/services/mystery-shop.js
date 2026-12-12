@@ -17,6 +17,7 @@ const { sendMsgAsync } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { toNum, log, logWarn } = require('../utils/utils');
 const { getAutomation } = require('../models/store');
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
 const SERVICE = 'gamepb.mysteryshoppb.MysteryShopService';
 const CURRENCY_NAMES = {
@@ -102,7 +103,7 @@ async function getMysteryShopForPanel() {
       }
       return shop;
     } catch (err) {
-      if (panelMysteryInFlight === pending) {
+      if (panelMysteryInFlight === pending && !getGameRequestDeferral(err)) {
         panelMysteryRetryAfter = Date.now() + MYSTERY_PANEL_CACHE_MS;
       }
       throw err;

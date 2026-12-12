@@ -21,9 +21,11 @@ function preflightError(code) {
 
 function requestParent(processRef, request, timeoutMs = 35000) {
   return new Promise((resolve, reject) => {
-    let timer;
+    let timer; let settled = false;
     const clear = () => { clearTimeout(timer); processRef.off('message', onMessage); processRef.off('disconnect', onDisconnect); };
     const fail = (code) => {
+      if (settled) return;
+      settled = true;
       clear();
       if (processRef.connected !== false) {
         try { processRef.send({ ...request, type: 'wx_restart_cancel' }, () => {}); } catch { /* disconnected */ }
@@ -36,7 +38,7 @@ function requestParent(processRef, request, timeoutMs = 35000) {
         || message.action !== request.action || message.nonce !== request.nonce
         || message.targetCommit !== request.targetCommit) return;
       if (message.ok !== true) return fail(message.reasonCode);
-      clear(); resolve(message);
+      settled = true; clear(); resolve(message);
     };
     processRef.on('message', onMessage); processRef.once('disconnect', onDisconnect);
     timer = setTimeout(() => fail('timeout'), timeoutMs);
@@ -105,6 +107,7 @@ async function prepareUpdatePreflight({ processRef = process, targetCommit, oldP
   const now = Date.now();
   if (!handoff || handoff.version !== 1 || handoff.nonce !== nonce || handoff.targetCommit !== targetCommit
     || handoff.oldPid !== oldPid || handoff.oldStartTicks !== oldStartTicks || !Array.isArray(handoff.accounts)
+    || !Number.isSafeInteger(handoff.createdAt) || !Number.isSafeInteger(handoff.expiresAt)
     || handoff.createdAt > now + 1000 || handoff.expiresAt <= now || handoff.expiresAt > handoff.createdAt + 90000)
     throw preflightError('expired');
   const directory = path.join(dataDir, 'wx-restart-handoffs');
@@ -113,9 +116,23 @@ async function prepareUpdatePreflight({ processRef = process, targetCommit, oldP
   if (fs.realpathSync(directory) !== path.resolve(directory)) throw new Error('交接目录不可用');
   const file = path.join(directory, `${nonce}.json`);
   fs.writeFileSync(file, JSON.stringify(handoff), { mode: 0o600, flag: 'wx' });
-  return { file, sessions: handoff.sessions || [], readyTimeoutMs, cleanup: () => require('../runtime/session-handoff-barrier').releaseSessionBarrier(dataDir, nonce),
-    verifyReady: () => require('../runtime/session-update').verifySessionProofs({ dataDir, proofs: handoff.sessions || [], expectedBusinessCommit: targetCommit, final: true }),
-    env: { FARM_WX_RESTART_HANDOFF_FILE: file, FARM_WX_RESTART_TARGET_COMMIT: targetCommit,
+  const { createRestartReadiness, RESTART_READY_TIMEOUT_MS } = require('./wx-restart-ready');
+  const sessions = handoff.sessions || [];
+  const mode = !sessions.length && ['thread', 'fork'].includes(handoff.runtimeMode) && handoff.runtimeMode;
+  let readiness;
+  try {
+    if (mode && handoff.accounts.length) readiness = createRestartReadiness(file, adminPort);
+  } catch (error) { fs.rmSync(file, { force: true }); throw error; }
+  return { file, sessions, readyTimeoutMs: readiness ? RESTART_READY_TIMEOUT_MS : readyTimeoutMs,
+    cleanup: () => {
+      require('../runtime/session-handoff-barrier').releaseSessionBarrier(dataDir, nonce);
+      readiness?.cleanup();
+    },
+    verifyReady: async () => {
+      if (readiness && !readiness.ready()) return { ok: false, outcomes: [] };
+      return require('../runtime/session-update').verifySessionProofs({ dataDir, proofs: sessions, expectedBusinessCommit: targetCommit, final: true });
+    },
+    env: { ...(mode && { FARM_RUNTIME_MODE: mode }), FARM_WX_RESTART_HANDOFF_FILE: file, FARM_WX_RESTART_TARGET_COMMIT: targetCommit,
     FARM_WX_RESTART_NONCE: nonce },
   validate: async () => {
     if (handoff.expiresAt <= Date.now()) throw preflightError('expired');

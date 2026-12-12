@@ -47,6 +47,7 @@ const {
 const {
   enterFriendFarm,
   leaveFriendFarm,
+  onFriendRemoved,
   getDogName,
   handleFriendEnterError,
 } = require('./friend-api');
@@ -179,6 +180,7 @@ function analyzeFriendLands(lands, myGid, friendName = '', options = {}) {
  */
 async function getFriendDogInfo(gid, friendName = '') {
   const numericGid = toNum(gid);
+  const generation = friendsListGeneration;
   const defaultResult = { dogId: 0, dogName: '无狗' };
   if (!numericGid) return defaultResult;
 
@@ -190,10 +192,13 @@ async function getFriendDogInfo(gid, friendName = '') {
 
   try {
     const enterReply = await enterFriendFarm(numericGid);
-    if (Array.isArray(enterReply.lands)) {
-      inspectFriendLands(numericGid, friendName, enterReply.lands);
+    try {
+      if (generation === friendsListGeneration && Array.isArray(enterReply.lands)) {
+        inspectFriendLands(numericGid, friendName, enterReply.lands);
+      }
+    } finally {
+      await leaveFriendFarm(numericGid);
     }
-    await leaveFriendFarm(numericGid);
 
     const dogInfo = enterReply.__briefDogInfo;
     if (dogInfo && dogInfo.dogId > 0) {
@@ -204,6 +209,7 @@ async function getFriendDogInfo(gid, friendName = '') {
 
     return { dogId: 0, dogName: '无狗' };
   } catch (err) {
+    if (generation !== friendsListGeneration) return defaultResult;
     const handled = handleFriendEnterError(numericGid, friendName, err);
     if (handled.handled && handled.kind === 'blacklist') {
       return { dogId: 0, dogName: '无狗', blacklisted: true };
@@ -223,7 +229,7 @@ async function getFriendDogInfo(gid, friendName = '') {
  * Batch get dog info for multiple friends.
  * Returns: { map: Map<gid, dogInfo>, failCount, blacklistCount }
  */
-async function batchGetFriendDogInfo(friends) {
+async function batchGetFriendDogInfo(friends, isCurrent = () => true) {
   const dogMap = new Map();
   const friendList = Array.isArray(friends) ? friends : [];
   let noDogCount = 0;
@@ -251,6 +257,7 @@ async function batchGetFriendDogInfo(friends) {
   });
 
   for (let i = 0; i < entries.length; i++) {
+    if (!isCurrent()) break;
     const entry = entries[i];
     const gid = entry.gid;
 
@@ -261,6 +268,7 @@ async function batchGetFriendDogInfo(friends) {
     }
 
     const dogInfo = await getFriendDogInfo(gid, entry.name);
+    if (!isCurrent()) break;
     if (dogInfo.dogId === 0) noDogCount++;
     if (dogInfo.blacklisted) {
       blacklistCount++;
@@ -454,7 +462,7 @@ async function fetchFriendsListOnce(forceRefresh) {
   const merged = mergeRipeSnapshotsIntoFriends(friends);
   // 缓存被外部清除/替换（代次变化）后，旧代结果不回填缓存
   if (generation === friendsListGeneration) {
-    friendsListCache = merged;
+    setFriendsListCache(merged);
   }
 
   const cachedDogCount = dogInfoCache ? Object.keys(dogInfoCache).length : 0;
@@ -473,62 +481,51 @@ async function fetchFriendsListOnce(forceRefresh) {
   return merged;
 }
 
+function rosterChanged() {
+  return { ok: false, error: '好友名单已更新，本次查询已停止' };
+}
+
 /**
  * Fetch dog info for all friends in the list.
  * Caches guard dog (护主犬, id=90021) info locally.
  */
 async function fetchFriendsDogInfo() {
-  const generation = friendsListGeneration;
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   let friends = friendsListCache;
 
   if (!friends || friends.length === 0) {
     friends = await getFriendsList(true);
+    if (friends.length && friends !== friendsListCache) return rosterChanged();
   }
 
   if (!friends || friends.length === 0) {
     return { ok: false, error: '好友列表为空，请先获取好友列表' };
   }
 
+  const generation = friendsListGeneration;
+  const isCurrent = () => generation === friendsListGeneration && accountId === (process.env.FARM_ACCOUNT_ID || '');
   const dogTargets = friends.map(f => ({
     gid: toNum(f.gid),
     name: f.name || `GID:${toNum(f.gid)}`,
   }));
 
-  const { map: dogMap, failCount, blacklistCount } = await batchGetFriendDogInfo(dogTargets);
+  const { map: dogMap, failCount, blacklistCount } = await batchGetFriendDogInfo(dogTargets, isCurrent);
+  if (!isCurrent()) return rosterChanged();
 
   const guardDogFriends = {};
-  for (const friend of friends) {
-    const dogInfo = dogMap.get(friend.gid);
-    if (dogInfo) {
-      friend.dogId = dogInfo.dogId;
-      friend.dogName = dogInfo.dogName;
-      friend.blacklisted = dogInfo.blacklisted || false;
-      if (friend.dogId === 90021) {
-        guardDogFriends[friend.gid] = {
-          dogId: friend.dogId,
-          dogName: friend.dogName,
-        };
-      }
-    }
-  }
-
-  // 删除或清除名单发生后，旧狗信息不能写回旧名单。
-  if (generation === friendsListGeneration) {
-    setFriendsListCache(friends);
-
-    // Persist guard dog info to disk cache
-    if (accountId && Object.keys(guardDogFriends).length > 0) {
-      writeFriendDogInfoCache(accountId, guardDogFriends);
-      log('好友',
-        `已保存 ${Object.keys(guardDogFriends).length} 个护主犬好友信息到本地缓存`,
-        {
-          module: 'friend',
-          event: '保存护主犬好友缓存',
-          count: Object.keys(guardDogFriends).length,
-        }
-      );
-    }
+  friends = friendsListCache.map(friend => {
+    const info = dogMap.get(toNum(friend.gid));
+    if (!info) return friend;
+    const { dogId, dogName, blacklisted = false } = info;
+    if (dogId === 90021) guardDogFriends[friend.gid] = { dogId, dogName };
+    return { ...friend, dogId, dogName, blacklisted };
+  });
+  setFriendsListCache(friends);
+  if (accountId && Object.keys(guardDogFriends).length > 0) {
+    writeFriendDogInfoCache(accountId, guardDogFriends);
+    log('好友', `已保存 ${Object.keys(guardDogFriends).length} 个护主犬好友信息到本地缓存`, {
+      module: 'friend', event: '保存护主犬好友缓存', count: Object.keys(guardDogFriends).length,
+    });
   }
 
   const guardDogCount = friends.filter(f => f.dogId === 90021).length;
@@ -753,6 +750,8 @@ function setFriendsListCache(cache) {
 function removeFriendFromListCache(gid) {
   setFriendsListCache(friendsListCache?.filter(friend => Number(friend.gid) !== gid) ?? null);
 }
+
+onFriendRemoved?.(removeFriendFromListCache);
 
 // ===== Exports =====
 module.exports = {

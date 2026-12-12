@@ -14,8 +14,20 @@ export interface IllustratedItem {
   plantedCount?: number
   harvestCount?: number
   canBuy?: boolean
-  goodsId?: number
+  goodsId?: number | string
   price?: number
+  priceDec?: string
+}
+
+export interface IllustratedPurchaseTarget {
+  goodsId: number | string
+  price: string
+}
+
+export interface IllustratedPurchaseReceipt {
+  goodsId: string
+  quoteFingerprint: string
+  operationId: string
 }
 
 export interface IllustratedSummary {
@@ -38,8 +50,10 @@ export const useIllustratedStore = defineStore('illustrated', () => {
   const buying = ref(false)
   const error = ref('')
   let fetchRequestId = 0
+  let buyRequestId = 0
 
   function clearIllustratedData() {
+    buyRequestId++
     items.value = []
     summary.value = {
       total: 0,
@@ -92,35 +106,61 @@ export const useIllustratedStore = defineStore('illustrated', () => {
     }
   }
 
-  async function buySeed(accountId: string, goodsId: number, price: number) {
+  async function buySeed(accountId: string, target: IllustratedPurchaseTarget, illustratedType: number, signal: AbortSignal) {
+    const requestId = ++buyRequestId
     buying.value = true
     try {
       const { data } = await api.post('/api/illustrated/buy', {
-        goodsId,
-        price,
-      }, {
-        headers: { 'x-account-id': accountId },
-      })
-      return data
-    }
-    finally {
-      buying.value = false
-    }
-  }
-
-  async function buyAllSeeds(accountId: string, illustratedType = 1) {
-    buying.value = true
-    try {
-      const { data } = await api.post('/api/illustrated/buy-all', {
+        ...target,
+        confirmedAccountId: accountId,
         illustrated_type: illustratedType,
       }, {
         headers: { 'x-account-id': accountId },
+        signal,
+        errorFeedback: 'consumer',
       })
       return data
     }
     finally {
-      buying.value = false
+      if (requestId === buyRequestId)
+        buying.value = false
     }
+  }
+
+  async function buyAllSeeds(accountId: string, illustratedType: number, targets: IllustratedPurchaseTarget[], signal: AbortSignal) {
+    const requestId = ++buyRequestId
+    buying.value = true
+    try {
+      const { data } = await api.post('/api/illustrated/buy-all', {
+        confirmedAccountId: accountId,
+        illustrated_type: illustratedType,
+        targets,
+      }, {
+        headers: { 'x-account-id': accountId },
+        signal,
+        errorFeedback: 'consumer',
+        timeout: 120000,
+      })
+      return data
+    }
+    finally {
+      if (requestId === buyRequestId)
+        buying.value = false
+    }
+  }
+
+  async function acknowledgePurchases(accountId: string, acknowledgements: IllustratedPurchaseReceipt[], signal: AbortSignal) {
+    if (!acknowledgements.length)
+      return true
+    const { data } = await api.post('/api/illustrated/acknowledge-purchases', {
+      confirmedAccountId: accountId,
+      acknowledgements,
+    }, {
+      headers: { 'x-account-id': accountId },
+      signal,
+      errorFeedback: 'consumer',
+    })
+    return data?.ok === true
   }
 
   return {
@@ -134,5 +174,6 @@ export const useIllustratedStore = defineStore('illustrated', () => {
     fetchList,
     buySeed,
     buyAllSeeds,
+    acknowledgePurchases,
   }
 })

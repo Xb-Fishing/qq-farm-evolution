@@ -1,4 +1,4 @@
-import { defineConfig, presetAttributify, presetIcons, presetUno, presetWebFonts } from 'unocss'
+import { defineConfig, presetIcons, presetUno, presetWebFonts } from 'unocss'
 
 export default defineConfig({
   content: {
@@ -15,13 +15,9 @@ export default defineConfig({
     'i-carbon-leaf': 'i-fas-leaf',
     'i-carbon-crown': 'i-fas-crown',
     'i-carbon-circle': 'i-fas-circle',
-    'i-fas-circle-notch-function': 'i-fas-circle-notch',
-    'i-fas-circle-notch-string': 'i-fas-circle-notch',
-    'i-fas-circle-notch-return': 'i-fas-circle-notch',
   },
   presets: [
     presetUno(),
-    presetAttributify(),
     presetIcons({
       scale: 1.2,
       warn: true,
@@ -34,8 +30,8 @@ export default defineConfig({
         'i-fas-circle-notch',
       ],
       collections: {
-        carbon: () => import('@iconify-json/carbon/icons.json').then(i => i.default),
-        fas: () => import('@iconify-json/fa-solid/icons.json').then(i => i.default),
+        'carbon': () => import('@iconify-json/carbon/icons.json').then(i => i.default),
+        'fas': () => import('@iconify-json/fa-solid/icons.json').then(i => i.default),
         'svg-spinners': () => import('@iconify-json/svg-spinners/icons.json').then(i => i.default),
       },
     }),

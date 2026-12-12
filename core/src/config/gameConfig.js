@@ -321,7 +321,7 @@ function getLevelExpTable() {
 
 /**
  * 获取升级所需经验进度
- * @returns {{current: number, needed: number}}
+ * @returns {{current: number, needed: number}} 当前进度和升到下一级所需的经验值
  */
 function getLevelExpProgress(level, exp) {
     const result = { current: 0, needed: 0 };
@@ -443,7 +443,7 @@ function getPlantExp(plantId) {
 /**
  * 获取种子收获信息
  * @param {number} seedId - 种子ID
- * @returns {{expPerSeason: number, seasons: number, incomePerSeason: number}}
+ * @returns {{expPerSeason: number, seasons: number, incomePerSeason: number}} 单季经验、收获季数和单季收益
  */
 function getSeedHarvestInfo(seedId) {
     const plant = seedToPlant.get(seedId);

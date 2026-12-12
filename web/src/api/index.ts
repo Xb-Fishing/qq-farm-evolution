@@ -20,6 +20,15 @@ const api = axios.create({
 })
 
 let lastNetworkToastAt = 0
+const deferredPanelReadCodes = new Set(['LOCAL_BUSINESS_PAUSED', 'RANCH_SCENE_RECOVERING', 'PANEL_READ_COOLDOWN'])
+
+export function getPanelReadDeferral(error: unknown) {
+  if (!axios.isAxiosError<{ code?: string, error?: string }>(error) || error.response?.status !== 409)
+    return ''
+  const data = error.response.data
+  return data?.code && deferredPanelReadCodes.has(data.code) && typeof data.error === 'string' ? data.error : ''
+}
+
 function showNetworkToast(message: string) {
   const now = Date.now()
   if (now - lastNetworkToastAt < 5000)
@@ -37,16 +46,20 @@ api.interceptors.request.use((config) => {
     config.headers['x-admin-token'] = token
   }
   const accountId = accountIdRef.value
-  if (accountId) {
-    config.headers['x-account-id'] = accountId
-  }
+  // AxiosHeaders treats names case-insensitively. Explicit account targets
+  // belong to the caller, even if another page has changed the selection.
+  if (accountId)
+    config.headers.set('x-account-id', accountId, false)
   return config
-}, error => Promise.reject(error))
+}, (error) => { throw error }, { synchronous: true })
 
 api.interceptors.response.use((response) => {
   return response
 }, (error) => {
   if (axios.isCancel(error) || error?.code === 'ERR_CANCELED') {
+    return Promise.reject(error)
+  }
+  if (['get', 'head'].includes(error.config?.method) && getPanelReadDeferral(error)) {
     return Promise.reject(error)
   }
 
@@ -60,6 +73,11 @@ api.interceptors.response.use((response) => {
       .trim()
       .slice(0, 300)
     if (error.response.status === 401) {
+      // A response from the previous panel session must not sign out its successor.
+      const headers = error.config?.headers
+      const sent = headers?.get?.('x-admin-token') ?? headers?.['x-admin-token'] ?? ''
+      if (headers && sent !== tokenRef.value)
+        return Promise.reject(error)
       if (!window.location.pathname.includes('/login')) {
         tokenRef.value = ''
         // 会话过期时保留当前页（如自助重扫深链），登录后回到原页面；

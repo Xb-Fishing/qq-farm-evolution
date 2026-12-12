@@ -13,21 +13,21 @@ function fixture() {
     seedCount: 1,
     confirmPlant: true,
   };
-  const target = path.resolve(__dirname, '../src/services/sweet-potato-plots.js');
+  const target = path.resolve(__dirname, 'fixtures/retired-sweet-potato/sweet-potato-plots.js');
   const mod = { exports: {} };
   const injected = {
-    './farm-api': {
+    '../../../src/services/farm-api': {
       getAllLands: async () => ({ lands: state.lands }),
       harvest: async (plots, choices) => {
         state.writes.push(['harvest', plots[0], choices.all]);
         return { items: [{ id: 40307, count: 48 }, { id: 1032, count: 40 }] };
       },
     },
-    './farm-land-analyzer': {
+    '../../../src/services/farm-land-analyzer': {
       analyzeLands: lands => ({ empty: lands.filter(x => !x.plant).map(x => x.id), harvestable: [5, 6] }),
       invalidatePanelLandsCache() {},
     },
-    './planting-service': {
+    '../../../src/services/planting-service': {
       isReserved2x2Land: id => state.reserved.includes(id),
       plantSeeds: async (seed, ids, options) => {
         state.writes.push(['plant', seed, ids[0], options.maxPlantCount]);
@@ -35,9 +35,9 @@ function fixture() {
         return { planted: 1 };
       },
     },
-    './own-quiet-priority': { isActive: () => !!state.harvestPending },
-    '../models/store': { getPrioritize2x2Crops: () => true },
-    './warehouse': {
+    '../../../src/services/own-quiet-priority': { isActive: () => !!state.harvestPending },
+    '../../../src/models/store': { getPrioritize2x2Crops: () => true },
+    '../../../src/services/warehouse': {
       getBag: async () => [{ id: 20307, count: state.seedCount }],
       getBagItems: value => value,
       invalidatePanelBagCache() {},

@@ -1,5 +1,6 @@
 function registerAdminSuperAdminRoutes({
   app,
+  provider,
   store,
   userStore,
   logger,
@@ -48,7 +49,7 @@ function registerAdminSuperAdminRoutes({
       catch (error) { rejectUpdateAction(res, 'check', error); }
     });
     app.post(`${prefix}/install`, requireAdminToken, requireStatusViewer, (_req, res) => {
-      try { res.json({ ok: true, update: updater.publicState({ state: updater.begin() }) }); }
+      try { res.json({ ok: true, update: updater.publicState({ state: updater.begin({ wxRestart: provider }) }) }); }
       catch (error) { rejectUpdateAction(res, 'install', error); }
     });
   }

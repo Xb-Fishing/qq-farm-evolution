@@ -547,6 +547,7 @@ test('乌云使坏瓶 5006 按快照登记,非种子只读展示且不新增使�
     logWarn: () => {},
   });
   require.cache[networkPath] = mockModule(networkPath, {
+    isConnected: () => true, getWs: () => 'fixture-socket',
     sendMsgAsync: async () => ({ body: Buffer.alloc(0) }),
     networkEvents: { emit: () => {} },
     getUserState: () => ({}),

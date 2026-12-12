@@ -2,11 +2,13 @@
 
 const { createRareShop } = require('./rare-seed-shop');
 const { createPetTravel } = require('./pet-travel');
+const { createActivityReadCache } = require('../controllers/activity-read-cache');
+const { ownership } = require('./manual-commerce');
 
 function delayFor(kind, result) {
   if (!result) return Infinity;
   if (result.attempted && !result.failed && !result.travel?.reviews?.length) return 5000;
-  if (result.attempted || result.changed || result.travel?.reviews?.length
+  if (result.attempted || result.changed || result.travel?.pendingTrip
     || result.shop?.slots?.some(slot => slot.outcome === 'reserved')) return 30_000;
   if (result.unavailable) return 1800000;
   if (result.notice) return 180_000;
@@ -15,39 +17,79 @@ function delayFor(kind, result) {
     return Math.min(600_000, Math.max(5000, next));
   }
   const { travel } = result;
+  const due = travel.progress?.nextRewardAt;
+  const rewardDelay = (result.policy.autoRewards || result.policy.smart) && Number.isSafeInteger(due)
+    ? Math.max(5000, (due - travel.now) * 1000) : Infinity;
+  if (result.policy.autoRewards && !result.policy.smart && !result.policy.autoClaim && !result.policy.autoDepart)
+    return travel.progress?.bookReady || travel.progress?.passReady ? 5000 : Math.min(1800000, rewardDelay);
   if (result.policy.smart && travel.plan?.action) return 5000;
-  if (travel.stage === 'returning' || (result.policy.autoClaim && (travel.canSettle || travel.canClaim))) return 60_000;
+  if (travel.stage === 'returning' || (result.policy.autoClaim && (travel.canSettle || travel.canClaim)))
+    return Math.min(60_000, rewardDelay);
   const next = Math.min(travel.preparedAt > travel.now ? travel.preparedAt : Infinity, travel.end > travel.now ? travel.end : Infinity,
     ...travel.dogs.filter(d => d.rest > travel.now).map(d => d.rest));
-  return Math.min(300_000, Math.max(5000, (next - travel.now + 2) * 1000));
+  return Math.min(300_000, rewardDelay, Math.max(5000, (next - travel.now + 2) * 1000));
 }
 
-function createShopTravelActions(rare, travel, log, now = Date.now) {
+function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = ownership) {
   const features = { rare, travel };
   // The first local check discovers whether the account has a saved policy.
   // Inactive features then have no deadline and produce no network traffic.
   const next = { rare: now() + 2000, travel: now() + 2000 };
   const nextAt = () => Math.min(next.rare, next.travel);
   const warned = {};
+  let reads;
+  async function readTravel(method, loader) {
+    const owner = getOwner();
+    if (!reads || reads.owner.key !== owner.key || reads.owner.account !== owner.account
+      || reads.owner.connection !== owner.connection || !reads.owner.valid()) {
+      reads = { owner, cache: createActivityReadCache({ ttlMs: 15000, now }) };
+    }
+    const slot = reads;
+    function check() {
+      if (reads !== slot || !owner.valid()) throw new Error('行程或连接已变化，请刷新');
+    }
+    let snapshot;
+    try {
+      snapshot = await slot.cache.read(method, async () => {
+        check();
+        const result = await loader();
+        check();
+        return { result, at: now() };
+      });
+    } catch (error) {
+      check();
+      throw error;
+    }
+    check();
+    const { result, at } = snapshot.value;
+    if (!snapshot.upstreamCached || !result.travel) return result;
+    const clock = result.travel.now + Math.max(0, Math.floor((now() - at) / 1000));
+    const trip = { ...result.travel, now: clock };
+    const season = trip.progress?.pass;
+    if (season?.ends && clock >= season.ends - 30) {
+      trip.progress = { ...trip.progress, passReady: 0, pass: { ...season, status: clock >= season.ends ? 'ended' : 'ending' } };
+    }
+    return { ...result, travel: trip };
+  }
   async function invoke(method, request) {
     switch (method) {
       case 'getRareSeedShop': return rare.panel();
-      case 'getPetTravel': return travel.panel();
-      case 'getPetDiaries': return travel.diaries();
+      case 'getPetTravel': return readTravel(method, travel.panel);
+      case 'getPetDiaries': return readTravel(method, travel.diaries);
       case 'setRareSeedPolicy': {
         const value = await rare.configure(request);
         next.rare = now() + 1000;
         return value;
       }
-      case 'setPetTravelPolicy': {
-        const value = await travel.configure(request);
-        next.travel = now() + 1000;
-        return value;
-      }
+      case 'setPetTravelPolicy':
       case 'runPetTravelAction': {
-        const value = await travel.action(request);
-        next.travel = now() + 30_000;
-        return value;
+        const configure = method === 'setPetTravelPolicy';
+        reads = null;
+        try {
+          const value = await (configure ? travel.configure(request) : travel.action(request));
+          next.travel = now() + (configure ? 1000 : 30_000);
+          return value;
+        } finally { reads = null; }
       }
       default: throw new Error('未知的游戏操作');
     }
@@ -66,9 +108,11 @@ function createShopTravelActions(rare, travel, log, now = Date.now) {
       let result;
       try {
         result = await feature.tick(current);
+        if (kind === 'travel' && result) reads = null;
         if (!current()) return;
         next[kind] = now() + delayFor(kind, result);
       } catch (error) {
+        if (kind === 'travel' && error.code !== 'COMMERCE_BUSY') reads = null;
         if (!current() || ['COMMERCE_BUSY', 'COMMERCE_OWNER'].includes(error.code)) continue;
         result = { notice: `${label}检查暂缓，请检查连接和操作记录` };
       }

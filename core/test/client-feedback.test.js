@@ -91,6 +91,37 @@ test('真实 Axios 入口将点击关联号交给后端，网络错误产生固�
   assert.doesNotMatch(f.sent[0].config.body, /private-response/);
 });
 
+test('background panel deferrals do not toast repeatedly; manual actions and unexpected failures still report', async () => {
+  const f = fixture();
+  const axios = webRequire('axios');
+  const warnings = [];
+  const { default: api, getPanelReadDeferral } = f.load('api/index.ts', {
+    '@vueuse/core': { useStorage: () => ({ value: '' }) },
+    'axios': { __esModule: true, default: axios },
+    '@/stores/toast': { useToastStore: () => ({ error: message => warnings.push(message) }) },
+    '@/utils/daily-feedback': f.feedback,
+    '@/utils/safe-redirect': f.load('utils/safe-redirect.ts'),
+    '@/utils/request-diagnostics': f.load('utils/request-diagnostics.ts'),
+  });
+  let status = 409;
+  let payload = { ok: false, code: 'LOCAL_BUSINESS_PAUSED', error: '重点防护期间暂缓读取' };
+  api.defaults.adapter = async config => {
+    throw new axios.AxiosError('response failed', axios.AxiosError.ERR_BAD_REQUEST, config, undefined, {
+      config, headers: {}, status, statusText: 'fixture', data: payload,
+    });
+  };
+  for (let n = 0; n < 3; n++) {
+    await assert.rejects(api.get('/api/bag'), error => getPanelReadDeferral(error) === payload.error);
+  }
+  assert.deepEqual(warnings, []);
+  await assert.rejects(api.post('/api/bag/use'));
+  assert.deepEqual(warnings, [payload.error]);
+  status = 500;
+  payload = { ok: false, error: 'unexpected service failure' };
+  await assert.rejects(api.get('/api/bag'));
+  assert.equal(warnings.at(-1), '服务器错误 500 fixture');
+});
+
 test('上报失败不递归或重试风暴，后续交互重送；登出后不收集', async () => {
   const f = fixture();
   f.feedback.installDailyFeedback();

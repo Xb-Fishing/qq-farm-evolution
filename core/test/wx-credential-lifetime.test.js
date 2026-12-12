@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { WxLoginService } = require('../src/services/wx-login/service');
-const { isDefinitiveWxCredentialError } = require('../src/services/wx-login-adapter');
+const { isDefinitiveWxCredentialError, shouldRefreshWxCredentialForCodeError } = require('../src/services/wx-login-adapter');
 
 function jsonResponse(value) {
   return new Response(JSON.stringify(value), {
@@ -158,5 +158,32 @@ test('code=-101 凭据兑换被拒按 definitive 处理，-1 结构异常不受�
     assert.equal(isDefinitiveWxCredentialError('获取 Code 失败: WeChat login_buffer failed: code=-101 credential response rejected（自动续期失败，请重新扫码登录）'), true);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('微信错误码必须完整匹配，不能因较长或符号不同的编号停用凭据', async () => {
+  const previous = globalThis.fetch;
+  try {
+    for (const code of [140030, 400309, -40030, 420071, 942007, -42007, -1090, -40188, 401881, -1018]) {
+      globalThis.fetch = async () => jsonResponse({ code });
+      await assert.rejects(new WxLoginService().refreshLoginBuffer({
+        openid: 'openid-fixture', accesstoken: 'a1', refreshtoken: 'r1', cookies: new Map(),
+      }), error => {
+        assert.equal(error.wxCode, code);
+        assert.equal(isDefinitiveWxCredentialError(error.message), false, error.message);
+        assert.equal(shouldRefreshWxCredentialForCodeError(error.message), false, error.message);
+        return true;
+      });
+    }
+    for (const text of ['code=40030', 'error [42007]', '错误码40188。']) {
+      assert.equal(isDefinitiveWxCredentialError(text), true, text);
+      assert.equal(shouldRefreshWxCredentialForCodeError(text), true, text);
+    }
+    for (const text of ['code=40030.5', 'abc42007', 'refresh_token code=-1099', 'xcode=-101 credential response rejected']) {
+      assert.equal(isDefinitiveWxCredentialError(text), false, text);
+      assert.equal(shouldRefreshWxCredentialForCodeError(text), false, text);
+    }
+  } finally {
+    globalThis.fetch = previous;
   }
 });

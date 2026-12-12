@@ -103,6 +103,13 @@ function compileSfcModule(absPath, resolve) {
       target = path.resolve(path.dirname(absPath), spec);
     if (spec === '@/components/activity/MilkTeaActivityPanel.vue') target = path.join(__dirname, 'fixtures/MilkTeaActivityPanel.vue');
     if (spec === '@/components/settings/MilkTeaAutomationSettings.vue') target = path.join(__dirname, 'fixtures/MilkTeaAutomationSettings.vue');
+    // Only the historical Muge page contains this sibling. A live import must
+    // still fail if the retired component accidentally comes back.
+    const retiredPanel = path.join(__dirname, 'fixtures/retired-sweet-potato/SweetPotatoActivityPanel.vue');
+    if (absPath === path.join(__dirname, 'fixtures/RetiredMugeActivityPage.vue')
+      && spec === '@/components/activity/SweetPotatoActivityPanel.vue') target = retiredPanel;
+    if (absPath === retiredPanel && ['./SweetPotatoTrades.vue', './SweetPotatoAutomation.vue'].includes(spec))
+      return { __esModule: true, default: { render: () => null } };
     if (target) {
       if (fs.existsSync(target) && target.endsWith('.vue')) {
         const child = { exports: {} };
@@ -387,7 +394,7 @@ if (require.main === module) {
 if (require.main === module) test('历史奶茶：夹具写边界：越界零创建零写，合法可写；权限选择真实不同值并恢复', () => {
   const count = { mkdir:0, write:0 };
   const write = (target, content) => { const dest=assertWriteInsidePrivateDir(target); count.mkdir++;fs.mkdirSync(path.dirname(dest),{recursive:true});count.write++;fs.writeFileSync(dest,content); };
-  const source=CANDIDATE_SOURCES[0], before=fingerprintOf(source);
+  const source=CANDIDATE_SOURCES[0]; const before=fingerprintOf(source);
   assert.throws(()=>write(source,'bad'),/越界/);assert.deepEqual(count,{mkdir:0,write:0});assert.deepEqual(fingerprintOf(source),before);
   const dest=path.join(privateDir,'guarded','valid.txt');write(dest,'fixture');assert.deepEqual(count,{mkdir:1,write:1});assert.equal(fs.readFileSync(dest,'utf8'),'fixture');
   const original=fs.statSync(dest).mode & 0o777;const changed=original === 0o600 ? 0o640 : 0o600;

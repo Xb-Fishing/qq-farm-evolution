@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createSweetPotatoAutomation } = require('../src/services/sweet-potato-automation');
+const { createSweetPotatoAutomation } = require('./fixtures/retired-sweet-potato/sweet-potato-automation');
 
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-sweet-potato-auto-'));

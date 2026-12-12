@@ -10,8 +10,8 @@ const testData = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-farm-sweet-potato-tra
 process.env.FARM_DATA_DIR = testData;
 test.after(() => fs.rmSync(testData, { recursive: true, force: true }));
 
-const { getRoot, loadProto } = require('../src/utils/proto');
-const { createSweetPotatoAutomation } = require('../src/services/sweet-potato-automation');
+const { Root } = require('protobufjs');
+const { createSweetPotatoAutomation } = require('./fixtures/retired-sweet-potato/sweet-potato-automation');
 
 test('regular and golden crops are mapped and event currencies stay out of automatic sales', () => {
   const config = require('../src/config/gameConfig');
@@ -30,9 +30,11 @@ test('regular and golden crops are mapped and event currencies stay out of autom
   }
 });
 
+const fixtures = path.join(__dirname, 'fixtures/retired-sweet-potato');
+const tradeRoot = new Root().loadSync(path.join(fixtures, 'sweet-potato-trade.proto'), { keepCase: true });
+
 async function fixture() {
-  await loadProto();
-  const type = suffix => getRoot().lookupType(`gamepb.activitypb.sweetpotato.${suffix}`);
+  const type = suffix => tradeRoot.lookupType(`gamepb.activitypb.sweetpotato.${suffix}`);
   const calls = [];
   const state = {
     available: true, seedsClaimed: false, shared: false, pendingDividend: 19,
@@ -47,7 +49,7 @@ async function fixture() {
     97: { catalog: { rows: [{ index: 10, unit_price: 7000, limit: 3 }] } },
     99: { dividend: { amount: 19, balance: 7019 } },
   };
-  const filename = path.resolve(__dirname, '../src/services/sweet-potato-trade.js');
+  const filename = path.join(fixtures, 'sweet-potato-trade.js');
   const realRequire = createRequire(filename);
   const context = { exports: {} };
   const shareJournal = path.join(fs.mkdtempSync(path.join(testData, 'account-')), 'share.json');
@@ -61,7 +63,7 @@ async function fixture() {
       },
       sweetPotatoOutsideWindow: () => !state.available,
     },
-    '../utils/network': {
+    '../../../src/utils/network': {
       getUserState: () => ({ gid: 42 }),
       sendMsgAsync: async (service, method, bytes, timeout) => {
         assert.equal(service, 'gamepb.activitypb.ActivityService');
@@ -75,7 +77,7 @@ async function fixture() {
         return { body };
       },
     },
-    './warehouse': {
+    '../../../src/services/warehouse': {
       getBag: async () => {
         state.bagReads++;
         return [{ id: 1032, count: 2 }, { id: 1033, count: 7000 }];
@@ -83,7 +85,7 @@ async function fixture() {
       getBagItems: bag => bag,
       invalidatePanelBagCache: () => {},
     },
-    './friend-api': {
+    '../../../src/services/friend-api': {
       getAllFriends: async (_forceRefresh, observe, requestTimeout) => {
         requestTimeout?.();
         state.rosterReads++;
@@ -95,10 +97,10 @@ async function fixture() {
     './sweet-potato-automation': {
       guardSweetPotatoShopShare: (...args) => createSweetPotatoAutomation({ file: () => shareJournal }).guardShopShare(...args),
     },
-    '../utils/utils': { log: () => {}, sleep: async ms => { state.now += ms; } },
+    '../../../src/utils/utils': { log: () => {}, sleep: async ms => { state.now += ms; } },
   };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
-    Buffer,
+    Buffer, __dirname: fixtures,
     Date: class extends Date { static now() { return state.now; } },
     module: context,
     require: name => Object.hasOwn(overrides, name) ? overrides[name] : realRequire(name),
@@ -210,7 +212,7 @@ test('comparison stops on a general service denial, retaining earlier eligible q
 
 test('successive comparison batches reuse same-scope evidence and can reach past eight shops', async () => {
   const f = await fixture();
-  const ref = gid => ({ activityId: 2026111708, gid, shareKey: 'fixture-' + gid });
+  const ref = gid => ({ activityId: 2026111708, gid, shareKey: `fixture-${  gid}` });
   f.state.friends = Array.from({ length: 11 }, (_, index) => 43 + index);
   f.state.responseFor = ({ quote }) => ({
     quote: { accepts_sales: true, price: { base: Number(quote.shop), remaining: 10, shop: { owner: quote.shop } } },
@@ -256,7 +258,7 @@ test('budget pause resumes at the unqueried code and retains distinct codes for 
 
 test('partial friend results remain usable and a replaced connection cannot resume a comparison', async () => {
   const f = await fixture();
-  const ref = gid => ({ activityId: 2026111708, gid, shareKey: 'fixture-' + gid });
+  const ref = gid => ({ activityId: 2026111708, gid, shareKey: `fixture-${  gid}` });
   f.state.partial = true;
   f.state.responseFor = ({ quote }) => ({
     quote: { accepts_sales: true, price: { base: 200, remaining: 10, shop: { owner: quote.shop } } },

@@ -7,12 +7,12 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
-const temp = fs.realpathSync(os.tmpdir()), prefix = path.resolve(temp, 'farm-ranch-items-');
+const temp = fs.realpathSync(os.tmpdir()); const prefix = path.resolve(temp, 'farm-ranch-items-');
 assert.equal(path.dirname(prefix), temp);
-const data = fs.mkdtempSync(prefix), old = process.env.FARM_DATA_DIR;
+const data = fs.mkdtempSync(prefix); const old = process.env.FARM_DATA_DIR;
 process.env.FARM_DATA_DIR = data;
 const savedOverrides = Object.fromEntries(['FARM_LOG_DIR', 'FARM_PRIVATE_CONFIG_FILE', 'FARM_ACCOUNT_ID'].map(key => [key, process.env[key]]));
-const fixtureLogDir = path.resolve(data, 'logs'), fixtureConfig = path.resolve(data, 'private-config.json');
+const fixtureLogDir = path.resolve(data, 'logs'); const fixtureConfig = path.resolve(data, 'private-config.json');
 assert.equal(path.dirname(fixtureLogDir), path.resolve(data)); assert.equal(path.dirname(fixtureConfig), path.resolve(data));
 process.env.FARM_LOG_DIR = fixtureLogDir; process.env.FARM_PRIVATE_CONFIG_FILE = fixtureConfig; process.env.FARM_ACCOUNT_ID = 'synthetic-qq-fixture';
 const config = require('../src/config/gameConfig');
@@ -31,6 +31,7 @@ test.after(() => {
   assert.equal(path.dirname(path.resolve(data)), temp); fs.rmSync(data, { recursive: true, force: true });
 });
 const rows = [[1007, '金券', 102], [1102, '牧场经验', 3], [3003, '动物普通收藏点', 12]];
+const recentRewards = [[1065004, '巨大小兔崽', 107], [2065005, '巨大火鸡', 106]];
 const pinecone = {
   id: 1008,
   file: '1008_ranch_pinecone.png',
@@ -38,7 +39,7 @@ const pinecone = {
 };
 function fixture(t, items) {
   const paths = ['../src/utils/network', '../src/models/store', '../src/services/warehouse'].map(require.resolve);
-  const saved = paths.map(p => [p, require.cache[p]]), calls = [];
+  const saved = paths.map(p => [p, require.cache[p]]); const calls = [];
   const store = require('../src/models/store');
   require.cache[paths[0]] = { exports: { networkEvents: new EventEmitter(), getWs: () => 'synthetic-open-connection', isConnected: () => true, getUserState: () => ({ level: 200, gold: 0 }),
     sendMsgAsync: async (_service, method) => { calls.push(method); assert.equal(method, 'Bag', 'metadata must never authorize Sell'); return { body: types.BagReply.encode({ item_bag: { items } }).finish() }; },
@@ -60,6 +61,32 @@ test('real BagReply now names reviewed ranch inventory without seed gaps; unknow
   }
   assert.deepEqual(f.warehouse.getBagSeedsFromItems(items), []); assert.deepEqual(bag.seedRecognition.issues, []);
   assert.deepEqual(auditBagSeedCoverage([...items, { id: 987654321, count: 1 }], []).issues, [{ itemId: 987654321, kind: 'unclassified_item' }]);
+});
+test('recent ranch rewards have their own images without adding ordinary bag operations', async t => {
+  const stacks = recentRewards.map(([id], index) => ({ id, uid: 901 + index, count: 3 }));
+  const { warehouse, calls } = fixture(t, stacks);
+  const bag = await warehouse.getBagDetail();
+  for (const [id, name, type] of recentRewards) {
+    const registered = require('../src/gameConfig/seed_images_named/client-item-icons.json').rows.find(row => row.id === id);
+    const image = `/game-config/seed_images_named/${id}_official.png`;
+    assert.deepEqual(itemDto({ id, count: '3' }), { id: String(id), count: '3', name, image });
+    const row = bag.items.find(item => item.id === id);
+    assert.equal(row.name, name);
+    assert.equal(row.itemType, type);
+    assert.equal(row.image, image);
+    assert.equal(row.sellable, false);
+    assert.equal(row.usable, false);
+    assert.equal(config.getPlantBySeedId(id), undefined);
+    assert.equal(config.getPlantByFruitId(id), undefined);
+    const bytes = fs.readFileSync(path.join(__dirname, '../src/gameConfig/seed_images_named', registered.file));
+    assert.deepEqual(pngResourceInfo(bytes, { runtimeTerms: [] }), { width: 100, height: 100 });
+    assert.equal(crypto.createHash('sha256').update(bytes).digest('hex'), registered.sha256);
+  }
+  assert.deepEqual(bag.seedRecognition.issues, []);
+  assert.deepEqual(warehouse.getBagSeedsFromItems(bag.originalItems), []);
+  assert.deepEqual(calls.splice(0), ['Bag']);
+  await warehouse.sellAllFruits();
+  assert.deepEqual(calls.splice(0), ['Bag']);
 });
 test('real BagReply recognizes ranch pinecones without planting, selling or using them', async t => {
   const { id, file } = pinecone;
@@ -119,7 +146,8 @@ test('encoded BagReply and ranch DTO resolve reviewed rewards with exact counts 
     [80031, '有机罐头（1小时）', 109], [80032, '有机罐头（4小时）', 109],
     [80033, '有机罐头（8小时）', 109], [80034, '有机罐头（12小时）', 109],
     [1065002, '巨大鸭蛋', 107], [2065002, '巨大鸭', 106], [401008, '牧歌初启铭牌', 10],
-    [1065003, '巨大鹅蛋', 107], [2065003, '巨大鹅', 106], [1065010, '巨大鼹鼠崽', 107],
+    [1065003, '巨大鹅蛋', 107], [2065003, '巨大鹅', 106],
+    [1065006, '巨大天竺鼠崽', 107], [1065010, '巨大鼹鼠崽', 107],
   ];
   const unknown = { id: 987654321, uid: 9000, count: 2 };
   const stacks = rewards.map(([id], index) => ({ id, uid: 8500 + index, count: index + 5 }));
@@ -257,7 +285,7 @@ test('real static HTTP delivers mapped ranch PNGs with the reviewed content type
   app.use('/game-config', require('express').static(path.join(__dirname, '../src/gameConfig')));
   const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-  for (const id of [...rows.map(([id]) => id), pinecone.id]) {
+  for (const id of [...rows, ...recentRewards].map(([id]) => id).concat(pinecone.id)) {
     const response = await new Promise((resolve, reject) => {
       http.get({ host: '127.0.0.1', port: server.address().port, path: config.getItemImageById(id) }, res => {
         const chunks = []; res.on('data', bytes => chunks.push(bytes));
@@ -265,7 +293,10 @@ test('real static HTTP delivers mapped ranch PNGs with the reviewed content type
       }).on('error', reject);
     });
     assert.equal(response.status, 200); assert.equal(response.contentType, 'image/png');
-    assert.equal(crypto.createHash('sha256').update(response.bytes).digest('hex'), sources.reviewedResources.find(row => row.itemId === id).sha256);
+    const asset = sources.reviewedResources.find(row => row.itemId === id)
+      || require('../src/gameConfig/seed_images_named/client-item-icons.json').rows.find(row => row.id === id);
+    assert.ok(asset, `unregistered ranch image for ${id}`);
+    assert.equal(crypto.createHash('sha256').update(response.bytes).digest('hex'), asset.sha256);
   }
 });
 test('real automatic sale entry retains all three items and pasture feed even with selling enabled', async t => {

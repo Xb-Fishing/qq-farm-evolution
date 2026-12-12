@@ -311,7 +311,7 @@ test('扫码失败阶段只记录固定原因，不记录凭据或身份原文',
   const marker = ['private', 'fixture', 'value'].join('-');
   load('controllers/admin-proxy-routes.js', {
     'node-fetch': async () => { throw new Error('Unexpected network'); },
-    '../services/wx-login-adapter': { checkQR: async () => ({ Success: false, Message: `timeout ${marker}` }) },
+    '../services/wx-login-adapter': { ...require('../src/services/wx-login-adapter'), checkQR: async () => ({ Success: false, Message: `timeout ${marker}` }) },
   }, { process: { env: {} } }).registerAdminProxyRoutes({
     app: { post: (_route, fn) => { handler = fn; } },
     logger: { info() {}, error() {}, warn: (message, meta) => events.push({ message, meta }) },

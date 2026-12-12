@@ -1,0 +1,236 @@
+'use strict';
+
+const { test, after } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { WEB, vue, compileSfcModule, render, makeNode, textOf, buttonsOf, click, flush, apiMock, findAll, deferred,
+  fingerprintOf } = require('./activity-availability.test');
+
+const files = ['components/activity/PetTravelPanel.vue', 'components/activity/TravelRewards.vue', 'composables/useGamePanel.ts']
+  .map(file => path.join(WEB, 'src', file));
+const before = files.map(fingerprintOf);
+after(() => { assert.deepEqual(files.map(fingerprintOf), before); });
+const response = data => ({ data: { ok: true, data } });
+const button = (root, label) => buttonsOf(root).find(node => textOf(node).trim() === label);
+function panel() {
+  return {
+    policy: { smart: false, dailyGold: 0, autoRewards: false, autoDepart: false, autoClaim: false, count: 1,
+      dogId: 0, foodId: 0, toyId: 0 },
+    revision: 'first', spent: 0,
+    travel: {
+      now: 1797057000, stage: 'home', stamp: 'first', level: 2, exp: '0', guardKnown: true, canStart: true,
+      dogs: [{ id: 1, name: '牧羊犬', state: 'idle' }], toys: [{ id: 70110000, name: '绣花', count: 2 }],
+      foods: [{ id: 8010011, name: '宠物香肠', count: 3, unlocked: true, destination: '成都' }],
+      plan: { reason: '规划行程', foodId: 8010011, toyId: 70110000 },
+      reviews: [], letters: [], stops: [], luggage: [], starterItems: [], companions: [],
+      progress: {
+        cities: 0, cards: 5, bookReady: 1, passReady: 1,
+        album: { status: 'available', tiers: [5, 10, 20, 30, 40].map((target, i) => ({ id: i + 1, target, status: i ? 'locked' : 'ready' })) },
+        pass: { status: 'available', starts: 1796954400, ends: 1799510399, level: 2, score: '0', tiers: [
+          { id: 1, status: 'claimed', rewards: [] }, { id: 2, status: 'ready', rewards: [{ name: '点券', count: '20' }] },
+        ] },
+      },
+    },
+  };
+}
+
+function mount(t, api) {
+  const account = vue.ref('one');
+  const root = makeNode('root');
+  // Render actual controls and dialogs. Only the CSS transition needs a browser.
+  const runtime = { ...vue, Transition: (_props, { slots }) => slots.default?.() };
+  const Parent = compileSfcModule(files[0], spec => {
+    if (spec === 'vue') return runtime;
+    if (spec === '@/api') return { __esModule: true, default: api.instance };
+  });
+  render(vue.h({ setup: () => () => vue.h(Parent, { key: account.value, accountId: account.value }) }), root);
+  t.after(() => render(null, root));
+  async function press(label) {
+    const target = button(root, label);
+    assert.ok(target, label);
+    assert.ok(!target.props.disabled, `${label} is enabled`);
+    click(target);
+    await flush();
+  }
+  return { root, account, press };
+}
+
+test('a free claim renders actual tiers, sends only a stamp and action, and prevents duplicate submissions', async t => {
+  const api = apiMock();
+  const load = deferred();
+  const submit = deferred();
+  api.setGet(() => load.promise);
+  api.setPost(() => submit.promise);
+  const { root, press } = mount(t, api);
+  await vue.nextTick();
+  assert.match(textOf(root), /正在读取行程/);
+  assert.equal(api.calls.get.length, 1);
+  const data = panel();
+  load.resolve(response(data));
+  await flush();
+  const text = textOf(root);
+  for (const pattern of [/川蜀纪行/, /纪行积分\s*0/, /北京时间/, /已领取/, /点券\s*×\s*20/, /40 张/, /未达标/])
+    assert.match(text, pattern);
+  await press('领取免费档');
+  const second = button(root, '领取免费档');
+  assert.equal(second.props.disabled, true);
+  click(second);
+  assert.deepEqual(api.calls.post, [{ url: '/api/activity/pet-travel/action', accountId: 'one', body: { stamp: 'first', action: 'pass' } }]);
+  const updated = panel();
+  updated.travel.progress.passReady = 0;
+  updated.travel.progress.pass.tiers[1].status = 'claimed';
+  updated.travel.stamp = 'second';
+  submit.resolve(response({ ...updated, message: '已领取纪行奖励' }));
+  await flush();
+  assert.equal(button(root, '领取免费档'), undefined);
+  assert.match(textOf(root), /已领取纪行奖励/);
+  api.setPost(() => response({ ...updated, failed: true, message: '领取条件已变化' }));
+  await press('领取 5 张奖励');
+  assert.deepEqual(api.calls.post.at(-1).body, { action: 'album', stamp: 'second' });
+  assert.match(textOf(root), /领取条件已变化/);
+});
+
+test('unlisted, failed, pending, ending, expired and incomplete rewards cannot show active controls', async t => {
+  const api = apiMock();
+  const data = panel();
+  api.setGet(() => response(structuredClone(data)));
+  const { root, press } = mount(t, api);
+  await flush();
+  const { pass, album } = data.travel.progress;
+  album.status = 'review';
+  for (const [status, reason] of [['error', /读取失败/], ['unlisted', /未下发/], ['cooldown', /暂未允许/],
+    ['review', /核对领取/], ['syncing', /已领档位仍在同步/]]) {
+    pass.status = status;
+    await press('刷新行程');
+    assert.match(textOf(root), reason);
+    assert.equal(button(root, '领取免费档'), undefined);
+    assert.equal(button(root, '领取 5 张奖励'), undefined);
+  }
+  pass.status = 'available';
+  pass.ends = data.travel.now + 30;
+  await press('刷新行程');
+  assert.match(textOf(root), /临近结束/);
+  assert.doesNotMatch(textOf(root), /档免费奖励可领/);
+  assert.equal(button(root, '领取免费档'), undefined);
+  pass.ends = data.travel.now;
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /川蜀纪行/);
+  delete pass.ends;
+  pass.tiers = [];
+  await press('刷新行程');
+  assert.equal(button(root, '领取免费档'), undefined);
+  assert.equal(api.calls.post.length, 0);
+});
+
+test('read and diary errors differ from emptiness, stale panels cannot write, a refresh restores the panel', async t => {
+  const api = apiMock();
+  api.setGet(() => response(panel()));
+  const { root, press } = mount(t, api);
+  await flush();
+  api.setGet(() => response({ entries: [] }));
+  await press('游历日记');
+  assert.match(textOf(root), /暂无游历日记/);
+  api.setGet(() => ({ data: { ok: false, error: '未能读取日记' } }));
+  await press('游历日记');
+  assert.match(textOf(root), /未能读取日记/);
+  assert.doesNotMatch(textOf(root), /暂无游历日记/);
+  await press('行程与行囊');
+  api.setGet(() => response({}));
+  await press('刷新行程');
+  assert.match(textOf(root), /状态不完整/);
+  assert.equal(button(root, '领取免费档').props.disabled, true);
+  api.setGet(() => response(panel()));
+  await press('刷新行程');
+  assert.ok(!button(root, '领取免费档').props.disabled);
+  assert.equal(api.calls.post.length, 0);
+});
+
+test('switching accounts and unmounting cancels an in-flight request and rejects a changed final dispatch header', async t => {
+  const api = apiMock();
+  let config;
+  const pending = deferred();
+  api.setGet(() => response(panel()));
+  api.setPost((_url, _body, settings) => { config = settings; return pending.promise; });
+  const { root, press, account } = mount(t, api);
+  await flush();
+  await press('领取免费档');
+  const transform = config.transformRequest[0];
+  assert.throws(() => transform({}, { 'x-account-id': 'two' }), /账号已变化/);
+  const headers = { 'x-account-id': 'one' };
+  assert.equal(transform({ action: 'pass' }, headers), JSON.stringify({ action: 'pass' }));
+  assert.equal(headers['Content-Type'], 'application/json');
+  api.setGet(() => response({ ...panel(), unavailable: true, travel: undefined, notice: '尚未开放游历' }));
+  account.value = 'two';
+  await flush();
+  assert.equal(config.signal.aborted, true);
+  assert.throws(() => transform({}, headers), /账号已变化/);
+  pending.resolve(response({ ...panel(), message: '旧账号领取结果' }));
+  await flush();
+  assert.equal(api.calls.get.at(-1).accountId, 'two');
+  assert.match(textOf(root), /尚未开放游历/);
+  assert.doesNotMatch(textOf(root), /旧账号领取结果|领取免费档/);
+  const late = deferred();
+  let signal;
+  api.setGet((_url, settings) => { signal = settings.signal; return late.promise; });
+  await press('刷新行程');
+  render(null, root);
+  assert.equal(signal.aborted, true);
+  late.resolve(response(panel()));
+  await flush();
+  assert.equal(textOf(root), '');
+});
+
+test('smart spending needs confirmation and free-only settings survive refresh without enabling departure', async t => {
+  const api = apiMock();
+  const data = panel();
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = body.policy;
+    data.revision = 'second';
+    return response({ policy: body.policy, revision: data.revision, spent: 0 });
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('开启智能托管');
+  assert.equal(api.calls.post.length, 0);
+  assert.match(textOf(root), /仅用现有库存/);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+  await press('托管设置');
+  const free = findAll(root, node => node.tag === 'label' && textOf(node).includes('自动领取图册奖励'))[0];
+  const input = findAll(free, node => node.tag === 'input')[0];
+  input.props['onUpdate:modelValue'](true);
+  await flush();
+  await press('刷新行程');
+  await press('保存游历设置');
+  const saved = api.calls.post[0];
+  assert.equal(saved.accountId, 'one');
+  assert.equal(saved.url, '/api/activity/pet-travel/policy');
+  assert.equal(saved.body.policy.autoRewards, true);
+  assert.equal(saved.body.policy.smart || saved.body.policy.autoClaim || saved.body.policy.autoDepart, false);
+  await press('行程与行囊');
+  assert.match(textOf(root), /已开启自动领取/);
+  await press('开启智能托管');
+  await press('确定');
+  assert.equal(api.calls.post.at(-1).body.revision, 'second');
+  assert.equal(api.calls.post.at(-1).body.policy.smart, true);
+  assert.equal(api.calls.post.at(-1).body.acceptGold, false);
+});
+
+test('a user choice of no toy survives refresh and is respected by departure confirmation', async t => {
+  const api = apiMock();
+  api.setGet(() => response(panel()));
+  const { root, press } = mount(t, api);
+  await flush();
+  const selects = findAll(root, n => n.tag === 'select');
+  const toy = selects.find(n => textOf(n).includes('不带玩具'));
+  toy.props['onUpdate:modelValue'](0);
+  await flush();
+  await press('刷新行程');
+  await press('出发游历');
+  const modal = findAll(root, n => n.props.role === 'dialog')[0];
+  assert.match(textOf(modal), /目标成都/);
+  assert.doesNotMatch(textOf(modal), /绣花|熊猫基地/);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+});

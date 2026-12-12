@@ -130,6 +130,7 @@ function loadWarehouseFixture() {
       return route();
     },
     networkEvents: { on: () => {}, off: () => {} },
+    isConnected: () => true, getWs: () => 'fixture-socket',
     getUserState: () => ({ gold: 0, exp: 0 }),
   });
   require.cache[protoPath] = mockModule(protoPath, { types });
@@ -546,7 +547,7 @@ test('启动窗口连续拒绝后：协议发布+登录+连接就绪即可成功
 
 // ==================== 4. 就绪后的真实失败：500 与原失败语义保留 ====================
 
-test('就绪后上游传输失败仍为 500 + 原分类，60s 冷却内零新增上游且不降级为 not_ready', { timeout: 5000 }, async () => {
+test('就绪后上游传输失败仍为 500，随后 60s 冷却不重复计为故障', { timeout: 5000 }, async () => {
   const fixture = loadWarehouseFixture();
   fixture.publishProtocols();
   fixture.transport.routes.Bag = () => { throw new Error('upstream transport down'); };
@@ -564,18 +565,18 @@ test('就绪后上游传输失败仍为 500 + 原分类，60s 冷却内零新增
     assert.equal(failedEntries.length, 1);
     assert.equal(failedEntries[0].reason, 'unknown', '无关键字错误保持 unknown 分类');
 
-    // 60s 失败冷却：冷却提示同样 500（不按「冷却」关键词降级），零新增上游
+    // 已报告首个真实失败。冷却中返回暂缓状态，零新增上游。
     for (let i = 0; i < 3; i += 1) {
       const cooldown = await chain.readBag();
-      assert.equal(cooldown.statusCode, 500, `冷却读取 #${i + 1} 保持 500`);
+      assert.equal(cooldown.statusCode, 409);
+      assert.equal(cooldown.payload.code, 'PANEL_READ_COOLDOWN');
       assert.equal(cooldown.payload.ok, false);
       assert.match(cooldown.payload.error, /背包读取冷却中/);
     }
     assert.equal(fixture.transport.calls.length, 1, '冷却期内零新增上游');
-    const cooldownEntries = chain.feedback.entries.filter(e => e.outcome === 'failed');
-    assert.equal(cooldownEntries.length, 4, '冷却拒绝同样入反馈');
-    assert.ok(cooldownEntries.every(e => e.reason !== 'not_ready'),
-      '冷却拒绝不得被分类为 not_ready');
+    const outcomes = chain.feedback.entries.map(entry => [entry.httpStatus, entry.outcome]);
+    assert.deepEqual(outcomes, [[500, 'failed'], [409, 'rejected'], [409, 'rejected'], [409, 'rejected']],
+      '保留每次读取的审计记录，只有首次上游调用失败');
 
     // 空转时间推移不产生后台重试；冷却到期允许一次新读取
     clock.advance(30_000);
@@ -610,7 +611,8 @@ test('就绪后解码失败仍为 500，同样进入 60s 冷却且零额外上�
 
     clock.advance(59_999);
     const cooldown = await chain.readBagSeeds();
-    assert.equal(cooldown.statusCode, 500, '解码失败后的冷却拒绝保持 500');
+    assert.equal(cooldown.statusCode, 409);
+    assert.equal(cooldown.payload.code, 'PANEL_READ_COOLDOWN');
     assert.match(cooldown.payload.error, /背包读取冷却中/);
     assert.equal(fixture.transport.calls.length, 1, '冷却期内零新增上游');
     assert.deepEqual(chain.leftoverApiTimers(), [], '无遗留超时任务');
@@ -665,7 +667,7 @@ test('sendProviderError 只逐字接受固定就绪拒绝：既有预期错误�
     '账号未就绪(未登录或连接未打开)，请稍后重试',          // 半角括号
     '账号未就绪（未登录或连接未打开），请稍后再试',          // 尾字不同
     '账号未就绪，请稍后重试',                              // 概括变体
-    '背包读取冷却中，请稍后再试',                          // 失败冷却不得降级
+    '背包读取冷却中，请稍后再试。',                        // 非精确冷却提示
     'upstream transport down',                          // 真实上游失败
   ]) {
     const result = run(message);

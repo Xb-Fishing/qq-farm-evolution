@@ -176,7 +176,7 @@ function makeHarness(t, options = {}) {
     'services/friend-self-echo': { recordLandsBaseline: () => {} },
   })) overrides.set(path.join(root, 'core/src', `${rel  }.js`), exp);
   const modules = new Map();
-  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
+  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
   function load(file) {
     if (overrides.has(file)) return overrides.get(file);
     if (modules.has(file)) return modules.get(file).exports;
@@ -232,7 +232,7 @@ test('QQ manual reads aggregate independent refusals and stop without fallback a
   h.state.known = Array.from({ length: 70 }, (_, i) => 82001 + i);
   for (let i = 0; i < 4; i++) { await assert.rejects(h.api.getAllFriends(), { isGovernedRejection: true }); h.clock.now += 100; }
   assert.equal(h.state.attempts.length, 4, 'each manual read stops at the refused page');
-  assert.deepEqual(h.state.attempts.map(r => r.method), Array(4).fill('GetGameFriends'));
+  assert.deepEqual(h.state.attempts.map(r => r.method), Array.from({ length: 4 }, () => 'GetGameFriends'));
   assert.equal(h.state.logs.filter(r => r.warn).length, 1, 'QQ batch refusals share one bounded signature');
 });
 

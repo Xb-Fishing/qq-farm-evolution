@@ -22,7 +22,7 @@ const ROOT = 2026110100;
 const MAIN = 2026110101;
 const NOW = 2_000_000_000;
 function fixture(t) {
-  const paths = ['../src/utils/network', '../src/services/warehouse', '../src/services/activity', '../src/services/milk-tea-activity'].map(name => require.resolve(name));
+  const paths = ['../src/utils/network', '../src/services/bag-reader', '../src/services/activity', '../src/services/milk-tea-activity'].map(name => require.resolve(name));
   const saved = paths.map(file => [file, require.cache[file]]);
   const counts = { list: 0, group: 0, bag: 0, commands: [] };
   const clock = { now: NOW };

@@ -1,0 +1,131 @@
+syntax = "proto3";
+
+package gamepb.activitypb.sweetpotato;
+
+// Preserve explicit scalar defaults as the historical shared loader did.
+
+message ShopRef {
+    optional int64 activity_id = 1;
+    optional int64 gid = 2;
+    optional string share_key = 3;
+}
+
+message TradeRequest {
+    optional int64 id = 1;
+    optional int32 command = 2;
+    message Empty {}
+    message Quote {
+        optional int64 shop = 1;
+        ShopRef shop_ref = 2;
+    }
+    message Sale {
+        optional int64 shop = 1;
+        optional int64 count = 2;
+        ShopRef shop_ref = 3;
+    }
+    message Exchange {
+        optional int64 index = 1;
+        optional int64 count = 2;
+    }
+    Empty seeds = 191;
+    Quote quote = 192;
+    Sale sale = 193;
+    Empty records = 195;
+    Exchange exchange = 196;
+    Empty catalog = 197;
+    Empty share = 198;
+    Empty dividend = 199;
+}
+
+message Grant {
+    optional int64 item_id = 1;
+    optional int64 count = 2;
+}
+
+message TradeReply {
+    optional int64 id = 1;
+    optional int32 command = 2;
+    message Seeds { Grant grant = 1; }
+    message Quote {
+        message Shop {
+            optional int64 owner = 1;
+            optional string name = 2;
+        }
+        message Price {
+            optional int64 base = 1;
+            optional int64 bonus = 2;
+            optional int64 remaining = 3;
+            Shop shop = 4;
+        }
+        Price price = 1;
+        optional bool accepts_sales = 2;
+    }
+    message Sale {
+        optional int64 count = 1;
+        optional int64 unit_price = 2;
+        optional int64 proceeds = 3;
+        optional int64 balance = 5;
+    }
+    message Records {
+        message Row {
+            optional int64 time = 1;
+            optional int64 count = 3;
+            optional int64 proceeds = 4;
+            optional string seller = 6;
+            optional int64 dividend = 9;
+        }
+        repeated Row rows = 1;
+    }
+    message Exchange {
+        optional int64 unit_price = 1;
+        Grant grant = 2;
+        optional int64 balance = 3;
+    }
+    message Catalog {
+        message Row {
+            optional int64 index = 1;
+            optional int64 unit_price = 2;
+            optional int64 state = 3;
+            optional int64 limit = 4;
+        }
+        repeated Row rows = 1;
+        optional int64 balance = 2;
+    }
+    message Share {
+        message OwnShop {
+            optional int64 owner = 1;
+            ShopRef shop_ref = 5;
+        }
+        Grant grant = 1;
+        optional int64 price = 2;
+        OwnShop shop = 4;
+    }
+    message Dividend {
+        optional int64 amount = 1;
+        optional int64 balance = 4;
+    }
+    Seeds seeds = 191;
+    Quote quote = 192;
+    Sale sale = 193;
+    Records records = 195;
+    Exchange exchange = 196;
+    Catalog catalog = 197;
+    Share share = 198;
+    Dividend dividend = 199;
+}
+
+// Historical ActivityNode extension, decoded only from the old fixture's
+// raw group. Keep field presence for real zero balances and empty claims.
+message SweetPotatoClaims {
+    optional bool seeds_claimed = 1;
+    optional bool shared = 2;
+}
+
+message SweetPotatoState {
+    SweetPotatoClaims claims = 1;
+    optional int64 coin_balance = 3;
+    optional int64 base_price = 5;
+    optional int64 critical_bonus = 6;
+    optional int64 received_count = 7;
+    optional int64 pending_dividend = 11;
+}

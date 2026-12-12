@@ -22,6 +22,7 @@ const { sendMsgAsync } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { log, toNum } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
+const { summarizeRewards } = require('./item-amounts');
 const fs = require('node:fs');
 const path = require('node:path');
 const { getDataFile } = require('../config/runtime-paths');
@@ -91,31 +92,6 @@ function markDoneToday(date = getDateKey()) {
 
 function isDoneToday() {
   return doneDateKey === getDateKey();
-}
-
-// ---- 奖励摘要 ----
-// 1001→金币, 1002→经验, 500→点券
-
-function getRewardSummary(items) {
-  const list = Array.isArray(items) ? items : [];
-  const parts = [];
-  for (const item of list) {
-    const id = toNum(item.id);
-    const count = toNum(item.count);
-    if (count <= 0) continue;
-    if (id === 1001 || id === 500001) {
-      parts.push(`金币${count}`);
-    } else if (id === 1002 || id === 500002) {
-      parts.push(`经验${count}`);
-    } else if (id === 500) {
-      parts.push(`点券${count}`);
-    } else {
-      const info = getItemById(id);
-      const name = info && info.name ? String(info.name) : '未知物品';
-      parts.push(`${name}x${count}`);
-    }
-  }
-  return parts.join('/');
 }
 
 /**
@@ -203,7 +179,7 @@ async function performDailyShare(force = false) {
       });
       return false;
     }
-    const summary = getRewardSummary(items);
+    const summary = summarizeRewards(items, getItemById, 500);
 
     log('分享',
       summary ? `领取成功 → ${summary}` : '领取成功',

@@ -5,6 +5,7 @@ const prefix = path.resolve(os.tmpdir(), 'session-policy-authority-'); assert.eq
 const temporary = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = temporary;
 test.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
 const { createSessionBusinessRuntime } = require('../src/runtime/session-business-runtime');
+const { createSessionHostCore } = require('../src/runtime/session-host-core');
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { resolve, promise }; };
 const actorRoot = path.resolve(temporary, 'actor'); const entry = path.resolve(actorRoot, 'core/src/runtime/session-business-entry.js');
 assert.ok(entry.startsWith(temporary + path.sep)); fs.mkdirSync(path.dirname(entry), { recursive: true, mode: 0o700 });
@@ -12,15 +13,19 @@ fs.writeFileSync(entry, `
 const path=require('node:path');const {parentPort,workerData}=require('node:worker_threads');
 const root=${JSON.stringify(path.resolve(__dirname, '../src'))};const {encode,decode}=require(path.join(root,'runtime/session-codec'));
 const gate=require(path.join(root,'runtime/business-gate')).createBusinessGate(workerData.epoch);
-const bridge=require(path.join(root,'runtime/session-business-bridge')).createSessionBusinessBridge({port:parentPort,gate,initialFacts:decode(workerData.facts)});
+const bridge=require(path.join(root,'runtime/session-business-bridge')).createSessionBusinessBridge({port:parentPort,gate,initialFacts:decode(workerData.facts),ownHarvestSaleFence:workerData.ownHarvestSaleFence});
 bridge.setAppliedRevision(1);let continueBatch;const waiting=new Promise(done=>{continueBatch=done;});
 async function control(method,args){
  if(method==='prepare')return true;if(method==='activate'){gate.activate();return true;}
+ if(method==='resumeProducers'||method==='events')return true;
+ if(method==='quiesce'){await gate.quiesce();return null;}
  if(method==='syncConfig'){bridge.setAppliedRevision(args.__revision);return true;}
  if(method==='send'&&args.phase==='continue'){continueBatch();return true;}
  if(method!=='send')throw new Error('unsupported fixture control');
  return gate.run('root-batch',async()=>{
+  if(args.phase==='harvest_priority'){bridge.setOwnHarvestActive(args.active);return true;}
   if(args.phase==='automatic_sale')return bridge.network.sendMsgAsync('gamepb.itempb.ItemService','Sell',Buffer.from([4]),2000,{automaticFruitSaleScope:'both'});
+  if(args.phase==='manual_sale')return bridge.network.sendMsgAsync('gamepb.itempb.ItemService','Sell',Buffer.from([5]),2000);
   if(args.phase==='before_rpc'){parentPort.postMessage({type:'phase',phase:'before_rpc'});await waiting;
    return gate.run('nested-batch',()=>bridge.network.sendMsgAsync('synthetic.Service','Write',Buffer.from([1])));}
   const result=await bridge.network.sendMsgAsync('synthetic.Service','Write',Buffer.from([2]));
@@ -80,7 +85,7 @@ test('a fatal automatic sale reply preserves its unsent proof without marking la
     userState: { gid: 80 }, status: {}, clock: { serverTimeMs: 0, localTimeAtSync: 0 },
   } });
   const runtime = await createSessionBusinessRuntime({ target: { runtimeRoot: actorRoot }, epoch: 'synthetic-fatal-sale',
-    config: {}, facts: facts(), read: facts, query: () => ({ value: 0, facts: facts() }),
+    config: {}, facts: facts(), read: facts, query: () => ({ value: 0, facts: facts() }), ownHarvestSaleFence: new SharedArrayBuffer(4),
     request: async (_id, args) => {
       requests++;
       assert.equal(args.options.automaticFruitSaleScope, 'both');
@@ -99,6 +104,98 @@ test('a fatal automatic sale reply preserves its unsent proof without marking la
   } finally { await runtime.terminate(); }
 });
 
+test('the real Worker fences encrypted automatic sales across harvest and business replacement', { timeout: 30000 }, async t => {
+  const sent = [];
+  const runtimes = [];
+  let encoding;
+  let reply;
+  const game = {
+    snapshot: () => ({ connectionEpoch: 1, configRevision: 1, connected: true, readyState: 1, socketPresent: true,
+      userState: { gid: 80 }, status: {}, clock: { serverTimeMs: 0, localTimeAtSync: 0 } }),
+    syncConfig: config => config, query: () => 0, onEvent() {},
+    async request(args, guard) {
+      if (encoding) {
+        encoding.ready.resolve();
+        await encoding.done.promise;
+      }
+      guard();
+      sent.push(args.body[0]);
+      if (reply) {
+        reply.ready.resolve();
+        await reply.done.promise;
+      }
+      return { body: Buffer.from('confirmed') };
+    },
+  };
+  const host = createSessionHostCore({ identity: { hostId: 'synthetic-sale-host', accountId: 'synthetic-sale' }, game,
+    validateTarget: async target => target,
+    async createBusiness(options) {
+      const runtime = await createSessionBusinessRuntime(options);
+      runtimes.push(runtime);
+      return runtime;
+    },
+  });
+  t.after(async () => {
+    encoding?.done.resolve();
+    reply?.done.resolve();
+    await Promise.all(runtimes.map(runtime => runtime.terminate()));
+  });
+  const target = commit => ({ runtimeRoot: actorRoot, commit, sourceFingerprint: commit });
+  await host.attach(target('first'), {});
+  const first = runtimes[0];
+  const automaticSale = { phase: 'automatic_sale' };
+  const harvest = active => first.send({ phase: 'harvest_priority', active });
+  const notSent = { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true };
+  assert.deepEqual((await first.send(automaticSale)).body, Buffer.from('confirmed'));
+  assert.deepEqual(sent.splice(0), [4]);
+  for (const finishEarly of [false, true]) {
+    encoding = { ready: deferred(), done: deferred() };
+    const rejected = assert.rejects(first.send(automaticSale), notSent);
+    await encoding.ready.promise;
+    await harvest(true);
+    if (finishEarly) await harvest(false);
+    encoding.done.resolve();
+    await rejected;
+    encoding = null;
+    assert.deepEqual(sent, []);
+    if (!finishEarly) {
+      await assert.rejects(first.send(automaticSale), notSent);
+      await harvest(false);
+    }
+  }
+  reply = { ready: deferred(), done: deferred() };
+  const alreadySent = first.send(automaticSale);
+  await reply.ready.promise;
+  await harvest(true);
+  reply.done.resolve();
+  assert.deepEqual((await alreadySent).body, Buffer.from('confirmed'));
+  reply = null;
+  assert.deepEqual((await first.send({ phase: 'manual_sale' })).body, Buffer.from('confirmed'));
+  await host.attach(target('second'), {});
+  assert.deepEqual((await runtimes[1].send(automaticSale)).body, Buffer.from('confirmed'));
+  assert.deepEqual(sent, [4, 5, 4]);
+});
+
+test('a Worker on an older host defers automatic sales and retains the manual sale path', async t => {
+  const sent = [];
+  const facts = () => ({ sequence: 1, host: { accountId: 'synthetic-sale' }, game: {
+    connectionEpoch: 1, configRevision: 1, connected: true, readyState: 1, socketPresent: true,
+    userState: { gid: 80 }, status: {}, clock: { serverTimeMs: 0, localTimeAtSync: 0 },
+  } });
+  const runtime = await createSessionBusinessRuntime({ target: { runtimeRoot: actorRoot }, epoch: 'synthetic-old-host',
+    config: {}, facts: facts(), read: facts, query: () => ({ value: 0, facts: facts() }),
+    request: async (sequence, args) => {
+      sent.push([sequence, args.body[0]]);
+      return { value: { body: Buffer.from('confirmed') }, facts: facts() };
+    } });
+  t.after(() => runtime.terminate());
+  await runtime.prepare();
+  await runtime.activate([]);
+  await assert.rejects(runtime.send({ phase: 'automatic_sale' }), { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true });
+  assert.deepEqual((await runtime.send({ phase: 'manual_sale' })).body, Buffer.from('confirmed'));
+  assert.deepEqual(sent, [[1, 5]]);
+});
+
 test('the real adapter refuses business before login and rechecks login/policy after asynchronous encoding', async () => {
   const filename = path.resolve(__dirname, '../src/runtime/session-game-adapter.js'); const native = createRequire(filename); const module = { exports: {} };
   const account = { id: 'synthetic-adapter', platform: 'wx', credentialGeneration: 'synthetic-grant' };
@@ -113,7 +210,7 @@ test('the real adapter refuses business before login and rechecks login/policy a
   // connect starts from no socket, then the fixture exposes an OPEN socket.
   let socketPresent = false; network.getWs = () => socketPresent ? socket : null;
   const runtimeConfig = {};
-  const replacements = { '../utils/network': network, '../services/stats': {}, '../services/status': { setStatusPlatform: () => {}, setRecordGoldExpHook: () => {}, statusData: {} },
+  const replacements = { '../utils/network': network, '../services/stats': {}, '../services/status': { setStatusPlatform: () => {}, setRecordGoldExpHook: () => {}, updateStatusGold() {}, statusData: {} },
     '../services/request-governor': governor, '../models/store': { getAccounts: () => ({ accounts: [account] }),
       getConfigSnapshot: () => ({ requestPolicy }),
       applyConfigSnapshot: config => { if (config.requestPolicy) requestPolicy = config.requestPolicy; }, getFriendQuietHours: () => ({ idleProtectionEnabled: true }) },
@@ -129,6 +226,19 @@ test('the real adapter refuses business before login and rechecks login/policy a
     for (const [service, method] of [['gamepb.userpb.UserService', 'Login'], ['gamepb.userpb.UserService', 'Heartbeat'], ['gamepb.acepb.AceService', 'AntiData']])
       assert.doesNotThrow(() => hooks.assertSend(service, method));
     adapter.command('network.connect', ['synthetic-code']); socketPresent = true; ready();
+    state.gold = 100;
+    const debit = { previousGold: 100, amounts: [7] };
+    adapter.command('wallet.seedCost', [debit]);
+    adapter.command('wallet.seedCost', [debit]);
+    assert.equal(state.gold, 93);
+    adapter.command('wallet.saleFallback', [{ previousGold: 100, gain: 8 }]);
+    assert.equal(state.gold, 93);
+    adapter.command('wallet.saleFallback', [{ previousGold: 93, gain: 8 }]);
+    assert.equal(state.gold, 101);
+    state.gold = 0;
+    adapter.command('wallet.seedCost', [{ previousGold: 101, amounts: [5] }]);
+    adapter.command('wallet.saleFallback', [{ previousGold: 101, gain: 100 }]);
+    assert.equal(state.gold, 0);
     encoding = deferred(); const pending = adapter.request(args, () => {}); network.networkEvents.emit('disconnect'); encoding.resolve();
     await assert.rejects(pending, { code: 'SESSION_GAME_NOT_READY' }); assert.equal(sent, 0);
     ready(); encoding = deferred(); const stale = adapter.request(args, () => {}); adapter.syncConfig({ policy: 'second' }); encoding.resolve();

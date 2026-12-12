@@ -47,6 +47,7 @@ function loadWarehouseFixture(sendMsgAsync) {
   require.cache[networkPath] = mockModule(networkPath, {
     sendMsgAsync,
     networkEvents: { on: () => {}, off: () => {} },
+    isConnected: () => true, getWs: () => 'fixture-socket',
     getUserState: () => ({ gold: 0, exp: 0 }),
   });
   require.cache[protoPath] = mockModule(protoPath, {
@@ -87,6 +88,24 @@ function bagBody(items) {
   return { item_bag: { items } };
 }
 
+test('panel bag and seed list retry immediately after a local protection or scene deferral', async () => {
+  const failures = ['LOCAL_BUSINESS_PAUSED', 'RANCH_SCENE_RECOVERING'];
+  let calls = 0;
+  const fixture = loadWarehouseFixture(async () => {
+    const code = failures[calls++];
+    if (code) throw Object.assign(new Error('deferred'), { code });
+    return { body: bagBody([{ id: 1001, count: 5 }]) };
+  });
+  try {
+    await assert.rejects(fixture.service.getBagDetail(), { code: failures[0] });
+    await assert.rejects(fixture.service.getBagSeedsForPanel(), { code: failures[1] });
+    assert.equal((await fixture.service.getBagDetail()).totalKinds, 1);
+    assert.equal(calls, 3);
+  } finally {
+    fixture.restore();
+  }
+});
+
 test('面板背包读取合并并发并复用 60 秒本地缓存', async () => {
   let upstreamBagCalls = 0;
   let finishRequest;
@@ -99,6 +118,7 @@ test('面板背包读取合并并发并复用 60 秒本地缓存', async () => {
   try {
     const first = fixture.service.getBagSeedsForPanel();
     const concurrent = fixture.service.getBagSeedsForPanel();
+    await Promise.resolve();
     assert.equal(upstreamBagCalls, 1);
     finishRequest({ body: bagBody([{ id: 1001, count: 5 }]) });
 
@@ -177,6 +197,21 @@ test('上游失败后 60 秒冷却，面板轮询不形成重试风暴', async (
     await assert.rejects(fixture.service.getBagSeedsForPanel(), /冷却/);
     await assert.rejects(fixture.service.getBagSeedsForPanel(), /冷却/);
     assert.equal(upstreamBagCalls, 1);
+  } finally {
+    fixture.restore();
+  }
+});
+
+test('本地暂缓发包不占用背包读取失败冷却，恢复后直接核对', async () => {
+  let count = 0;
+  const fixture = loadWarehouseFixture(async () => {
+    if (++count === 1) throw Object.assign(new Error('暂缓'), { code: 'LOCAL_BUSINESS_PAUSED' });
+    return { body: bagBody([{ id: 1001, count: 19 }]) };
+  });
+  try {
+    await assert.rejects(fixture.service.getBagForPanel(), /暂缓/);
+    assert.equal((await fixture.service.getBagForPanel()).item_bag.items[0].count, 19);
+    assert.equal(count, 2);
   } finally {
     fixture.restore();
   }

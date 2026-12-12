@@ -35,7 +35,7 @@ function trapFocus(event: KeyboardEvent) {
 <template>
   <div class="relative">
     <button ref="trigger" type="button" class="theme-trigger icon-btn mx-2" title="主题设置" aria-label="主题设置" aria-haspopup="dialog" :aria-expanded="appStore.showThemePanel" @click="appStore.toggleThemePanel()">
-      <div i-carbon-color-palette />
+      <div class="i-carbon-color-palette" />
     </button>
     <Teleport to="body">
       <div v-if="appStore.showThemePanel" class="theme-dialog-backdrop" @click.self="closePanel">

@@ -604,3 +604,16 @@ test('维护计划卡片：到期/暂停/等待扫码的准确措辞', async () 
   }
   finally { h.app.unmount(); }
 });
+
+test('旧面板会话迟到的 401 不清理当前有效用户或重定向', async () => {
+  const h = apiHarness('/wx-login-help', '?accountId=301');
+  h.tokenRef.value = 'current-session';
+  for (const token of ['stale-session', '']) {
+    const error = { config: { headers: { 'x-admin-token': token }, url: '/api/user/me' },
+      response: { status: 401, data: {} } };
+    await assert.rejects(h.errorHandler(error), value => value === error);
+    assert.equal(h.tokenRef.value, 'current-session');
+    assert.equal(h.windowStub.location.href, '');
+    assert.deepEqual(h.warnings, []);
+  }
+});

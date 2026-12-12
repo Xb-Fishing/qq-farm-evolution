@@ -176,7 +176,7 @@ function makeHarness(t, options = {}) {
     'services/friend-self-echo': { recordLandsBaseline: () => {} },
   })) overrides.set(path.join(root, 'core/src', `${rel  }.js`), exp);
   const modules = new Map();
-  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
+  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
   function load(file) {
     if (overrides.has(file)) return overrides.get(file);
     if (modules.has(file)) return modules.get(file).exports;

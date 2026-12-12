@@ -14,9 +14,9 @@ const {
   getNextKnownFriendRipeEntry,
   isFertilizerHot,
   getWatchStateForTests,
-  getMaturityCacheForTests,
   getFriendRipeSnapshot,
   resetFertilizerWatchForTests,
+  forgetFriendMaturity,
 } = require('../src/services/fertilizer-watch');
 
 test.afterEach(() => {
@@ -161,7 +161,7 @@ for (const priority of [false, true]) {
     assert.equal(governor.getRequestProfile(now).watchModeActive, false);
   });
   test(`fertilizer counts and nudge flags never create a separate watch (priority=${priority})`, () => {
-    const now = Date.now(), sec = Math.floor(now / 1000); setPriorityGids(priority ? [72] : []);
+    const now = Date.now(); const sec = Math.floor(now / 1000); setPriorityGids(priority ? [72] : []);
     const land = (at, count, nudged) => ({ id: 1, plant: { id: 100, left_inorc_fert_times: count, is_nudged: nudged, phases: [{ begin_time: sec }, { begin_time: at }] } });
     inspectFriendLands(72, '时钟', [land(sec + 600, 5, false)], now);
     inspectFriendLands(72, '时钟', [land(sec + 300, 4, true)], now + 1000);
@@ -170,8 +170,22 @@ for (const priority of [false, true]) {
     assert.equal(watchFriend(72, '时钟', { now, reason: 'fertilizer_count_decreased' }), false);
   });
 }
+test('删除好友时一并清除已布控的时钟和地块快照，保留其余目标', () => {
+  const now = Date.now(); const sec = Math.floor(now / 1000);
+  for (const gid of [101, 102]) {
+    inspectFriendLands(gid, '', [{ id: 1, plant: { id: 100, phases: [{ begin_time: sec }, { begin_time: sec + gid }] } }], now);
+    watchFriend(gid, '', { now, ripeAt: now + gid * 1000, mode: 'prearm' });
+  }
+  assert.equal(getNextKnownFriendRipeEntry(now).gid, 101);
+  forgetFriendMaturity(101);
+  assert.equal(getFriendRipeSnapshot(101, now), null);
+  assert.equal(getWatchStateForTests(101, now), null);
+  assert.equal(getNextKnownFriendRipeEntry(now).gid, 102);
+  assert.equal(getNextWatchDueAt(now), now + 102000);
+});
+
 test('partial updates preserve untouched natural maturity without adding visits', () => {
-  const now = Date.now(), sec = Math.floor(now / 1000);
+  const now = Date.now(); const sec = Math.floor(now / 1000);
   const land = (id, at) => ({ id, plant: { id: 100 + id, phases: [{ begin_time: sec - 10 }, { begin_time: at }] } });
   inspectFriendLands(73, '增量', [land(1, sec + 300), land(2, sec + 600)], now);
   inspectFriendLands(73, '', [land(1, sec - 1)], now + 1000, { partial: true });
@@ -179,7 +193,7 @@ test('partial updates preserve untouched natural maturity without adding visits'
 });
 
 test('newly observed maturity replaces a previously armed deadline without a HOT visit', () => {
-  const now = Date.now(), sec = Math.floor(now / 1000);
+  const now = Date.now(); const sec = Math.floor(now / 1000);
   const land = at => ({ id: 1, plant: { id: 101, phases: [{ begin_time: sec - 60 }, { begin_time: at }] } });
   inspectFriendLands(74, '时钟', [land(sec + 60)], now);
   watchFriend(74, '时钟', { now, ripeAt: now + 60000, mode: 'prearm' });
@@ -189,7 +203,7 @@ test('newly observed maturity replaces a previously armed deadline without a HOT
 });
 
 test('old HOT state is discarded on restore while shared clocks and PREARM survive', () => {
-  const fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
+  const fs = require('node:fs'); const vm = require('node:vm'); const path = require('node:path');
   const file = path.resolve(__dirname, '../src/services/fertilizer-watch.js'); let capsule, watchMode;
   const module = { exports: {} };
   const mocks = { '../utils/utils': { toNum: Number, toTimeSec: Number, getServerTimeSec: () => 1800000000, log() {} }, './steal-schedule': require('../src/services/steal-schedule'), './friend-activity': { noteSocialItems() {} }, './request-governor': { setWatchMode: value => { watchMode = value; } }, './business-state': { registerDataState: (_name, capture, restore, options) => { capsule = { capture, restore, ...options }; }, restoreContainer: (target, source) => { target.clear?.(); if (target instanceof Map) for (const entry of source) target.set(...entry); else if (target instanceof Set) for (const entry of source) target.add(entry); else { target.splice(0, target.length, ...source); } } } };

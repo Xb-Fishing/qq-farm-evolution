@@ -4,10 +4,11 @@ const { encode, decode } = require('./session-codec');
 const { STATS_METHODS, STATS_READ_METHODS, GOVERNOR_METHODS, GOVERNOR_READ_METHODS,
   STATUS_METHODS, NETWORK_READ_METHODS } = require('./session-game-adapter');
 
-function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailure }) {
+function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailure, ownHarvestSaleFence: saleFenceBuffer }) {
   let facts = initialFacts; let sequence = 0; let appliedRevision = 0; let onReady; let readinessObserver;
   const pending = new Map(); const sockets = new Map(); const userState = {}; const statusData = {};
   const syncBuffer = new SharedArrayBuffer(8 + 8 * 1024 * 1024); let syncHealthy = true;
+  const ownHarvestSaleFence = saleFenceBuffer instanceof SharedArrayBuffer ? new Int32Array(saleFenceBuffer) : null;
   let controlFailure;
   function blockControl(reason = 'SESSION_CONTROL_UNAVAILABLE') {
     syncHealthy = false;
@@ -96,6 +97,15 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
     if (!syncHealthy) return Promise.reject(controlFailure);
     const operation = gate.operation();
     if (!operation || operation.preparation) return Promise.reject(Object.assign(new Error('Business authority is not active'), { code: 'SESSION_EPOCH_RETIRED' }));
+    const automaticSale = service === 'gamepb.itempb.ItemService' && method === 'Sell'
+      && options?.automaticFruitSaleScope !== undefined;
+    // The host must see the same idle generation at send time. A harvest
+    // can start and finish while a previously selected sale is being encrypted.
+    const saleFence = automaticSale && ownHarvestSaleFence ? Atomics.load(ownHarvestSaleFence, 0) : null;
+    if (automaticSale && (saleFence === null || (saleFence & 1))) {
+      const message = saleFence === null ? '当前常驻宿主未加载自动出售发送保护' : '当前优先处理自己农场收获';
+      return Promise.reject(Object.assign(new Error(message), { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true }));
+    }
     const id = ++sequence;
     operation.connectionEpoch ??= readFacts().game.connectionEpoch;
     operation.configRevision ??= appliedRevision;
@@ -111,9 +121,9 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
     }
     const args = { service, method, body: Buffer.from(body || []), timeout, options,
       configRevision, connectionEpoch: operation.connectionEpoch };
+    if (automaticSale) args.saleFence = saleFence;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, method: `${service}.${method}`,
-        automaticSale: service === 'gamepb.itempb.ItemService' && method === 'Sell' && options?.automaticFruitSaleScope !== undefined });
+      pending.set(id, { resolve, reject, method: `${service}.${method}`, automaticSale });
       try { port.postMessage({ kind: 'business_request', id, sequence: id, body: encode(args) }); }
       catch (error) { pending.delete(id); reject(error); }
     });
@@ -216,12 +226,13 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
       if (event.name === 'initialBagNeeded') {
         try {
           const warehouse = require('../services/warehouse');
-          const bag = await warehouse.getBag(); const input = {};
-          for (const item of warehouse.getBagItems(bag) || []) {
-            const id = utils.toNum(item.id); const count = utils.toNum(item.count);
-            if (id === 1004) input.diamond = count;
-            else if (id === 1005 && count > 0) input.goldBean = count;
-          }
+          const { readInitialWallet } = require('../services/wallet-reconciliation');
+          const { diamond, goldBean } = userState;
+          const input = await readInitialWallet(warehouse, userState);
+          const current = readFacts().game;
+          if (userState.diamond !== diamond) delete input.diamond;
+          if (userState.goldBean !== goldBean) delete input.goldBean;
+          if (event.facts.game.connectionEpoch !== current.connectionEpoch || event.facts.game.loginEpoch !== current.loginEpoch) return;
           command('wallet.initialBag', [input]);
         } catch { /* Same optional startup read as the legacy network. */ }
       } else if (event.name === 'login_ready') await onReady?.();
@@ -230,6 +241,11 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
   }
   gate.setAuthorityProvider(() => ({ connectionEpoch: facts.game.connectionEpoch, configRevision: appliedRevision }));
   return { deliver, applyFacts, readFacts, command, query, network, pending, blockControl,
+    setOwnHarvestActive: active => {
+      if (!ownHarvestSaleFence) return;
+      const fence = Atomics.load(ownHarvestSaleFence, 0);
+      if (Boolean(fence & 1) !== active) Atomics.add(ownHarvestSaleFence, 0, 1);
+    },
     observeReadiness: callback => { readinessObserver = callback; callback(facts.game); },
     setLoginCallback: callback => { onReady = callback; },
     setAppliedRevision: revision => { appliedRevision = Number(revision) || 0; },

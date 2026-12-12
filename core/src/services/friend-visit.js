@@ -180,23 +180,22 @@ async function runBatchWithFallback(landIds, batchFn, singleFn, onDeferred = () 
 }
 
 // ===== 重点名单 Enter 记账（2026-10-07 陈旧名单治理）=====
-// 真实 Enter 的发起与结局统一在进门边界登记（暂停状态机见
-// friend-orchestrator）。惰性 require 规避初始化循环；非重点目标返回
+// 真实 Enter 的发起与结局统一在进门边界登记。非重点目标返回
 // null，结局回填为 no-op，业务语义不变。预进门复用分支（options.preEnter）
 // 不再发 Enter、不在此记账——那次真实 Enter 已在 Worker 预进门处登记，
 // 保证每次真实 Enter 恰好登记一次结局。
 function noteWatchlistEnter(gid) {
   try {
-    return require('./friend-orchestrator').noteWatchlistEnterAttempt(gid);
+    return require('./friend-watchlist-state').noteWatchlistEnterAttempt(gid);
   } catch { return null; }
 }
 
 function settleWatchlistEnter(attempt, err) {
   if (!attempt) return;
   try {
-    const orchestrator = require('./friend-orchestrator');
-    if (err) orchestrator.applyWatchlistEnterError(attempt, err);
-    else orchestrator.applyWatchlistEnterSuccess(attempt);
+    const state = require('./friend-watchlist-state');
+    if (err) state.applyWatchlistEnterError(attempt, err);
+    else state.applyWatchlistEnterSuccess(attempt);
   } catch { /* 记账失败不影响进门主流程 */ }
 }
 

@@ -67,7 +67,7 @@ test('only the pre-dispatch lease check proves a rejected automatic sale was uns
   await f.core.attach(target('v1'), {});
   const request = f.runtimes[0].context.request;
   const args = { service: 'gamepb.itempb.ItemService', method: 'Sell', body: Buffer.from([1]), connectionEpoch: 1,
-    options: { automaticFruitSaleScope: 'both' } };
+    options: { automaticFruitSaleScope: 'both' }, saleFence: 0 };
   const unsent = request(1, args);
   f.reconnect();
   await assert.rejects(unsent, { code: 'SESSION_CONNECTION_CHANGED', isSessionAuthorityRejection: true });

@@ -3,10 +3,9 @@
 const { cities, foods } = require('./pet-travel-model');
 const { isInt } = require('./feature-journal');
 
-const rewardsAt = [5, 10, 20, 30, 40];
+const { rewardsAt, travelPass, passOf, albumOf: readAlbum } = require('./pet-travel-season');
 const specialties = [140101011, 140101021, 140102011, 140102021, 140103021, 140103011, 140104011, 140104021, 140105021, 140105011];
 const speeds = { 90001: 1, 90002: 1, 90003: 2, 90011: 2, 90021: 5, 90031: 5 };
-const travelPass = 2026122501;
 const hidden = 4010601;
 
 const routes = foods.map(([id, , city], i) => {
@@ -29,30 +28,7 @@ function mapOf(data) {
 }
 
 function albumOf(data) {
-  const album = data?.albums?.find(row => Number(row.book) === 1);
-  const cards = [...new Set((data?.cards || []).filter(row => Number(row.count) > 0 || Number(row.acquired) > 0)
-    .map(row => Number(row.id)).filter(id => bookIds.has(id)))];
-  const claimed = (album?.claimed || []).map(Number);
-  const pending = album && Array.isArray(album.claimed)
-    ? rewardsAt.map((target, i) => ({ target, id: i + 1 })).filter(row => row.target <= cards.length && !claimed.includes(row.id))
-    : [];
-  return { cards, pending, claimed, known: !!album };
-}
-
-function passOf(data, now) {
-  const group = data?.groups?.find(row => Number(row.info?.id) === 2026122500);
-  const node = group?.children?.find(row => Number(row.info?.id) === travelPass);
-  if (!node?.pass) return null;
-  const info = node.info;
-  const starts = Number(info.starts);
-  const ends = Number(info.ends);
-  if (Number(info.group) !== 2026122500 || Number(node.pass.kind) !== 2 || ![1, 3].includes(Number(info.status))
-    || !isInt(starts, 1) || !isInt(ends, starts + 1) || now < starts || now >= ends) return null;
-  const tiers = node.pass.tiers || [];
-  const pending = tiers.filter(tier => Number(tier.state) === 2 && !tier.claimed && tier.free?.length)
-    .map(tier => Number(tier.id)).filter(id => isInt(id, 1));
-  return { id: travelPass, level: Number(node.pass.level || 0), score: String(node.pass.score || '0'), ends,
-    pending, claimed: tiers.filter(t => t.claimed || Number(t.state) === 3).map(t => Number(t.id)) };
+  return readAlbum(data, bookIds);
 }
 
 // The city-specific cards and event cards overlap between paired destinations.

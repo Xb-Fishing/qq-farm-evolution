@@ -6,6 +6,7 @@ const {
 } = require("../config/gameConfig");
 const { getNongmeSeedImageUrl } = require("../services/nongme-plant-data");
 const { toNum } = require("../utils/utils");
+const { decimalOf, shopPanelFields, shopRequiredLevel } = require("../services/manual-commerce");
 
 const SEED_SHOP_TYPE = 2;
 
@@ -26,14 +27,22 @@ async function getSeedShopGoodsMap({
     const seedGoodsMap = new Map();
 
     for (const goods of goodsList) {
-      const itemId = toNum(goods.item_id) || 0;
-      const goodsId = toNum(goods.id) || 0;
-      const price = toNum(goods.price) || 0;
-
-      if (itemId > 0 && goodsId > 0) {
+      const itemId = Number(decimalOf(goods.item_id));
+      let fields;
+      try {
+        fields = shopPanelFields(goods, "seed", shopRequiredLevel(goods));
+      } catch (err) {
+        if (err.code !== "COMMERCE_COND") throw err;
+        continue;
+      }
+      if (Number.isSafeInteger(itemId) && itemId > 0 && fields.goodsIdDec !== "0" && fields.quoteKnown && goods.unlocked === true) {
+        const goodsId = Number(fields.goodsIdDec);
         seedGoodsMap.set(itemId, {
-          goodsId,
-          price,
+          goodsId: Number.isSafeInteger(goodsId) ? goodsId : fields.goodsIdDec,
+          price: Number(fields.priceDec),
+          priceDec: fields.priceDec,
+          quoteFingerprint: fields.quoteFingerprint,
+          shopSnapshotId: shopInfo.purchaseSnapshotId,
         });
       }
     }
@@ -117,6 +126,7 @@ function buildIllustratedItem(
     canBuy,
     goodsId,
     price,
+    priceDec: seedGoods?.priceDec,
     seedLevel,
   };
 }
@@ -136,7 +146,7 @@ function summarizeIllustratedItems(items) {
     total: items.length,
     unlocked: items.filter(item => item.unlocked).length,
     locked: items.filter(item => !item.unlocked).length,
-    canBuy: items.filter(item => item.canBuy).length,
+    canBuy: new Set(items.filter(item => item.canBuy).map(item => item.goodsId)).size,
   };
 }
 
@@ -145,6 +155,7 @@ function collectBuyableIllustratedItems(
   { seedGoodsMap, userLevel, nongmeFruitMap },
 ) {
   const buyableItems = [];
+  const seenGoods = new Set();
 
   for (const rawItem of rawItems || []) {
     const fruitId = toNum(rawItem.seed_id) || 0;
@@ -155,13 +166,15 @@ function collectBuyableIllustratedItems(
     if (seedId <= 0 || seedLevel <= 0 || userLevel < seedLevel) continue;
 
     const seedGoods = seedGoodsMap.get(seedId);
-    if (!seedGoods) continue;
+    if (!seedGoods || seenGoods.has(seedGoods.goodsId)) continue;
+    seenGoods.add(seedGoods.goodsId);
 
     buyableItems.push({
       fruitId,
       seedId,
       goodsId: seedGoods.goodsId,
       price: seedGoods.price,
+      seedLevel,
       name: getItemById(fruitId)?.name || nongmePlant?.name || `果实${  fruitId}`,
     });
   }

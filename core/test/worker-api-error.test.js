@@ -37,7 +37,7 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     calls.push(method); assert.equal(method, 'GetSolarTermsV2');
     return { body: types.GetSolarTermsV2Reply.encode({ server_time: Math.floor(Date.now() / 1000), events: [{ id: 401, direct_claimed: true }] }).finish() };
   } } }; delete require.cache[files[1]];
-  const service = require(files[1]); const { manager, proc, cleanup } = buildManagerHarness();
+  const service = require(files[1]); const { manager, proc, workers, cleanup } = buildManagerHarness();
   try {
     const sandbox = { isRunning: true, loginReady: true, friendSyncPaused: false, getWs: () => ws, isConnected: () => true,
       sendToMaster: message => responses.push(message), log() {}, require: name => {
@@ -47,7 +47,8 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
       } };
     const entry = new vm.Script(extractWorkerApiSource()).runInContext(vm.createContext(sandbox));
     proc.send = message => { proc.sent.push(message); if (message.type === 'api_call') Promise.resolve().then(async () => { await entry.handleApiCall(wire(message)); proc.emitMessage(wire(responses.at(-1))); }); };
-    const provider = createDataProvider({ getAccounts: () => ({ accounts: [{ id: 'acct-1' }] }), callWorkerApi: manager.callWorkerApi });
+    workers['acct-1'].status = { connection: { connected: true } };
+    const provider = createDataProvider({ workers, getAccounts: () => ({ accounts: [{ id: 'acct-1' }] }), callWorkerApi: manager.callWorkerApi });
     provider.getStatus = () => ({ connection: { connected: true } }); provider.isAccountRunning = async () => true;
     const routes = new Map();
     require('../src/controllers/admin-solar-calendar-routes').registerAdminSolarCalendarRoutes({ app: { get: (_url, fn) => routes.set('get', fn), post: (_url, fn) => routes.set('post', fn) }, provider, activityReader: createActivityReadCache(),
@@ -360,5 +361,110 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
       cleanup(); for(const [file,entry] of previous) { if(entry)require.cache[file]=entry;else delete require.cache[file]; }
       if (previousAccount === undefined) delete process.env.FARM_ACCOUNT_ID; else process.env.FARM_ACCOUNT_ID = previousAccount;
     }
+  });
+}
+
+for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structuredClone(value)]) {
+  test('travel panel and free actions cross the Worker boundary with scoped reads, immutable targets and one receipt', async t => {
+    const { rpc, type } = require('../src/services/shop-travel-rpc');
+    const { createPetTravel } = require('../src/services/pet-travel');
+    const { createShopTravelActions } = require('../src/services/shop-travel-actions');
+    const { registerAdminGameUpdateRoutes } = require('../src/controllers/admin-game-update-routes');
+    const { manager, proc, workers, cleanup } = buildManagerHarness();
+    t.after(cleanup);
+    const prefix = path.resolve(dataDir, 'travel-');
+    assert.ok(prefix.startsWith(dataDir + path.sep));
+    const dir = fs.mkdtempSync(prefix);
+    const now = 1797057000;
+    const season = 2026122501;
+    const gift = { id: 1002, count: 10 };
+    const calls = [];
+    const log = require('../src/utils/utils');
+    const logger = log.log;
+    const credits = [];
+    log.log = (_label, _message, meta) => { if (meta?.event === 'activity_confirmed') credits.push(meta.action); };
+    t.after(() => { log.log = logger; });
+    const offers = { groups: [{ info: { id: 2026122500 }, children: [
+      { info: { id: season, group: 2026122500, status: 1, starts: now - 800, ends: now + 86400 },
+        pass: { kind: 2, level: 1, tiers: [{ id: 1, state: 2, free: [gift] }] } },
+    ] }] };
+    const fixture = {
+      GetTravelInfo: ['TravelReply', { data: { trip: { owned: [{ dog: 90002 }] }, inventory: [{ id: 8010011, count: 1 }] } }],
+      GetDogInfo: ['Guard', { current: 0 }], GetMap: ['TravelMap', {}],
+      GetDiaries: ['Diaries', {}], GetCardBook: ['AlbumSnapshot', {}], List: ['SeasonList', offers],
+      Operate: ['PassReceipt', { id: season, command: 76, rewards: { ids: [1], items: [gift] } }],
+    };
+    const commands = [];
+    async function offline(_service, method, bytes) {
+      calls.push(method);
+      if (method === 'Operate') {
+        const codec = type('FreeClaim');
+        commands.push(codec.toObject(codec.decode(bytes), { longs: Number }));
+      }
+      const [name, values] = fixture[method];
+      const codec = type(name);
+      return { body: codec.encode(codec.fromObject(values)).finish() };
+    }
+    const socket = { readyState: 1 };
+    const ownership = () => ({ account: 'fixture', key: 'session', connection: socket, valid: () => socket.readyState === 1 });
+    const travel = createPetTravel({ now: () => now * 1000, dir, ownership,
+      rpc: (method, input) => rpc(method, input, offline), gold: () => ({ known: true, amount: '0' }) });
+    const actions = createShopTravelActions({}, travel, () => {}, () => now * 1000, ownership);
+    let wakeups = 0;
+    const sandbox = {
+      isRunning: true, loginReady: true, friendSyncPaused: false, getWs: () => socket,
+      unifiedSchedulerRunning: true, unifiedTickActive: false, scheduleUnifiedNextTick: () => { wakeups++; },
+      sendToMaster: response => proc.emitMessage(wire(response)), log() {},
+      require: spec => {
+        if (spec === '../services/shop-travel-actions') return actions;
+        if (spec === '../services/operation-error-meta') return require('../src/services/operation-error-meta');
+        throw new Error('unexpected dependency');
+      },
+    };
+    const worker = new vm.Script(extractWorkerApiSource()).runInContext(vm.createContext(sandbox));
+    proc.send = message => {
+      if (message.type === 'api_call') queueMicrotask(() => worker.handleApiCall(wire(message)));
+    };
+    workers['acct-1'].status = { connection: { connected: true } };
+    const provider = createDataProvider({ workers, getAccounts: () => ({ accounts: [{ id: 'acct-1' }] }), callWorkerApi: manager.callWorkerApi });
+    provider.getStatus = () => ({ connection: { connected: true } });
+    const routes = new Map();
+    const register = (url, handler) => routes.set(url, handler);
+    registerAdminGameUpdateRoutes({ app: { get: register, post: register }, provider,
+      getAccountIdFromRequest: () => 'acct-1', canAccessAccount: () => true,
+      sendProviderError: (res, err) => res.json({ ok: false, error: err.message }) });
+    async function request(suffix = '', body) {
+      let payload;
+      const res = { status: () => res, json: value => { payload = value; } };
+      await routes.get(`/api/activity/pet-travel${suffix}`)({ body }, res);
+      return payload;
+    }
+
+    const initial = await request();
+    assert.equal(initial.ok, true, initial.error);
+    assert.equal(initial.data.travel.progress.passReady, 1);
+    assert.equal((await request()).data.travel.stamp, initial.data.travel.stamp);
+    assert.deepEqual((await request('/diaries')).data.entries, []);
+    assert.deepEqual((await request('/diaries')).data.entries, []);
+    assert.equal(calls.filter(k => k === 'GetTravelInfo').length, 1);
+    assert.equal(calls.filter(k => k === 'GetDiaries').length, 1);
+    const policy = { ...initial.data.policy, autoRewards: true };
+    const saved = await request('/policy', { revision: initial.data.revision, policy });
+    assert.deepEqual(saved.data.policy, policy);
+    const old = { action: 'pass', stamp: initial.data.travel.stamp };
+    assert.equal((await request('/action', old)).ok, false);
+    const current = { ...old, stamp: (await request()).data.travel.stamp };
+    assert.equal((await request('/action', { ...current, command: 1 })).ok, false);
+    const done = await request('/action', current);
+    assert.equal(done.ok, true, done.error);
+    assert.equal(done.data.pending, false);
+    assert.equal(done.data.travel.progress.passReady, 0);
+    assert.equal((await request('/action', current)).ok, false);
+    assert.equal((await request()).data.travel.progress.passReady, 0);
+    assert.equal(wakeups, 2);
+    assert.deepEqual(commands, [{ id: season, command: 76 }]);
+    assert.deepEqual(credits, ['travel_pass']);
+    socket.readyState = 3;
+    assert.equal((await request()).ok, false);
   });
 }

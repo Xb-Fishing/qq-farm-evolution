@@ -9,6 +9,7 @@ function createSessionScheduler(namespace, store, logger, timing = {}) {
   const timeout = timing.setTimeout || setTimeout; const interval = timing.setInterval || setInterval;
   const clearTimeoutFn = timing.clearTimeout || clearTimeout; const clearIntervalFn = timing.clearInterval || clearInterval;
   const records = store.timers;
+  let checkpointScope;
   function current(record) { return records.get(record.name) === record; }
   function clearHandle(record) {
     if (record.handle !== null) {
@@ -76,6 +77,8 @@ function createSessionScheduler(namespace, store, logger, timing = {}) {
     setIntervalTask: (name, delay, callback, options) => create(name, 'interval', delay, callback, options),
     bindTimeoutTask: (name, callback) => bind(name, 'timeout', callback),
     bindIntervalTask: (name, callback) => bind(name, 'interval', callback),
+    bindCheckpointScope: scope => { checkpointScope = scope; },
+    checkpointScope: () => checkpointScope,
     clear, clearAll, has: name => records.has(String(name || '')), getTaskNames: () => [...records.keys()],
     getSnapshot: () => ({ namespace, createdAt: store.createdAt, taskCount: records.size,
       tasks: [...records.values()].map(({ callback: _callback, handle: _handle, handleKind: _kind, ...record }) => record) }),
@@ -108,28 +111,42 @@ function captureSessionSchedulers() {
       const { callback: _callback, handle: _handle, handleKind: _kind, ...saved } = record;
       timers.push(saved);
     }
-    result.namespaces.push({ name, createdAt: api.store.createdAt, timers });
+    const scope = api.checkpointScope();
+    if (scope && (!timers.length || !scope.shouldCapture())) continue;
+    result.namespaces.push({ name, createdAt: api.store.createdAt, timers, ...(scope ? { identity: scope.identity() } : {}) });
   }
   return result;
 }
 function restoreSessionSchedulers(snapshot) {
   if (!paused || snapshot?.version !== 1 || !Array.isArray(snapshot.namespaces)) throw new Error('Business timer checkpoint invalid');
-  const planned = []; const names = new Set();
+  const planned = []; const names = new Set(); const restored = new Set();
   for (const scope of snapshot.namespaces) {
     const api = namespaces.get(scope.name);
     if (!api || names.has(scope.name) || !Array.isArray(scope.timers)) throw new Error('Business timer namespace unavailable');
     names.add(scope.name); const tasks = new Set();
+    const policy = api.checkpointScope();
+    const shouldRestore = !policy || (scope.timers.length > 0 && (scope.identity === undefined
+      ? policy.acceptLegacy() : scope.identity === policy.identity()));
+    if (shouldRestore) restored.add(scope.name);
     for (const record of scope.timers) {
       const binding = bindings.get(keyFor(scope.name, record.name));
       if (!binding || binding.kind !== record.kind || tasks.has(record.name) || record.running
         || !['timeout', 'interval'].includes(record.kind) || !Number.isFinite(record.nextRunAt) || record.nextRunAt < 0
         || !Number.isSafeInteger(record.delayMs) || record.delayMs < (record.kind === 'interval' ? 1 : 0))
         throw new Error(`Business timer binding unavailable: ${scope.name}:${record.name}`);
-      tasks.add(record.name); planned.push({ api, record: { ...record, callback: binding.callback, handle: null, handleKind: '' } });
+      tasks.add(record.name);
+      if (shouldRestore) planned.push({ api, record: { ...record, callback: binding.callback, handle: null, handleKind: '' } });
     }
   }
-  for (const api of namespaces.values()) api.clearAll();
-  for (const scope of snapshot.namespaces) namespaces.get(scope.name).store.createdAt = scope.createdAt;
+  for (const [name, api] of namespaces) {
+    if (!api.checkpointScope() || restored.has(name)) api.clearAll();
+  }
+  for (const scope of snapshot.namespaces) {
+    if (!restored.has(scope.name)) continue;
+    const api = namespaces.get(scope.name);
+    api.store.createdAt = scope.createdAt;
+    api.checkpointScope()?.onRestore();
+  }
   for (const { api, record } of planned) { api.store.timers.set(record.name, record); ordinal = Math.max(ordinal, record.ordinal || 0); }
 }
 module.exports = { createSessionScheduler, pauseSessionSchedulers, resumeSessionSchedulers,

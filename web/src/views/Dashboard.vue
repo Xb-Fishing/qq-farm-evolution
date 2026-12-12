@@ -14,7 +14,7 @@ import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
-import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, RANCH_LOG_EVENT_LABELS, getDailyEventCategory, matchesRuntimeLogFilter } from '@/utils/automation-observability'
+import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory, matchesRuntimeLogFilter, RANCH_LOG_EVENT_LABELS } from '@/utils/automation-observability'
 import { formatDuration } from '@/utils/duration'
 import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 
@@ -145,7 +145,8 @@ const allLogs = computed(() => {
     time: log.time,
     tag: log.action === 'Error' ? '错误' : '系统',
     msg: log.reason ? `${log.msg} (${log.reason})` : log.msg,
-    isAccountLog: true, isWarn: log.action === 'Error',
+    isAccountLog: true,
+    isWarn: log.action === 'Error',
   }))
 
   // 新日志在上、旧日志在下

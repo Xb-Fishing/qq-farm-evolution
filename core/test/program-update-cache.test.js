@@ -230,3 +230,37 @@ test('release installation has no validation fallback and consumes an already pr
         executeFactory: () => async () => { throw new Error('must not execute validation or build'); } });
     assert.equal(ready.prepared, true); assert.equal(ready.root, record.root);
 });
+
+test('repeated dependency wiring preserves identical links and preflights all destinations', () => {
+    const f = fixture();
+    const destination = f.worktree('destination');
+    const root = path.join(destination, 'node_modules');
+    const link = path.join(destination, 'web/node_modules');
+    const original = fs.lstatSync(root).ino;
+    updater.linkDependencies(f.dependencies, destination);
+    updater.linkDependencies(destination, destination);
+    assert.equal(fs.lstatSync(root).ino, original);
+    fs.unlinkSync(root);
+    fs.symlinkSync(path.join(f.dir, 'missing-dependency'), root, 'dir');
+    fs.unlinkSync(link);
+    fs.mkdirSync(link);
+    assert.throws(() => updater.linkDependencies(f.dependencies, destination), /dependency_destination_not_link/);
+    assert.equal(fs.readlinkSync(root), path.join(f.dir, 'missing-dependency'));
+    assert.ok(fs.lstatSync(link).isDirectory());
+    fs.rmdirSync(link);
+    const parent = path.dirname(link);
+    const aside = path.join(destination, 'aside');
+    fs.renameSync(parent, aside);
+    assert.throws(() => updater.linkDependencies(f.dependencies, destination), /dependency_destination_parent_missing/);
+    assert.equal(fs.readlinkSync(root), path.join(f.dir, 'missing-dependency'));
+    fs.renameSync(aside, parent);
+    updater.linkDependencies(f.dependencies, destination);
+    assert.equal(fs.realpathSync(root), path.join(f.dependencies, 'node_modules'));
+});
+
+test('ordinary and optional builds cannot inherit publication or provider credentials', () => {
+    const env = { PATH: '/fixture/bin', TMPDIR: temporary, LANG: 'C', NODE_OPTIONS: '--require synthetic' };
+    for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'VITE_TEST_SECRET', 'OPENAI_API_KEY', 'GIT_CONFIG_COUNT',
+        'ACCESS_TOKEN', 'private_key', 'FARM_ACCOUNT_ID', 'QQ_PASSWORD', 'BARK_URL']) env[key] = 'fixture';
+    assert.deepEqual(updater.offlineEnv(env), { PATH: env.PATH, TMPDIR: temporary, LANG: 'C', NODE_OPTIONS: '' });
+});

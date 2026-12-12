@@ -38,6 +38,7 @@ const { toLong, toNum, log, logWarn, sleep } = require('../utils/utils');
 const { createScheduler } = require('./scheduler');
 const { recordOperation } = require('./stats');
 const { getItemById } = require('../config/gameConfig');
+const { summarizeRewards } = require('./item-amounts');
 
 // ---- 状态 ----
 
@@ -150,29 +151,6 @@ async function getTicketBalanceFromBag() {
   } catch {
     return 0;
   }
-}
-
-// ---- 奖励摘要 ----
-// 1001→金币, 1002→经验, 200→点券
-
-function getRewardSummary(rewards) {
-  const parts = [];
-  for (const r of rewards) {
-    const id = toNum(r.id);
-    const count = toNum(r.count);
-    if (id === 1001 || id === 500001) {
-      parts.push(`金币${count}`);
-    } else if (id === 1002 || id === 500002) {
-      parts.push(`经验${count}`);
-    } else if (id === 200) {
-      parts.push(`点券${count}`);
-    } else {
-      const info = getItemById(id);
-      const name = info && info.name ? String(info.name) : `物品#${id}`;
-      parts.push(`${name}x${count}`);
-    }
-  }
-  return parts.join('/');
 }
 
 // ---- 任务格式化 ----
@@ -312,7 +290,7 @@ async function checkAndClaimActives(actives) {
       const items = result.items || [];
 
       if (items.length > 0) {
-        log('活跃', `${label} 领取: ${getRewardSummary(items)}`, {
+        log('活跃', `${label} 领取: ${summarizeRewards(items, getItemById, 200)}`, {
           module: 'task', event: '领取活跃奖励', result: 'ok', activeType: type, count: items.length,
         });
       }
@@ -377,7 +355,7 @@ async function doClaim(task) {
     } catch { /* Progress reporting cannot block the existing claim. */ }
     const result = await claimTaskReward(task.id, doShare);
     const items = result.items || [];
-    const summary = items.length > 0 ? getRewardSummary(items) : '无';
+    const summary = items.length > 0 ? summarizeRewards(items, getItemById, 200) : '无';
     const categoryLabel =
       task.category === 'daily' ? '每日任务' :
       task.category === 'growth' ? '成长任务' : '任务';

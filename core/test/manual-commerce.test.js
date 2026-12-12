@@ -7,7 +7,7 @@ assert.equal(path.dirname(prefix), fs.realpathSync(os.tmpdir()));
 const temporary = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = temporary;
 const proto = require('../src/utils/proto');
 const config = require('../src/config/gameConfig');
-const sources = ['manual-commerce.js', 'mall.js', 'farm-api.js', 'warehouse.js'].map(name => path.resolve(__dirname, '../src/services', name));
+const sources = ['manual-commerce.js', 'mall.js', 'farm-api.js', 'warehouse.js', 'commerce-ledger.js', 'bag-sale.js', 'dog-feeding.js', 'bag-reader.js'].map(name => path.resolve(__dirname, '../src/services', name));
 const before = sources.map(file => [file, fs.readFileSync(file), fs.statSync(file).mode]);
 function evaluate(file, mocks, env, bridge) {
   const mod = { exports: {} }; const original = createRequire(file);
@@ -49,19 +49,28 @@ function fixture() {
     if (Number(id) === 700001) return { id: 700001, name: '合成藏品', type: 99 };
     return config.getItemById(id);
   }, getPlantByFruitId: id => [40001, 40002].includes(Number(id)) ? { id: 1 } : null };
-  let manual;
-  const mocks = { './stats': { recordOperation: (_kind, count) => { state.soldStats = (state.soldStats || 0) + count; } }, './mall': new Proxy({}, { get: (_, key) => mall[key] }), './farm-api': new Proxy({}, { get: (_, key) => farm[key] }), './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }), '../utils/network': network, '../config/gameConfig': gameConfig, '../utils/proto': proto,
+  const mocks = { './stats': { recordOperation: (_kind, count) => { state.soldStats = (state.soldStats || 0) + count; } }, './mall': new Proxy({}, { get: (_, key) => mall[key] }), './farm-api': new Proxy({}, { get: (_, key) => farm[key] }), '../utils/network': network, '../config/gameConfig': gameConfig, '../utils/proto': proto,
     './own-quiet-priority': { wrapSend: value => value }, '../models/store': { isAutomationOn: () => false },
     '../config/runtime-paths': { getDataDir: () => dir } };
-  const mall = evaluate(sources[1], mocks, env, bridge); const farm = evaluate(sources[2], mocks, env, bridge);
-  const warehouse = evaluate(sources[3], { ...mocks, './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }) }, env, bridge);
   const fakeFs = new Proxy(fs, { get(target, key) { if (key === 'renameSync') return (...args) => { assert.ok(path.resolve(args[0]).startsWith(dir + path.sep)); if (state.failWrite) throw new Error('synthetic persistence failure'); return fs.renameSync(...args); }; return target[key]; } });
-  manual = evaluate(sources[0], { ...mocks, 'node:fs': fakeFs, './mall': mall, './farm-api': farm, './warehouse': warehouse }, env, bridge);
+  const scoped = { ...mocks, 'node:fs': fakeFs };
+  function loadCommerce() {
+    scoped['./commerce-ledger'] = evaluate(sources[4], scoped, env, bridge);
+    scoped['./bag-sale'] = evaluate(sources[5], scoped, env, bridge);
+    scoped['./dog-feeding'] = evaluate(sources[6], scoped, env, bridge);
+    return evaluate(sources[0], scoped, env, bridge);
+  }
+  const mall = evaluate(sources[1], scoped, env, bridge);
+  const farm = evaluate(sources[2], scoped, env, bridge);
+  scoped['./bag-reader'] = evaluate(sources[7], scoped, env, bridge);
+  const warehouse = evaluate(sources[3], scoped, env, bridge);
+  Object.assign(scoped, { './warehouse': warehouse, './mall': mall, './farm-api': farm });
+  const manual = loadCommerce();
   const writes = () => state.sends.filter(row => ['Purchase', 'BuyGoods', 'Sell'].includes(row.method));
   const mallRequest = () => ({ goodsId: state.goods.goods_id, count: '2', quoteFingerprint: mall.buildMallGoodsPanelEntry(proto.types.MallGoods.decode(proto.types.MallGoods.encode(proto.types.MallGoods.create(state.goods)).finish()), 0).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const shopRequest = () => ({ shopKind: 'seed', goodsId: '7', count: '2', quoteFingerprint: manual.shopPanelFields(state.shopGoods, 'seed', 1).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const saleRequest = () => ({ items: [{ id: 40001, uid: '9007199254740993', count: '3' }], quotes: { 40001: manual.quoteFingerprint(manual.bagItemQuote(40001, state.bag)) }, operationId: 'synthetic_operation_12345', explicitBatch: true });
-  return { reload: () => evaluate(sources[0], { ...mocks, 'node:fs': fakeFs, './mall': mall, './farm-api': farm, './warehouse': warehouse }, env, bridge), state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
+  return { reload: loadCommerce, state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
 }
 test.before(async () => { await proto.loadProto(); });
 test.after(() => {
@@ -264,5 +273,30 @@ test('a currency-only sale needs matching proceeds and the exact fresh stack red
     else await assert.rejects(f.manual.guardedBagSale(request), { code: 'COMMERCE_UNKNOWN' });
     assert.equal(f.writes().length, 1); assert.equal(f.state.soldStats || 0, ok ? 3 : 0);
     assert.equal((await f.warehouse.getBagDetail()).items[0].saleHolds?.length || 0, ok ? 0 : 1);
+  }
+});
+
+test('an accepted shop purchase retires even a slow pre-purchase listing', async () => {
+  const f = fixture();
+  let release;
+  f.state.readGate = new Promise(resolve => { release = resolve; });
+  const old = f.mall.getRegularShopForPanel(2);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.state.sends.filter(row => row.method === 'ShopInfo').length, 1);
+  f.state.readGate = null;
+  await f.farm.buyGoods('7', '1', '5');
+  f.state.shopGoods.bought_num = '1';
+  const current = await f.mall.getRegularShopForPanel(2);
+  release();
+  await assert.rejects(old, /商品已更新/);
+  assert.equal(await f.mall.getRegularShopForPanel(2), current);
+  assert.equal(f.state.sends.filter(row => row.method === 'ShopInfo').length, 2);
+});
+
+test('untrusted array values cannot act as prices, purchase IDs or quantities', () => {
+  const { decimalOf, assertPositiveInt } = require('../src/services/commerce-ledger');
+  for (const input of [[1], ['13'], [0], [['3']], { toString: () => '4' }]) {
+    assert.equal(decimalOf(input), '');
+    assert.throws(() => assertPositiveInt(input, '数量'), { code: 'COMMERCE_ARGS' });
   }
 });

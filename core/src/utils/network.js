@@ -49,15 +49,6 @@ function applyServerVersionInfo(versionInfo) {
     return true;
 }
 
-// 延迟加载 warehouse 模块避免循环依赖
-let warehouseModule = null;
-function getWarehouseModule() {
-    if (!warehouseModule) {
-        warehouseModule = require('../services/warehouse');
-    }
-    return warehouseModule;
-}
-
 // 延迟加载 store 模块避免循环依赖
 let storeModule = null;
 function getStoreModule() {
@@ -104,6 +95,7 @@ function createTsdkRuntime(deviceProtocol) {
     const customDevice = deviceProtocol && deviceProtocol.enabled ? deviceProtocol : null;
     return new TsdkRuntime({
         accountId: process.env.FARM_ACCOUNT_ID,
+        platform: CONFIG.platform,
         gameId: CONFIG.tsdkGameId,
         appKey: CONFIG.tsdkAppKey,
         deviceInfo: {
@@ -223,29 +215,19 @@ function logLoginSummary(loginTimeMs) {
     log('系统', `登录摘要\n${lines.join('\n')}`);
 }
 
-// 登录后从背包获取钻石、金豆豆数量
-async function fetchGoldBeanFromBag() {
-    if (sessionTransportHooks?.onInitialBag) {
-        try { sessionTransportHooks.onInitialBag(); } catch { /* Business failure cannot break the physical login callback. */ }
-        return;
-    }
+// The business layer owns the optional read. Never apply a late balance to
+// a replacement connection, even when it belongs to the same player.
+async function loadInitialWallet() {
+    const socket = ws;
+    const player = userState.gid;
     try {
-        const warehouse = getWarehouseModule();
-        const bagReply = await warehouse.getBag();
-        const items = warehouse.getBagItems(bagReply);
-        for (const item of (items || [])) {
-            const id = toNum(item && item.id);
-            const count = toNum(item && item.count);
-            if (id === 1004) {
-                userState.diamond = count;
-            } else if (id === 1005 && count > 0) {
-                userState.goldBean = count;
-            }
-        }
-    // eslint-disable-next-line unused-imports/no-unused-vars
-    } catch (e) {
-        // 忽略获取失败
-    }
+        if (sessionTransportHooks?.onInitialBag) { await sessionTransportHooks.onInitialBag(); return; }
+        if (!savedWalletReader) return;
+        const wallet = await savedWalletReader(userState);
+        if (networkStopped || ws !== socket || userState.gid !== player) return;
+        if (wallet.diamond !== undefined) userState.diamond = wallet.diamond;
+        if (wallet.goldBean !== undefined) userState.goldBean = wallet.goldBean;
+    } catch { /* A failed balance read must not interrupt login. */ }
 }
 
 function hasOwn(obj, key) {
@@ -349,18 +331,27 @@ async function sendWithContext(serviceName, methodName, bodyBytes, request, auto
         if (!request.check()) return false;
         const preparedBody = await prepareMsgBody(bodyBytes);
         if (!request.check()) return false;
-        const beforeSend = sessionAuthorityError(serviceName, methodName)
-            || businessPauseError(serviceName, methodName);
+        const beforeSend = automaticFruitSaleScope === undefined && (sessionAuthorityError(serviceName, methodName)
+            || businessPauseError(serviceName, methodName));
         if (beforeSend) { request.finish(beforeSend); return false; }
+        if (!request.check()) return false;
+        if (pendingCallbacks.size >= 10) {
+            request.finish(Object.assign(new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`), { isLocalRequestRejection: true }));
+            return false;
+        }
+        const seq = clientSeq;
+        const encoded = encodeMsg(serviceName, methodName, preparedBody, seq);
         if (automaticFruitSaleScope !== undefined) {
             const store = getStoreModule();
             const accountId = process.env.FARM_ACCOUNT_ID || '';
             if (!store.isAutomationOn('sell', accountId) || store.getSellFruitScope(accountId) !== automaticFruitSaleScope
-                || store.getPauseRemainMs(accountId) > 0 || require('../services/own-quiet-priority').isActive()
+                || store.getPauseRemainMs(accountId) > 0 || require('../services/own-priority-scope').isActive()
                 || requestGovernor.urgentModeActive()) {
                 request.finish(Object.assign(new Error('自动出售设置或当前保护状态已变化'), { code: 'COMMERCE_PAUSED' }));
                 return false;
             }
+            const finalPause = businessPauseError(serviceName, methodName) || sessionAuthorityError(serviceName, methodName);
+            if (finalPause) { request.finish(finalPause); return false; }
         }
         if (options && Object.hasOwn(options, 'linkedHarvestGuard')) {
             const error = require('../runtime/linked-account-wire').linkedHarvestSendError({
@@ -371,13 +362,6 @@ async function sendWithContext(serviceName, methodName, bodyBytes, request, auto
             if (error) { request.finish(error); return false; }
         }
         // Recheck after all synchronous guards; their IO may consume the budget.
-        if (!request.check()) return false;
-        if (pendingCallbacks.size >= 10) {
-            request.finish(Object.assign(new Error(`请求队列已满: ${methodName} (pending=${pendingCallbacks.size})`), { isLocalRequestRejection: true }));
-            return false;
-        }
-        const seq = clientSeq;
-        const encoded = encodeMsg(serviceName, methodName, preparedBody, seq);
         if (!request.check()) return false;
         // No await or user guard between committing the wire identity and
         // attempting send. A send attempt may have written bytes even if it
@@ -572,7 +556,7 @@ function handleNotify(msg) {
             log('推送', `被踢下线! ${type}`);
             try {
                 const notify = types.KickoutNotify.decode(eventBody);
-                log('推送', `原因: ${notify.reason_message || '未知'}`);
+                log('推送', `原因: ${notify.reason_message || '未知'}（code=${notify.reason || 0}）`);
                 networkEvents.emit('kickout', {
                     type,
                     code: toNum(notify.reason),
@@ -793,6 +777,20 @@ function handleNotify(msg) {
 }
 
 // ============ 登录 ============
+// 客户端 1.15 起登录拆成两段：先用 PlayerLogin 取账号信息，再用 PlayerSceneLogin
+// 进入农场场景。1.18 客户端继续发旧版 Login 会被网关按过期客户端踢下线
+// （KickoutNotify code=10「客户端版本过低」），所以按客户端版本二选一。
+function usesPlayerSceneLogin(clientVersion = CONFIG.clientVersion) {
+    const match = /^(\d+)\.(\d+)/.exec(String(clientVersion || '').trim());
+    if (!match) return false;
+    const major = Number(match[1]); const minor = Number(match[2]);
+    return major > 1 || (major === 1 && minor >= 15);
+}
+
+function isWechatPlatform() {
+    return ['wx', 'wechat'].includes(String(CONFIG.platform || '').toLowerCase());
+}
+
 function buildLoginDeviceInfo(deviceProtocol) {
     const customDevice = deviceProtocol && deviceProtocol.enabled ? deviceProtocol : null;
     if (!customDevice) {
@@ -820,20 +818,6 @@ function buildLoginDeviceInfo(deviceProtocol) {
     };
 }
 
-// 客户端 1.15 起登录拆成两段：先用 PlayerLogin 取账号信息，再用 PlayerSceneLogin
-// 进入农场场景。1.18 客户端继续发旧版 Login 会被网关按过期客户端踢下线
-// （KickoutNotify code=10「客户端版本过低」），所以按客户端版本二选一。
-function usesPlayerSceneLogin(clientVersion = CONFIG.clientVersion) {
-    const match = /^(\d+)\.(\d+)/.exec(String(clientVersion || '').trim());
-    if (!match) return false;
-    const major = Number(match[1]); const minor = Number(match[2]);
-    return major > 1 || (major === 1 && minor >= 15);
-}
-
-function isWechatPlatform() {
-    return ['wx', 'wechat'].includes(String(CONFIG.platform || '').toLowerCase());
-}
-
 function buildLoginBody(deviceProtocol, modern) {
     const deviceInfo = buildLoginDeviceInfo(deviceProtocol);
     if (modern) {
@@ -855,7 +839,7 @@ function buildLoginBody(deviceProtocol, modern) {
     return types.LoginRequest.encode(types.LoginRequest.create({
         sharer_id: toLong(0),
         sharer_open_id: '',
-        device_info: buildLoginDeviceInfo(deviceProtocol),
+        device_info: deviceInfo,
         share_cfg_id: toLong(0),
         scene_id: '1256',
         report_data: {
@@ -866,7 +850,7 @@ function buildLoginBody(deviceProtocol, modern) {
 }
 
 // 登录第二阶段：进入农场场景。场景登录完成前业务请求会被服务端拒绝。
-async function loginGameScene(globalSceneId = 1) {
+async function loginGameScene(globalSceneId, current) {
     const sceneId = Number(globalSceneId) || 1;
     const body = types.PlayerSceneLoginRequest.encode(
         types.PlayerSceneLoginRequest.create({ global_scene_id: sceneId })
@@ -874,6 +858,7 @@ async function loginGameScene(globalSceneId = 1) {
     const { body: replyBody } = await sendMsgAsync(
         'gamepb.globalscenepb.GlobalSceneService', 'PlayerSceneLogin', body, 10000
     );
+    if (!current()) return;
     const reply = types.PlayerSceneLoginReply.decode(replyBody);
     if (toNum(reply.global_scene_id) !== sceneId) {
         throw new Error(`场景登录回包异常: global_scene_id=${toNum(reply.global_scene_id)}`);
@@ -884,16 +869,21 @@ async function loginGameScene(globalSceneId = 1) {
 }
 
 async function sendLogin(onLoginSuccess, deviceProtocol) {
+    const socket = ws;
+    const generation = requestGeneration;
+    const current = () => socket === ws && generation === requestGeneration
+        && !networkStopped && !requestsStopping && isConnected();
     const modern = usesPlayerSceneLogin();
     const body = buildLoginBody(deviceProtocol, modern);
 
     await sendMsg('gamepb.userpb.UserService', modern ? 'PlayerLogin' : 'Login', body, async (err, bodyBytes, _meta) => {
+        if (!current()) return;
         if (err) {
             log('登录', `失败: ${err.message}`);
             // 如果是验证失败，直接退出进程
             if (err.message.includes('code=')) {
                 log('系统', '账号验证失败，即将停止运行...');
-                networkScheduler.setTimeoutTask('login_error_exit', 1000, () => process.exit(0));
+                networkScheduler.setTimeoutTask('login_error_exit', 1000, () => { if (current()) process.exit(0); });
             }
             return;
         }
@@ -901,70 +891,73 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
         try {
             const reply = (modern ? types.PlayerLoginReply : types.LoginReply).decode(bodyBytes);
             stage = '初始化登录会话';
+            const player = toNum(reply.basic?.gid);
+            if (!Number.isInteger(player) || player <= 0) throw new Error('登录回包缺少有效玩家身份');
             applyServerVersionInfo(reply.version_info);
-            if (reply.basic) {
-                clearWsErrorState();
-                userState.gid = toNum(reply.basic.gid);
-                userState.name = reply.basic.name || '未知';
-                userState.level = toNum(reply.basic.level);
-                userState.gold = toNum(reply.basic.gold);
-                userState.exp = toNum(reply.basic.exp);
-                userState.openId = String(reply.basic.open_id || '').trim();
-                userState.avatar = String(reply.basic.avatar_url || '').trim();
-                if (tsdkRuntime && userState.openId) {
-                    stage = '初始化安全组件';
-                    tsdkRuntime.bindUser(userState.openId);
-                    initialGamePackInfo = tsdkRuntime.getEncryptedInitInfo();
-                    logAce('info', `ACE 用户身份已绑定：初始化凭据长度 ${initialGamePackInfo.length}`);
-                }
-
-                // 更新状态栏
-                updateStatusFromLogin({
-                    gid: userState.gid,
-                    name: userState.name,
-                    level: userState.level,
-                    gold: userState.gold,
-                    exp: userState.exp,
-                    openId: userState.openId,
-                    avatar: userState.avatar,
-                });
-
-                log('系统', `登录成功: ${userState.name} (Lv${userState.level})`);
-
-                let loginTimeMs = 0;
-                if (reply.time_now_millis) {
-                    const loginTime = toNum(reply.time_now_millis);
-                    loginTimeMs = loginTime > 1e12 ? loginTime : loginTime * 1000;
-                    syncServerTime(loginTimeMs);
-                }
-                logLoginSummary(loginTimeMs);
-
-                // 两段式登录必须先把农场场景登录完成，业务请求才能下发。
-                if (modern) {
-                    stage = '农场场景登录';
-                    try {
-                        await loginGameScene(1);
-                        log('登录', '农场场景登录完成');
-                    } catch (sceneError) {
-                        log('登录', `农场场景登录失败: ${sceneError.message}`, {
-                            module: 'system', event: 'login_scene_error', stage: 'scene',
-                        });
-                    }
-                }
-
-                // 登录后主动获取背包中的金豆豆数量
-                fetchGoldBeanFromBag();
-
+            clearWsErrorState();
+            userState.gid = player;
+            userState.name = reply.basic.name || '未知';
+            userState.level = toNum(reply.basic.level);
+            userState.gold = toNum(reply.basic.gold);
+            userState.exp = toNum(reply.basic.exp);
+            userState.openId = String(reply.basic.open_id || '').trim();
+            userState.avatar = String(reply.basic.avatar_url || '').trim();
+            if (tsdkRuntime && userState.openId) {
+                stage = '初始化安全组件';
+                tsdkRuntime.bindUser(userState.openId);
+                initialGamePackInfo = tsdkRuntime.getEncryptedInitInfo();
+                logAce('info', `ACE 用户身份已绑定：初始化凭据长度 ${initialGamePackInfo.length}`);
             }
 
+            // 更新状态栏
+            updateStatusFromLogin({
+                gid: userState.gid,
+                name: userState.name,
+                level: userState.level,
+                gold: userState.gold,
+                exp: userState.exp,
+                openId: userState.openId,
+                avatar: userState.avatar,
+            });
+
+            log('系统', `登录成功: ${userState.name} (Lv${userState.level})`);
+
+            let loginTimeMs = 0;
+            if (reply.time_now_millis) {
+                const loginTime = toNum(reply.time_now_millis);
+                loginTimeMs = loginTime > 1e12 ? loginTime : loginTime * 1000;
+                syncServerTime(loginTimeMs);
+            }
+            logLoginSummary(loginTimeMs);
+
+            // 两段式登录必须先把农场场景登录完成，业务请求才能下发。
+            if (modern) {
+                stage = '农场场景登录';
+                try {
+                    await loginGameScene(1, current);
+                    if (!current()) return;
+                    log('登录', '农场场景登录完成');
+                } catch (sceneError) {
+                    if (!current()) return;
+                    log('登录', `农场场景登录失败: ${sceneError.message}`, {
+                        module: 'system', event: 'login_scene_error', stage: 'scene',
+                    });
+                }
+            }
+
+            // 登录后主动获取背包中的金豆豆数量
+            void loadInitialWallet();
+
+            if (!current()) return;
             stage = '启动登录后服务';
             startHeartbeat();
             startAceService();
             if (onLoginSuccess) onLoginSuccess();
         } catch (e) {
+            if (!current()) return;
             logWarn('登录', `${stage}失败: ${e.message}`, { event: 'login_init_failed', stage });
             networkEvents.emit('ws_error', { code: LOGIN_INIT_FAILED, message: stage });
-            stopNetwork();
+            if (current()) stopNetwork();
         }
     });
 }
@@ -1026,6 +1019,7 @@ function startHeartbeat() {
 
 // ============ WebSocket 连接 ============
 let savedLoginCallback = null;
+let savedWalletReader = null;
 let savedCode = null;
 let reconnectAttempts = 0;
 let networkStopped = false;
@@ -1085,7 +1079,8 @@ function scheduleReconnect(reason) {
     });
 }
 
-function connect(code, onLoginSuccess) {
+function connect(code, onLoginSuccess, walletReader = null) {
+    savedWalletReader = walletReader;
     networkStopped = false;
     savedLoginCallback = onLoginSuccess;
     if (code) savedCode = code;
@@ -1177,13 +1172,14 @@ function reconnect(newCode) {
     cleanup('主动重连');
     closeCurrentWs({ terminate: true });
     userState.gid = 0;
-    connect(newCode || savedCode, savedLoginCallback);
+    connect(newCode || savedCode, savedLoginCallback, savedWalletReader);
     return true;
 }
 
 function stopNetwork(reason = '停止网络') {
     networkStopped = true;
     savedLoginCallback = null;
+    savedWalletReader = null;
     reconnectAttempts = 0;
     rejectAllPendingRequests(`请求已中断: ${reason}`);
     networkScheduler.clearAll();

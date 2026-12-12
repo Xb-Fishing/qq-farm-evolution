@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import type { TravelProgress } from '@/components/activity/TravelRewards.vue'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import TravelLandscape from '@/components/activity/TravelLandscape.vue'
+import TravelRewards from '@/components/activity/TravelRewards.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
@@ -27,7 +29,8 @@ interface Travel {
   preparedAt: number
   pendingRewards: Reward[]
   plan: { action?: string, reason: string, city?: string, dogId?: number, foodId?: number, toyId?: number }
-  progress: { cities: number | null, cards: number | null, level: number | null, bookReady: number, passReady: number }
+  progress: TravelProgress
+  pendingTrip?: boolean
   start: number
   end: number
   now: number
@@ -57,6 +60,7 @@ interface Policy {
   smart: boolean
   dailyGold: number
   autoClaim: boolean
+  autoRewards: boolean
   autoDepart: boolean
   dogId: number
   foodId: number
@@ -72,6 +76,7 @@ interface Panel {
   notice?: string
   unavailable?: boolean
   failed?: boolean
+  pending?: boolean
 }
 const props = defineProps<{ accountId: string }>()
 const { data, busy, error, message, request } = useGamePanel<Panel>(props.accountId, '/api/activity/pet-travel')
@@ -83,7 +88,9 @@ const tabs = [
 ] as const
 type Tab = typeof tabs[number]['key']
 const tab = ref<Tab>('trip')
-const policy = ref<Policy>({ smart: false, dailyGold: 60000, autoClaim: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
+const policy = ref<Policy>({ smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
+const stale = ref(false)
+const awaitingReceipt = ref(false)
 const manual = ref(false)
 const requestReview = ref<{ title: string, text: string, body: object, path: string } | null>(null)
 const diaries = ref<Diary[] | null>(null)
@@ -99,7 +106,7 @@ let timer: ReturnType<typeof setInterval> | undefined
 const dog = computed(() => state.value?.dogs.find(row => row.id === dogId.value))
 const food = computed(() => state.value?.foods.find(row => row.id === foodId.value))
 const toy = computed(() => state.value?.toys.find(row => row.id === toyId.value))
-const startReady = computed(() => state.value?.canStart && dog.value?.state === 'idle' && food.value
+const startReady = computed(() => !stale.value && state.value?.canStart && dog.value?.state === 'idle' && food.value
   && food.value.unlocked && count.value <= food.value.count && (!toyId.value || (toy.value?.count || 0) > 0))
 const now = computed(() => (state.value?.now || 0) + Math.max(0, Math.floor((clock.value - synced.value) / 1000)))
 const left = computed(() => Math.max(0, (state.value?.end || 0) - now.value))
@@ -110,14 +117,30 @@ function dogStatus(row: Dog) {
   return row.state === 'rest' && row.rest > now.value ? `休息 ${formatDuration(row.rest - now.value)}` : dogStates[row.state]
 }
 function rewardText(rows?: Reward[]) {
-  return (rows ?? []).map(item => `${item.name} × ${item.count}`).join('、')
+  return Array.isArray(rows) ? rows.map(item => `${item.name || '未知物品'} × ${item.count ?? '待核对'}`).join('、') : ''
+}
+function amount(value?: number) {
+  return value == null || !Number.isFinite(value) ? '待核对' : Number(value).toLocaleString('zh-CN')
 }
 function timeOf(sec: number) {
-  return sec ? new Date(sec * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : ''
+  return sec ? new Date(sec * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : ''
 }
 function apply(value: Panel, resetPolicy = false) {
+  const current = value.travel
+  if (!value.policy || !value.revision || typeof value.policy.smart !== 'boolean'
+    || (!current && !value.notice && !value.unavailable)
+    || (current && (!current.stamp || !Number.isSafeInteger(current.now) || current.now <= 0
+      || ![current.dogs, current.foods, current.toys, current.reviews, current.letters, current.stops, current.companions, current.luggage, current.starterItems]
+        .every(rows => Array.isArray(rows) && rows.every(row => row != null))))) {
+    error.value = '行程状态不完整，请稍后刷新。'
+    stale.value = true
+    return
+  }
+  stale.value = false
+  awaitingReceipt.value = value.pending === true
   if (resetPolicy || data.value?.revision !== value.revision)
-    policy.value = { ...value.policy }
+    policy.value = { ...value.policy, autoRewards: value.policy.autoRewards === true }
+  const firstTrip = !state.value
   const hadStarter = state.value?.starter
   data.value = value
   synced.value = Date.now()
@@ -131,19 +154,23 @@ function apply(value: Panel, resetPolicy = false) {
     dogId.value = trip.plan?.dogId || trip.dogs.find(row => row.state === 'idle')?.id || 0
   if (!food.value?.unlocked || (!food.value.count && !food.value.order))
     foodId.value = trip.plan?.foodId || trip.foods.find(row => row.unlocked && row.count > 0)?.id || trip.foods.find(row => row.order)?.id || 0
-  if (!toy.value?.count)
+  if (firstTrip)
     toyId.value = trip.plan?.toyId || 0
+  else if (toyId.value && !toy.value?.count)
+    toyId.value = 0
 }
-async function refresh(resetPolicy = true) {
+async function refresh(resetPolicy = false) {
   if (busy.value || requestReview.value)
     return
   lastAutomaticRead.value = Date.now()
   const value = await request()
   if (value)
     apply(value, resetPolicy)
+  else
+    stale.value = true
 }
 async function showTab(key: Tab) {
-  if (busy.value)
+  if (busy.value || requestReview.value)
     return
   tab.value = key
   if (key === 'diary') {
@@ -152,15 +179,18 @@ async function showTab(key: Tab) {
     if (data.value?.unavailable || state.value?.starter)
       return
     const value = await request<{ entries: Diary[], notice?: string }>('/diaries')
-    if (value) {
+    if (value && Array.isArray(value.entries) && value.entries.every(entry => entry && typeof entry === 'object')) {
       diaryNotice.value = value.notice || ''
       diaries.value = value.entries
+    }
+    else if (value) {
+      error.value = '日记内容不完整，请稍后重新查看。'
     }
   }
 }
 function confirmAction(action: 'start' | 'buy') {
   const trip = state.value
-  if (!trip || !food.value)
+  if (!trip || !food.value || stale.value || busy.value || requestReview.value)
     return
   const base = { stamp: trip.stamp, action, foodId: food.value.id, count: count.value }
   if (action === 'start' && startReady.value) {
@@ -175,7 +205,7 @@ function confirmAction(action: 'start' | 'buy') {
     const cost = food.value.order.price * count.value
     requestReview.value = {
       title: '购买游历食物',
-      text: `使用 ${cost.toLocaleString()} 金币购买 ${food.value.name} × ${count.value}，只放入行囊。`,
+      text: `使用 ${amount(cost)} 金币购买 ${food.value.name} × ${count.value}，只放入行囊。`,
       body: { ...base, cost },
       path: '/action',
     }
@@ -185,12 +215,23 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000)
   if (!data.value || busy.value)
     return
   const body = {
-    policy: { ...data.value.policy, smart: enabled, dailyGold: cap, autoClaim: enabled, autoDepart: enabled },
+    policy: { ...data.value.policy, smart: enabled, dailyGold: cap, autoClaim: enabled, autoRewards: false, autoDepart: enabled },
     revision: data.value.revision,
     acceptGold: enabled && cap > 0,
   }
   if (enabled && (!Number.isInteger(cap) || cap < 0 || cap > 1000000)) {
     error.value = '请填写 0 至 100 万之间的整数'
+    return
+  }
+  if (enabled) {
+    if (stale.value)
+      return
+    requestReview.value = {
+      title: '开启智能托管',
+      text: `将使用已有食物和玩具自动出发、收信、结算并领取免费奖励。保留守卫犬。${cap ? `食物不足时，每天最多花费 ${amount(cap)} 金币补给。` : '仅用现有库存，不补购。'}`,
+      path: '/policy',
+      body,
+    }
     return
   }
   manual.value = false
@@ -202,7 +243,7 @@ function changeSmart(enabled = false) {
   policy.value.autoDepart = enabled
 }
 function reviewPolicy() {
-  if (!data.value)
+  if (!data.value || stale.value || busy.value || requestReview.value)
     return
   if (policy.value.smart) {
     setSmart(true, policy.value.dailyGold)
@@ -222,19 +263,32 @@ async function submit(path: string, body: object) {
     return
   requestReview.value = null
   const result = await request(path, body)
-  if (!result)
+  if (!result) {
+    stale.value = true
     return
+  }
   if (path === '/policy') {
+    if (!result.policy || !result.revision) {
+      error.value = '设置保存结果不完整，请刷新核对。'
+      stale.value = true
+      return
+    }
     data.value = { ...data.value, ...result }
     policy.value = { ...result.policy }
     await refresh(false)
     message.value = result.policy.smart ? '智能托管已开启，将自动安排行程和领取奖励' : '已保存当前账号的游历设置'
   }
   else {
-    if (result.travel)
+    if (result.travel) {
       apply(result)
-    else
+    }
+    else {
       await refresh(false)
+      if (!result.message) {
+        error.value = '没有收到操作结果，请核对最新行程。'
+        return
+      }
+    }
     if (result.failed)
       error.value = result.message || '本次操作未完成'
     else
@@ -245,8 +299,8 @@ function accept() {
   if (requestReview.value)
     void submit(requestReview.value.path, requestReview.value.body)
 }
-function claim(action: 'initial' | 'letter' | 'settle') {
-  if (state.value)
+function claim(action: 'initial' | 'letter' | 'settle' | 'album' | 'pass') {
+  if (state.value && !stale.value && !requestReview.value)
     void submit('/action', { stamp: state.value.stamp, action })
 }
 
@@ -267,7 +321,7 @@ onMounted(() => {
       return
     }
     const justReturned = (trip.stage === 'traveling' && !left.value) || trip.stage === 'returning'
-    const interval = justReturned || trip.reviews.length || trip.stage === 'preparing' || (data.value?.policy.smart && trip.plan?.action) ? 30000 : 120000
+    const interval = justReturned || trip.pendingTrip || trip.stage === 'preparing' || (data.value?.policy.smart && trip.plan?.action) ? 30000 : 120000
     if (clock.value - Math.max(lastAutomaticRead.value, synced.value) >= interval) {
       lastAutomaticRead.value = clock.value
       void refresh(false)
@@ -329,14 +383,14 @@ defineExpose({ refresh, busy })
             {{ state?.plan?.reason || '自动选宠物、规划路线、收信和领奖' }}
           </p>
           <p class="travel-hint mt-1">
-            {{ data.policy.smart ? `今日已用 ${data.spent.toLocaleString()} / ${data.policy.dailyGold.toLocaleString()} 金币` : '自动选路、收信、结算和领奖' }}
+            {{ data.policy.smart ? `今日已用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
             <template v-if="!data.policy.smart">
-              · {{ data.policy.dailyGold ? `缺粮时每天最多补给 ${data.policy.dailyGold.toLocaleString()} 金币` : '仅使用已有行囊' }}
+              · {{ data.policy.dailyGold ? `缺粮时每天最多补给 ${amount(data.policy.dailyGold)} 金币` : '仅使用已有行囊' }}
             </template>
             · 不花钻石
           </p>
         </div>
-        <BaseButton v-if="!data.policy.smart" :disabled="busy || (!state && !data.unavailable)" @click="setSmart(true)">
+        <BaseButton v-if="!data.policy.smart" :disabled="busy || stale || (!state && !data.unavailable)" @click="setSmart(true)">
           {{ data.unavailable ? '开放后自动托管' : '开启智能托管' }}
         </BaseButton>
         <BaseButton v-else variant="outline" :disabled="busy" @click="setSmart(false)">
@@ -352,11 +406,14 @@ defineExpose({ refresh, busy })
         >
           <span class="hidden sm:inline-block" :class="item.icon" />
           {{ item.label }}
-          <span v-if="item.key === 'policy' && (data?.policy.autoClaim || data?.policy.autoDepart)" class="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-label="已开启" />
+          <span v-if="item.key === 'policy' && (data?.policy.autoClaim || data?.policy.autoRewards || data?.policy.autoDepart)" class="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-label="已开启" />
         </button>
       </nav>
-      <p v-if="error || data?.notice" role="alert" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/25 dark:text-amber-200">
-        {{ error || data?.notice }}
+      <p v-if="stale || error || data?.notice" role="alert" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/25 dark:text-amber-200">
+        {{ error || data?.notice || '当前数据可能已变化，请刷新行程再操作。' }}
+      </p>
+      <p v-else-if="message && awaitingReceipt" role="status" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/25 dark:text-amber-200">
+        {{ message }}
       </p>
       <p v-else-if="message" role="status" class="mb-4 rounded-xl bg-emerald-50 p-3 text-sm text-emerald-800 dark:bg-emerald-900/25 dark:text-emerald-200">
         {{ message }}
@@ -372,17 +429,21 @@ defineExpose({ refresh, busy })
           </p>
           <p>{{ state.canInitial ? '领取后即可出发，首趟归家后可以查看日记。' : '正在核对行囊，暂不重复领取。' }}</p>
         </div>
-        <BaseButton v-if="state.canInitial" :disabled="busy" @click="claim('initial')">
+        <BaseButton v-if="state.canInitial" :disabled="busy || stale" @click="claim('initial')">
           领取初始行囊
         </BaseButton>
       </div>
       <div v-if="tab === 'trip' && state" class="space-y-4">
         <div v-if="state.progress" class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
           <span v-if="state.progress.cities != null" class="flex items-center gap-1.5"><span class="i-carbon-location text-emerald-600" />到访 <b>{{ state.progress.cities }} / 11</b></span>
-          <span v-if="state.progress.cards != null" class="flex items-center gap-1.5"><span class="i-carbon-image text-amber-600" />明信片 <b>{{ state.progress.cards }} / 40</b></span>
-          <span v-if="state.progress.level != null">纪行 <b>Lv.{{ state.progress.level }}</b></span>
-          <span v-if="state.progress.bookReady + state.progress.passReady" class="travel-hint">{{ state.progress.bookReady + state.progress.passReady }} 份奖励可领</span>
+          <span v-if="data?.policy.smart || data?.policy.autoRewards" class="flex items-center gap-1.5">
+            <span class="i-carbon-checkmark-filled text-emerald-600" />免费奖励自动领取中
+          </span>
         </div>
+        <TravelRewards
+          v-if="state.progress" :progress="state.progress" :now="now" :busy="busy || stale || !!requestReview"
+          :automatic="!!(data?.policy.smart || data?.policy.autoRewards)" @claim="claim"
+        />
         <div v-if="state.reviews.length" class="text-sm text-amber-700 dark:text-amber-300">
           正在核对{{ state.reviews.join('、') }}，行程会自动刷新。
         </div>
@@ -414,10 +475,10 @@ defineExpose({ refresh, busy })
             </p>
           </div>
           <div class="flex flex-wrap gap-2">
-            <BaseButton v-if="state.canClaim" variant="secondary" :disabled="busy" @click="claim('letter')">
+            <BaseButton v-if="state.canClaim" variant="secondary" :disabled="busy || stale" @click="claim('letter')">
               领取来信
             </BaseButton>
-            <BaseButton v-if="state.canSettle" :disabled="busy" @click="claim('settle')">
+            <BaseButton v-if="state.canSettle" :disabled="busy || stale" @click="claim('settle')">
               领取归家奖励
             </BaseButton>
           </div>
@@ -494,8 +555,8 @@ defineExpose({ refresh, busy })
               <BaseButton :disabled="busy || !startReady" @click="confirmAction('start')">
                 出发游历
               </BaseButton>
-              <BaseButton v-if="food?.order" variant="outline" :disabled="busy || !state.canBuy || count > food.order.remaining" @click="confirmAction('buy')">
-                补买 {{ count }} 份 · {{ (food.order.price * count).toLocaleString() }} 金币
+              <BaseButton v-if="food?.order" variant="outline" :disabled="busy || stale || !state.canBuy || count > food.order.remaining" @click="confirmAction('buy')">
+                补买 {{ count }} 份 · {{ amount(food.order.price * count) }} 金币
               </BaseButton>
             </div>
           </div>
@@ -542,7 +603,7 @@ defineExpose({ refresh, busy })
           <p class="mt-2 whitespace-pre-wrap text-sm leading-relaxed">
             {{ entry.body }}
           </p>
-          <p v-if="entry.rewards.length" class="mt-3 text-xs text-amber-700 dark:text-amber-300">
+          <p v-if="entry.rewards?.length" class="mt-3 text-xs text-amber-700 dark:text-amber-300">
             {{ rewardText(entry.rewards) }}
           </p>
         </article>
@@ -565,6 +626,7 @@ defineExpose({ refresh, busy })
           </label>
         </div>
         <div v-else class="flex flex-wrap gap-x-8 gap-y-3">
+          <BaseSwitch v-model="policy.autoRewards" label="自动领取图册奖励与纪行免费档" />
           <BaseSwitch v-model="policy.autoClaim" label="自动领取初始行囊、来信与归家奖励" />
           <BaseSwitch v-model="policy.autoDepart" label="自动出发" />
         </div>
@@ -592,9 +654,9 @@ defineExpose({ refresh, busy })
           </label>
         </div>
         <p v-if="!policy.smart" class="travel-hint">
-          仅使用现有行囊。守卫犬和休息中的宠物会被跳过。指定物品不足时暂停出发，不会自动购买。
+          单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。守卫犬和休息中的宠物会被跳过。指定物品不足时暂停出发，不会自动购买。
         </p>
-        <BaseButton :loading="busy" :disabled="!state && !data.unavailable && (policy.smart || policy.autoDepart)" @click="reviewPolicy">
+        <BaseButton :loading="busy" :disabled="stale || (!state && !data.unavailable && (policy.smart || policy.autoDepart || policy.autoRewards))" @click="reviewPolicy">
           保存游历设置
         </BaseButton>
       </div>
@@ -644,6 +706,10 @@ defineExpose({ refresh, busy })
   border-color: #28916c;
   background: #18af8310;
 }
+.travel :deep(button),
+.travel :deep(label.inline-flex) {
+  min-height: 44px;
+}
 .travel label:not(.inline-flex) {
   display: block;
   min-width: 0;
@@ -666,7 +732,7 @@ defineExpose({ refresh, busy })
   color: inherit;
 }
 .travel select:focus-visible,
-.travel button:focus-visible {
+.travel :deep(button:focus-visible) {
   outline: 2px solid #218d65;
   outline-offset: 2px;
 }
@@ -681,7 +747,7 @@ defineExpose({ refresh, busy })
     height: auto;
     width: 70%;
     max-width: 280px;
-    right: -5%;
+    right: 0;
   }
   .travel-hero {
     background: linear-gradient(110deg, #e4f3df, #f7f7d4);
@@ -694,7 +760,7 @@ defineExpose({ refresh, busy })
   .trail-art {
     width: 72%;
     max-width: 244px;
-    right: -5%;
+    right: 0;
   }
 }
 </style>

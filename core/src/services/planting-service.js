@@ -41,6 +41,7 @@ const { shuffleInPlace, pauseSeconds } = require('../utils/behavior');
 const { getPlantRankings } = require('./analytics');
 const { getBagSeeds } = require('./warehouse');
 const { getShopInfo, buyGoods, getSeedShopId } = require('./farm-api');
+const { reconcileGold, seedGoldAmounts } = require('./wallet-reconciliation');
 const { buildLandMap, getDisplayLandContext } = require('./farm-land-analyzer');
 const { runFertilizerByConfig } = require('./farm-fertilizer');
 const { removePlant } = require('./farm-api');
@@ -1294,17 +1295,18 @@ async function plantFromShop(landIds, userState, overrideStrategy, accountId = g
   if (hasShopData && plannedBuy > 0) {
     try {
       ownQuietPriority.setPurchase({ ...bestSeed, count: plannedBuy });
+      const previousGold = userState.gold;
       const buyResult = await buyGoods(bestSeed.goodsId, plannedBuy, bestSeed.price);
       const received = receivedSeed(buyResult.get_items, bestSeed.seedId);
       finalSeedId = received.id;
       receivedCount = received.count;
-      const amounts = (buyResult.cost_items || []).map(item => toNum(item.count));
+      const amounts = seedGoldAmounts(buyResult.cost_items, bestSeed.price * plannedBuy);
       const cost = amounts.reduce((sum, amount) => sum + amount, 0);
       if (amounts.length) {
         if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
-          require('../utils/network').correctSessionWallet('seedCost', { amounts });
+          require('../utils/network').correctSessionWallet('seedCost', { amounts, previousGold });
         } else {
-          userState.gold -= cost;
+          reconcileGold(userState, previousGold, -cost);
         }
       }
       if (receivedCount > 0) {

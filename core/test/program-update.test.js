@@ -30,7 +30,8 @@ test('version operations require an administrator; no request URL or shell body 
     const routes = [];
     const app = { get: (url, ...handlers) => routes.push({ url, handlers }), post: (url, ...handlers) => routes.push({ url, handlers }) };
     const auth = () => {}; const superRole = () => {};
-    require('../src/controllers/admin-super-admin-routes').registerAdminSuperAdminRoutes({ app, requireAdminToken: auth, requireSuperAdminRole: superRole });
+    const provider = { prepareWxRestart() {}, validateWxRestart() {} };
+    require('../src/controllers/admin-super-admin-routes').registerAdminSuperAdminRoutes({ app, provider, requireAdminToken: auth, requireSuperAdminRole: superRole });
     const updates = routes.filter(r => r.url.includes('program-update'));
     assert.equal(updates.length, 6);
     for (const route of updates) {
@@ -41,8 +42,8 @@ test('version operations require an administrator; no request URL or shell body 
     updater.begin = (...provided) => { args = provided; return { phase: 'queued' }; };
     try {
         let result;
-        updates.find(r => r.url.endsWith('/install')).handlers[2]({ body: { url: 'untrusted', command: 'danger', path: '/elsewhere' } }, { json: value => { result = value; } });
-        assert.deepEqual(args, []); assert.equal(result.ok, true);
+        updates.find(r => r.url.endsWith('/install')).handlers[2]({ body: { wxRestart: 'untrusted', url: 'untrusted', command: 'danger', path: '/elsewhere' } }, { json: value => { result = value; } });
+        assert.deepEqual(args, [{ wxRestart: provider }]); assert.equal(result.ok, true);
     } finally { updater.begin = original; }
 });
 
@@ -161,6 +162,17 @@ test('rollback revalidates the old package even when its link was never switched
     fs.unlinkSync(link); fs.symlinkSync(next, link, 'dir'); overlay.restoreOverlay(record); assert.equal(fs.realpathSync(link), old);
     fs.appendFileSync(path.join(old, 'manifest.json'), ' ');
     assert.throws(() => overlay.restoreOverlay(record), /rollback_unproven/);
+
+    const manifest = path.join(next, 'manifest.json');
+    const redirected = path.join(next, 'copy.json');
+    fs.renameSync(manifest, redirected);
+    fs.symlinkSync(redirected, manifest);
+    assert.throws(() => overlay.verifyPackage(next), /overlay_manifest_invalid/);
+    fs.unlinkSync(manifest);
+    const duplicate = JSON.parse(fs.readFileSync(redirected, 'utf8'));
+    duplicate.assets.push({ file: 'preload.cjs', sha256: duplicate.privatePreloadSha256 });
+    put(next, 'manifest.json', duplicate);
+    assert.throws(() => overlay.verifyPackage(next), /overlay_duplicate_path/);
 });
 
 test('version checks report no update and never overwrite an update that began during the remote lookup', async () => {

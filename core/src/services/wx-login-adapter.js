@@ -11,6 +11,7 @@ exports.getFarmCode = getFarmCode;
 exports.getQRCode = getQRCode;
 exports.getWxSessionInfo = getWxSessionInfo;
 exports.isDefinitiveWxCredentialError = isDefinitiveWxCredentialError;
+exports.isWxScopeError = isWxScopeError;
 exports.shouldRefreshWxCredentialForCodeError = shouldRefreshWxCredentialForCodeError;
 exports.keepWxCredentialAlive = keepWxCredentialAlive;
 exports.peekPendingWxInfo = peekPendingWxInfo;
@@ -40,23 +41,24 @@ function asRecord(value) {
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
+// Error text may survive a worker boundary without its structured status.
+// Match a complete signed code, including in localized descriptions.
+const WX_SCOPE_CODE = /(?:^|[^\w.+-])40188(?!\w|\.\d)/;
+const WX_TOKEN_CODE = /(?:^|[^\w.+-])(?:40030|42007)(?!\w|\.\d)/;
+function isWxScopeError(message) {
+    return WX_SCOPE_CODE.test(message) || /invalid scope|授权范围/i.test(message);
+}
 function isDefinitiveWxCredentialError(raw) {
     const message = String(raw || '').toLowerCase();
-    if (/\b40188\b/.test(message))
+    if (WX_SCOPE_CODE.test(message) || WX_TOKEN_CODE.test(message))
         return true;
     // 上游会把 40188 翻译成“微信授权范围已失效”，此时文本中不一定
     // 保留 token/refresh 关键词，仍应按不可恢复的 OAuth 授权失效处理。
     if (message.includes('授权范围') && (message.includes('失效') || message.includes('无效') || message.includes('重新扫码')))
         return true;
-    // code=-101：微信侧显式拒绝凭据兑换（2026-09-27 实证：账号 A 被其他
-    // 终端顶号后，refresh 全部返回 -101，连续 2h15m/10+ 次无一恢复——顶号会使
-    // 本会话凭据血缘失效，只能重新扫码）。只认精确码值：-1 等结构异常码仍是
-    // 非 definitive（见 wx-credential-lifetime.test）。
-    if (/code=-101\b/.test(message) && message.includes('credential response rejected'))
+    if (/\bcode=-101(?!\w|\.\d)/.test(message) && message.includes('credential response rejected'))
         return true;
-    if (message.includes('40030') || message.includes('42007'))
-        return true;
-    if (/refresh[ _-]?token/.test(message) && (message.includes('-109') || message.includes('empty token')))
+    if (/refresh[ _-]?token/.test(message) && (/(?:^|[^\w.+-])-109(?!\w|\.\d)/.test(message) || message.includes('empty token')))
         return true;
     return /(?:invalid|expired)\s+(?:refresh[ _-]*)?(?:token|credential)\b/.test(message)
         || /(?:refresh[ _-]*)?(?:token|credential)\s+(?:is\s+)?(?:expired|invalid)\b/.test(message)
@@ -81,11 +83,8 @@ function persistCredentialFields(accountId, updates) {
 function shouldRefreshWxCredentialForCodeError(raw) {
     const message = String(raw || '').toLowerCase();
     return message.includes('manualauth rejected')
-        || message.includes('invalid scope')
-        || message.includes('授权范围')
-        || message.includes('40188')
-        || message.includes('40030')
-        || message.includes('42007')
+        || isWxScopeError(message)
+        || WX_TOKEN_CODE.test(message)
         || message.includes('credential expired')
         || message.includes('凭证已失效');
 }
@@ -267,7 +266,7 @@ function humanizeWxCodeError(raw) {
     if (s.includes('ManualAuth rejected')) {
         return '微信登录凭证已失效，请在面板重新扫码登录';
     }
-    if (s.includes('40188') && s.toLowerCase().includes('invalid scope')) {
+    if (WX_SCOPE_CODE.test(s) && s.toLowerCase().includes('invalid scope')) {
         return '微信授权范围已失效，需要重新扫码授权';
     }
     if (s.includes('socket read timeout') || s.includes('Unable to establish') || s.includes('invalid HTTP response')) {

@@ -26,6 +26,7 @@ const MILK_ACTIONS = { createShop: '创建店铺', renameShop: '修改店名', h
   craft: '制作奶茶', claimWages: '领取工资', interact: '完成互动', exchange: '兑换商品',
   fundClaim: '领取基金奖励', shareDaily: '领取每日分享奖励', shareFirst: '领取首次分享奖励', shareMilestones: '领取快乐值奖励' };
 const ACTIVITY_ACTIONS = {
+  travel_album: '宠物游历：领取明信片图册奖励', travel_pass: '川蜀纪行：领取免费档奖励',
   dog_feed: '守卫犬：投喂狗粮',
   solar_claim: '节日签到：领取奖励', solar_answer: '节日答题：答对并领取奖励', solar_season: '季度图鉴：领取奖励',
   qingmei_seed: '青梅活动：领取种子', qingmei_wine: '青梅活动：售出青梅酿',

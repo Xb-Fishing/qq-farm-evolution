@@ -9,7 +9,8 @@ const { createSessionFailureReporter } = require('./session-failure-diagnostics'
 async function createSessionBusinessRuntime(options) {
   const worker = new Worker(path.join(options.target.runtimeRoot, 'core/src/runtime/session-business-entry.js'), {
     workerData: { sessionBusiness: true, accountId: String(options.facts.host.accountId),
-      epoch: options.epoch, facts: encode(options.facts), config: encode(options.config), checkpoint: options.checkpoint },
+      epoch: options.epoch, facts: encode(options.facts), config: encode(options.config), checkpoint: options.checkpoint,
+      ownHarvestSaleFence: options.ownHarvestSaleFence },
     env: { ...process.env, FARM_SESSION_ROLE: 'business', FARM_SESSION_BUSINESS: '1',
       FARM_ACCOUNT_ID: String(options.facts.host.accountId), FARM_SESSION_EPOCH: options.epoch },
     execArgv: process.execArgv.filter(value => !value.startsWith('--inspect')),

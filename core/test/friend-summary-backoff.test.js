@@ -185,7 +185,7 @@ function makeHarness(t, options = {}) {
     'services/friend-self-echo': { recordLandsBaseline: () => {} },
   })) overrides.set(path.join(root, 'core/src', `${rel  }.js`), exp);
   const modules = new Map();
-  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
+  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
   function load(file) {
     if (overrides.has(file)) return overrides.get(file);
     if (modules.has(file)) return modules.get(file).exports;
@@ -530,7 +530,8 @@ test('a settled friend cannot re-arm old hints or delay another friend, and a la
 
 test('identical hints get one bounded recheck while a spent absolute time alone never re-arms', () => {
   const { effectiveStealSummary } = require('../src/services/steal-schedule');
-  const start = Date.now(), gid = 81001;
+  const start = Date.now();
+  const gid = 81001;
   const spent = new Map([[gid, { checkedAt: start, until: start + 480000, count: 1 }]]);
   const old = dueFriend(gid, start - 10000, { steal_plant_num: 1, weed_num: 2 });
   const early = effectiveStealSummary(old, spent, start + 59999, 1);

@@ -22,19 +22,26 @@ function deferred() { let resolve; let reject; const promise = new Promise((res,
 const response = (body, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => body });
 const qr = id => response({ code: 0, data: { uuid: id, qrBase64: 'fixture-image' } });
 const storage = { getItem: () => '' };
-function storeHarness() {
+const panelSession = name => `test-user-${name}`;
+function storeHarness(configLoader = () => Promise.resolve(response({ ok: true, config: {} }))) {
+    const user = vue.reactive({ username: 'fixture', role: 'user', token: panelSession('a') });
+    const configs = [];
     const calls = []; const timers = [];
     const useStore = evaluate(fs.readFileSync(path.join(root, 'web/src/stores/wx-login.ts'), 'utf8'), {
-        vue, pinia, './user': { useUserStore: () => ({ username: 'fixture' }) },
+        vue, pinia, './user': { useUserStore: () => user },
     }, {
         localStorage: storage,
         fetch: (url, init) => {
-            if (url.endsWith('wxlogin-config')) return Promise.resolve(response({ ok: true, config: {} }));
-            const pending = deferred(); calls.push({ body: JSON.parse(init.body), signal: init.signal, ...pending }); return pending.promise;
+            if (url.endsWith('wxlogin-config')) {
+                configs.push({ token: init.headers['x-admin-token'], signal: init.signal });
+                return configLoader(init);
+            }
+            assert.equal(url, '/api/proxy');
+            const pending = deferred(); calls.push({ body: JSON.parse(init.body), token: init.headers['x-admin-token'], signal: init.signal, ...pending }); return pending.promise;
         },
         setTimeout: (fn, ms) => { const timer = { fn, ms }; timers.push(timer); return timer; }, clearTimeout: () => {},
     }).useWxLoginStore;
-    return { store: useStore(pinia.createPinia()), calls, timers };
+    return { store: useStore(pinia.createPinia()), calls, timers, user, configs };
 }
 async function ready(h, id = 'session-a') { const pending = h.store.getQRCode(); h.calls.at(-1).resolve(qr(id)); assert.equal(await pending, true); }
 
@@ -752,3 +759,137 @@ for (const change of ['target', 'reopen', 'unmount']) {
         } finally { if (mounted) h.app.unmount(); }
     });
 }
+
+test('扫码能力按需读取，切换面板会话立即撤销二维码与旧配置读取', async () => {
+    const oldConfig = deferred();
+    const h = storeHarness(init => init.headers['x-admin-token'] === panelSession('a') ? oldConfig.promise
+        : Promise.resolve(response({ ok: true, config: { autoAddAccount: false, apiBase: 'ignore-me' } })));
+    assert.equal(h.configs.length, 0);
+    const old = h.store.getQRCode();
+    assert.equal(h.configs.length, 1);
+    const first = h.calls.at(-1);
+    assert.equal(first.token, panelSession('a'));
+    h.user.token = panelSession('b');
+    assert.equal(first.signal.aborted, true);
+    assert.equal(h.configs[0].signal.aborted, true);
+    assert.equal(h.store.status, 'idle');
+    await ready(h, 'fresh');
+    assert.equal(h.calls.at(-1).token, panelSession('b'));
+    assert.equal(h.configs.length, 2);
+    assert.equal(h.store.config.autoAddAccount, false);
+    assert.equal(Object.hasOwn(h.store.config, 'apiBase'), false);
+    oldConfig.resolve(response({ ok: true, config: { autoAddAccount: true } }));
+    first.resolve(qr('expired'));
+    assert.equal(await old, false);
+    assert.equal(h.store.uuid, 'fresh');
+    assert.equal(h.store.config.autoAddAccount, false);
+    const check = h.store.checkLogin();
+    h.user.token = '';
+    assert.equal(h.calls.at(-1).signal.aborted, true);
+    h.calls.at(-1).resolve(response({ code: 0, data: { wxid: 'old' } }));
+    assert.equal((await check).success, false);
+    assert.equal(h.store.wxid, '');
+    assert.equal(h.store.uuid, '');
+    assert.equal(h.store.qrCode, null);
+});
+
+test('配置读取失败时不自动新增账号，空的二维码不能进入扫码轮询', async () => {
+    const h = storeHarness(async () => { throw new Error('fixture offline'); });
+    await ready(h);
+    assert.equal(h.store.config.autoAddAccount, false);
+    for (const result of [{ Success: true, Data: {} }, { code: 0, data: { uuid: 'partial' } }]) {
+        const loading = h.store.getQRCode();
+        h.calls.at(-1).resolve(response(result));
+        assert.equal(await loading, false);
+        assert.equal(h.store.status, 'error');
+        assert.equal(h.store.uuid, '');
+        assert.equal(h.store.qrCreatedAt, 0);
+    }
+});
+
+function panelUserHarness() {
+    const calls = [];
+    const send = url => {
+        const request = deferred();
+        calls.push({ url, ...request });
+        return request.promise;
+    };
+    const useStore = evaluate(fs.readFileSync(path.join(root, 'web/src/stores/user.ts'), 'utf8'), {
+        pinia, vue, '@vueuse/core': { useStorage: (_, initial) => vue.ref(initial) },
+        '@/api': { __esModule: true, default: { get: send, post: send } },
+    }).useUserStore;
+    return { calls, user: useStore(pinia.createPinia()) };
+}
+function panelLogin(name) {
+    return { data: { ok: true, data: { user: { username: name }, role: 'user', token: panelSession(name), card: null } } };
+}
+
+test('管理员会话旧资料和迟到的退出响应不能覆盖后续登录，登录不打开微信授权', async () => {
+    const { user, calls } = panelUserHarness();
+    user.token = panelSession('first');
+    const info = user.fetchUserInfo();
+    const leaving = user.logout();
+    const next = user.login('next', 'fixture');
+    calls[2].resolve(panelLogin('next'));
+    assert.equal((await next).ok, true);
+    calls[1].resolve({ data: { ok: true } });
+    calls[0].resolve({ data: { ok: true, data: { username: 'first', role: 'super_admin' } } });
+    await leaving;
+    assert.equal((await info).ok, false);
+    assert.equal(user.token, panelSession('next'));
+    assert.equal(user.username, 'next');
+    assert.equal(user.isAdmin, false);
+    assert.deepEqual(calls.map(call => call.url), ['/api/user/me', '/api/logout', '/api/login']);
+});
+
+test('同一面板并发登录只接受最后一次操作，登出使在途登录失效', async () => {
+    const { user, calls } = panelUserHarness();
+    const old = user.login('older', 'fixture');
+    const fresh = user.login('newer', 'fixture');
+    calls[1].resolve(panelLogin('newer'));
+    assert.equal((await fresh).ok, true);
+    calls[0].resolve(panelLogin('older'));
+    assert.equal((await old).ok, false);
+    assert.equal(user.username, 'newer');
+    const stale = user.login('stale', 'fixture');
+    const leaving = user.logout();
+    calls[3].resolve({ data: { ok: true } });
+    await leaving;
+    calls[2].resolve(panelLogin('stale'));
+    assert.equal((await stale).ok, false);
+    assert.equal(user.token, '');
+    assert.equal(user.userInfo, null);
+});
+
+test('相同二维码的并发轮询或换码只有一个请求，迟到轮询不覆盖确认结果', async () => {
+    const h = storeHarness();
+    const invalid = h.store.getFarmCode('not-confirmed');
+    assert.equal(h.calls.length, 0);
+    assert.equal((await invalid).success, false);
+    await ready(h);
+    const poll = h.store.checkLogin();
+    const duplicated = h.store.checkLogin();
+    assert.equal(h.calls.length, 2);
+    assert.equal((await duplicated).success, false);
+    h.calls.at(-1).resolve(response({ Success: true, Data: { acctSectResp: { userName: 'fixture-user' } } }));
+    assert.equal((await poll).success, true);
+    const exchange = h.store.getFarmCode();
+    const duplicateExchange = h.store.getFarmCode();
+    const outOfOrder = h.store.checkLogin();
+    assert.equal(h.calls.length, 3);
+    assert.equal((await duplicateExchange).success, false);
+    assert.equal((await outOfOrder).success, false);
+    h.calls.at(-1).resolve(response({ code: 0, Data: { Code: 'fixture-code' } }));
+    assert.equal((await exchange).code, 'fixture-code');
+    assert.equal(h.store.status, 'success');
+});
+
+test('旧服务保留大写 Data 的二维码，原生明确拒绝不能回退采用旧字段', async () => {
+    for (const valid of [true, false]) {
+        const h = storeHarness();
+        const pending = h.store.getQRCode();
+        h.calls.at(-1).resolve(response({ ...(!valid && { Success: false }), code: 0, Data: { Uuid: 'fixture-id', QrBase64: 'fixture-image' } }));
+        assert.equal(await pending, valid);
+        assert.equal(h.store.uuid, valid ? 'fixture-id' : '');
+    }
+});

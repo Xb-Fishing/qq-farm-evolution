@@ -32,7 +32,8 @@ function suspendFailedBusiness(detail = {}) {
       waitOutcome: detail.waitOutcome, controlState: detail.controlState } : {}),
   } });
 }
-const bridge = createSessionBusinessBridge({ port: parentPort, gate, initialFacts: decode(workerData.facts), onControlFailure: suspendFailedBusiness });
+const bridge = createSessionBusinessBridge({ port: parentPort, gate, initialFacts: decode(workerData.facts),
+  onControlFailure: suspendFailedBusiness, ownHarvestSaleFence: workerData.ownHarvestSaleFence });
 globalThis.__farmSessionBridge = bridge;
 let worker; let prepared = false; let activated = false; let checkpoint;
 let config = businessPolicyConfig(decode(workerData.config));

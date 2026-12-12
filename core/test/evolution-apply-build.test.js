@@ -554,7 +554,7 @@ function buildTargetFixture(t, options = {}) {
     fs.writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'synthetic-lock\n');
     for (const context of ['', 'core', 'web']) fs.symlinkSync(fs.realpathSync(path.resolve(__dirname, '..', '..', context, 'node_modules')), path.join(root, context, 'node_modules'), 'dir');
     const build = path.join(root, 'web/build.cjs');
-    fs.writeFileSync(build, "if(process.env.FIXTURE_BUILD_MUST_NOT_RUN==='1')process.exit(71);\n" + fs.readFileSync(build, 'utf8'));
+    fs.writeFileSync(build, `if(process.env.FIXTURE_BUILD_MUST_NOT_RUN==='1')process.exit(71);\n${fs.readFileSync(build, 'utf8')}`);
   }
   fs.writeFileSync(path.join(root, 'web/dist/index.html'), 'old UI');
   const git = (args, cwd = root) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }).trim();
@@ -646,7 +646,7 @@ test('目标根切换 e2e：真实远端+任务/运行时区、正式脚本形�
 
   // 正式脚本形态启动 Bot：cwd=<原库>/core、argv=[node,'client.js',port,evidence]。
   const evidence = path.join(f.dataDir, 'bot-evidence.jsonl');
-  tmux(['send-keys', '-t', f.target, '-l', `cd core && ${shq(process.execPath)} client.js ${port} ${shq(evidence)}`]);
+  tmux(['send-keys', '-t', f.target, '-l', `cd core && env -u FARM_DATA_DIR ${shq(process.execPath)} client.js ${port} ${shq(evidence)}`]);
   tmux(['send-keys', '-t', f.target, 'Enter']);
   await waitFor(() => healthOk(port), 10_000, 'fake Bot 启动（正式形态）');
   const panePid = Number(tmux(['display-message', '-p', '-t', f.target, '#{pane_pid}']));
@@ -976,7 +976,14 @@ for (const { fails, cachedBundle = false, published = false } of [{ fails: true 
   const provenance = publish.createTaskWorkspace({ repoRoot: f.root, dataDir: proof, runId: 'version-target' });
   const broken = path.join(provenance.taskRoot, 'core/client.js');
   assert.ok(broken.startsWith(provenance.taskRoot + path.sep));
-  fs.writeFileSync(broken, fails === "late_exit" ? BOT_SCRIPT.replace('{"ok":true}', '{"ok":false}') + "\nsetTimeout(() => process.exit(2), 1500);\n" : fails ? BOT_SCRIPT.replace("if (process.env.BOT_NO_LISTEN !== '1')", "if (false)").replace("setInterval(() => {}, 1e9);", "process.exit(2);") : BOT_SCRIPT + "\n// next version\n");
+  let nextScript = `${BOT_SCRIPT}\n// next version\n`;
+  if (fails === 'late_exit') {
+    nextScript = `${BOT_SCRIPT.replace('{"ok":true}', '{"ok":false}')}\nsetTimeout(() => process.exit(2), 1500);\n`;
+  } else if (fails) {
+    nextScript = BOT_SCRIPT.replace("if (process.env.BOT_NO_LISTEN !== '1')", 'if (false)')
+      .replace('setInterval(() => {}, 1e9);', 'process.exit(2);');
+  }
+  fs.writeFileSync(broken, nextScript);
   f.git(['add', '.'], provenance.taskRoot); f.git(['commit', '-qm', 'fixture target exits'], provenance.taskRoot);
   const head = f.git(['rev-parse', 'HEAD'], provenance.taskRoot); f.git(['push', '-q', 'origin', 'HEAD:main'], provenance.taskRoot);
   const runtime = publish.prepareRuntimeWorkspace({ repoRoot: f.root, dataDir: proof, runId: 'version-target', commit: head });
@@ -985,11 +992,13 @@ for (const { fails, cachedBundle = false, published = false } of [{ fails: true 
   else writeValidationRecord(proof, runtime.logicFingerprint);
   publish.recordApplyTarget(proof, { runId: 'version-target', commit: head, runtimeRoot: runtime.runtimeRoot,
     sourceFingerprint: runtime.logicFingerprint, holdDigest: publish.holdDigest(manifest), createdAt: Date.now() });
-  const port = await freePort(), evidence = path.join(f.dataDir, 'bot-evidence.jsonl');
+  const port = await freePort();
+  const evidence = path.join(f.dataDir, 'bot-evidence.jsonl');
   const command = `cd ${shq(path.join(old.runtimeRoot, 'core'))} && BOT_SPECIAL=${shq('retained private context')} ${shq(process.execPath)} client.js ${port} ${shq(evidence)}`;
   tmux(['send-keys', '-t', f.target, '-l', command]); tmux(['send-keys', '-t', f.target, 'Enter']);
   await waitFor(() => healthOk(port), 10000, 'old manager ready');
-  const first = readEvidence(evidence)[0], start = helper.processStarttime(first.pid);
+  const first = readEvidence(evidence)[0];
+  const start = helper.processStarttime(first.pid);
   const backupFile = path.join(proof, 'previous-shared-records.json'); update.put(backupFile, backup);
   update.put(path.join(f.dataDir, 'program-update.json'), { runId: 'version-target', phase: 'applying', proofDir: proof,
     targetCommit: head, botPid: first.pid, botStarttime: start, sharedProofBackup: backupFile, overlay: null, ...(published ? { installOnly: true, root: old.runtimeRoot } : {}) });

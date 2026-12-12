@@ -175,8 +175,14 @@ async function confirmSale(count: string) {
 function reviewSale(item: any) {
   const quantity = exactText(item.countDec ?? item.count)
   confirmModal.value = {
-    show: true, title: '核对出售记录', type: 'primary', loading: false, action: 'reviewSale',
-    item, selectedItems: [], quotes: {},
+    show: true,
+    title: '核对出售记录',
+    type: 'primary',
+    loading: false,
+    action: 'reviewSale',
+    item,
+    selectedItems: [],
+    quotes: {},
     message: `请在官方游戏确认「${item.name}」的实际库存与面板显示的 ${quantity} 一致，再确认这 ${item.saleHolds.length} 条记录。确认只解除这些堆栈的暂停；之后可重新出售，已开启的自动出售也会恢复。`,
   }
 }

@@ -15,7 +15,8 @@ const { createDataProvider } = require('../src/runtime/data-provider');
 const { registerAdminBagRoutes } = require('../src/controllers/admin-bag-routes');
 const workerFile = path.resolve(__dirname, '../src/core/worker.js');
 const serviceFile = path.resolve(__dirname, '../src/services/warehouse.js');
-const bytes = [workerFile, serviceFile].map(file => [file, fs.readFileSync(file)]);
+const readerFile = path.resolve(__dirname, '../src/services/bag-reader.js');
+const bytes = [workerFile, serviceFile, readerFile].map(file => [file, fs.readFileSync(file)]);
 test.before(() => proto.loadProto());
 test.after(() => {
     for (const [file, content] of bytes) assert.deepEqual(fs.readFileSync(file), content);
@@ -31,11 +32,16 @@ function fixture(uid = '9007199254740993') {
         if (method === 'BatchUse') return { body: proto.types.BatchUseReply.encode({}).finish() };
         throw new Error('Unexpected synthetic transport');
     } };
-    const actual = createRequire(serviceFile); const mod = { exports: {} };
+    const actual = createRequire(serviceFile);
     const mocks = { '../utils/network': network, './own-quiet-priority': { wrapSend: value => value } };
-    vm.compileFunction(fs.readFileSync(serviceFile, 'utf8'), ['require', 'module', 'exports', 'globalThis'])(
-        name => Object.hasOwn(mocks, name) ? mocks[name] : actual(name), mod, mod.exports, { process: { env: {} } });
-    const service = mod.exports;
+    const evaluate = file => {
+        const mod = { exports: {} };
+        vm.compileFunction(fs.readFileSync(file, 'utf8'), ['require', 'module', 'exports', 'globalThis'])(
+            name => Object.hasOwn(mocks, name) ? mocks[name] : actual(name), mod, mod.exports, { process: { env: {} } });
+        return mod.exports;
+    };
+    mocks['./bag-reader'] = evaluate(readerFile);
+    const service = evaluate(serviceFile);
     const worker = fs.readFileSync(workerFile, 'utf8');
     const start = worker.indexOf('const FRIEND_PANEL_ENTRY_METHODS = new Set([');
     const end = worker.indexOf('// ==================== 每日礼包总览', start);

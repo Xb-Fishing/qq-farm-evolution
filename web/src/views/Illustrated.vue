@@ -1,13 +1,13 @@
 <script setup lang="ts">
+import type { IllustratedItem, IllustratedPurchaseReceipt, IllustratedPurchaseTarget } from '@/stores/illustrated'
 import { storeToRefs } from 'pinia'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import IllustratedItemCard from '@/components/illustrated/IllustratedItemCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useAccountStore } from '@/stores/account'
 import { useIllustratedStore } from '@/stores/illustrated'
 import { useToastStore } from '@/stores/toast'
-import { formatGoldAmount } from '@/utils/number-format'
 
 const accountStore = useAccountStore()
 const illustratedStore = useIllustratedStore()
@@ -24,6 +24,7 @@ const confirmTitle = ref('确认购买')
 const confirmMessage = ref('')
 const confirmLoading = ref(false)
 const pendingAction = ref<null | (() => Promise<void>)>(null)
+let purchaseRequest: AbortController | undefined
 
 const filteredItems = computed(() => {
   if (filter.value === 'unlocked')
@@ -87,7 +88,7 @@ function openConfirm(title: string, message: string, action: () => Promise<void>
 }
 
 async function runConfirmedAction() {
-  if (!pendingAction.value)
+  if (!pendingAction.value || confirmLoading.value)
     return
   confirmLoading.value = true
   try {
@@ -113,58 +114,134 @@ async function refreshList(force = true) {
   await illustratedStore.fetchList(currentAccountId.value, force, illustratedType.value)
 }
 
-async function buySeed(item: any) {
-  if (!currentAccountId.value || !item.goodsId)
+function purchaseTarget(item: IllustratedItem): IllustratedPurchaseTarget | null {
+  if (!item.goodsId)
+    return null
+  const price = item.priceDec ?? String(item.price ?? '')
+  return /^\d+$/.test(price) ? { goodsId: item.goodsId, price } : null
+}
+
+async function submitPurchase(
+  accountId: string,
+  type: number,
+  submit: (signal: AbortSignal) => Promise<void>,
+) {
+  if (!accountId || currentAccountId.value !== accountId || illustratedType.value !== type
+    || (purchaseRequest && !purchaseRequest.signal.aborted)) {
     return
-  const result = await illustratedStore.buySeed(currentAccountId.value, item.goodsId, item.price || 0)
-  if (result?.ok) {
-    toast.success(`已购买 ${item.name}`)
-    await refreshList(true)
   }
-  else {
-    toast.error(result?.error || '购买失败')
+  const request = new AbortController()
+  purchaseRequest = request
+  try {
+    await submit(request.signal)
+  }
+  catch {
+    if (!request.signal.aborted)
+      toast.error('未收到购买确认，请刷新或在游戏内核对')
+  }
+  finally {
+    if (purchaseRequest === request)
+      purchaseRequest = undefined
   }
 }
 
-async function buyAll() {
-  if (!currentAccountId.value)
-    return
-  const result = await illustratedStore.buyAllSeeds(currentAccountId.value, illustratedType.value)
-  if (result?.ok) {
+async function acknowledgePurchases(accountId: string, receipts: IllustratedPurchaseReceipt[], signal: AbortSignal) {
+  const acknowledged = await illustratedStore.acknowledgePurchases(accountId, receipts, signal).catch(() => false)
+  if (!acknowledged && !signal.aborted)
+    toast.warning('已收到购买结果，回执同步未完成，请刷新后核对')
+}
+
+async function buySeed(accountId: string, type: number, target: IllustratedPurchaseTarget, name: string) {
+  await submitPurchase(accountId, type, async (signal) => {
+    const data = await illustratedStore.buySeed(accountId, target, type, signal)
+    if (signal.aborted)
+      return
+    if (data?.ok) {
+      toast.success(`已购买 ${name}`)
+      await acknowledgePurchases(accountId, data.acknowledgements || [], signal)
+      if (!signal.aborted)
+        await refreshList(true)
+    }
+    else {
+      toast.error(data?.error || '购买失败')
+    }
+  })
+}
+
+async function buyAll(accountId: string, type: number, targets: IllustratedPurchaseTarget[]) {
+  await submitPurchase(accountId, type, async (signal) => {
+    const result = await illustratedStore.buyAllSeeds(accountId, type, targets, signal)
+    if (signal.aborted)
+      return
+    if (!result?.ok) {
+      toast.error(result?.error || '一键购买失败')
+      return
+    }
     const data = result.data || {}
-    toast.success(`一键购买完成：成功 ${data.successCount || 0}，失败 ${data.failCount || 0}`)
-    await refreshList(true)
-  }
-  else {
-    toast.error(result?.error || '一键购买失败')
-  }
+    const counts = `已确认 ${data.successCount || 0}，失败 ${data.failCount || 0}，未执行 ${data.unexecutedCount || 0}`
+    if (data.stopped) {
+      toast.error(`一键购买已停止。 ${counts}。 ${data.stopReason}`)
+    }
+    else if (data.failCount) {
+      const reason = data.results?.find((item: any) => !item.success)?.error
+      toast.warning(`${counts}。${reason || '部分商品购买失败'}`)
+    }
+    else {
+      toast.success(`一键购买完成。 ${counts}`)
+    }
+    await acknowledgePurchases(accountId, result.acknowledgements || [], signal)
+    if (!signal.aborted)
+      await refreshList(true)
+  })
 }
 
-function confirmBuySeed(item: any) {
+function confirmBuySeed(item: IllustratedItem) {
+  const accountId = currentAccountId.value
+  const type = illustratedType.value
+  const target = purchaseTarget(item)
+  if (!accountId || !target)
+    return
   openConfirm(
     '确认购买',
-    `确定购买 ${item.name} 吗？\n价格：${formatGoldAmount(item.price || 0)} 金币`,
-    () => buySeed(item),
+    `确定购买 ${item.name} 吗？\n价格：${BigInt(target.price).toLocaleString('zh-CN')} 金币`,
+    () => buySeed(accountId, type, target, item.name),
   )
 }
 
 function confirmBuyAll() {
+  const accountId = currentAccountId.value
+  const type = illustratedType.value
+  const selected = new Map<string, IllustratedPurchaseTarget>()
+  for (const item of items.value) {
+    const target = item.canBuy ? purchaseTarget(item) : null
+    if (target)
+      selected.set(String(target.goodsId), target)
+  }
+  const targets = [...selected.values()]
+  if (!accountId || !targets.length)
+    return
+  const total = targets.reduce((amount, target) => amount + BigInt(target.price), 0n)
   openConfirm(
     '确认一键购买',
-    `将尝试购买当前图鉴中所有可购买项目。\n可购买数量：${summary.value.canBuy}`,
-    () => buyAll(),
+    `购买当前选定的 ${targets.length} 项，预计最多消耗 ${total.toLocaleString('zh-CN')} 金币。\n商品或价格变化时将跳过对应项目。`,
+    () => buyAll(accountId, type, targets),
   )
 }
 
 watch([currentAccountId, illustratedType], () => {
+  purchaseRequest?.abort()
+  showConfirm.value = false
+  pendingAction.value = null
   if (currentAccountId.value)
     illustratedStore.clearIllustratedData()
   refreshList(false)
-})
+}, { flush: 'sync' })
 
 onMounted(() => {
   refreshList(false)
 })
+
+onBeforeUnmount(() => purchaseRequest?.abort())
 </script>
 
 <template>

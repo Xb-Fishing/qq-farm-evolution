@@ -97,7 +97,7 @@ function createHarness(name) {
     './crypto-wasm': cryptoWasm, './gateway-token': { createGatewayToken: () => 'SYNTHETIC_ONLY' },
     './tsdk-runtime': { TsdkRuntime: class { async init() { if (runtimeInit) await runtimeInit.promise; this.ready = true; } destroy() {} } },
     '../services/request-governor': governor, '../models/store': store, '../runtime/own-quiet-wire': { install: () => ({ active: false }) },
-    '../services/own-quiet-priority': { isActive: () => ownHarvestActive },
+    '../services/own-priority-scope': { isActive: () => ownHarvestActive },
   };
   const module = { exports: {} };
   const context = vm.createContext({ module, exports: module.exports, Buffer, Date: Clock, Math, Map, Set,
@@ -134,7 +134,7 @@ function createHarness(name) {
     metrics[code ? 'errorRpcReplies' : 'successfulRpcReplies']++;
     vm.runInContext('handleMessage(fixtureReply)', Object.assign(context, { fixtureReply: Buffer.from(JSON.stringify(response)) }));
   }
-  async function stop() { network.stopNetwork('Synthetic fixture cleanup'); await later(); assert.equal(state().pending, 0); if (state().active !== null) assert.equal(state().active, 0); assert.equal(timers.size, 0); }
+  async function stop() { network.stopNetwork('Synthetic fixture cleanup'); await later(); const detail = vm.runInContext('JSON.stringify({pending:[...pendingCallbacks.values()].map(v => v.methodName), timers:[...Object.keys(Object.fromEntries([]))]})', context); assert.equal(state().pending, 0, `pending ${detail}`); if (state().active !== null) assert.equal(state().active, 0, `active ${detail}`); assert.equal(timers.size, 0, `timers ${[...timers.keys()].join(',')}`); }
   return { name, network, governor, socket, config, transmissions, attempts, events, logs, metrics, state, at, respond, stop, protoCalls,
     advanceOnly(ms) { assert.ok(baseNow + ms >= now); now = baseNow + ms; }, jumpWall(ms) { wallOffset += ms; }, setEncrypt(fn) { cryptoWasm.encryptBuffer = fn; }, setPauseReader(fn) { store.getWirePauseRemainMs = fn; }, blockRuntimeInit() { let release; const promise = new Promise(resolve => { release = resolve; }); runtimeInit = { promise, release }; }, releaseRuntimeInit() { runtimeInit.release(); }, run(expression) { return vm.runInContext(expression, context); }, getSockets: () => sockets, setReplies(fn) { replyPolicy = fn; }, setPause(ms) { pauseMs = ms; },
     blockEncoding() { let release; const promise = new Promise(resolve => { release = resolve; }); blockedEncoding = { promise, release }; },
@@ -143,11 +143,13 @@ function createHarness(name) {
     setDeviceProtocol(protocol) { store.getDeviceProtocolForAccount = () => protocol; },
     setDispatchPause(ms) { dispatchPause = ms; },
     setOwnHarvestActive(active) { ownHarvestActive = active; },
+    initialWallet() { return vm.runInContext('loadInitialWallet()', context); },
   };
 }
 
 const service = 'gamepb.userpb.UserService';
 const body = Buffer.from('{}');
+async function settle(predicate) { for (let i = 0; i < 100 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve)); }
 function frame(row) { return { meta: { client_seq: row.sequence, service_name: service, method_name: row.method } }; }
 async function fixture(callback) {
   const h = createHarness('request-lifecycle');
@@ -178,10 +180,12 @@ test('automatic fruit sale rechecks the account policy after encryption without 
     h.governor.setUrgentMode(false);
     h.blockEncoding();
     const pending = h.network.sendMsgAsync(itemService, 'Sell', body, 2000, { automaticFruitSaleScope: 'both' });
-    const rejected = assert.rejects(pending, { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true });
+    const outcome = pending.then(() => null, error => error);
     change();
     await h.releaseEncoding();
-    await rejected;
+    const error = await outcome;
+    assert.equal(error?.code, 'COMMERCE_PAUSED');
+    assert.equal(error.isLocalRequestRejection, true);
     assert.equal(h.attempts.length, 0);
   }
   h.governor.setUrgentMode(false);
@@ -194,10 +198,12 @@ test('automatic fruit sale rechecks the account policy after encryption without 
 test('automatic fruit sale marks a deadline before wire as unsent and retains a socket send failure as uncertain', () => fixture(async h => {
   const sendSale = () => h.network.sendMsgAsync('gamepb.itempb.ItemService', 'Sell', body, 100, { automaticFruitSaleScope: 'both' });
   h.blockEncoding();
-  const unsent = assert.rejects(sendSale(), { code: 'LOCAL_REQUEST_TIMEOUT', isLocalRequestRejection: true });
+  const outcome = sendSale().then(() => null, error => error);
   await h.at(100);
   await h.releaseEncoding();
-  await unsent;
+  const error = await outcome;
+  assert.equal(error?.code, 'LOCAL_REQUEST_TIMEOUT');
+  assert.equal(error.isLocalRequestRejection, true);
   assert.equal(h.attempts.length, 0);
 
   let attempted = false;
@@ -494,8 +500,6 @@ test('an inbound blackhole after a healthy heartbeat reproduces50/75/100s withou
   assert.equal(h.events.filter(row => row.code === 'heartbeat_timeout').length, 1);
 }));
 
-async function settle(predicate) { for (let i = 0; i < 100 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve)); }
-
 test('client 1.15+ logs in with PlayerLogin and enters the farm scene before business', () => fixture(async h => {
   h.config.clientVersion = require('../src/runtime/client-runtime-version').platformVersion('wx');
   h.setReplies(frame => {
@@ -575,3 +579,77 @@ test('QQ reuses the upgraded build in the socket URL, PlayerLogin and heartbeat 
   await h.at(25000);
   assert.equal(h.protoCalls.find(call => call.name === 'HeartbeatRequest').value.client_version, build);
 }));
+
+test('login wallet is optional, survives reconnect, and never crosses a replaced socket', () => fixture(async h => {
+  const { readInitialWallet } = require('../src/services/wallet-reconciliation');
+  const user = h.network.getUserState();
+  user.goldBean = 4;
+  user.diamond = 7;
+  let receive;
+  const read = state => readInitialWallet({
+    getBag: () => new Promise(resolve => { receive = resolve; }),
+    getBagItems: reply => reply.items,
+  }, state);
+  h.network.connect('SYNTHETIC_ONLY', () => {}, read);
+  const late = h.initialWallet();
+  assert.equal(h.network.reconnect(), true);
+  receive({ items: [{ id: 1004, count: 55 }, { id: 1005, count: 22 }] });
+  await late;
+  assert.deepEqual([user.goldBean, user.diamond], [4, 7]);
+  const replenished = h.initialWallet();
+  receive({ items: [{ id: 1004, count: 0 }, { id: 1005, count: 0 }] });
+  await replenished;
+  assert.deepEqual([user.goldBean, user.diamond], [4, 0]);
+  const concurrent = h.initialWallet();
+  user.goldBean = 91;
+  receive({ items: [{ id: 1004, count: 20 }, { id: 1005, count: 12 }] });
+  await concurrent;
+  assert.deepEqual([user.goldBean, user.diamond], [91, 20]);
+  h.network.connect('SYNTHETIC_ONLY', () => {}, async () => { throw new Error('bag read unavailable'); });
+  await h.initialWallet();
+  assert.deepEqual([user.goldBean, user.diamond], [91, 20]);
+}));
+
+for (const action of ['reconnect', 'stop', 'replace-after-reply']) {
+  test(`an old scene reply cannot complete login after ${action}`, () => fixture(async h => {
+    h.config.clientVersion = '1.18.0.6_20261201';
+    let scene;
+    const errors = [];
+    h.network.networkEvents.on('ws_error', event => errors.push(event));
+    h.setReplies(frame => {
+      if (frame.meta.method_name === 'PlayerLogin') h.respond(frame, 0, { basic: { gid: 42, name: 'fixture' } });
+      if (frame.meta.method_name === 'PlayerSceneLogin') scene = frame;
+    });
+    await h.run('globalThis.completedLogins = 0; sendLogin(() => { globalThis.completedLogins += 1; })');
+    await settle(() => scene);
+    assert.ok(scene);
+    if (action === 'replace-after-reply') h.respond(scene, 0, { global_scene_id: 1, server_time: 99 });
+    if (action === 'stop') h.network.stopNetwork('panel');
+    else assert.equal(h.network.reconnect(), true);
+    const replacement = h.network.getWs();
+    await later();
+    assert.equal(h.run('globalThis.completedLogins'), 0);
+    assert.equal(h.network.getWs(), replacement);
+    assert.deepEqual(errors, []);
+    assert.equal(h.logs.some(row => /农场场景登录(?:完成|失败)/.test(row.message)), false);
+  }));
+}
+
+test('a login without a valid player identity never starts business with a previous player', async () => {
+  for (const reply of [{}, { basic: { gid: 0 } }, { basic: { gid: 'unavailable' } }]) {
+    await fixture(async h => {
+      h.config.clientVersion = '1.18.0.6_20261201';
+      const failures = [];
+      h.network.networkEvents.on('ws_error', event => failures.push(event));
+      h.setReplies(frame => h.respond(frame, 0, reply));
+      await h.run('globalThis.completedLogins = 0; sendLogin(() => { globalThis.completedLogins += 1; })');
+      await settle(() => failures.length || h.run('globalThis.completedLogins'));
+      assert.equal(h.run('globalThis.completedLogins'), 0);
+      assert.deepEqual(h.transmissions.map(row => row.method), ['PlayerLogin']);
+      assert.equal(failures.length, 1);
+      assert.equal(failures[0].code, require('../src/runtime/connection-errors').LOGIN_INIT_FAILED);
+      assert.equal(h.network.getUserState().gid, 0);
+      assert.equal(h.network.isConnected(), false);
+    });
+  }
+});

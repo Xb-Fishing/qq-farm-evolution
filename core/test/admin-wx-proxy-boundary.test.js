@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const base = host => new URL('/compat', 'https:' + '//' + host + '.invalid').toString();
+const base = host => new URL('/compat', `https:` + `//${host}.invalid`).toString();
 const adminConfiguredValue = () => ['synthetic', 'configured', 'value'].join('-');
 
 function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
@@ -66,7 +66,7 @@ function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
     return response;
   }
   const currentUser = { username: 'synthetic-owner', role: 'user' };
-  return { calls, invoke, currentUser };
+  return { calls, invoke, currentUser, native };
 }
 
 test('ordinary configuration sends only login capabilities', async () => {
@@ -148,7 +148,7 @@ test('legacy transport, redirect and malformed responses do not expose wire diag
   const configured = adminConfiguredValue();
   const proxyApiUrl = base('private-proxy');
   const config = { apiKey: configured, proxyApiUrl };
-  const transport = new Error(proxyApiUrl + ' ' + configured);
+  const transport = new Error(`${proxyApiUrl} ${configured}`);
   for (const f of [fixture({ config, fetchFailure: transport }),
     fixture({ config, fetchResult: { ok: false, status: 302 } }),
     fixture({ config, fetchResult: { ok: true, async json() { throw transport; } } }),
@@ -182,5 +182,34 @@ test('legacy rejected replies expose only a safe message or a recognized waiting
     assert.equal(r.statusCode, 200);
     assert.deepEqual(r.body, expected);
     assert.equal(JSON.stringify([r.body, f.calls.logs]).includes(hidden), false);
+  }
+});
+
+test('微信登录诊断不会把其他错误编号误标为授权失效', async () => {
+  const f = fixture();
+  f.native.isWxScopeError = require('../src/services/wx-login-adapter').isWxScopeError;
+  for (const [message, reason] of [['code=401880', 'unknown'], ['code=-40188', 'unknown'],
+    ['code=40188', 'authorization_invalid'], ['微信授权兑换失败（HTTP 403）', 'oauth_callback']]) {
+    f.native.checkQR = async () => ({ Success: false, Message: message });
+    await f.invoke('/api/proxy', { currentUser: f.currentUser, body: { action: 'checkqr' } });
+    assert.equal(f.calls.logs.at(-1)[1].reason, reason, message);
+  }
+});
+
+test('关闭普通用户扫码后，内置与兼容入口都在转发前拒绝，管理员仍能使用', async () => {
+  for (const options of [{}, { config: { apiKey: adminConfiguredValue(), proxyApiUrl: base('configured') } }]) {
+    const f = fixture({ config: { ...options.config, enabled: false } });
+    for (const action of ['getqr', 'checkqr', 'jslogin']) {
+      const response = await f.invoke('/api/proxy', { currentUser: f.currentUser, body: { action } });
+      assert.equal(response.statusCode, 403);
+      assert.equal(response.body.Success, false);
+      assert.match(response.body.Message, /已关闭/);
+    }
+    assert.equal(f.calls.native.length + f.calls.network.length, 0);
+    for (const role of ['admin', 'super_admin']) {
+      const response = await f.invoke('/api/proxy', { currentUser: { ...f.currentUser, role }, body: { action: 'getqr' } });
+      assert.equal(response.statusCode, 200);
+    }
+    assert.equal(f.calls.native.length + f.calls.network.length, 2);
   }
 });

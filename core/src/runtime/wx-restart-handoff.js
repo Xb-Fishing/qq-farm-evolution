@@ -27,7 +27,7 @@ function validEnvelope(handoff, expected, now) {
     && handoff.expiresAt > now && handoff.expiresAt <= handoff.createdAt + HANDOFF_TTL_MS;
 }
 
-function createWxRestartCoordinator({ getAccounts, isAutoLogin, workers, autoCodeRefresh, preparePersistentSessions, validatePersistentSessions, releasePersistentSessions, now = Date.now }) {
+function createWxRestartCoordinator({ runtimeMode, getAccounts, isAutoLogin, workers, autoCodeRefresh, preparePersistentSessions, validatePersistentSessions, releasePersistentSessions, now = Date.now }) {
   const list = () => getAccounts().accounts || [];
   const unknownConnection = () => list().some(a => a.platform === 'wx' && isAutoLogin(a)
     && workers[String(a.id)] && typeof workers[String(a.id)].status?.connection?.connected !== 'boolean');
@@ -80,6 +80,7 @@ function createWxRestartCoordinator({ getAccounts, isAutoLogin, workers, autoCod
       || current.filter(a => a.platform === 'wx').length !== initialAccounts.size;
     const handoff = { version: 1, targetCommit: request.targetCommit, nonce: request.nonce,
       oldPid: request.oldPid, oldStartTicks: request.oldStartTicks, createdAt,
+      ...(!sessions.length && ['thread', 'fork'].includes(runtimeMode) && { runtimeMode }),
       expiresAt: createdAt + HANDOFF_TTL_MS, accountsStamp: wxAccountsStamp(current, isAutoLogin), accounts: entries, sessions };
     // Per-account preparation guards handle selected accounts; unchanged empty
     // batches must also reject a concurrent rescan or new account.

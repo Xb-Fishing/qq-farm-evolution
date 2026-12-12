@@ -184,9 +184,10 @@ const deps = {
   // 零 RPC，只清本地 operationLimits
   quotaRefreshDay: () => require('./friend-operation-limits').checkDailyReset(),
   quota: autoBadQuota,
-  badPaused: () => require('./friend-orchestrator').isFriendBadPaused(),
+  // No work until the owning scheduler has supplied both live checks.
+  badPaused: () => true,
   // 与 checkFriends/watchlist 巡田互斥：任一在途即让出（防同时 Enter 串农场）
-  checking: () => require('./friend-orchestrator').isFriendVisitBusy(),
+  checking: () => true,
   paused: () => getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0,
   quietHours: () => inFriendQuietHours(),
   blacklist: () => new Set(getFriendBlacklist(process.env.FARM_ACCOUNT_ID || '')),
@@ -627,7 +628,16 @@ function handlePresenceObservation(gid, at, obs) {
   }
 }
 
-function startAutoBadLoop() {
+function bindVisitGuards({ checking, badPaused }) {
+  if (typeof checking !== 'function' || typeof badPaused !== 'function') {
+    throw new TypeError('Missing friend visit guards');
+  }
+  deps.checking = checking;
+  deps.badPaused = badPaused;
+}
+
+function startAutoBadLoop(guards) {
+  if (guards) bindVisitGuards(guards);
   if (armed) return;
   armed = true;
   generation += 1;
@@ -674,6 +684,7 @@ function stopAutoBadLoop() {
 module.exports = {
   runTickBody,
   startAutoBadLoop,
+  bindVisitGuards,
   stopAutoBadLoop,
   isAutoBadLoopArmed: () => armed,
   // 在途 = 有排队或正在执行的调度体未 settle（含 stop 后旧代 visit 收尾阶段）

@@ -1,6 +1,6 @@
 'use strict';
-const test = require('node:test'), assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), vm = require('node:vm');
+const test = require('node:test'); const assert = require('node:assert/strict');
+const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os'); const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const prefix = path.resolve(fs.realpathSync(os.tmpdir()), 'farm-dog-feeding-');
 assert.equal(path.dirname(prefix), fs.realpathSync(os.tmpdir()));
@@ -71,17 +71,23 @@ function fixture() {
     '../config/runtime-paths': { getDataDir: () => dir, getResourcePath: require('../src/config/runtime-paths').getResourcePath },
   };
   function load(name) {
-    const file = path.join(serviceRoot, name + '.js'), mod = { exports: {} }, native = createRequire(file);
+    const file = path.join(serviceRoot, `${name}.js`); const mod = { exports: {} }; const native = createRequire(file);
     vm.compileFunction(fs.readFileSync(file, 'utf8'), ['require', 'module', 'exports', 'process', 'globalThis', 'Date'])(
       key => key === './game-panel-readonly' ? panel : Object.hasOwn(mocks, key) ? mocks[key] : native(key), mod, mod.exports, { env },
       { process: { env }, __farmSessionBridge: { readFacts: () => ({ game: { connectionEpoch: state.epoch, loginEpoch: 1 } }) } },
       class extends Date { static now() { return state.now; } });
     return mod.exports;
   }
+  function loadCommerce() {
+    mocks['./commerce-ledger'] = load('commerce-ledger');
+    mocks['./bag-sale'] = load('bag-sale');
+    mocks['./dog-feeding'] = load('dog-feeding');
+    return load('manual-commerce');
+  }
   mocks['./mall'] = load('mall');
   panel = load('game-panel-readonly');
   let serial = 0;
-  return { state, panel, dir, reload: () => load('manual-commerce'), manual: load('manual-commerce'),
+  return { state, panel, dir, reload: loadCommerce, manual: loadCommerce(),
     request: async () => ({ itemId: 90004, count: 1, operationId: `synthetic_dog_action_${++serial}`, quoteFingerprint: (await panel.getDogReadPanel()).foods[0].quoteFingerprint }) };
 }
 test('actual panel decoder and AddFood path confirm one food debit and exact guard time, including omitted expired protection', async () => {

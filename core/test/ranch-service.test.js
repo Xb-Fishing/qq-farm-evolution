@@ -1355,7 +1355,7 @@ test('#80 failed detail resumes on the worker after restart while other targets 
   f.stealReply = () => ({ op_results: [yakReceipt(0)] });
   let offlineDetail = true;
   f.onRead = method => {
-    if (offlineDetail && method === 'GetRanchDetail' && f.friendVisits.at(-1) === '73' && f.writes) throw Error('read unavailable');
+    if (offlineDetail && method === 'GetRanchDetail' && f.friendVisits.at(-1) === '73' && f.writes) throw new Error('read unavailable');
   };
   await setOnlyAutomation(f, { friendSteal: true, friendClean: true, harvest: true });
   const result = (await f.service.automate('steal')).data;
@@ -1409,7 +1409,7 @@ test('#80 migrates a v2.3.72 partial receipt and checks the complete original ro
   const shelves = yakShelves(f);
   await setOnlyAutomation(f, { friendSteal: true });
   f.stealReply = () => ({ op_results: [yakReceipt(3)] });
-  f.onRead = method => { if (method === 'GetRanchDetail' && f.writes) throw Error('restart'); };
+  f.onRead = method => { if (method === 'GetRanchDetail' && f.writes) throw new Error('restart'); };
   const result = (await f.service.automate('steal')).data;
   const data = JSON.parse(fs.readFileSync(f.file));
   const quote = data.quotes.find(row => row.id === result.id);
@@ -3077,6 +3077,43 @@ test('a help-only ranch uses fresh farm roster evidence at help time even if the
   assert.equal(f.writes, 1);
 });
 
+test('删除后重建牧场服务只恢复其余好友的成熟提醒', async () => {
+  const f = fixture();
+  f.friendHosts.push('74');
+  await setOnlyAutomation(f, { friendSteal: true });
+  f.friendRanches.push({ ranch_inst_id: '51', animals: [{ produce_ready_at_ms: String(f.time() + 5000) }] });
+  await f.service.getFriend('73');
+  f.friendRanches[0].animals[0].produce_ready_at_ms = String(f.time() + 9000);
+  await f.service.getFriend('74');
+  const transitions = () => JSON.parse(fs.readFileSync(f.file)).friendPatrol.transitions.map(row => row.gid);
+  assert.deepEqual(transitions(), ['73', '74']);
+  f.service.removeFriend(73);
+  assert.deepEqual(transitions(), ['74']);
+  f.service = f.make();
+  f.advance(5500);
+  f.rosterError = new Error('无新名单');
+  await f.service.automate('steal');
+  assert.deepEqual(f.friendVisits, ['73', '74']);
+});
+
+test('删除回执会移除已核对的牧场提示，普通名单缺项仍保留提示', async () => {
+  const f = fixture();
+  f.friendHosts.push('74');
+  f.friendRoster.push({ gid: '73' }, { gid: '74' });
+  await setOnlyAutomation(f, { friendSteal: true, friendClean: true, intervalMinutes: 60 });
+  await f.service.getFriends();
+  const roster = { gids: [73, 74], at: Date.now(), ranchSummaries: { 74: { canSteal: true, canHelp: true } } };
+  f.service.observeRoster(roster);
+  f.service.observeRoster({ gids: [73], at: roster.at });
+  assert.ok(Number.isFinite(f.service.schedule().knownStealAt));
+  f.service.removeFriend(74);
+  assert.equal(f.service.schedule().knownStealAt, Infinity);
+  f.rosterError = new Error('本轮没有新名单');
+  await f.service.automate('help');
+  assert.deepEqual(f.friendVisits, []);
+  assert.equal(f.writes, 0);
+});
+
 test('count-only farm roster evidence wakes a ranch steal before a long patrol, with cleanup reserved for the help turn', async () => {
   const f = fixture();
   f.friendHosts.push('74');
@@ -3354,3 +3391,53 @@ test('a disabled room with apparent vacancies is not mistaken for a running upgr
     assert.equal(f.writes, 0);
   }
 });
+
+for (const fromBag of [true, false]) {
+  test(`a missing upgrade receipt preserves existing stalls for ${fromBag ? 'owned animals' : 'opted-in restocking'}`, async () => {
+    const f = fixture(true);
+    f.wallNow = f.time;
+    await startStock(f, { buyMissingCubs: !fromBag });
+    if (fromBag) f.cubs.set('60001', 5);
+    const pending = await f.service.prepare('upgrade', { facilityId: '11' });
+    assert.equal(pending.ok, true);
+    f.mutateReply = reply => ({ ...reply, upgrade: { ...reply.upgrade, target_level: 9 } });
+    const missing = await f.service.execute(pending.data.id);
+    assert.equal(missing.data.outcome, 'unknown');
+    f.mutateReply = null;
+    Object.assign(f.facilities[0], { upgrade_state: 2, upgrade_end_time: '0' });
+
+    const { createRanchScheduler } = require('../src/services/ranch-scheduler');
+    let delta;
+    let turn;
+    const scheduler = createRanchScheduler({
+      read: () => f.service.schedule(), now: f.time, ready: () => true, pauseMs: () => 0,
+      farmStrikeDue: () => false, retryMs: () => 5000,
+      arm: d => { delta = d; }, cancel: () => { delta = undefined; },
+      run: async lane => { turn = await f.service.automate(lane); return turn; },
+      onError: error => { throw error; },
+    });
+    scheduler.start();
+    try {
+      assert.equal(delta, 30000);
+      f.advance(delta);
+      await scheduler.tick();
+      assert.equal(f.writes, 1);
+      assert.equal((await f.service.execute(pending.data.id)).data.outcome, 'replanned');
+      for (const expected of (fromBag ? ['place'] : ['buy', 'place'])) {
+        assert.ok(Number.isFinite(delta) && delta > 0 && delta <= 15000);
+        f.advance(delta);
+        await scheduler.tick();
+        assert.equal(turn.data.action, expected);
+        assert.equal(turn.data.outcome, 'confirmed');
+        assert.equal(turn.data.completed, 2);
+      }
+      assert.equal(f.facilities[0].ranch.animal_count, 3);
+      assert.equal(f.facilities[0].upgrade_state, 2);
+      assert.equal(f.calls.filter(call => call === 'UpgradeBuilding').length, 1);
+      assert.equal(f.calls.includes('CompleteBuildingUpgrade'), false);
+      assert.equal(f.writes, fromBag ? 2 : 3);
+    } finally {
+      scheduler.stop();
+    }
+  });
+}

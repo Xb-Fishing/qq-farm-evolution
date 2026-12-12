@@ -92,6 +92,7 @@ test('historical Muge registration leaves retired friend-recall requests unmatch
   const provider = {
     getStatus: () => ({ connection: { connected: true } }),
     getGamePanelReadScope: () => 'synthetic-scope',
+    getCalendarConnection: async () => 1,
     isAccountRunning: () => true,
     getAccounts: () => ({ accounts: [{ id, running: true }] }),
     getMugeActivity: async () => { calls.push('Muge'); return { ok: true, activity: { available: true } }; },
@@ -151,7 +152,7 @@ test('historical Muge registration leaves retired friend-recall requests unmatch
   assert.deepEqual(calls, ['List', relisted.id, root.id, 'Bag', 'Calendar']);
 });
 
-test('current Express registry recognizes sweet potato and rediscovers Muge only through List', async t => {
+test('current Express registry retires sweet potato and rediscovers unknown activities only through List', async t => {
   const express = require('express');
   const http = require('node:http');
   const monitor = require('../src/services/activity-update-monitor');
@@ -161,7 +162,9 @@ test('current Express registry recognizes sweet potato and rediscovers Muge only
   const listRow = (id, parentId = 0) => ({ id, parentId, visible: true, endTime: end });
   const potato = listRow(2026111707);
   const main = listRow(2026111708, potato.id);
-  const current = [potato, main];
+  const { NANGUA_SHOP_ACTIVITY_ID } = require('../src/services/activity');
+  const known = listRow(NANGUA_SHOP_ACTIVITY_ID);
+  const current = [potato, main, known];
   const unknownChild = listRow(9099123101, potato.id);
   const mixed = [...current, unknownChild];
   const muge = listRow(MUGE_ROOT_ACTIVITY_ID);
@@ -177,7 +180,7 @@ test('current Express registry recognizes sweet potato and rediscovers Muge only
     getActivityGroupSnapshot: async (_account, id) => {
       calls.push(id);
       const root = list.find(row => row.id === id);
-      return id === potato.id && root
+      return (id === potato.id || id === 2026122500) && root
         ? { ...root, children: list.filter(row => row.parentId === id) }
         : root;
     },
@@ -204,31 +207,42 @@ test('current Express registry recognizes sweet potato and rediscovers Muge only
   });
   assert.equal(await requestStatus('/api/activity/muge', 'GET'), 404);
   assert.equal(await requestStatus('/api/activity/muge/operate', 'POST'), 404);
+  for (const [path, method] of [
+    ['/api/activity/sweet-potato', 'GET'],
+    ['/api/activity/sweet-potato/trade/plots', 'GET'],
+    ['/api/activity/sweet-potato/trade/sale', 'POST'],
+    ['/api/activity/sweet-potato/trade/automation', 'GET'],
+    ['/api/activity/sweet-potato/trade/automation-settings', 'POST'],
+  ]) assert.equal(await requestStatus(path, method), 404);
   assert.deepEqual(calls, []);
 
   const registered = await monitor.runActivityUpdateScan();
-  assert.deepEqual(registered.unknownActivityIds, []);
-  assert.deepEqual(registered.online.checkedActivityIds, [potato.id]);
-  assert.deepEqual(registered.online.groups, [{ ...potato, children: [main], reviewKind: 'known-active' }]);
-  assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
+  assert.deepEqual(registered.unknownActivityIds, [main.id, potato.id]);
+  assert.deepEqual(registered.online.checkedActivityIds, [known.id]);
+  assert.deepEqual(registered.online.groups, [
+    { ...potato, children: [main], reviewKind: 'candidate' }, { ...known, reviewKind: 'known-active' },
+  ]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, known.id, 'Bag']);
 
   list = mixed;
   const candidate = await monitor.runActivityUpdateScan();
-  assert.deepEqual(candidate.unknownActivityIds, [unknownChild.id]);
-  assert.deepEqual(candidate.online.checkedActivityIds, [potato.id]);
-  assert.deepEqual(candidate.online.groups, [{ ...potato, children: [main, unknownChild], reviewKind: 'candidate' }]);
-  assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
+  assert.deepEqual(candidate.unknownActivityIds, [unknownChild.id, main.id, potato.id]);
+  assert.deepEqual(candidate.online.checkedActivityIds, [known.id]);
+  assert.deepEqual(candidate.online.groups, [
+    { ...potato, children: [main, unknownChild], reviewKind: 'candidate' }, { ...known, reviewKind: 'known-active' },
+  ]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, known.id, 'Bag']);
 
   list = [...mixed, ...mugeChildren];
   const orphaned = await monitor.runActivityUpdateScan();
-  assert.deepEqual(orphaned.online.groups.map(({ id }) => id), [potato.id]);
-  assert.deepEqual(calls.splice(0), ['List', potato.id, 'Bag']);
+  assert.deepEqual(orphaned.online.groups.map(({ id }) => id), [potato.id, known.id]);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, known.id, 'Bag']);
 
   list = [...mixed, muge, ...mugeChildren];
   const relisted = await monitor.runActivityUpdateScan();
-  assert.deepEqual(relisted.online.checkedActivityIds, [potato.id]);
+  assert.deepEqual(relisted.online.checkedActivityIds, [known.id]);
   assert.deepEqual(relisted.online.groups.filter(({ id }) => id === muge.id), [{ ...muge, reviewKind: 'candidate' }]);
-  assert.deepEqual(calls.splice(0), ['List', potato.id, muge.id, 'Bag']);
+  assert.deepEqual(calls.splice(0), ['List', potato.id, muge.id, known.id, 'Bag']);
 
   list = list.map(row => ({ ...row, endTime: end - 600 }));
   const expired = await monitor.runActivityUpdateScan();
@@ -241,5 +255,25 @@ test('current Express registry recognizes sweet potato and rediscovers Muge only
   const missingRoots = await monitor.runActivityUpdateScan();
   assert.deepEqual(missingRoots.online.checkedActivityIds, []);
   assert.deepEqual(missingRoots.online.groups, []);
+  assert.deepEqual(calls.splice(0), ['List', 'Bag']);
+
+  const root = { ...listRow(2026122500), enabled: false, status: 0 };
+  const pass = listRow(2026122501, root.id);
+  list = [root, pass];
+  const registeredTravel = await monitor.runActivityUpdateScan();
+  assert.deepEqual(registeredTravel.unknownActivityIds, []);
+  assert.deepEqual(registeredTravel.online.checkedActivityIds, [root.id]);
+  assert.deepEqual(registeredTravel.online.groups, [{ ...root, children: [pass], reviewKind: 'known-active' }]);
+  assert.deepEqual(calls.splice(0), ['List', root.id, 'Bag']);
+
+  const sibling = listRow(9099123102, root.id);
+  list.push(sibling);
+  const expanded = await monitor.runActivityUpdateScan();
+  assert.deepEqual(expanded.unknownActivityIds, [sibling.id]);
+  assert.deepEqual(expanded.online.groups, [{ ...root, children: [pass, sibling], reviewKind: 'candidate' }]);
+  assert.deepEqual(calls.splice(0), ['List', root.id, 'Bag']);
+
+  list = [pass, sibling];
+  await monitor.runActivityUpdateScan();
   assert.deepEqual(calls, ['List', 'Bag']);
 });

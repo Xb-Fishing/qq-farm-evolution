@@ -52,7 +52,7 @@ test('current unified caller ignores every retired activity flag while preservin
     },
   };
   const clocks = source.slice(source.indexOf('function helpExperienceCapped('), source.indexOf('function nextCheckStatus('));
-  vm.createContext(sandbox); vm.runInContext(clocks + '\n' + source.slice(start, end + 2), sandbox);
+  vm.createContext(sandbox); vm.runInContext(`${clocks  }\n${  source.slice(start, end + 2)}`, sandbox);
   await sandbox.runUnifiedTick(); assert.equal(calls, 0);
   auto.task = true; auto.milk_tea_auto_rewards = false;
   await sandbox.runUnifiedTick(); assert.equal(calls, 0);
@@ -164,7 +164,9 @@ test('current activity deadline is inert even with a restored legacy overdue dea
   assert.equal(oldCalls, 0);
 });
 
-test('current store and page have zero expired runtime requests through refresh, account change and reentry', async () => {
+test('current store and page have zero expired runtime requests through refresh, account change and reentry', async t => {
+  // The former activity window must no longer expose historical panel requests.
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-01T12:00:00Z'));
   const current = h.storeHarness();
   for (const method of ['fetchMilkTeaActivity', 'runMilkTeaQuery', 'operateMilkTea', 'runClaimAll', 'recheckActivity'])
     assert.equal(current.store[method], undefined, method);
@@ -173,22 +175,26 @@ test('current store and page have zero expired runtime requests through refresh,
   assert.equal(current.api.calls.post.length, 0);
   const api = h.apiMock();
   api.setGet(async url => {
-    if (/milk-tea|muge/.test(url)) throw new Error('expired endpoint must never be requested');
+    if (/milk-tea|muge|sweet-potato/.test(url)) throw new Error('expired endpoint must never be requested');
     return { data: { ok: true, activity: { available: false } } };
   });
   let page = h.mountActivityPage(api);
   try {
     const check = () => {
-      assert.match(h.textOf(page.root), /节日签到与节令日历/);
+      assert.match(h.textOf(page.root), /宠物游历/);
+      assert.doesNotMatch(h.textOf(page.root), /以薯换福/);
       // 牧场已独立成页，活动中心只保留当期活动内容。
       assert.doesNotMatch(h.textOf(page.root), /牧场经营/);
       assert.doesNotMatch(h.textOf(page.root), /牧歌初启|奶茶|一键领取|重新检查/);
       assert.deepEqual(h.findAll(page.root, node => node.props.href === '#muge' || node.props.id === 'muge'), []);
       assert.equal(page.pinia._s.has('muge'), false);
-      assert.deepEqual([...api.calls.get, ...api.calls.post].filter(call => /milk-tea|muge/.test(call.url)), []);
+      assert.deepEqual([...api.calls.get, ...api.calls.post].filter(call => /milk-tea|muge|sweet-potato/.test(call.url)), []);
     };
     await h.flush(); check();
-    h.click(h.buttonsOf(page.root).find(button => h.textOf(button).trim() === '刷新')); await h.flush(); check();
+    const beforeRefresh = api.calls.get.length;
+    h.click(h.buttonsOf(page.root).find(button => h.textOf(button).trim() === '刷新'));
+    await h.flush(); check();
+    assert.ok(api.calls.get.slice(beforeRefresh).some(call => call.url === '/api/activity/pet-travel'));
     page.accountRef.value = 'synthetic-b'; await h.flush(); check();
     page.accountRef.value = 'acc-1'; await h.flush(); check();
     const shared = page.pinia; h.render(null, page.root); page = h.mountActivityPage(api, shared); await h.flush(); check();
@@ -237,12 +243,13 @@ test('current common catalog rejects missing source metadata and preserves the l
   assert.match(fixture.store.updateReads.catalog.error, /目录状态不完整/);
 });
 
-test('warm startup retires the old ranch interval and preserves sweet potato automation', async () => {
+test('startup retires the old ranch and sweet potato intervals without replacing other tasks', () => {
   const code = source();
   const start = code.indexOf('function canRunRanchAutomation()');
   const end = code.indexOf('\n}', code.indexOf('function startRanchAutomationTimer()', start));
   assert.ok(start >= 0 && end > start);
-  const timers = new Map([['ranch_automation', () => assert.fail()]]);
+  const other = () => {};
+  const timers = new Map([['ranch_automation', assert.fail], ['sweet_potato_automation', assert.fail], ['status_sync', other]]);
   let admit;
   const sandbox = {
     unifiedSchedulerRunning: true, isRunning: true, loginReady: true, friendSyncPaused: false,
@@ -255,8 +262,14 @@ test('warm startup retires the old ranch interval and preserves sweet potato aut
     },
   };
   vm.runInNewContext(code.slice(start, end + 2), sandbox);
+  sandbox.loginReady = false;
   sandbox.startRanchAutomationTimer();
-  assert.deepEqual([...timers.keys()], ['sweet_potato_automation']);
+  assert.deepEqual([...timers], [['status_sync', other]]);
+  timers.set('ranch_automation', assert.fail);
+  timers.set('sweet_potato_automation', assert.fail);
+  sandbox.loginReady = true;
+  sandbox.startRanchAutomationTimer();
+  assert.deepEqual([...timers], [['status_sync', other]]);
   assert.equal(admit(), true);
   sandbox.friendSyncPaused = true;
   assert.equal(admit(), false);

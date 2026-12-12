@@ -2,6 +2,7 @@
 
 const protobuf = require('protobufjs');
 const { getResourcePath } = require('../config/runtime-paths');
+const { travelPass } = require('./pet-travel-season');
 
 const shop = 'gamepb.shoppb.ShopService';
 const travel = 'gamepb.travelpb.TravelService';
@@ -30,7 +31,7 @@ const type = name => root.lookupType(`farm.panel.${name}`);
 
 async function rpc(method, input = {}, send = require('../utils/network').sendMsgAsync) {
   const [service, request, reply] = calls[method];
-  if (method === 'Operate' && (input.command !== 76 || input.id !== 2026122501)) throw new Error('不支持该纪行操作');
+  if (method === 'Operate' && (input.command !== 76 || input.id !== travelPass)) throw new Error('不支持该纪行操作');
   if (method === 'PlaceItem') input = { food: input.food, toy: input.toy, dog: input.dog, host: 0, companionTrip: 0, invite: '' };
   if (method === 'GetDiaries') input = { cursor: 0 };
   const outbound = type(request);

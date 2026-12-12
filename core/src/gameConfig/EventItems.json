@@ -650,5 +650,24 @@
     "asset_name": "1075006"
   },
   {"id": 46084, "type": 6, "name": "山茶花", "asset_name": "Crop_6084", "icon_res": null, "bundle_name": null, "level": 41, "sells": "1001:280", "sell_cond": null, "cond_sells": null, "desc": "卖给商人后，可以获得金币。"},
-  {"id": 1046084, "type": 17, "name": "黄金·山茶花", "asset_name": "gold/Crop_6084", "icon_res": null, "bundle_name": null, "level": 200, "sells": "1005:6", "sell_cond": null, "cond_sells": null, "desc": "黄金变异获得的果实，卖给商人后，可以获得金豆豆。", "auto_sell": false}
+  {"id": 1046084, "type": 17, "name": "黄金·山茶花", "asset_name": "gold/Crop_6084", "icon_res": null, "bundle_name": null, "level": 200, "sells": "1005:6", "sell_cond": null, "cond_sells": null, "desc": "黄金变异获得的果实，卖给商人后，可以获得金豆豆。", "auto_sell": false},
+  {"id": 6011, "name": "小兔子", "auto_sell": false},
+  {"id": 1009, "name": "纪行之证", "auto_sell": false},
+  {"id": 1010, "name": "卡牌碎片·川蜀", "auto_sell": false},
+  {"id": 1103, "name": "探险经验", "auto_sell": false},
+  {"id": 8010011, "name": "宠物香肠", "auto_sell": false},
+  {"id": 8010014, "name": "麻婆豆腐", "auto_sell": false},
+  {"id": 8010021, "name": "红薯干", "auto_sell": false},
+  {"id": 8010024, "name": "钵钵鸡", "auto_sell": false},
+  {"id": 8010031, "name": "大鸡腿", "auto_sell": false},
+  {"id": 8010034, "name": "张飞牛肉", "auto_sell": false},
+  {"id": 8010041, "name": "奶酪", "auto_sell": false},
+  {"id": 8010044, "name": "担担面", "auto_sell": false},
+  {"id": 8010051, "name": "肉干", "auto_sell": false},
+  {"id": 8010054, "name": "回锅肉", "auto_sell": false},
+  {"id": 70110000, "name": "绣花", "auto_sell": false},
+  {"id": 70110001, "name": "茶杯", "auto_sell": false},
+  {"id": 70110003, "name": "小铜锅", "auto_sell": false},
+  {"id": 70110004, "name": "麻将", "auto_sell": false},
+  {"id": 70110008, "name": "火把", "auto_sell": false}
 ]

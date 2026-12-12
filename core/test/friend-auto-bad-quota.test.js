@@ -441,3 +441,21 @@ test('旧代在途结果不写新代/其它账号状态：迟到结果不触发�
   await old;
   assert.equal(autoBadQuota.activePause(), null, '旧代迟到结果不得写入新代日暂停');
 });
+
+test('互斥和暂停检查必须成对绑定，重新接管后读取新调度器的实时状态', () => {
+  const deps = autoBad.__depsForTests;
+  const previous = { checking: deps.checking, badPaused: deps.badPaused };
+  try {
+    assert.throws(() => autoBad.bindVisitGuards({ checking: () => false }), /Missing friend visit guards/);
+    assert.equal(deps.checking, previous.checking);
+    let busy = true;
+    autoBad.bindVisitGuards({ checking: () => busy, badPaused: () => false });
+    assert.equal(deps.checking(), true);
+    busy = false;
+    assert.equal(deps.checking(), false);
+    autoBad.bindVisitGuards({ checking: () => false, badPaused: () => true });
+    assert.equal(deps.badPaused(), true);
+  } finally {
+    autoBad.bindVisitGuards(previous);
+  }
+});

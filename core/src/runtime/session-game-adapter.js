@@ -123,10 +123,12 @@ async function createSessionGameAdapter({ account, onRevoked = () => {}, onMaste
   function wallet(kind, input = {}) {
     const state = network.getUserState();
     if (kind === 'coupon') state.coupon = Math.max(0, Number(input.value) || 0);
-    else if (kind === 'seedCost') for (const amount of input.amounts || []) state.gold -= Number(amount) || 0;
-    else if (kind === 'saleFallback') {
-      if (Number(state.gold || 0) - Number(input.previousGold || 0) <= 0 && input.gain > 0) {
-        state.gold = Number(state.gold || 0) + Number(input.gain); status.updateStatusGold(state.gold);
+    else if (kind === 'seedCost' || kind === 'saleFallback') {
+      const { reconcileGold } = require('../services/wallet-reconciliation');
+      const seed = kind === 'seedCost';
+      const amount = seed ? (input.amounts || []).reduce((sum, n) => sum + Number(n), 0) : Number(input.gain);
+      if (amount > 0 && reconcileGold(state, input.previousGold, seed ? -amount : amount)) {
+        status.updateStatusGold(state.gold);
       }
     } else if (kind === 'initialBag') {
       if (input.diamond !== undefined) state.diamond = Number(input.diamond) || 0;

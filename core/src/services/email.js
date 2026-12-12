@@ -5,8 +5,9 @@ const { gameDateKey } = require('../config/game-date');
 const network = require('../utils/network');
 const { sendMsgAsync } = network;
 const { types } = require('../utils/proto');
-const { log, toNum } = require('../utils/utils');
+const { log } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
+const { summarizeRewards } = require('./item-amounts');
 const { getDataDir } = require('../config/runtime-paths');
 const { strictBudgetRejection } = require('./operation-error-meta');
 const DAILY_KEY = 'email_rewards';
@@ -132,22 +133,6 @@ async function batchClaimEmail(boxType = 0, emailId = '') {
   const { body } = await sendMsgAsync('gamepb.emailpb.EmailService', 'BatchClaimEmail', request);
   return types.BatchClaimEmailReply.decode(body);
 }
-
-function getRewardSummary(items) {
-  const list = Array.isArray(items) ? items : [];
-  const parts = [];
-  for (const item of list) {
-    const id = toNum(item.id);
-    const count = toNum(item.count);
-    if (count <= 0) continue;
-    const configuredName = getItemById(id)?.name;
-    const legacyNames = { 500001: '金币', 500002: '经验', 500: '点券' };
-    const name = configuredName ? String(configuredName) : legacyNames[id] || `物品#${id}`;
-    parts.push([1001, 1002, 500001, 500002, 500].includes(id) ? `${name}${count}` : `${name}x${count}`);
-  }
-  return parts.join('/');
-}
-
 
 // 只读快照无正文/附件扩展，不持久化邮件标题或 opaque ID。
 async function getEmailSnapshot() {
@@ -281,7 +266,7 @@ async function runCheck(force, owner) {
   if (owner.valid()) {
     cachedSnapshot = null; cachedConnection = null;
     if (!result.partial && !result.unknown && result.boxes[1]?.ok && result.boxes[2]?.ok) doneDateKey = getDateKey();
-    if (rewards.length) log('邮箱', `[邮箱领取] 已确认 ${result.claimed} 封 → ${getRewardSummary(rewards)}`, { module: 'task', event: DAILY_KEY, result: 'ok', count: result.claimed });
+    if (rewards.length) log('邮箱', `[邮箱领取] 已确认 ${result.claimed} 封 → ${summarizeRewards(rewards, getItemById, 500)}`, { module: 'task', event: DAILY_KEY, result: 'ok', count: result.claimed });
   }
   return result;
 }

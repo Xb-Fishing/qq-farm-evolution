@@ -167,6 +167,11 @@ function updateArmedMaturity(gid, ripeAt, now) {
   watch.hardUntil = ripeAt + PREARM_GRACE_MS;
 }
 
+function forgetFriendMaturity(gid) {
+  const id = toNum(gid);
+  for (const cache of [watches, ripeSnapshots, landObservedAt, landSnapshots, landSnapshotNames, completeLandSnapshotGids]) cache.delete(id);
+}
+
 function unwatchFriend(gid) {
   const id = toNum(gid);
   if (id) watches.delete(id);
@@ -466,6 +471,7 @@ function getFriendRipeSnapshots(now = Date.now()) {
 
 function resetFertilizerWatchForTests() {
   watches.clear();
+  landObservedAt.clear();
   ripeSnapshots.clear();
   landSnapshots.clear();
   landSnapshotNames.clear();
@@ -482,6 +488,7 @@ module.exports = {
   ripeJumpedEarly,
   watchFriend,
   unwatchFriend,
+  forgetFriendMaturity,
   noteWatchVisit,
   getDueWatchFriends,
   getNextWatchDueAt,

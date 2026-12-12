@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { strictServerBusinessError } = require('./operation-error-meta');
+const { strictServerBusinessError } = require('../../../src/services/operation-error-meta');
 
 const CHECK_INTERVAL = 5 * 60 * 1000;
 const AFTER_ACTION_INTERVAL = 30000;
@@ -284,9 +284,9 @@ function getAutomation() {
   if (!accountId) throw new Error('以薯换福托管尚未绑定账号');
   const key = crypto.createHash('sha256').update(accountId).digest('hex').slice(0, 24);
   const { getSweetPotatoActivity, sweetPotatoOutsideWindow } = require('./activity');
-  const { log, getServerTimeSec } = require('../utils/utils');
+  const { log, getServerTimeSec } = require('../../../src/utils/utils');
   workerAutomation = createSweetPotatoAutomation({
-    file: () => require('../config/runtime-paths').getDataFile(`sweet-potato-automation-${key}.json`),
+    file: () => require('../../../src/config/runtime-paths').getDataFile(`sweet-potato-automation-${key}.json`),
     now: () => getServerTimeSec() * 1000,
     activity: getSweetPotatoActivity,
     allowWindow: () => !sweetPotatoOutsideWindow(),
@@ -298,7 +298,7 @@ function getAutomation() {
   return workerAutomation;
 }
 
-const { wrapBusinessFunction } = require('./business-state');
+const { wrapBusinessFunction } = require('../../../src/services/business-state');
 module.exports = {
   createSweetPotatoAutomation,
   getSweetPotatoAutomation: () => getAutomation().status(),

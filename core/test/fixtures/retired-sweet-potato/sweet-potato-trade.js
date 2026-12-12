@@ -1,10 +1,12 @@
 const Long = require('long');
 const { randomUUID } = require('node:crypto');
-const { getRoot } = require('../utils/proto');
-const { getUserState, sendMsgAsync } = require('../utils/network');
-const { log, sleep } = require('../utils/utils');
-const { getBag, getBagItems, invalidatePanelBagCache } = require('./warehouse');
-const { strictBudgetRejection, strictServerBusinessError } = require('./operation-error-meta');
+const { Root } = require('protobufjs');
+const path = require('node:path');
+const tradeRoot = new Root().loadSync(path.join(__dirname, 'sweet-potato-trade.proto'), { keepCase: true });
+const { getUserState, sendMsgAsync } = require('../../../src/utils/network');
+const { log, sleep } = require('../../../src/utils/utils');
+const { getBag, getBagItems, invalidatePanelBagCache } = require('../../../src/services/warehouse');
+const { strictBudgetRejection, strictServerBusinessError } = require('../../../src/services/operation-error-meta');
 const { getSweetPotatoPlots, performSweetPotatoPlotAction } = require('./sweet-potato-plots');
 
 const ACTIVITY_ID = 2026111708;
@@ -63,7 +65,7 @@ function positive(value, message) {
 }
 
 function tradeType(name) {
-  return getRoot().lookupType(`gamepb.activitypb.sweetpotato.${name}`);
+  return tradeRoot.lookupType(`gamepb.activitypb.sweetpotato.${name}`);
 }
 
 async function operate(action, args, checkConnection, onDispatch = () => {}, timeout) {
@@ -110,7 +112,7 @@ function shopParameters({ gid, reference }) {
 
 async function currentFriendRoster(checkConnection, requestTimeout) {
   checkConnection();
-  const { getAllFriends } = require('./friend-api');
+  const { getAllFriends } = require('../../../src/services/friend-api');
   let partial = false;
   const roster = await getAllFriends(false, (read) => { partial = read.partial === true; }, requestTimeout);
   checkConnection();
@@ -385,7 +387,7 @@ module.exports = {
   getSweetPotatoCatalog: catalog,
   getSweetPotatoInventory: stock,
   getSweetPotatoRewardId: index => REWARDS.get(index)?.[1] || null,
-  runSweetPotatoTrade: require('./business-state').wrapBusinessFunction(
+  runSweetPotatoTrade: require('../../../src/services/business-state').wrapBusinessFunction(
     'services/sweet-potato-trade.js:runSweetPotatoTrade',
     runSweetPotatoTrade,
   ),

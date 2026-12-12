@@ -45,7 +45,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       if (origin() !== scope || work !== progress) throw Object.assign(new Error('同步好友名单时连接已变化，请重新刷新'), { code: 'RANCH_SESSION_CHANGED' });
     }
     if (progress?.scope !== scope) {
-      progress = { scope, nextAt: 0, rows: new Map(), listed: false, knownOnly: false, ids: [], offset: 0 };
+      progress = { scope, nextAt: 0, rows: new Map(), removed: new Set(), listed: false, knownOnly: false, ids: [], offset: 0 };
     }
     const work = progress;
     work.refusal = undefined;
@@ -53,7 +53,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     function merge(rows, allowed) {
       for (const row of rows) {
         const gid = gidOf(row.gid);
-        if (!gid || gid === self || (allowed && !allowed.has(gid))) continue;
+        if (!gid || gid === self || work.removed.has(gid) || (allowed && !allowed.has(gid))) continue;
         if (Number(row.level) === 1 && [row.name, row.remark].includes('小小农夫')) { work.rows.delete(gid); continue; }
         const hint = ranchSummary(row.big_farm_status);
         const prev = work.rows.get(gid);
@@ -72,7 +72,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           catch (failure) {
             // Some QQ gateways only implement the newer per-GID request.
             if (!qq || failure.isServerBusinessError !== true || (!seeds.length
-              && !/(?:method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口)/i.test(failure.message))) throw failure;
+              && !/method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口/i.test(failure.message))) throw failure;
             rows = [];
           }
           calls++;
@@ -87,11 +87,13 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
         }
         let pages = 0;
         while (work.offset < work.ids.length && calls < 4 && pages < AUTO_BATCHES_PER_TURN) {
-          const gids = work.ids.slice(work.offset, work.offset + BATCH_SIZE);
+          const page = work.ids.slice(work.offset, work.offset + BATCH_SIZE);
+          const gids = page.filter(gid => !work.removed.has(gid));
+          if (!gids.length) { work.offset += page.length; continue; }
           const rows = await readGameFriendsBatch(types, network.sendMsgAsync, gids, { timeout: 2500, sceneId: 2 });
           assertCurrent(); check();
           merge(rows, new Set(gids));
-          work.offset += gids.length;
+          work.offset += page.length;
           pages++;
           calls++;
         }
@@ -135,6 +137,15 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       if (pending === task) pending = undefined;
     }
   }
+  getFriends.remove = value => {
+    const gid = gidOf(value);
+    if (!gid) return;
+    if (progress) {
+      progress.removed.add(gid);
+      progress.rows.delete(gid);
+    }
+    if (saved) saved.roster = { ...saved.roster, friends: saved.roster.friends.filter(row => row.gid !== gid) };
+  };
   getFriends.nextPageAt = () => {
     if (!progress) return 0;
     try { return origin() === progress.scope ? progress.nextAt : 0; }

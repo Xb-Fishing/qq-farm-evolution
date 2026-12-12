@@ -114,10 +114,15 @@ function fixture(t, bag, platform = process.platform) {
     } },
   };
   function reload() {
-    const files = ['warehouse', 'manual-commerce'].map(name => path.join(root, 'core/src/services', `${name}.js`));
-    let manual;
-    const warehouse = evaluate(files[0], { ...mocks, './manual-commerce': new Proxy({}, { get: (_, key) => manual[key] }) }, env, bridge, clock, platform);
-    manual = evaluate(files[1], { ...mocks, './warehouse': warehouse }, env, bridge, clock, platform);
+    const scoped = { ...mocks };
+    const load = name => evaluate(path.join(root, 'core/src/services', `${name}.js`), scoped, env, bridge, clock, platform);
+    scoped['./commerce-ledger'] = load('commerce-ledger');
+    scoped['./bag-sale'] = load('bag-sale');
+    scoped['./bag-reader'] = load('bag-reader');
+    const warehouse = load('warehouse');
+    scoped['./warehouse'] = warehouse;
+    scoped['./dog-feeding'] = load('dog-feeding');
+    const manual = load('manual-commerce');
     return { warehouse, manual };
   }
   const services = reload();
@@ -747,4 +752,48 @@ test('a range change at the guarded write boundary releases the proven-unsent de
   f.state.saleRewards = [{ id: 1005, count: 5 }];
   await f.warehouse.sellAllFruits();
   assert.deepEqual(f.state.sells, [[stock(1040530, uidA)]]);
+});
+
+test('背包面板切换玩家、连接和登录代次时必须抛弃旧余额，不能把旧请求留给新面板', async t => {
+  for (const change of ['owner', 'socket', 'connection', 'login']) {
+    const f = fixture(t, [stock(40001, uidA)]);
+    const old = await f.warehouse.getBagForPanel();
+    const move = () => {
+      if (change === 'owner') f.state.wallet.gid++;
+      if (change === 'socket') f.state.ws = {};
+      if (change === 'connection') f.state.epoch++;
+      if (change === 'login') f.state.loginEpoch++;
+    };
+    move();
+    f.state.bag = [stock(40002, uidB)];
+    const now = await f.warehouse.getBagForPanel();
+    assert.notEqual(now, old, change);
+    assert.equal(Number(f.warehouse.getBagItems(now)[0].id), 40002);
+    f.warehouse.invalidatePanelBagCache();
+    let release;
+    f.state.readGate = new Promise(resolve => { release = resolve; });
+    const prior = f.warehouse.getBagForPanel();
+    await Promise.resolve();
+    move();
+    f.state.readGate = null;
+    f.state.bag = [stock(40003, uidC)];
+    const after = await f.warehouse.getBagForPanel();
+    release();
+    await assert.rejects(prior, /账号连接已变更/);
+    assert.equal(await f.warehouse.getBagForPanel(), after);
+    assert.equal(f.state.calls.length, 4);
+  }
+});
+
+test('a sale receipt cannot overwrite a newer live balance or count unrelated income', async t => {
+  for (const liveGold of [0, 60, 117, 195]) {
+    const f = fixture(t, [stock(40001, uidA, '8')]);
+    f.state.saleRewards = [{ id: 1001, count: 17 }];
+    f.state.onSell = () => { f.state.wallet.gold = liveGold; };
+    await f.warehouse.sellAllFruits();
+    assert.equal(f.state.wallet.gold, liveGold);
+    assert.equal(f.state.saleEvents.length, 1);
+    assert.equal(f.state.saleEvents[0].gold, 17);
+    assert.deepEqual(f.state.calls, ['Bag', 'Sell']);
+  }
 });

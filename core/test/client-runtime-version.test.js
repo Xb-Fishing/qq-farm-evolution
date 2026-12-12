@@ -1,26 +1,27 @@
 const test = require('node:test'); const assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os'), vm = require('node:vm');
+const fs = require('node:fs'); const path = require('node:path'); const os = require('node:os'); const vm = require('node:vm');
 const { createRequire } = require('node:module'); const { EventEmitter } = require('node:events');
 const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'client-version-fixture-'));process.env.FARM_DATA_DIR=root;
 test.after(()=>fs.rmSync(root,{recursive:true,force:true}));
 const { platformVersion, prepareClientRuntime, compareClientVersions } = require('../src/runtime/client-runtime-version');
-const target=platformVersion('wx');
-const old='1.13.0.5_20260723', issuer='00000000-0000-4000-8000-000000000001';
+const target = platformVersion('wx');
+const old='1.13.0.5_20260723'; const issuer='00000000-0000-4000-8000-000000000001';
 const envelope=(revision=2,clientVersion=target)=>({schema:1,accountId:'fixture-account',platform:'wx',clientVersion,issuer,revision});
 test('strict version envelope rejects unrelated data, stale changed versions and cross-account/platform requests; same-version retries retain highest revision',()=>{
- const state={issuer,revision:20},context={accountId:'fixture-account',platform:'wx',currentVersion:target,state};
+ const state={issuer,revision:20}; const context={accountId:'fixture-account',platform:'wx',currentVersion:target,state};
  const same=prepareClientRuntime(envelope(1),context);assert.equal(same.apply,false);assert.equal(same.nextState.revision,20);assert.equal(state.revision,20);
  for(const value of [{...envelope(),accountId:'other'},{...envelope(),platform:'qq'},{...envelope(),schema:2},{...envelope(),serverUrl:'untrusted'},{...envelope(),revision:-1},{...envelope(),clientVersion:'arbitrary'}]) assert.throws(()=>prepareClientRuntime(value,context),/校验/);
  assert.throws(()=>prepareClientRuntime(envelope(1,'1.17.0.1_20261108'),context),{code:'SESSION_CLIENT_VERSION_STALE'});
  assert.equal(prepareClientRuntime(undefined,context),null);
  assert.equal(prepareClientRuntime(envelope(21),{...context,currentVersion:'1.19.0.1_20300101'}).apply,false,'server upgrade is not downgraded');
+ assert.equal(prepareClientRuntime(envelope(22,'1.18.0.7'),{...context,currentVersion:'1.18.0.7'}).apply,false,'the undated official version is accepted as a stable identity');
  assert.ok(compareClientVersions('1.16.3.8_20261028',old)>0);assert.equal(compareClientVersions('1.16.3_20261028','1.16.3.0_20261028'),0);
 });
 async function adapterFixture(savedVersion=old, platform='wx'){
  const file=path.resolve(__dirname,'../src/runtime/session-game-adapter.js');const req=createRequire(file);const socket={readyState:1};const calls=[];
  const account={id:'fixture-account',platform,sessionGeneration:'fixture-binding'};const config={CONFIG:{clientVersion:old,platform:'qq'},updateRuntimeConfig:value=>{assert.deepEqual(Object.keys(value),['clientVersion']);config.CONFIG.clientVersion=value.clientVersion;calls.push(['version',value.clientVersion]);}};
- let fail=false;const store={getConfigSnapshot:()=>({requestPolicy:{enabled:true,total60s:80,friend60s:80,method60s:30}}),getSystemConfig:()=>({clientVersion:savedVersion}),getAccounts:()=>({accounts:[account]}),getFriendQuietHours:()=>({}),applyConfigSnapshot:(value)=>{if(fail)throw Error('synthetic store failure');assert.equal(Object.hasOwn(value,'__clientRuntime'),false);calls.push(['store',value]);}};
- const network={networkEvents:new EventEmitter(),getWs:()=>socket,isConnected:()=>true,getUserState:()=>({}),setSessionTransportHooks(){},stopNetwork(){throw Error('must not close connection');},connect(){throw Error('must not reconnect');}};
+ let fail=false;const store={getConfigSnapshot:()=>({requestPolicy:{enabled:true,total60s:80,friend60s:80,method60s:30}}),getSystemConfig:()=>({clientVersion:savedVersion}),getAccounts:()=>({accounts:[account]}),getFriendQuietHours:()=>({}),applyConfigSnapshot:(value)=>{if(fail)throw new Error('synthetic store failure');assert.equal(Object.hasOwn(value,'__clientRuntime'),false);calls.push(['store',value]);}};
+ const network={networkEvents:new EventEmitter(),getWs:()=>socket,isConnected:()=>true,getUserState:()=>({}),setSessionTransportHooks(){},stopNetwork(){throw new Error('must not close connection');},connect(){throw new Error('must not reconnect');}};
  const replacements={'../utils/network':network,'../config/config':config,'../models/store':store,'../services/stats':{},'../services/status':{setStatusPlatform(){},setRecordGoldExpHook(){}},'../services/request-governor':req('../services/request-governor'),'../utils/idle-protection':{setIdleProtectionUntil(){}},'../utils/utils':{setLogHook(){},getServerClockSnapshot:()=>({})},'../utils/proto':{loadProto:async()=>{},getRoot:()=>({})}};
  replacements['../services/status'].setRecordGoldExpHook=()=>{};
  const mod={exports:{}};vm.runInNewContext(fs.readFileSync(file,'utf8'),{module:mod,exports:mod.exports,require:name=>Object.hasOwn(replacements,name)?replacements[name]:req(name),Buffer,process,queueMicrotask},{filename:file});

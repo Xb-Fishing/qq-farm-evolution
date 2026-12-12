@@ -327,6 +327,22 @@ test('preparation counts as a successful launch, a pending trip with no red dots
   assert.equal(settled.travel.recent.rewards[0].name, '探险经验');
 });
 
+test('a free pass tier resolves its point voucher to the packaged local PNG', async t => {
+  const f = setup(t);
+  f.List = season(f);
+  const { travel } = await f.api.panel();
+  const tier = travel.progress.pass.tiers.find(row => row.status === 'ready');
+  const [reward] = tier.rewards;
+  assert.equal(reward.id, 1002);
+  assert.equal(reward.name, '点券');
+  assert.ok(reward.image.startsWith('/game-config/'));
+  const file = '1002_点券_star.png';
+  assert.equal(decodeURIComponent(reward.image), `/game-config/seed_images_named/${file}`);
+  const png = fs.readFileSync(path.join(__dirname, '../src/gameConfig/seed_images_named', file));
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(f.writes.length, 0);
+});
+
 test('free season and album claims are independently re-read and never unlock paid rewards or replay stale tiers', async t => {
   const f = setup(t);
   f.List = season(f);

@@ -143,6 +143,7 @@ test('real unified scheduling converts a long nap to protection and resumes at i
     ranchScheduler: { isRunning: () => ranchBusy, getRanchSchedule: () => ({ farmAt: Infinity, helpAt: Infinity, stealAt: Infinity }), farmTurnEnded() {} },
     pauseRemainMsNow: () => Math.max(0, protectedUntil - now),
     getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
+    getRanchSceneState: () => ({ busy: false, recoveryRequired: false }),
     getIdleProtectionUntil: () => protectedUntil, friendSyncPaused: false,
     setIdleProtectionUntil: n => { protectedUntil = n; }, planIdleProtection: protection.planIdleProtection,
     ownHarvestDueAt: () => 0, resolveStealDueAt: () => now + 3600_000,
@@ -156,6 +157,13 @@ test('real unified scheduling converts a long nap to protection and resumes at i
   ctx.scheduleUnifiedNextTick();
   assert.equal(protectedUntil, 0, "an in-flight ranch turn must finish before an account-wide idle pause");
   ranchBusy = false;
+  const readyScene = ctx.getRanchSceneState;
+  for (const scene of [{ busy: true }, { recoveryRequired: true }]) {
+    ctx.getRanchSceneState = () => scene;
+    ctx.scheduleUnifiedNextTick();
+    assert.equal(protectedUntil, 0, 'wait for the farm scene before starting a new protection window');
+  }
+  ctx.getRanchSceneState = readyScene;
   ctx.scheduleUnifiedNextTick();
   assert.equal(scheduled.delay, 180_000); assert.equal(protectedUntil, now + 180_000);
   assert.equal(ran, 0); now += 180_000;
@@ -184,6 +192,7 @@ test('auto feeding wakes idle protection at its own deadline and waits for a man
     nextFarmRunAt: now + 900_000, nextHelpRunAt: now + 900_000, helpRetryAt: 0,
     nextActivityRewardsAt: () => Infinity, getFriendQuietHours: () => ({ idleProtectionEnabled: true }),
     pauseRemainMsNow: () => Math.max(0, idleUntil - now, manualUntil - now), getIdleProtectionUntil: () => Math.max(0, idleUntil > now ? idleUntil : 0),
+    getRanchSceneState: () => ({ busy: false, recoveryRequired: false }),
     setIdleProtectionUntil: value => { idleUntil = value; }, planIdleProtection: protection.planIdleProtection,
     ownHarvestDueAt: () => 0, ownHarvestIsDue: () => false, armOwnHarvestGuard() {}, markStealDueAt() {},
     nextIdleHorizonMs: () => 0, effectiveWakeBeforeMs: () => 0,
@@ -249,7 +258,7 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   const ranch = {
     getRanchSchedule: () => ({ farm: true, help: ranchHelp, steal: true, farmAt: farmMaturity, stealAt: friendMaturity, knownStealAt: friendMaturity, partial: true }),
     async runRanchAutomation(lane) {
-      calls.push('ranch-' + lane);
+      calls.push(`ranch-${  lane}`);
       if (lane === 'farm') farmMaturity = Infinity;
       if (lane === 'steal') { friendMaturity = Infinity; await holdRanch; }
     },
@@ -298,7 +307,7 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
     const checks = ctx.sharedCheckTimes(now, scheduler);
     return ctx.nextCheckStatus(now, page === 'ranch' ? checks.ranch : checks, 0);
   };
-  const farmKey = 'unified_next_tick', ranchKey = 'ranch_next_tick';
+  const farmKey = 'unified_next_tick'; const ranchKey = 'ranch_next_tick';
   function fire(key, at) {
     const task = timers.get(key);
     assert.equal(task?.at, at, key);

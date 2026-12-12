@@ -1,5 +1,5 @@
 const fs = require('node:fs'); const path = require('node:path');
-const { processStarttime, processIsLive, privateJson, atomicJson, secureDirectory } = require('./session-registry');
+const { processStarttime, processIsLive, privateJson, atomicJson, secureDirectory } = require('./session-records');
 const fileAt = dataDir => path.join(path.resolve(dataDir), 'persistent-sessions', 'update-barrier.json');
 function readSessionBarrier(dataDir) {
   try {
