@@ -1,0 +1,28 @@
+<svg width="128" height="128" viewBox="0 0 128 128">
+  <title>儿菜种子</title>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 10H101Q108 10 108 17V111Q108 118 101 118H27Q20 118 20 111V17Q20 10 27 10Z" fill="#fff2cf" stroke="#406d37" stroke-width="4"/>
+    <path d="M22 28V17Q22 12 27 12H101Q106 12 106 17V28M22 99H106V111Q106 116 101 116H27Q22 116 22 111" fill="#82b446"/>
+    <path d="M25 31H103M25 96H103" fill="none" stroke="#dfb276" stroke-width="2" stroke-dasharray="3 6"/>
+    <rect x="52" y="16" width="24" height="7" rx="3.5" fill="#fff2cf" stroke="#406d37" stroke-width="1.8"/>
+    <path d="M30 107H55M63 107H71" fill="none" stroke="#fff2cf" stroke-width="4"/>
+    <path d="M61 90Q46 83 41 56Q57 49 64 70Q65 46 88 44Q84 70 68 90Z" fill="#e9f5b1" stroke="#578035" stroke-width="2"/>
+    <g transform="translate(58 68) rotate(-48) scale(0.86)">
+      <path d="M0 0Q-26-8 0-39Q25-8 0 0" fill="#7db936" stroke="#286449" stroke-width="2"/>
+      <path d="M0 0V-26M0-11L7-19M0-16L-6-23" stroke="#e3ee9c" stroke-width="2" fill="none"/>
+    </g>
+    <g transform="translate(65 67) rotate(1) scale(0.88)">
+      <path d="M0 0Q-26-8 0-39Q25-8 0 0" fill="#a1cd46" stroke="#286449" stroke-width="2"/>
+      <path d="M0 0V-26M0-11L7-19M0-16L-6-23" stroke="#e3ee9c" stroke-width="2" fill="none"/>
+    </g>
+    <g transform="translate(70 72) rotate(40) scale(0.98)">
+      <path d="M0 0Q-26-8 0-39Q25-8 0 0" fill="#4fa13d" stroke="#286449" stroke-width="2"/>
+      <path d="M0 0V-26M0-11L7-19M0-16L-6-23" stroke="#e3ee9c" stroke-width="2" fill="none"/>
+    </g>
+    <path d="M65 91Q43 94 35 73Q46 67 59 79Q50 59 61 53Q73 60 70 77Q78 61 93 66Q92 88 65 91" fill="#badb63" stroke="#588d3a" stroke-width="3"/>
+    <path d="M64 89L63 65M57 88L46 78M69 88L83 73" fill="none" stroke="#edffc3" stroke-width="4"/>
+    <path d="M88 108Q77 102 82 90Q99 92 99 102Q98 113 88 108Z" fill="#cc8641" stroke="#794530" stroke-width="2.4"/>
+    <path d="M93 105Q82 99 85 97M99 109Q94 89 113 86Q120 103 108 110Q103 113 99 109" fill="#ffcb71" stroke="#794530" stroke-width="2.4"/>
+    <path d="M104 106L110 94" fill="none" stroke="#fff1b9" stroke-width="3"/>
+  </g>
+</svg>

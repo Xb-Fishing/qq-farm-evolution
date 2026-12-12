@@ -1,0 +1,30 @@
+<svg width="128" height="128" viewBox="0 0 128 128">
+  <title>川芎种子</title>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 10H101Q108 10 108 17V111Q108 118 101 118H27Q20 118 20 111V17Q20 10 27 10Z" fill="#fff2cf" stroke="#465d38" stroke-width="4"/>
+    <path d="M22 28V17Q22 12 27 12H101Q106 12 106 17V28M22 99H106V111Q106 116 101 116H27Q22 116 22 111" fill="#699d5e"/>
+    <path d="M25 31H103M25 96H103" fill="none" stroke="#dfb276" stroke-width="2" stroke-dasharray="3 6"/>
+    <rect x="52" y="16" width="24" height="7" rx="3.5" fill="#fff2cf" stroke="#465d38" stroke-width="1.8"/>
+    <path d="M30 107H55M63 107H71" fill="none" stroke="#fff2cf" stroke-width="4"/>
+    <g transform="translate(61 81) rotate(-49) scale(0.91)">
+      <path d="M0 0V-32" fill="none" stroke="#448553" stroke-width="3"/>
+      <path d="M0-6Q-12-6-13-17L-20-18L-18-23L-21-29Q-7-26 0-14Q-9-29-3-34L0-44L5-35Q10-28 2-13Q10-27 19-28L18-23L22-18L15-17Q13-7 0-6" fill="#75b448" stroke="#357249" stroke-width="1.7"/>
+      <path d="M0-4V-31M0-7L-12-21M0-7L12-21" fill="none" stroke="#dff49e" stroke-width="2"/>
+    </g>
+    <g transform="translate(66 79) rotate(48) scale(0.98)">
+      <path d="M0 0V-32" fill="none" stroke="#448553" stroke-width="3"/>
+      <path d="M0-6Q-12-6-13-17L-20-18L-18-23L-21-29Q-7-26 0-14Q-9-29-3-34L0-44L5-35Q10-28 2-13Q10-27 19-28L18-23L22-18L15-17Q13-7 0-6" fill="#75b448" stroke="#357249" stroke-width="1.7"/>
+      <path d="M0-4V-31M0-7L-12-21M0-7L12-21" fill="none" stroke="#dff49e" stroke-width="2"/>
+    </g>
+    <g transform="translate(64 75) rotate(0) scale(1)">
+      <path d="M0 0V-32" fill="none" stroke="#448553" stroke-width="3"/>
+      <path d="M0-6Q-12-6-13-17L-20-18L-18-23L-21-29Q-7-26 0-14Q-9-29-3-34L0-44L5-35Q10-28 2-13Q10-27 19-28L18-23L22-18L15-17Q13-7 0-6" fill="#75b448" stroke="#357249" stroke-width="1.7"/>
+      <path d="M0-4V-31M0-7L-12-21M0-7L12-21" fill="none" stroke="#dff49e" stroke-width="2"/>
+    </g>
+    <path d="M43 82Q37 73 51 73Q55 63 64 72Q77 64 80 76Q94 82 78 89Q67 96 57 90Q47 96 43 82" fill="#deb271" stroke="#945326" stroke-width="2.6"/>
+    <path d="M52 77L56 84M67 76L69 88M76 79L78 83" stroke="#a96a3b" stroke-width="3"/>
+    <path d="M88 108Q77 102 82 90Q99 92 99 102Q98 113 88 108Z" fill="#cc8641" stroke="#794530" stroke-width="2.4"/>
+    <path d="M93 105Q82 99 85 97M99 109Q94 89 113 86Q120 103 108 110Q103 113 99 109" fill="#ffcb71" stroke="#794530" stroke-width="2.4"/>
+    <path d="M104 106L110 94" fill="none" stroke="#fff1b9" stroke-width="3"/>
+  </g>
+</svg>

@@ -320,10 +320,12 @@ test('500 人没有初始摘要时沿用真实场景和每分钟额度，保留�
     knownFriends: () => [], network: { getUserState: () => ({ gid: 7 }), getRequestProfile: profile,
       withRanchScene: scene.run, sendMsgAsync: scene.send } });
   const started = now;
-  for (let turn = 0; turn < 5; turn++) {
-    assert.equal((await get(false, false, true)).partial, true);
+  for (const checked of [105, 210, 315, 420, 490]) {
+    const page = await get(false, false, true);
+    assert.equal(page.partial, true);
+    assert.deepEqual(queried, ids.slice(0, checked));
     assert.equal(scene.snapshot().scene, 1);
-    if (turn < 4) now = get.nextPageAt();
+    if (checked < 490) now = get.nextPageAt();
   }
   assert.equal(queried.length, 490);
   assert.equal(profile().rosterReads.ranch.count, 15);

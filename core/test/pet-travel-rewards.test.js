@@ -525,3 +525,105 @@ test('an uncertain free claim is checked again before the quiet interval without
   assert.equal(f.writes.length, 1);
   assert.equal(f.events.length, 0);
 });
+
+test('unlocked pass benefits share the zero-cost batch, including a tier with the free side already claimed', async t => {
+  const f = setup(t);
+  f.child.pass.unlocked = true;
+  Object.assign(f.child.pass.tiers[0], { bonus: [item(2, 1008)], claimed: true });
+  Object.assign(f.child.pass.tiers[1], { bonus: [item(3, 1008)] });
+  f.result = () => ({ id: season, command: 76, rewards: { ids: [1, 2], items: [item(5, 1008), item(5)] } });
+  await f.configure({ autoRewards: true });
+  const before = (await f.api.panel()).travel.progress;
+  assert.equal(before.passReady, 2);
+  assert.equal(before.pass.bonusReady, 2);
+  const out = await f.api.tick(() => true);
+  assert.equal(out.pending, false);
+  assert.equal(out.travel.progress.pass.bonusReady, 0);
+  assert.deepEqual(f.record().finished.bonus, [1, 2]);
+  assert.deepEqual(f.writes.map(w => w.input), [{ id: season, command: 76 }]);
+  f.now += 61;
+  await f.make().tick(() => true);
+  assert.equal(f.writes.length, 1);
+});
+
+test('locked premium items remain visible without changing the free receipt or permitting purchases', async t => {
+  const f = setup(t);
+  f.child.pass.tiers[0].bonus = [item(30, 1008)];
+  const model = (await f.api.panel()).travel.progress.pass;
+  assert.equal(model.bonusReady, 0);
+  assert.equal(model.tiers[0].bonusStatus, 'restricted');
+  assert.equal(model.tiers[0].bonus[0].count, '30');
+  assert.equal((await f.claim()).pending, false);
+  assert.deepEqual(f.writes.map(w => w.input), [{ id: season, command: 76 }]);
+  assert.deepEqual(f.record().finished.bonus || [], []);
+});
+
+test('free receipt does not hide benefits unlocked later and a change during preview is rechecked', async t => {
+  const f = setup(t);
+  f.child.pass.tiers[0].bonus = [item(2, 1008)];
+  await f.claim();
+  f.now += 63;
+  f.child.pass.unlocked = true;
+  f.child.pass.tiers[0].claimed = true;
+  f.child.pass.tiers[1].claimed = true;
+  const { travel } = await f.api.panel();
+  assert.equal(travel.progress.passReady, 1);
+  f.child.pass.tiers[0].bonus = [item(3, 1008)];
+  const stale = await f.api.action({ action: 'pass', stamp: travel.stamp });
+  assert.equal(stale.failed, true);
+  assert.equal(f.writes.length, 1);
+  f.result = () => ({ id: season, command: 76, rewards: { ids: [1], items: [item(3, 1008)] } });
+  assert.equal((await f.claim()).pending, false);
+  assert.equal(f.writes.length, 2);
+});
+
+test('short receipt on a combined pass is resolved only when both eligible sides are confirmed', async t => {
+  const f = setup(t);
+  f.child.pass.unlocked = true;
+  f.child.pass.tiers[0].bonus = [item(3, 1008)];
+  f.child.pass.tiers[1].claimed = true;
+  f.result = () => direct([1]);
+  const out = await f.claim();
+  assert.equal(out.pending, true);
+  f.child.pass.tiers[0].claimed = true;
+  f.now += 61;
+  await f.make().panel();
+  assert.deepEqual(f.record().holds.pass.ids, [1]);
+  f.child.pass.tiers[0].bonusClaimed = true;
+  f.now += 61;
+  await f.make().panel();
+  assert.equal(f.record().holds.pass, undefined);
+  assert.deepEqual(f.record().finished.bonus, [1]);
+  assert.equal(f.writes.length, 1);
+});
+
+test('personal tier counters keep int64 precision and never authorize a locked claim', async t => {
+  const f = setup(t);
+  const locked = f.child.pass.tiers[2];
+  locked.conditions = [{ current: '9007199254740993', target: '9007199254740993', reached: true }];
+  f.child.pass.tiers[0].conditions = [{ target: '75' }, { target: '0' }];
+  const wire = type('SeasonList');
+  const body = wire.encode(wire.fromObject({ groups: f.groups })).finish();
+  f.groups = (await rpc('List', { scene: 1 }, async () => ({ body }))).groups;
+  const progress = (await f.api.panel()).travel.progress;
+  assert.equal(progress.passReady, 2);
+  assert.deepEqual(progress.pass.tiers[0].conditions, [{ current: '0', target: '75', reached: false }]);
+  assert.deepEqual(progress.pass.tiers[2].conditions, locked.conditions);
+  assert.equal(progress.pass.tiers[2].status, 'locked');
+  assert.deepEqual(f.writes, []);
+});
+
+test('an actual milestone receipt takes precedence over a preview and survives restart', async t => {
+  const f = setup(t);
+  const { cards } = require('../src/services/pet-travel-guide');
+  f.album.cards = cards.slice(0, 20).map(({ id }) => ({ id, count: '1' }));
+  f.album.albums[0].claimed = [1, 2];
+  const third = result => result.travel.progress.album.tiers[2];
+  assert.equal(third(await f.api.panel()).rewards[0].name, '甜心彩碟');
+  f.result = () => ({ album: { book: 1, claimed: [1, 2, 3] }, items: [item(1, 610312)] });
+  const claimed = await f.claim('album');
+  assert.equal(third(claimed).status, 'claimed');
+  assert.equal(third(claimed).rewards[0].name, '熊有成竹');
+  assert.equal(third(await f.make().panel()).rewards[0].name, '熊有成竹');
+  assert.equal(f.writes.length, 1);
+});

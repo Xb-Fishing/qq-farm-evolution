@@ -14,7 +14,7 @@ test('new panels, settings and actions require a connected, owned and still-curr
   let moved = false;
   const calls = [];
   const provider = { getStatus: () => ({ connection: { connected } }), getGamePanelReadScope: () => scope };
-  for (const method of ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'setPetTravelPolicy', 'runPetTravelAction']) {
+  for (const method of ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction']) {
     provider[method] = async (id, body) => {
       calls.push({ method, id, body });
       if (moved) scope = 'two';
@@ -32,7 +32,7 @@ test('new panels, settings and actions require a connected, owned and still-curr
     return res;
   };
   const protectedRoutes = [...routes].filter(([url]) => /\/(?:shop\/rare|activity\/pet-travel)/.test(url));
-  assert.equal(protectedRoutes.length, 6);
+  assert.equal(protectedRoutes.length, 8);
   for (const [, handler] of protectedRoutes) {
     scope = 'one';
     const count = calls.length;

@@ -40,7 +40,9 @@ export function useGamePanel<T>(account: string, path: string) {
     const config = {
       ...panelTransport(account, () => !closed),
       signal: controller.signal,
-      timeout: body ? 60000 : 35000,
+      timeout: path.endsWith('/pet-travel') && (body || suffix.startsWith('/cards') || suffix === '/friends')
+        ? (body ? 105000 : 85000)
+        : (body ? 60000 : 35000),
     }
     try {
       const response = body ? await api.post(path + suffix, body, config) : await api.get(path + suffix, config)

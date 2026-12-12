@@ -178,6 +178,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let farmHints;
   const reportedStatuses = new Map();
   const readRoster = getFriendTargets || require('./ranch-friend-roster').createRanchFriendRoster({
+    checkManualResume() {
+      if (!canAutomate() || !canVisitFriend()) throw error('RANCH_AUTOMATION_PAUSED', '好友巡查已暂停，请稍后刷新');
+    },
     onRead({ checked, total, canSteal, canHelp, complete }) {
       automationLog(`好友牧场名单已核对 ${checked}/${total} 人 · 可采摘 ${canSteal} 人 · 可清理 ${canHelp} 人${complete ? '' : ' · 下次接着核对'}`,
         { event: 'ranch_roster_scan', logKind: 'query', result: complete ? 'complete' : 'partial', checked, total, canSteal, canHelp });
@@ -1818,9 +1821,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       else if (target) patrol.unavailable(target.gid);
       noteAutoStatus(slot, reason, state.revision, { friendName: target?.name, failure });
       if (steal && failure.ranchStage === 'friendRoster' && failure.isGovernedRejection && failure.governedReason === 'budget_method') {
-        const retry = readRoster.nextPageAt?.() || failure.governedRetryAt;
+        const retry = Math.max(readRoster.nextPageAt?.() || 0, failure.governedRetryAt || 0);
         rosterRetryAt = now() + (retry > wallNow() ? retry - wallNow() : randomInterval(2000, 4000));
-        return { skipped: true };
+        // A due page may lose its last roster slot while a new hint arrives.
+        // Keep the page parked and let the scheduler recheck the target now.
+        const anotherFriendDue = !failure.sceneRecoveryRequired && network.isConnected() && origin() === turnScope
+          && canAutomate() && canVisitFriend() && patrol.hasStealHint()
+          && !!patrol.knownTarget(rosterGids, cursor, canVisitFriend, true).target;
+        return { skipped: true, anotherFriendDue };
       }
       if (steal && (deferred || !target)) friendRetryAt = now() + randomInterval(3000, 12_000);
       if (reason === 'friend_unavailable') return { skipped: true };

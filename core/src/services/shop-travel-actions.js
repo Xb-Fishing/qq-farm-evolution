@@ -3,6 +3,9 @@
 const { createRareShop } = require('./rare-seed-shop');
 const { createPetTravel } = require('./pet-travel');
 const { createActivityReadCache } = require('../controllers/activity-read-cache');
+const { active } = require('./pet-travel-access');
+const { cardById } = require('./pet-travel-guide');
+const { quantity, uint } = require('./pet-travel-season');
 const { ownership } = require('./manual-commerce');
 
 function delayFor(kind, result) {
@@ -20,14 +23,15 @@ function delayFor(kind, result) {
   const due = travel.progress?.nextRewardAt;
   const rewardDelay = (result.policy.autoRewards || result.policy.smart) && Number.isSafeInteger(due)
     ? Math.max(5000, (due - travel.now) * 1000) : Infinity;
-  if (result.policy.autoRewards && !result.policy.smart && !result.policy.autoClaim && !result.policy.autoDepart)
+  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart && !result.policy.autoClaim && !result.policy.autoDepart)
     return travel.progress?.bookReady || travel.progress?.passReady ? 5000 : Math.min(1800000, rewardDelay);
   if (result.policy.smart && travel.plan?.action) return 5000;
   if (travel.stage === 'returning' || (result.policy.autoClaim && (travel.canSettle || travel.canClaim)))
     return Math.min(60_000, rewardDelay);
   const next = Math.min(travel.preparedAt > travel.now ? travel.preparedAt : Infinity, travel.end > travel.now ? travel.end : Infinity,
     ...travel.dogs.filter(d => d.rest > travel.now).map(d => d.rest));
-  return Math.min(300_000, rewardDelay, Math.max(5000, (next - travel.now + 2) * 1000));
+  const socialDelay = travel.checkAt ? Math.max(5000, (travel.checkAt - travel.now) * 1000) : Infinity;
+  return Math.min(300_000, rewardDelay, socialDelay, Math.max(5000, (next - travel.now + 2) * 1000));
 }
 
 function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = ownership) {
@@ -75,7 +79,19 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
     switch (method) {
       case 'getRareSeedShop': return rare.panel();
       case 'getPetTravel': return readTravel(method, travel.panel);
-      case 'getPetDiaries': return readTravel(method, travel.diaries);
+      case 'getPetDiaries': {
+        const cursor = quantity(request?.cursor ?? 0);
+        if (cursor === null) throw new Error('日记页码无效');
+        // Keep at most one historical page per connection.
+        if (cursor !== '0') return travel.diaries({ cursor });
+        return readTravel(method, () => travel.diaries({ cursor }));
+      }
+      case 'getTravelFriends': return readTravel(method, travel.friends);
+      case 'getTravelCards': {
+        const card = uint(request?.card ?? 0);
+        if (card !== 0 && !cardById.has(card)) throw new Error('请选择本期图册中的明信片');
+        return readTravel(`${method}:${card}`, () => travel.cards({ card }));
+      }
       case 'setRareSeedPolicy': {
         const value = await rare.configure(request);
         next.rare = now() + 1000;

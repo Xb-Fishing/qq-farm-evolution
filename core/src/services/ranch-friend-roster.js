@@ -15,7 +15,7 @@ function gidOf(value) {
 
 // Advance only on a checked reply. Automation yields after one lease; manual
 // refresh joins that scan and waits for the remaining pages before returning.
-function createRanchFriendRoster({ network, types, platform, knownFriends, origin, now = Date.now, onRead }) {
+function createRanchFriendRoster({ network, types, platform, knownFriends, origin, now = Date.now, onRead, checkManualResume }) {
   let saved, progress, pending;
   async function request(method, params) {
     const [req, rep] = METHODS[method].map(name => types[name]);
@@ -155,9 +155,20 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
   async function getFriends(useKnown = false, force = false, incremental = false, beforeRequest) {
     const scope = origin();
     if (pending?.scope === scope) {
-      const roster = await pending.promise;
-      if (incremental || !roster.partial) return roster;
-      return getFriends(false, true, false);
+      const shared = pending;
+      try {
+        const roster = await shared.promise;
+        if (incremental || !roster.partial) return roster;
+      } catch (failure) {
+        // Only an explicit panel refresh can take over an automatic scan
+        // cancelled before its next send. Never retry a transport failure.
+        if (!force || incremental || !shared.incremental || !checkManualResume
+          || failure.code !== 'RANCH_AUTOMATION_PAUSED' || failure.sceneRecoveryRequired
+          || failure.isGovernedRejection) throw failure;
+      }
+      if (origin() !== scope) throw Object.assign(new Error('同步好友名单时连接已变化，请重新刷新'), { code: 'RANCH_SESSION_CHANGED' });
+      checkManualResume?.();
+      return getFriends(false, true, false, checkManualResume);
     }
     if (progress?.scope === scope) {
       if (progress.refusal && now() < progress.nextAt && (!incremental || !progress.listed)) throw progress.refusal;
@@ -165,7 +176,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     } else if (!force && saved?.scope === scope && (useKnown || now() - saved.at < SUMMARY_MAX_AGE_MS)) {
       return saved.roster;
     }
-    const task = { scope, promise: load(scope, incremental, beforeRequest) };
+    const task = { scope, incremental, promise: load(scope, incremental, beforeRequest) };
     pending = task;
     try {
       return await task.promise;

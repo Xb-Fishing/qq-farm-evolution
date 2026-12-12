@@ -1,6 +1,8 @@
 'use strict';
 
-const { albumOf, mapOf, passOf, travelPass, rewardsAt } = require('./pet-travel-planner');
+const { milestones, skills, experience, keepsakes } = require('./pet-travel-guide');
+const { cities } = require('./pet-travel-model');
+const { routes, albumOf, mapOf, passOf, travelPass, rewardsAt } = require('./pet-travel-planner');
 const { rewardRows, idsFrom, uint } = require('./pet-travel-season');
 const { fingerprint } = require('./feature-journal');
 const { items } = require('./pet-travel-model');
@@ -13,12 +15,18 @@ const reads = {
 };
 const isReward = key => key === 'album' || key === 'pass';
 const seconds = ctx => Math.floor(ctx.now() / 1000);
-const label = key => key === 'pass' ? '川蜀纪行免费档' : '明信片图册奖励';
+const label = key => key === 'pass' ? '川蜀纪行奖励' : '明信片图册奖励';
 
 // A pass claim always covers the whole batch. When the server offers a
 // confirmed tier again, wait for a consistent list before claiming new tiers.
+const freeState = tier => tier.freeStatus || tier.status;
+function expectedItems(tier) {
+  return [...(freeState(tier) === 'ready' ? tier.free : []),
+    ...(tier.bonusStatus === 'ready' ? tier.bonus : [])];
+}
 function overlapsReceipt(record) {
-  return record.progress.pass?.pending?.some(id => record.finished.pass.includes(id));
+  return record.progress.pass?.tiers?.some(t => (freeState(t) === 'ready' && record.finished.pass.includes(t.id))
+    || (t.bonusStatus === 'ready' && record.finished.bonus?.includes(t.id)));
 }
 
 // Both the reader and its timer use the same absolute deadline. A failed
@@ -50,7 +58,7 @@ function eligible(record, kind, now) {
   return overlapsReceipt(record) ? [] : entry.pending;
 }
 
-function summary(record, now, starter) {
+function summary(record, now, starter, rank = 0) {
   const { visits, album, pass, failed } = record.progress;
   const status = (kind, fallback) => record.holds[kind] ? 'review'
     : failed?.[kind] ? 'error' : record.blocked[kind]?.until > now ? 'cooldown' : fallback;
@@ -67,14 +75,22 @@ function summary(record, now, starter) {
   if (!starter && album?.known) book.tiers = rewardsAt.map((target, i) => {
     const id = i + 1;
     const state = album.claimed.includes(id) ? 'claimed' : cards >= target ? 'ready' : 'locked';
-    return { id, target, status: stage('album', id, state) };
+    const [, item, count] = milestones[i];
+    const preview = record.albumReceipts?.[id] || [{ id: item, count }];
+    return { id, target, status: stage('album', id, state), rewards: items(preview) };
   });
   const expired = pass && pass.ends <= now;
   const available = pass?.status === 'available' && !expired && pass.starts <= now;
-  const tiers = available ? pass.tiers.map(row => ({
-    id: row.id, status: stage('pass', row.id, row.status),
-    rewards: items(row.free).map(item => ({ ...item, image: getItemImageById(item.id) })),
-  })) : [];
+  const tiers = available ? pass.tiers.map(row => {
+    const freeStatus = stage('pass', row.id, freeState(row));
+    const bonusStatus = record.finished.bonus?.includes(row.id) ? 'claimed' : row.bonusStatus;
+    const state = [freeStatus, bonusStatus];
+    const status = state.includes('review') ? 'review' : state.includes('ready') ? 'ready'
+      : state.includes('claimed') ? 'claimed' : row.status;
+    return { id: row.id, status, freeStatus, bonusStatus, conditions: row.conditions || [],
+      rewards: items(row.free).map(item => ({ ...item, image: getItemImageById(item.id) })),
+      bonus: items(row.bonus).map(item => ({ ...item, image: getItemImageById(item.id) })) };
+  }) : [];
   const waiting = overlapsReceipt(record) && tiers.some(tier => tier.status === 'ready');
   const passState = expired ? 'ended' : status('pass', available && pass.ends <= now + 30 ? 'ending'
     : waiting ? 'syncing' : pass?.status || 'unlisted');
@@ -83,8 +99,17 @@ function summary(record, now, starter) {
   const level = available ? pass.level : null;
   return {
     cities: visits ? Object.values(visits).filter(n => n > 0).length : null,
+    atlas: Object.entries(cities).map(([key, name]) => {
+      const id = Number(key);
+      const route = routes.find(r => r.city === id);
+      const ids = route?.cards || [];
+      return { id, name, visits: visits ? visits[id] || 0 : null, total: ids.length, food: route?.id || 0,
+        collected: album?.known ? ids.filter(card => album.cards.includes(card)).length : null };
+    }),
+    skills, nextExp: experience[rank - 1] || null, keepsakes: keepsakes.map(([id, name]) => ({ id, name })),
     cards, bookReady, passReady, nextRewardAt, level, album: book,
-    pass: { status: passState, starts: pass?.starts, ends: pass?.ends, level, score: available ? pass.score : null, tiers },
+    pass: { status: passState, unlocked: available && pass.unlocked === true,
+      bonusReady: passReady ? tiers.filter(t => t.bonusStatus === 'ready').length : 0, starts: pass?.starts, ends: pass?.ends, level, score: available ? pass.score : null, tiers },
   };
 }
 
@@ -99,12 +124,25 @@ function settle(ctx, kind, confirmed, rewards) {
   const remaining = hold.ids.filter(id => !found.includes(id));
   if (remaining.length) hold.ids = remaining;
   else delete record.holds[kind];
-  record.finished[kind] = [...new Set([...record.finished[kind], ...found])].slice(-200);
+  const remember = (track, ids) => {
+    if (ids.length) record.finished[track] = [...new Set([...(record.finished[track] || []), ...ids])].slice(-200);
+  };
+  remember(kind, found.filter(id => !hold.freeIds || hold.freeIds.includes(id)));
+  remember('bonus', found.filter(id => hold.bonusIds?.includes(id)));
   const entry = record.progress[kind];
   if (rewards && entry) {
     entry.claimed = [...new Set([...entry.claimed, ...found])];
+    if (kind === 'album' && found.length === 1) {
+      record.albumReceipts ||= {};
+      record.albumReceipts[found[0]] = rewards.map(({ id, count }) => ({ id, count }));
+    }
     entry.pending = entry.pending.filter(row => !found.includes(kind === 'pass' ? row : row.id));
-    for (const tier of entry.tiers || []) if (found.includes(tier.id)) tier.status = 'claimed';
+    for (const tier of entry.tiers || []) {
+      if (!found.includes(tier.id)) continue;
+      if (freeState(tier) === 'ready') tier.freeStatus = 'claimed';
+      if (tier.bonusStatus === 'ready') tier.bonusStatus = 'claimed';
+      tier.status = 'claimed';
+    }
     record.progress.checked[kind] = 0;
   }
   const message = rewards ? `已领取${label(kind)}${remaining.length ? '，其余档位仍在核对' : ''}`
@@ -136,7 +174,16 @@ async function refresh(ctx, kind) {
   }
   progress[kind] = value;
   progress.checked[kind] = seconds(ctx);
-  if (isReward(kind) && value?.claimed) settle(ctx, kind, value.claimed);
+  if (isReward(kind) && value?.claimed) {
+    const hold = ctx.record.holds[kind];
+    if (kind === 'pass' && hold) {
+      // An entitlement can appear after a free-only request. Compare just
+      // the tracks that were actually offered at submission time.
+      const confirmed = value.tiers.filter(t => (!(hold.freeIds || hold.ids).includes(t.id) || freeState(t) === 'claimed')
+        && (!hold.bonusIds?.includes(t.id) || t.bonusStatus === 'claimed')).map(t => t.id);
+      settle(ctx, kind, confirmed);
+    } else settle(ctx, kind, value.claimed);
+  }
   return value;
 }
 
@@ -157,7 +204,7 @@ async function sync(ctx, now, mode, starter) {
 function propose(record, now) {
   for (const kind of ['album', 'pass']) {
     if (eligible(record, kind, now).length)
-      return { action: kind, reason: kind === 'album' ? '明信片收集已达标，领取图册奖励' : '川蜀纪行已升级，收取免费奖励' };
+      return { action: kind, reason: kind === 'album' ? '明信片收集已达标，领取图册奖励' : '收取川蜀纪行已解锁奖励' };
   }
   return null;
 }
@@ -167,7 +214,10 @@ function target(record, kind, now) {
   if (!ids.length) return null;
   if (kind === 'album') return { ids: ids.slice(0, 1) };
   const { starts, ends, tiers } = record.progress.pass;
-  return { ids, starts, ends, free: tiers.filter(t => ids.includes(t.id)).map(t => t.free) };
+  const ready = tiers.filter(t => ids.includes(t.id));
+  return { ids, starts, ends, rewards: ready.map(expectedItems),
+    freeIds: ready.filter(t => freeState(t) === 'ready').map(t => t.id),
+    bonusIds: ready.filter(t => t.bonusStatus === 'ready').map(t => t.id) };
 }
 
 async function prepare(ctx, kind) {
@@ -179,6 +229,7 @@ async function prepare(ctx, kind) {
   const fresh = target(ctx.record, kind, now);
   if (!fresh || fingerprint(before) !== fingerprint(fresh)) return null;
   const hold = { at: now, checks: 0, ids: fresh.ids };
+  if (kind === 'pass') Object.assign(hold, { freeIds: fresh.freeIds, bonusIds: fresh.bonusIds });
   return kind === 'album'
     ? { hold, method: 'ClaimBookProgressReward', payload: { reward: hold.ids[0], book: 1 } }
     : { hold, method: 'Operate', payload: { id: travelPass, command: 76 } };
@@ -210,7 +261,7 @@ function receipt(ctx, kind, reply) {
       if (!ids.length || ids.some(id => !hold.ids.includes(id))) return false;
       rewards = rewardRows(reply.rewards.items);
       const received = totals(rewards);
-      const expected = totals(ctx.record.progress.pass.tiers.filter(t => ids.includes(t.id)).flatMap(t => t.free));
+      const expected = totals(ctx.record.progress.pass.tiers.filter(t => ids.includes(t.id)).flatMap(expectedItems));
       if (received.size !== expected.size || [...expected].some(([id, count]) => received.get(id) !== count)) return false;
     }
   } catch { return false; }

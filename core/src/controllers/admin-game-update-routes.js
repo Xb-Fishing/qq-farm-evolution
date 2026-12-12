@@ -11,6 +11,8 @@ function registerAdminGameUpdateRoutes(context) {
     ['post', '/api/shop/rare/policy', 'setRareSeedPolicy'],
     ['get', '/api/activity/pet-travel', 'getPetTravel'],
     ['get', '/api/activity/pet-travel/diaries', 'getPetDiaries'],
+    ['get', '/api/activity/pet-travel/friends', 'getTravelFriends'],
+    ['get', '/api/activity/pet-travel/cards', 'getTravelCards'],
     ['post', '/api/activity/pet-travel/policy', 'setPetTravelPolicy'],
     ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
   ];
@@ -22,7 +24,10 @@ function registerAdminGameUpdateRoutes(context) {
       const access = capturePanelAccess(context, req, id);
       if (access.rejectChanged(res)) return;
       try {
-        const result = verb === 'get' ? await provider[method](id) : await provider[method](id, req.body);
+        const args = verb === 'post' ? [req.body]
+          : method === 'getPetDiaries' ? [{ cursor: req.query?.cursor }]
+            : method === 'getTravelCards' ? [{ card: req.query?.card }] : [];
+        const result = await provider[method](id, ...args);
         if (access.rejectChanged(res)) return;
         return res.json({ ok: true, data: result });
       } catch (error) {

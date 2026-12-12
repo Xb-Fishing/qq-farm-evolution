@@ -1,0 +1,36 @@
+<svg width="128" height="128" viewBox="0 0 128 128">
+  <title>腊梅花种子</title>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 10H101Q108 10 108 17V111Q108 118 101 118H27Q20 118 20 111V17Q20 10 27 10Z" fill="#fff2cf" stroke="#865021" stroke-width="4"/>
+    <path d="M22 28V17Q22 12 27 12H101Q106 12 106 17V28M22 99H106V111Q106 116 101 116H27Q22 116 22 111" fill="#eea72b"/>
+    <path d="M25 31H103M25 96H103" fill="none" stroke="#dfb276" stroke-width="2" stroke-dasharray="3 6"/>
+    <rect x="52" y="16" width="24" height="7" rx="3.5" fill="#fff2cf" stroke="#865021" stroke-width="1.8"/>
+    <path d="M30 107H55M63 107H71" fill="none" stroke="#fff2cf" stroke-width="4"/>
+    <path d="M27 91Q59 68 59 37M44 76Q71 63 95 42" stroke="#82472d" stroke-width="6" fill="none"/>
+    <g transform="translate(69 58)">
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(22)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(67)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(112)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(157)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(202)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(247)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(292)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <ellipse cy="-11.700000000000001" rx="7" ry="15" transform="rotate(337)" fill="#ffdc55" stroke="#db8229" stroke-width="1.65"/>
+      <circle r="7.65" fill="#ffb43a" stroke="#b96a23" stroke-width="2"/>
+      <circle r="2.3" cx="-2" cy="-2" fill="#fff2a0"/>
+    </g>
+    <g transform="translate(46 77)">
+      <ellipse cy="-7.800000000000001" rx="5" ry="10" transform="rotate(0)" fill="#ffe677" stroke="#d68229" stroke-width="1.65"/>
+      <ellipse cy="-7.800000000000001" rx="5" ry="10" transform="rotate(60)" fill="#ffe677" stroke="#d68229" stroke-width="1.65"/>
+      <ellipse cy="-7.800000000000001" rx="5" ry="10" transform="rotate(120)" fill="#ffe677" stroke="#d68229" stroke-width="1.65"/>
+      <ellipse cy="-7.800000000000001" rx="5" ry="10" transform="rotate(180)" fill="#ffe677" stroke="#d68229" stroke-width="1.65"/>
+      <ellipse cy="-7.800000000000001" rx="5" ry="10" transform="rotate(240)" fill="#ffe677" stroke="#d68229" stroke-width="1.65"/>
+      <ellipse cy="-7.800000000000001" rx="5" ry="10" transform="rotate(300)" fill="#ffe677" stroke="#d68229" stroke-width="1.65"/>
+      <circle r="5.1" fill="#ffb43a" stroke="#b96a23" stroke-width="2"/>
+      <circle r="2.3" cx="-2" cy="-2" fill="#fff2a0"/>
+    </g>
+    <path d="M88 108Q77 102 82 90Q99 92 99 102Q98 113 88 108Z" fill="#cc8641" stroke="#794530" stroke-width="2.4"/>
+    <path d="M93 105Q82 99 85 97M99 109Q94 89 113 86Q120 103 108 110Q103 113 99 109" fill="#ffcb71" stroke="#794530" stroke-width="2.4"/>
+    <path d="M104 106L110 94" fill="none" stroke="#fff1b9" stroke-width="3"/>
+  </g>
+</svg>

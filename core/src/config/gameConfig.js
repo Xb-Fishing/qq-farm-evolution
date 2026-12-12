@@ -18,6 +18,7 @@ let itemInfoConfig = null;
 const itemInfoMap = new Map();       // itemId → itemInfo
 const seedItemMap = new Map();       // seedItemId → itemInfo
 const seedImageMap = new Map();      // seedId/itemId → imageUrl
+const seedBadgeMap = new Map();      // Project illustrations when the seed artwork is absent
 const seedAssetImageMap = new Map(); // assetName → imageUrl
 const seedNameImageMap = new Map();  // normalized display name → imageUrl
 const plantPhaseImageMap = new Map();// assetName → { phase: imageUrl }
@@ -213,6 +214,14 @@ function loadConfigs() {
         console.warn('[配置] 加载 EventItems.json 失败:', err.message);
     }
 
+    // 游历图册、伴手礼和装扮共用本地名称。保留已有配置中的类型与图片，
+    // 收集规则只在游历模块使用，避免把卡册属性当成背包交互能力。
+    for (const { id, name } of require('../gameConfig/TravelItems.json')) {
+        const known = itemInfoMap.get(id);
+        registerRuntimeItem(id, { name: known?.name || name, auto_sell: false });
+    }
+    itemInfoConfig = [...itemInfoMap.values()];
+
     // 4. 加载种子图片映射
     try {
         const seedImagesPath = path.join(basePath, 'seed_images_named');
@@ -264,6 +273,26 @@ function loadConfigs() {
         }
     } catch (err) {
         console.warn('[配置] 加载 seed_images_named 失败:', err.message);
+    }
+
+    // The original packet illustrations are bound to both the item and
+    // asset. Imported artwork always takes precedence, including on reload.
+    seedBadgeMap.clear();
+    const packets = path.join(basePath, 'seed_badges');
+    if (fs.existsSync(packets)) {
+        for (const name of fs.readdirSync(packets)) {
+            const match = /^(\d+)_(Crop_\d+)\.svg$/.exec(name);
+            if (!match) continue;
+            const id = Number(match[1]);
+            const item = itemInfoMap.get(id);
+            const plant = seedToPlant.get(id);
+            if (!plant || item?.type !== 5 || item.asset_name !== match[2] || item.name !== `${plant.name}种子`) continue;
+            if (seedImageMap.has(id) || seedAssetImageMap.has(item.asset_name)) continue;
+            const url = `/seed-badges/${name}`;
+            seedBadgeMap.set(id, url);
+            const label = normalizeDisplayName(item.name);
+            if (!seedNameImageMap.has(label)) seedNameImageMap.set(label, url);
+        }
     }
 
     // 5. 加载从官方 plant Bundle 导出的阶段图片
@@ -500,7 +529,7 @@ function getAllSeeds() {
 /** 内部函数：根据ID映射种子图片 */
 function getMappedSeedImage(id) {
     const numericId = Number(id) || 0;
-    if (numericId <= 0) return '';
+    if (numericId <= 0 || isInvalidSeedId(numericId)) return '';
 
     // 先查种子图片映射
     const directImage = seedImageMap.get(numericId);
@@ -511,7 +540,7 @@ function getMappedSeedImage(id) {
     const assetName = itemInfo && itemInfo.asset_name ? String(itemInfo.asset_name).trim() : '';
     if (!assetName) return '';
 
-    return seedAssetImageMap.get(assetName) || '';
+    return seedAssetImageMap.get(assetName) || seedBadgeMap.get(numericId) || '';
 }
 
 /** 根据种子ID获取图片 */
@@ -629,7 +658,7 @@ function getMutantPlantImageByPhase(plantId, mutantIds, phase) {
 /** 根据物品ID获取图片 */
 function getItemImageById(itemId) {
     const numericId = Number(itemId) || 0;
-    if (numericId <= 0) return '';
+    if (numericId <= 0 || isInvalidSeedId(numericId)) return '';
 
     const staticImage = staticItemImageMap.get(numericId);
     if (staticImage && !genericFallbackItemIds.has(numericId)) return staticImage;
@@ -647,7 +676,7 @@ function getItemImageById(itemId) {
             const assetImg = seedAssetImageMap.get(assetName);
             if (assetImg) return assetImg;
         }
-        return '';
+        return seedBadgeMap.get(targetId) || '';
     };
 
     // 1. 先直接查找

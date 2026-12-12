@@ -1746,7 +1746,7 @@ async function handleApiCall(msg) {
 
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
-        || ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
+        || ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -1785,6 +1785,8 @@ async function handleApiCall(msg) {
             case 'setRareSeedPolicy':
             case 'getPetTravel':
             case 'getPetDiaries':
+            case 'getTravelFriends':
+            case 'getTravelCards':
             case 'setPetTravelPolicy':
             case 'runPetTravelAction':
                 result = await require('../services/shop-travel-actions').invoke(method, args[0]);

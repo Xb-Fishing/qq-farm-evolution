@@ -1,6 +1,7 @@
 'use strict';
 
 const { getItemById } = require('../config/gameConfig');
+const { eventNames } = require('./pet-travel-guide');
 const { fingerprint, isInt } = require('./feature-journal');
 const { quantity, uint } = require('./pet-travel-season');
 
@@ -64,7 +65,8 @@ function diaries(reply) {
     place: text(entry.city) || cities[entry.cityId] || text(entry.place),
     weather: text(entry.weather), date: text(entry.date), created: time(entry.created),
     dog: text(entry.dog) || (Number(entry.dogId) > 0 ? dogName(Number(entry.dogId)) : ''),
-    companion: text(entry.companion), rewards: diaryRewards(entry),
+    companion: text(entry.companion), companionPlace: text(entry.companionSite) || text(entry.place),
+    events: eventNames(entry.events), rewards: diaryRewards(entry),
   }));
 }
 
@@ -139,7 +141,16 @@ function snapshot(data, now, guard) {
     ready: /^[1-9]\d{0,18}$/.test(String(row.uid)), created: time(row.created), rewards: items(row.rewards),
   }));
   const stage = preparing ? 'preparing' : onRoad ? 'traveling' : settlement ? 'settle' : traveling || (!settled && start > 0) ? 'returning' : 'home';
-  return {
+  const partners = (data.companions || []).flatMap(row => {
+    const id = quantity(row.gid ?? row.uid);
+    return id && id !== '0' ? [fingerprint(id)] : [];
+  });
+  const state = {
+    unread: {
+      diary: Boolean(data.settlement?.diaries?.length), party: data.settlement?.unreadInvite === true,
+      atlas: Boolean(data.settlement?.marker?.length || data.settlement?.stops?.length),
+      trip: data.settlement?.unreadLetter === true || letters.some(l => l.ready),
+    },
     hasSettlement, starter: data.starter?.pending === true,
     starterItems: items(data.starter?.items),
     pendingRewards: items((data.pending?.rewards || []).flatMap(group => group.items?.map(row => row.item) || [])),
@@ -147,10 +158,16 @@ function snapshot(data, now, guard) {
     level: Number(data.progress?.level || 0), exp: String(data.progress?.exp ?? '0'),
     guardKnown: guard != null, dogs, foods: provisions, toys: toys.map(([id, name]) => ({ id, name, count: stock(id) })),
     luggage: items([data.luggage?.food, data.luggage?.toy]), letters, stops,
-    companions: (data.companions || []).map(row => text(row.nickname)).filter(Boolean),
+    companions: (data.companions || []).flatMap(row => Number(row.gid ?? row.uid) > 0 ? [text(row.nickname) || '同行好友'] : []),
     settlementKey: settlement ? fingerprint([serial, start, end, stops]) : '',
     letterKey: fingerprint(letters.filter(row => row.ready).map(row => row.key).sort()),
   };
+  // Identity fields are for receipts and stale-panel protection, never for DTOs.
+  Object.defineProperty(state, 'tripProof', { value: {
+    serial: quantity(data.serial), partners, key: fingerprint([serial, start]),
+    token: data.inviteToken ? fingerprint(data.inviteToken) : '',
+  } });
+  return state;
 }
 
 function loadout(input, state) {

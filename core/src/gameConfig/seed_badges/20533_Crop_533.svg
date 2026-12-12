@@ -1,0 +1,18 @@
+<svg width="128" height="128" viewBox="0 0 128 128">
+  <title>金魔方种子</title>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 10H101Q108 10 108 17V111Q108 118 101 118H27Q20 118 20 111V17Q20 10 27 10Z" fill="#fff2cf" stroke="#93511f" stroke-width="4"/>
+    <path d="M22 28V17Q22 12 27 12H101Q106 12 106 17V28M22 99H106V111Q106 116 101 116H27Q22 116 22 111" fill="#f19a23"/>
+    <path d="M25 31H103M25 96H103" fill="none" stroke="#dfb276" stroke-width="2" stroke-dasharray="3 6"/>
+    <rect x="52" y="16" width="24" height="7" rx="3.5" fill="#fff2cf" stroke="#93511f" stroke-width="1.8"/>
+    <path d="M30 107H55M63 107H71" fill="none" stroke="#fff2cf" stroke-width="4"/>
+    <path d="M33 49L64 34L95 49V79L64 94L33 79Z" fill="#ffda64" stroke="#9d5a1a" stroke-width="3"/>
+    <path fill="#e88618" d="M64 64L94 49V78L64 93Z"/>
+    <path fill="#fff390" d="M34 49L64 35L94 49L64 64Z"/>
+    <path d="M33 49L64 64L95 49M64 64V94M49 86V56L79 42M79 86V56L49 42M33 64L64 79L95 64" fill="none" stroke="#a9621f" stroke-width="2.6"/>
+    <path d="M89 29L92 36L99 39L92 41L89 48L86 41L79 39L86 36Z" fill="#fff" stroke="#d89924" stroke-width="2"/>
+    <path d="M88 108Q77 102 82 90Q99 92 99 102Q98 113 88 108Z" fill="#cc8641" stroke="#794530" stroke-width="2.4"/>
+    <path d="M93 105Q82 99 85 97M99 109Q94 89 113 86Q120 103 108 110Q103 113 99 109" fill="#ffcb71" stroke="#794530" stroke-width="2.4"/>
+    <path d="M104 106L110 94" fill="none" stroke="#fff1b9" stroke-width="3"/>
+  </g>
+</svg>

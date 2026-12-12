@@ -234,3 +234,133 @@ test('a user choice of no toy survives refresh and is respected by departure con
   await press('取消');
   assert.equal(api.calls.post.length, 0);
 });
+
+test('selecting automatic cooperation is a draft until the owner confirms, and pausing disables outgoing actions', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.policy.smart = true;
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, request) => {
+    data.policy = request.policy;
+    data.revision += 'a';
+    return response({ policy: data.policy, revision: data.revision, spent: 0 });
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  await press('选中同游与互助');
+  await press('保存游历设置');
+  assert.match(textOf(root), /接受邀请会消耗行囊并直接出发/);
+  assert.match(textOf(root), /每种至少保留一张/);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  await press('确定');
+  const { policy, acceptSocial, acceptFragments } = api.calls.post[0].body;
+  assert.equal(acceptSocial, true);
+  assert.equal(acceptFragments, false);
+  assert.ok(policy.autoInvite && policy.autoJoin && policy.autoAsk && policy.autoGive && policy.autoReceive);
+  assert.ok(!policy.autoDecline && !policy.autoMark && !policy.dailyFragments);
+  await press('暂停托管');
+  const stopped = api.calls.post[1].body.policy;
+  assert.ok(Object.keys(stopped).filter(k => k.startsWith('auto') || k === 'smart').every(k => !stopped[k]));
+});
+
+test('manual join and card receipts use opaque references, cancel never sends and an account change drops a pending invitation', async t => {
+  const api = apiMock();
+  const team = { friends: [], incoming: [{ name: '小满', ref: 'scope-one', count: 2, ends: 1797057400, available: true }] };
+  const mail = { id: 1700001, kind: 1, name: '小满', ref: 'mail-one', claim: true };
+  api.setGet(url => response(url.endsWith('/friends') ? team : url.endsWith('/cards')
+    ? { inventory: [], peers: [], mail: [mail], inboxKnown: true } : panel()));
+  api.setPost(() => response({ ...panel(), message: '已完成' }));
+  const { root, press, account } = mount(t, api);
+  await flush();
+  await press('好友同游');
+  await press('接受并出发');
+  assert.match(textOf(root), /接受 小满 的邀请/);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+  await press('接受并出发');
+  await press('确定');
+  assert.deepEqual(api.calls.post[0].body, { stamp: 'first', action: 'start', partner: 'scope-one',
+    foodId: 8010011, count: 2, dogId: 1, toyId: 70110000 });
+  await press('明信片');
+  await press('收下');
+  await press('确定');
+  assert.deepEqual(api.calls.post[1].body, { stamp: 'first', action: 'claimCard', ref: 'mail-one' });
+  await press('好友同游');
+  await press('接受并出发');
+  account.value = 'two';
+  await flush();
+  assert.doesNotMatch(textOf(root), /小满|接受邀请并出发/);
+  assert.equal(api.calls.post.length, 2);
+});
+
+test('a late inbox response is ignored on account switch and outgoing buttons never appear over an error', async t => {
+  const api = apiMock();
+  const delayed = deferred();
+  api.setGet((url, options) => url.endsWith('/friends') && options.headers['x-account-id'] === 'one'
+    ? delayed.promise : response(panel()));
+  const { root, account, press } = mount(t, api);
+  await flush();
+  await press('好友同游');
+  account.value = 'two';
+  await flush();
+  delayed.resolve(response({ incoming: [{ name: '前一个账号', count: 1, available: true }], friends: [] }));
+  await flush();
+  api.setGet(() => response({}));
+  await press('好友同游');
+  assert.match(textOf(root), /好友信息不完整/);
+  assert.doesNotMatch(textOf(root), /前一个账号|接受并出发/);
+  await press('明信片');
+  assert.match(textOf(root), /图册内容不完整/);
+  assert.equal(api.calls.post.length, 0);
+});
+
+test('already unlocked bonus tiers use the same claim and never send a purchase or a client-selected reward', async t => {
+  const api = apiMock();
+  const data = panel();
+  const pass = data.travel.progress.pass;
+  pass.tiers[0].conditions = [{ current: '200', target: '200', reached: true }];
+  pass.tiers[1].conditions = [{ current: '123', target: '456', reached: false }];
+  pass.bonusReady = 1;
+  Object.assign(pass.tiers[1], { freeStatus: 'claimed', bonusStatus: 'ready', bonus: [{ name: '绘卷', count: 2 }] });
+  api.setGet(() => response(data));
+  api.setPost(() => response({ ...data, message: '已收取' }));
+  const { root, press } = mount(t, api);
+  await flush();
+  assert.match(textOf(root), /已达标 200 \/ 200/);
+  assert.match(textOf(root), /进度 123 \/ 456/);
+  assert.match(textOf(root), /免费 · 已领取/);
+  assert.match(textOf(root), /进阶 · 可领取/);
+  assert.match(textOf(root), /绘卷\s*×\s*2/);
+  assert.equal(button(root, '领取免费档'), undefined);
+  await press('领取已解锁奖励');
+  assert.deepEqual(api.calls.post, [{ url: '/api/activity/pet-travel/action', accountId: 'one', body: { stamp: 'first', action: 'pass' } }]);
+});
+
+test('local unread hints survive a failed read, reset on account switch and never acknowledge the game', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.travel.unread = { atlas: true, party: true, diary: true };
+  let fail = true;
+  api.setGet(url => url.endsWith('/diaries') ? (fail ? { data: { ok: false, error: '繁忙' } } : response({ entries: [] }))
+    : url.endsWith('/friends') ? response({ friends: [], incoming: [] }) : response(data));
+  const { root, press, account } = mount(t, api);
+  const count = () => findAll(root, node => node.props['aria-label'] === '有新内容').length;
+  await flush();
+  assert.equal(count(), 3);
+  await press('游历日记');
+  assert.equal(count(), 3);
+  fail = false;
+  await press('游历日记');
+  assert.equal(count(), 2);
+  await press('好友同游');
+  assert.equal(count(), 1);
+  await press('探索地图');
+  assert.equal(count(), 0);
+  account.value = 'two';
+  await flush();
+  assert.equal(count(), 3);
+  assert.equal(api.calls.post.length, 0);
+});

@@ -188,10 +188,10 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
     send,
   });
   network.sendMsgAsync = (...args) => f.realScene ? scene.send(...args) : send(...args);
-  const make = () => createRanchService({ network, file: () => file, wallNow: () => f.wallNow(), stealDelay: () => f.delayMs || 0,
+  const make = getFriendTargets => createRanchService({ network, file: () => file, wallNow: () => f.wallNow(), stealDelay: () => f.delayMs || 0,
     rediscoveryMinutes: () => f.rediscoveryMinutes ?? null,
     randomInterval: (min, max) => f.randomInterval ? f.randomInterval(min, max) : Math.floor((min + max) / 2), now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed,
-    getFriendTargets: known => { f.usedKnownRoster = known; if (f.rosterError) throw f.rosterError; return f.friendRoster; },
+    getFriendTargets: getFriendTargets || (known => { f.usedKnownRoster = known; if (f.rosterError) throw f.rosterError; return f.friendRoster; }),
     canVisitFriend: gid => !f.friendQuiet && !f.blockedFriends.includes(gid) });
   const f = { service: make(), make, time: () => now + gameOffset, wallNow: Date.now, calls, leases, scene, file, cubs, facilities, lockedCubs: [], products: [], tasks: [], friendRanches: [], upgradeCost: 14000,
     mallGoods: [], mallOpens: [],
@@ -3495,6 +3495,112 @@ test('牧场自动名单逐页复核免打扰、停止和设置版本，恢复�
     assert.deepEqual(calls, reason === 'sync' ? ['GetAll', 'SyncAll']
       : ['GetAll', 'GetGameFriends', 'GetGameFriends', 'GetGameFriends']);
     assert.deepEqual(pages, reason === 'sync' ? [] : ids);
+  }
+});
+
+test('已加入的手动刷新可在停用自动化后共用断点，静默、停机、换连接和请求失败不接续', async t => {
+  const proto = require('../src/utils/proto');
+  await proto.loadProto();
+  const friends = require('../src/services/friend-api');
+  t.mock.method(friends, 'getRosterSnapshot', () => null);
+  t.mock.method(friends, 'getEffectiveKnownQqFriendGids', () => []);
+  const { types } = proto;
+  const ids = Array.from({ length: 85 }, (_, i) => String(1201 + i));
+  for (const reason of ['settings', 'quiet', 'stop', 'reconnect', 'failure', 'recovery', 'quota', 'laterQuiet']) {
+    const file = fixturePath(`joined-${reason}.json`);
+    const calls = [];
+    const pages = [];
+    let ws = {};
+    let running = true;
+    let quiet = false;
+    let panels;
+    const network = {
+      getWs: () => ws, isConnected: () => true, getUserState: () => ({ gid: 43 }),
+      async withRanchScene(callback) {
+        try { return await callback({ assertCurrent() {} }); }
+        catch (failure) {
+          if (reason === 'recovery') failure.sceneRecoveryRequired = true;
+          throw failure;
+        }
+      },
+      async sendMsgAsync(_, method, body) {
+        calls.push(method);
+        const page = method === 'GetAll' ? null : types.GetGameFriendsRequest.decode(body).gids.map(String);
+        if (page) pages.push(...page);
+        if (calls.length === 2) {
+          panels = [service.getFriends(), service.getFriends()];
+          if (reason === 'failure') throw new Error('名单读取失败');
+          if (reason === 'quota') throw Object.assign(new Error('名单额度不足'), { isGovernedRejection: true, governedReason: 'budget_method' });
+          if (reason === 'quiet') quiet = true;
+          else if (reason === 'stop') running = false;
+          else if (reason === 'reconnect') ws = {};
+          else await service.setAutomation({ ...policy, enabled: false });
+        }
+        if (calls.length === 3 && reason === 'laterQuiet') quiet = true;
+        const rows = (page || ids).map(gid => ({ gid, ...(page && { big_farm_status: {} }) }));
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({ game_friends: rows })).finish() };
+      },
+    };
+    const service = createRanchService({ network, file: () => file, canAutomate: () => running, canVisitFriend: () => !quiet });
+    const policy = { ...(await service.getAutomation()).data.policy, enabled: true, friendSteal: true };
+    assert.ok((await service.setAutomation(policy)).ok);
+    const auto = await service.automate('steal');
+    const expected = { failure: 'RANCH_READ_FAILED', quota: 'RANCH_READ_FAILED', reconnect: 'RANCH_SESSION_CHANGED' }[reason] || 'RANCH_AUTOMATION_PAUSED';
+    if (reason === 'quota') assert.ok(auto.data?.skipped);
+    else assert.equal(auto.code, expected, reason);
+    assert.equal(panels?.length, 2);
+    for (const panel of await Promise.all(panels)) {
+      if (reason === 'settings') {
+        assert.ok(panel.ok, panel.error);
+        assert.equal(panel.data.partial, undefined);
+        assert.deepEqual(panel.data.friends.map(row => row.gid), ids);
+      } else assert.equal(panel.code, expected, reason);
+    }
+    const batches = reason === 'settings' ? 3 : reason === 'laterQuiet' ? 2 : 1;
+    assert.deepEqual(calls, ['GetAll', ...Array.from({ length: batches }, () => 'GetGameFriends')]);
+    assert.deepEqual(pages, ids.slice(0, batches * 35));
+  }
+});
+
+test('补页到期碰到名单方法额度时新提示按下一次调度处理，总额度和场景恢复仍退避', async () => {
+  const { createRanchScheduler } = require('../src/services/ranch-scheduler');
+  for (const reason of ['roster', 'total', 'recovery', 'empty']) {
+    const f = fixture();
+    f.wallNow = f.time;
+    let pageAt;
+    let delay;
+    let attempts = 0;
+    const read = () => {
+      attempts++;
+      pageAt = f.time() + 60001;
+      f.service.observeRoster({ gids: [73], at: f.time(), ranchSummaries: { 73: { canSteal: reason !== 'empty' } } });
+      throw Object.assign(new Error('名单暂缓'), {
+        governedReason: reason === 'total' ? 'budget_total' : 'budget_method', isGovernedRejection: true,
+        governedRetryAt: pageAt, sceneRecoveryRequired: reason === 'recovery',
+      });
+    };
+    read.nextPageAt = () => pageAt;
+    f.service = f.make(read);
+    await setOnlyAutomation(f, { friendSteal: true });
+    pageAt = f.time();
+    const scheduler = createRanchScheduler({
+      now: f.time, ready: () => true, read: () => f.service.schedule(), run: lane => f.service.automate(lane),
+      pauseMs: () => 0, farmStrikeDue: () => false, retryMs: () => 3000, arm: ms => { delay = ms; }, cancel() {},
+    });
+    scheduler.start();
+    await scheduler.tick();
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.friendVisits, []);
+    if (reason === 'roster') {
+      assert.equal(delay, 1);
+      f.advance(delay);
+      await scheduler.tick();
+      assert.deepEqual(f.friendVisits, ['73']);
+      assert.equal(attempts, 1);
+      assert.ok(delay > 1);
+    } else assert.ok(delay >= 3000, reason);
+    assert.equal(f.writes, 0);
+    scheduler.stop();
   }
 });
 

@@ -1,0 +1,24 @@
+<svg width="128" height="128" viewBox="0 0 128 128">
+  <title>花椒种子</title>
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M27 10H101Q108 10 108 17V111Q108 118 101 118H27Q20 118 20 111V17Q20 10 27 10Z" fill="#fff2cf" stroke="#98392b" stroke-width="4"/>
+    <path d="M22 28V17Q22 12 27 12H101Q106 12 106 17V28M22 99H106V111Q106 116 101 116H27Q22 116 22 111" fill="#ea5d35"/>
+    <path d="M25 31H103M25 96H103" fill="none" stroke="#dfb276" stroke-width="2" stroke-dasharray="3 6"/>
+    <rect x="52" y="16" width="24" height="7" rx="3.5" fill="#fff2cf" stroke="#98392b" stroke-width="1.8"/>
+    <path d="M30 107H55M63 107H71" fill="none" stroke="#fff2cf" stroke-width="4"/>
+    <g transform="translate(72 56) rotate(65) scale(0.88)">
+      <path d="M0 0Q-26-8 0-39Q25-8 0 0" fill="#489156" stroke="#286449" stroke-width="2"/>
+      <path d="M0 0V-26M0-11L7-19M0-16L-6-23" stroke="#e3ee9c" stroke-width="2" fill="none"/>
+    </g>
+    <g transform="translate(49 45)"><circle r="11" fill="#c13c2a" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <g transform="translate(69 46)"><circle r="11" fill="#eb693d" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <g transform="translate(39 62)"><circle r="11" fill="#c13c2a" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <g transform="translate(58 61)"><circle r="11" fill="#eb693d" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <g transform="translate(81 61)"><circle r="11" fill="#c13c2a" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <g transform="translate(51 79)"><circle r="11" fill="#eb693d" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <g transform="translate(72 78)"><circle r="11" fill="#c13c2a" stroke="#883120" stroke-width="2"/><circle cy="-2" r="5" fill="#432b37"/><circle cx="-2" cy="-4" r="2" fill="#fff6de"/></g>
+    <path d="M88 108Q77 102 82 90Q99 92 99 102Q98 113 88 108Z" fill="#cc8641" stroke="#794530" stroke-width="2.4"/>
+    <path d="M93 105Q82 99 85 97M99 109Q94 89 113 86Q120 103 108 110Q103 113 99 109" fill="#ffcb71" stroke="#794530" stroke-width="2.4"/>
+    <path d="M104 106L110 94" fill="none" stroke="#fff1b9" stroke-width="3"/>
+  </g>
+</svg>

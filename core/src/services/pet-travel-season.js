@@ -4,7 +4,8 @@
 // establish eligibility. Never derive a claim from the root's visibility.
 const travelRoot = 2026122500;
 const travelPass = 2026122501;
-const rewardsAt = [5, 10, 20, 30, 40];
+const { milestones } = require('./pet-travel-guide');
+const rewardsAt = milestones.map(([target]) => target);
 
 function uint(value) {
   const n = typeof value === 'string' && /^(?:0|[1-9]\d*)$/.test(value) ? Number(value) : value;
@@ -51,11 +52,24 @@ function albumOf(data, bookIds) {
     valid(count !== null && acquired !== null);
     if (count !== '0' || acquired > 0) cards.add(id);
   }
-  const known = albums.length === 1;
-  const claimed = known ? idsFrom(albums[0].claimed, rewardsAt.length) : [];
+  // Before the first claim a populated book may omit its empty claim
+  // history. A completely empty payload or a different book proves nothing.
+  const known = albums.length === 1 || (!data.albums.length && cards.size > 0);
+  const claimed = albums.length ? idsFrom(albums[0].claimed, rewardsAt.length) : [];
   const pending = known ? rewardsAt.map((target, i) => ({ target, id: i + 1 }))
     .filter(row => row.target <= cards.size && !claimed.includes(row.id)) : [];
   return { cards: [...cards], pending, claimed, known };
+}
+
+// Conditions are descriptive. Eligibility still comes from the current
+// account's tier state and its two independent claim flags.
+function conditionsOf(rows) {
+  if (!Array.isArray(rows) || rows.length > 16) return [];
+  return rows.flatMap(row => {
+    const current = quantity(row?.current ?? 0);
+    const target = quantity(row?.target);
+    return current && target && target !== '0' ? [{ current, target, reached: row.reached === true }] : [];
+  });
 }
 
 function passOf(data, now) {
@@ -74,22 +88,31 @@ function passOf(data, now) {
   if (now < starts || now >= ends || ![1, 3].includes(uint(info.status)))
     return { ...base, status: now < starts ? 'upcoming' : now >= ends ? 'ended' : 'unavailable' };
   valid(uint(pass?.kind) === 2 && Array.isArray(pass.tiers) && pass.tiers.length > 0);
+  valid(pass.unlocked === undefined || typeof pass.unlocked === 'boolean');
+  const unlocked = pass.unlocked === true;
   const ids = idsFrom(pass.tiers.map(t => t?.id));
   let itemCount = 0;
   const tiers = pass.tiers.map((tier, index) => {
     const state = uint(tier.state);
     valid(tier.claimed === undefined || typeof tier.claimed === 'boolean');
     const free = rewardRows(tier.free === undefined ? [] : tier.free);
+    const bonus = rewardRows(tier.bonus === undefined ? [] : tier.bonus);
+    valid(tier.bonusClaimed === undefined || typeof tier.bonusClaimed === 'boolean');
     // Operate has no per-tier selector. Do not submit the other tiers
     // when a free reward's availability cannot be classified.
     valid(!free.length || tier.claimed === true || [1, 2, 3].includes(state));
-    itemCount += free.length;
+    valid(!bonus.length || !unlocked || tier.bonusClaimed === true || [1, 2, 3].includes(state));
+    itemCount += free.length + bonus.length;
     valid(itemCount <= 400);
-    const status = tier.claimed || state === 3 ? 'claimed' : state === 1 ? 'locked'
-      : state === 2 && free.length ? 'ready' : 'unavailable';
-    return { id: ids[index], status, free };
+    const track = (rewards, claimed) => !rewards.length ? 'unavailable' : claimed || state === 3 ? 'claimed'
+      : state === 1 ? 'locked' : 'ready';
+    const freeStatus = track(free, tier.claimed);
+    const bonusStatus = !unlocked && bonus.length ? 'restricted' : track(bonus, tier.bonusClaimed);
+    const statuses = [freeStatus, bonusStatus];
+    const status = ['ready', 'locked', 'claimed'].find(value => statuses.includes(value)) || 'unavailable';
+    return { id: ids[index], status, free, bonus, freeStatus, bonusStatus, conditions: conditionsOf(tier.conditions) };
   }).sort((a, b) => a.id - b.id);
-  return { ...base, status: 'available', level: uint(pass.level), score: quantity(pass.score), tiers,
+  return { ...base, unlocked, status: 'available', level: uint(pass.level), score: quantity(pass.score), tiers,
     pending: tiers.filter(t => t.status === 'ready').map(t => t.id),
     claimed: tiers.filter(t => t.status === 'claimed').map(t => t.id) };
 }

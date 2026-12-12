@@ -114,4 +114,4 @@ function smartPlan(record, panel, gold) {
     reason: `${goal}，派${dog.name}带上${food.name}${toy ? `和${toy.name}` : ''}` };
 }
 
-module.exports = { smartPlan, mapOf, albumOf, passOf, travelPass, rewardsAt };
+module.exports = { routes, smartPlan, mapOf, albumOf, passOf, travelPass, rewardsAt };

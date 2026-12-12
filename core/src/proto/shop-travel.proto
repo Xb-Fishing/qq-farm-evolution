@@ -71,8 +71,12 @@ message PendingTrip {
   repeated uint32 hidden = 7;
 }
 message Settlement {
-  bytes marker = 1;
+  // New skill identifiers can be emitted as packed or unpacked numbers.
+  repeated uint32 marker = 1;
   repeated Destination stops = 2;
+  repeated uint32 diaries = 3;
+  bool unreadLetter = 4;
+  bool unreadInvite = 5;
 }
 message Supplies {
   int64 goods = 1;
@@ -95,7 +99,38 @@ message Letter {
   int64 dog = 5;
   int64 start = 6;
 }
-message Companion { string nickname = 2; }
+message Companion {
+  int64 gid = 1;
+  string nickname = 2;
+  int32 role = 4;
+}
+message TravelFriend { int64 gid = 1; string name = 3; int64 level = 6; }
+message TravelContact {
+  TravelFriend friend = 1;
+  int32 sent = 2;
+  int64 start = 3;
+  int64 end = 4;
+  int32 busy = 5;
+}
+message TravelContacts {
+  repeated TravelContact friends = 1;
+  bool canInvite = 2;
+  int32 total = 3;
+}
+message TravelOffer {
+  int64 trip = 1;
+  int64 gid = 2;
+  string name = 3;
+  int64 duration = 5;
+  int64 elapsed = 6;
+  int64 minutes = 7;
+  int32 state = 8;
+  string token = 9;
+}
+message TravelOffers { repeated TravelOffer invites = 1; }
+message InviteOrder { repeated uint32 gids = 1; }
+message InviteReceipt { int64 trip = 1; string token = 3; }
+
 message Travel {
   TravelLevel progress = 1;
   Journey trip = 2;
@@ -108,12 +143,14 @@ message Travel {
   repeated Letter letters = 9;
   Starter starter = 10;
   repeated Companion companions = 11;
+  string inviteToken = 12;
 }
 message TravelReply { Travel data = 1; PendingTrip claimed = 2; }
 message OpenLetters { int64 letter = 1; }
 message LetterRewards { repeated corepb.Item items = 1; }
-message DiaryQuery { optional int64 cursor = 1; }
+message DiaryQuery { optional int64 cursor = 1; int32 limit = 2; }
 message Diary {
+  int64 trip = 1;
   int64 created = 2;
   string content = 3;
   string city = 4;
@@ -123,13 +160,15 @@ message Diary {
   int64 cityId = 8;
   int64 hiddenId = 9;
   int64 dogId = 10;
+  repeated uint32 events = 11;
   string date = 12;
   string weather = 13;
   string place = 14;
+  string companionSite = 15;
   string companion = 18;
 }
 message DiaryItem { int64 id = 1; int64 count = 2; }
-message Diaries { repeated Diary entries = 1; }
+message Diaries { repeated Diary entries = 1; bool more = 2; }
 
 message Visited {
   int64 city = 1;
@@ -139,11 +178,47 @@ message Visited {
 }
 message TravelMap { repeated Visited cities = 1; }
 message CardQuery { int32 category = 1; optional int32 book = 2; }
-message Card { int64 id = 1; int64 count = 2; int64 acquired = 4; }
+message Card {
+  int64 id = 1;
+  int64 count = 2;
+  bool fresh = 3;
+  int64 acquired = 4;
+  int32 source = 5;
+  int64 dog = 6;
+  string sender = 7;
+  int64 peerDog = 8;
+}
 message Album { int32 book = 1; repeated uint32 claimed = 2; }
 message AlbumSnapshot { repeated Card cards = 1; repeated Album albums = 2; }
 message AlbumClaim { int64 reward = 1; int32 book = 2; }
 message AlbumReceipt { repeated corepb.Item items = 1; Album album = 2; }
+
+message CardId { int64 id = 1; }
+message CardIds { repeated uint32 ids = 1; }
+message CardResult { Card card = 1; repeated corepb.Item rewards = 2; }
+message CardQuota { int32 gifts = 1; int32 requests = 2; }
+message CardContact {
+  int64 gid = 1;
+  int64 count = 2;
+  bool valid = 3;
+  bool unlocked = 4;
+}
+message CardContacts { int64 count = 1; repeated CardContact friends = 2; }
+message CardOrder { string request = 1; int64 gid = 2; int64 id = 3; }
+message CardGiftReceipt { Card card = 1; int32 gifts = 2; }
+message CardRequestReceipt { int32 requests = 1; }
+message CardMessage {
+  string message = 1;
+  int32 kind = 2;
+  int64 gid = 3;
+  int64 id = 4;
+  int64 created = 5;
+  int64 dog = 6;
+  string name = 7;
+  int64 peerDog = 8;
+}
+message CardInbox { repeated CardMessage messages = 1; }
+message CardResponse { string message = 1; }
 
 message ActivityScene { int64 scene = 1; }
 message Season {
@@ -155,13 +230,22 @@ message Season {
   int64 client = 8;
   int32 status = 20;
 }
+message TierCondition {
+  int64 current = 2;
+  int64 target = 3;
+  bool reached = 4;
+}
 message Tier {
   int32 id = 1;
+  repeated TierCondition conditions = 2;
+  repeated corepb.Item bonus = 3;
   int32 state = 4;
   repeated corepb.Item free = 5;
   bool claimed = 6;
+  bool bonusClaimed = 7;
 }
 message SeasonPass {
+  bool unlocked = 1;
   repeated Tier tiers = 3;
   int64 score = 4;
   int32 level = 5;

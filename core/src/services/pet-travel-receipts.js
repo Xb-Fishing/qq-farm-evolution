@@ -25,6 +25,10 @@ function stopUnverified(record, key, hold) {
   if (key === 'start') {
     // Protect a possibly consumed pack until the trip or supplies change.
     record.stoppedStart = { key: hold.target, at: hold.at };
+    if (hold.partner && record.policy.autoJoin && !record.policy.smart) {
+      record.policy.autoJoin = false;
+      record.revision++;
+    }
     if (!record.policy.smart && record.policy.autoDepart) {
       record.policy.autoDepart = false;
       record.revision++;
@@ -59,6 +63,11 @@ function checkedReceipt(record, state, key, hold, reply) {
       (state.stage === 'traveling' && state.end > state.start && state.start >= hold.at - 30);
     if (inTrip && (state.travelingId === hold.dog || (!state.travelingId && state.luggage.some(row => row.id === hold.food)))) {
       record.lastDog = hold.dog;
+      if (hold.partner) {
+        if (state.tripProof.partners.includes(hold.partner)) return { message: '已接受邀请，宠物正与好友同游' };
+        if (state.stage === 'preparing' || (!state.tripProof.partners.length && state.now - hold.at < 60)) return null;
+        return { message: '已核实行程，同行人没有匹配原邀请，未重复出发' };
+      }
       return { message: state.stage === 'preparing' ? '行囊已装好，宠物正在准备出发' : '宠物已出发，行程时间已更新' };
     }
     if (state.stage === 'settle' || (state.start > hold.at && state.travelingId && state.travelingId !== hold.dog))
