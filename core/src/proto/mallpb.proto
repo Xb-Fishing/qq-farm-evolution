@@ -25,7 +25,7 @@ message GetMallListBySlotTypeResponse {
 
 // 商品信息
 message MallGoods {
-  int32 goods_id = 1;        // 商品ID
+  int64 goods_id = 1;        // 商品ID
   string name = 2;           // 商品名称
   int32 type = 3;            // 商品类型
   repeated bytes item_ids = 4; // 商品内的物品列表（每个是序列化的 corepb.Item）
@@ -36,7 +36,20 @@ message MallGoods {
   string discount = 9;       // 折扣信息
   bool is_activity = 10;     // 是否为活动商品
   int64 end_time = 11;       // 活动结束时间（Unix 秒）
-  bool enabled = 12;         // 商品是否启用
+  int32 product_type = 12;   // 商品类型，非上下架标记
+  int64 promotion_start_time = 15;
+  int64 promotion_end_time = 16;
+  int64 ad_id = 17;
+  bool ad_only = 18;
+  MallShareInfo share = 19;
+  bool is_owned = 20;
+}
+
+message MallShareInfo {
+  int64 share_id = 1;
+  int64 share_free_count = 2;
+  int32 share_status = 3;
+  bool share_only = 4;
 }
 
 // 购买请求
@@ -47,9 +60,9 @@ message PurchaseRequest {
 
 // 购买响应
 message PurchaseResponse {
-  int32 goods_id = 1;     // 商品ID
-  int32 count = 2;        // 购买数量
-  bytes reward_info = 3;  // 奖励信息
+  int64 goods_id = 1;     // 商品ID
+  int32 count = 2;        // 数量或成功标记，批量订单同时核对实际奖励
+  repeated bytes reward_items = 3;
   bytes result = 5;       // 购买结果
 }
 

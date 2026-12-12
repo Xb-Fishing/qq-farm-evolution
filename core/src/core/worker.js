@@ -1998,15 +1998,8 @@ async function handleApiCall(msg) {
                 break;
             }
             case 'buyMallGoods': {
-                // 面板手动购买（对象载荷 {goodsId, count, quoteFingerprint}）走
-                // 唯一写守护；旧二元组载荷保持原直购行为。
-                if (args[0] && !Array.isArray(args[0]) && typeof args[0] === 'object') {
-                    const { guardedMallPurchase } = require('../services/manual-commerce');
-                    result = await guardedMallPurchase(args[0]);
-                } else {
-                    const { purchaseMallGoods } = require('../services/mall');
-                    result = await purchaseMallGoods(args[0], args[1]);
-                }
+                const { guardedMallPurchase } = require('../services/manual-commerce');
+                result = await guardedMallPurchase(args[0]);
                 break;
             }
             case 'getMysteryShop': {

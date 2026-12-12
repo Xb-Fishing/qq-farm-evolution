@@ -2,7 +2,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getDataFile } = require('../config/runtime-paths');
 
+const { giftDay } = require('./mall-orders');
+
 const stateByAccount = new Map();
+
+// Earlier versions also wrote true after an unsuccessful mall request. Recheck
+// that legacy marker once and persist the observed quota day from now on.
+const completedValue = (key, now) => key === 'mall_free_gifts' ? giftDay(now) : true;
 
 function getDateKey(now = new Date()) {
   const date = now instanceof Date ? now : new Date(now);
@@ -54,7 +60,7 @@ function isDailyRoutineDone(accountId, routineKey, now = new Date()) {
   const key = String(routineKey || '').trim();
   if (!key) return false;
   const state = loadState(accountId, getDateKey(now));
-  return state.done[key] === true;
+  return state.done[key] === completedValue(key, now);
 }
 
 function markDailyRoutineDone(accountId, routineKey, now = new Date()) {
@@ -62,8 +68,9 @@ function markDailyRoutineDone(accountId, routineKey, now = new Date()) {
   if (!key) return false;
   const dateKey = getDateKey(now);
   const state = loadState(accountId, dateKey);
-  if (state.done[key] === true) return false;
-  state.done[key] = true;
+  const done = completedValue(key, now);
+  if (state.done[key] === done) return false;
+  state.done[key] = done;
   persistState(accountId, state);
   return true;
 }

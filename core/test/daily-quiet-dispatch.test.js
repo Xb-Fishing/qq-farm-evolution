@@ -268,6 +268,7 @@ test('fertilizer threshold read crossing the boundary cancels automatic purchase
     getBagItems: () => [], getContainerHoursFromBagItems: () => ({ organic: 0, normal: 0 }) };
   const c = scope({ require: name => {
     if (name === '../models/store') return store;
+    if (name === './commerce-ledger') return { ownership: () => ({ valid: () => true }) };
     assert.equal(name, './warehouse'); return warehouse;
   }, log() {}, sleep: async () => {}, autoBuyFertilizer: async () => { buys++; return 1; },
   }, [['services/mall.js', 'isAutomaticMallPaused'], ['services/mall.js', 'checkAndBuyFertilizerBoth']]);
@@ -280,11 +281,12 @@ test('fertilizer threshold read crossing the boundary cancels automatic purchase
 
 function mallScope(options = {}) {
   let buys = 0;
-  const c = scope({ require: name => { assert.equal(name, '../models/store'); return store; },
-    log() {}, toNum: Number, getUserState: () => ({ ticket: 100 }),
-    getMallGoodsList: async () => { if (options.crossCatalogue) clock('2026-10-22T02:04:00+08:00'); return [{ goods_id: 1, price: [] }]; },
-    findFertilizerMallGoods: goods => goods[0], parseMallPriceValue: () => 0, BUY_PER_ROUND: 1, MAX_ROUNDS: 3,
-    purchaseMallGoods: async () => { buys++; }, sleep: async () => { if (options.crossBatch) clock('2026-10-22T02:04:00+08:00'); },
+  const ledger = { exclusive: task => task(), ownership: () => ({ valid: () => true }), walletBalance: () => ({ known: true, amount: '100' }) };
+  const c = scope({ require: name => { if (name === './commerce-ledger') return ledger; assert.equal(name, '../models/store'); return store; },
+    log() {}, quoteCrypto: crypto, fertilizerAllowed: () => true,
+    getMallGoodsList: async () => { if (options.crossCatalogue) clock('2026-10-22T02:04:00+08:00'); return [{ price: { amountDec: '1' }, limit: { present: false } }]; },
+    fertilizerEntry: goods => goods[0], BUY_PER_ROUND: 1, MAX_ROUNDS: 3,
+    placeMallOrder: async () => { buys++; }, sleep: async () => { if (options.crossBatch) clock('2026-10-22T02:04:00+08:00'); },
     lastBuyAt: 0, BUY_COOLDOWN_MS: 60000, buyDoneDateKey: '', buyLastSuccessAt: 0, getDateKey: () => 'synthetic-day',
   }, [['services/mall.js', 'isAutomaticMallPaused'], ['services/mall.js', 'autoBuyFertilizer'], ['services/mall.js', 'autoBuyFertilizerViaMall']]);
   return { c, buys: () => buys };

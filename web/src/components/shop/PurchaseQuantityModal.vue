@@ -15,6 +15,8 @@ const props = withDefaults(defineProps<{
   isFree?: boolean
   mode?: 'buy' | 'sell'
   itemCount?: string | number
+  contents?: { name: string, countDec: string }[]
+  adGift?: boolean
 }>(), { title: '确认购买', maxQuantity: 99, loading: false, isFree: false, mode: 'buy', itemCount: 1, balance: null })
 const emit = defineEmits<{
   (e: 'confirm', quantity: string): void
@@ -105,7 +107,7 @@ onUnmounted(() => {
   <div v-if="show" class="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/50 p-3" @click.self="close()">
     <section data-quantity-dialog role="dialog" aria-modal="true" aria-labelledby="quantity-title" class="commerce-quantity-dialog my-auto max-w-md min-w-0 w-full rounded-xl bg-white p-5 text-gray-900 shadow-xl space-y-4 dark:bg-gray-800 dark:text-gray-100">
       <h2 id="quantity-title" class="text-lg font-semibold">
-        {{ title }}
+        {{ isFree ? '确认领取' : title }}
       </h2>
       <p class="break-words font-medium">
         {{ itemName }}
@@ -116,6 +118,15 @@ onUnmounted(() => {
       <p v-if="mode === 'buy'" class="text-sm">
         每份 {{ exactText(itemCount) }} 件 · 本次共 {{ pieces }} 件
       </p>
+      <ul v-if="contents?.length" class="rounded-xl bg-gray-50 p-3 text-sm space-y-1 dark:bg-gray-900">
+        <li v-for="(item, index) in contents" :key="index" class="flex justify-between gap-2">
+          <span class="break-words">{{ item.name }}</span>
+          <span v-if="valid" class="shrink-0">× {{ (BigInt(item.countDec) * BigInt(quantity)).toLocaleString('zh-CN') }}</span>
+        </li>
+      </ul>
+      <p v-if="adGift" class="text-sm text-gray-600 dark:text-gray-300">
+        向商城申请免费领取。若需要观看广告，请在游戏内完成。
+      </p>
       <label class="block text-sm" for="purchase-quantity">数量（{{ mode === 'sell' ? '件' : '份' }}）</label>
       <div class="flex gap-2">
         <input id="purchase-quantity" ref="input" v-model="quantity" aria-label="数量" inputmode="numeric" autocomplete="off" class="min-h-11 min-w-0 w-full border border-gray-300 rounded-lg bg-white px-3 text-gray-900 dark:border-gray-600 dark:bg-gray-900 dark:text-white" :disabled="loading">
@@ -124,10 +135,10 @@ onUnmounted(() => {
         </BaseButton>
       </div>
       <p class="text-sm text-gray-600 dark:text-gray-300">
-        当前最多 {{ exactText(max) }} {{ mode === 'sell' ? '件' : '份' }}<span v-if="mode === 'buy'">（本地单次上限 99 份）</span>
+        当前最多 {{ exactText(max) }} {{ mode === 'sell' ? '件' : '份' }}<span v-if="mode === 'buy' && !isFree">（单次上限 99 份）</span>
       </p>
       <p v-if="max === '0'" role="alert" class="text-sm text-red-600 dark:text-red-300">
-        当前无可用额度，或余额、价格、资格尚未确认。
+        当前可操作数量为 0，请刷新商品状态。
       </p>
       <p v-else-if="!valid && !loading" role="alert" class="text-sm text-red-600 dark:text-red-300">
         请输入不超过当前上限的正整数。
@@ -135,7 +146,7 @@ onUnmounted(() => {
       <p class="break-words text-base font-semibold">
         {{ mode === 'sell' ? '预计收入' : '总消耗' }}：{{ isFree ? '免费' : `${total} ${currencyLabel}` }}
       </p>
-      <p v-if="mode === 'buy'" class="text-sm text-gray-600 dark:text-gray-300">
+      <p v-if="mode === 'buy' && !isFree" class="text-sm text-gray-600 dark:text-gray-300">
         余额：{{ exactText(balance) }} {{ currencyLabel }}
       </p>
       <div class="flex flex-wrap justify-end gap-2">
@@ -143,7 +154,7 @@ onUnmounted(() => {
           取消
         </BaseButton>
         <BaseButton variant="primary" :loading="loading" :disabled="!valid" @click="valid && emit('confirm', quantity)">
-          {{ mode === 'sell' ? '确认出售' : '确认购买' }}
+          {{ mode === 'sell' ? '确认出售' : isFree ? '确认领取' : '确认购买' }}
         </BaseButton>
       </div>
     </section>

@@ -57,3 +57,15 @@ test('unknown pushes are evidence-only with a bounded type set and no retry bran
   assert.doesNotMatch(block, /sendMsg(?:Async)?\(/);
   assert.doesNotMatch(block, /setTimeout/);
 });
+
+test('mall gifts recheck unreliable legacy successes once and reset at midnight in China', () => {
+  const now = new Date('2026-12-12T15:59:20.000Z');
+  const save = path.join(dataDir, 'daily-routine-mall.json');
+  fs.writeFileSync(save, JSON.stringify({ date: state.getDateKey(now), done: { mall_free_gifts: true, email_rewards: true } }));
+  assert.equal(state.isDailyRoutineDone('mall', 'mall_free_gifts', now), false);
+  assert.equal(state.isDailyRoutineDone('mall', 'email_rewards', now), true);
+  assert.equal(state.markDailyRoutineDone('mall', 'mall_free_gifts', now), true);
+  state.resetMemoryForTest();
+  assert.equal(state.isDailyRoutineDone('mall', 'mall_free_gifts', now), true);
+  assert.equal(state.isDailyRoutineDone('mall', 'mall_free_gifts', new Date('2026-12-12T16:00:00.000Z')), false);
+});

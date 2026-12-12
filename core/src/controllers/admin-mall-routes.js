@@ -1,6 +1,7 @@
 const { getItemById, getItemImageById } = require("../config/gameConfig");
 const { toNum } = require("../utils/utils");
 // 官方静态分类目录（本轮 CDN 已解表生成；只作分类/佐证，不制造可买库存）
+const { claimBlockedReason } = require('../services/mall-orders');
 const mallCatalog = require("../gameConfig/MallCatalog.json");
 
 // 展示用既有商品图（原 MALL_GOODS_META；价格硬编码覆盖已移除——
@@ -47,16 +48,30 @@ function decorateMallEntry(entry, status) {
   const itemIds = (entry.items || []).map((item) => item.id);
   const dynamicImages = itemIds.map(getItemImageById).filter(Boolean);
   const currencyId = toNum(entry.price && entry.price.currencyId);
-  const { walletBalance } = require('../services/manual-commerce');
+  const { decimalOf, walletBalance } = require('../services/commerce-ledger');
   const wallet = walletBalance(currencyId, status?.status);
   const balanceKnown = wallet.known;
   const currencyBalance = wallet.amount;
   const currencyName = entry.price?.currencyName || getItemById(currencyId)?.name || '';
   const amountDec = entry.price?.amountDec || '';
-  const affordable = entry.isFree || balanceKnown && amountDec !== '' && BigInt(currencyBalance) >= BigInt(amountDec);
+  const hasPrice = decimalOf(amountDec) !== '';
+  const affordable = entry.isFree || balanceKnown && hasPrice && BigInt(currencyBalance) >= BigInt(amountDec);
   const unlimited = !entry.limit?.present && entry.catalogRestricted === null;
   const limitKnown = unlimited || entry.limit?.present && entry.limit?.remainingDec !== null;
-  const canBuy = !entry.expired && !entry.soldOut && entry.enabled && !entry.invalidReason && entry.catalogMapped && limitKnown && affordable;
+  const claim = claimBlockedReason(entry.claimState);
+  const expired = entry.expired || (entry.endTime > 0 && entry.endTime <= Math.floor(Date.now() / 1000));
+  const missing = balanceKnown && hasPrice && !affordable ? (BigInt(amountDec) - BigInt(currencyBalance)).toString() : '';
+  const purchaseBlockedReason = expired ? '已结束'
+    : entry.owned ? '已拥有'
+    : claim || (entry.soldOut ? (entry.isFree ? '本期已领取' : '本期已售罄')
+      : !entry.enabled ? (entry.startTime > Date.now() / 1000 ? '尚未开始' : '暂未开放')
+      : entry.invalidReason || (!entry.catalogMapped ? '新商品，暂只展示'
+        : !limitKnown ? '未返回当前剩余额度'
+        : entry.isFree ? null
+        : !hasPrice ? '未返回商品价格'
+        : !balanceKnown ? `请刷新${currencyName || '钱包'}余额`
+        : !affordable ? `还差 ${missing} ${currencyName}` : null));
+  const canBuy = !purchaseBlockedReason;
 
   return {
     ...entry,
@@ -67,7 +82,7 @@ function decorateMallEntry(entry, status) {
     balanceKnown,
     affordable,
     canBuy,
-    purchaseBlockedReason: entry.invalidReason || (!limitKnown ? "限购余量未知" : !affordable ? "余额不足或未知" : !entry.enabled || entry.expired ? "未开放或已过期" : null),
+    purchaseBlockedReason,
   };
 }
 
@@ -139,7 +154,11 @@ function registerAdminMallRoutes({
       }
 
       const catalog = await provider.getMallCatalog(accountId);
-      const decorate = (entry) => decorateMallEntry(entry, status);
+      const latest = provider.getStatus(accountId);
+      if (!latest?.connection?.connected || latest.status?.gid !== status.status?.gid) {
+        return res.json({ ok: false, error: '账号已切换，请刷新商城' });
+      }
+      const decorate = entry => decorateMallEntry(entry, latest);
       const zones = {
         featured: (catalog.zones.featured || []).map(decorate),
         packages: (catalog.zones.packages || []).map(decorate),
@@ -155,8 +174,8 @@ function registerAdminMallRoutes({
           fetchedAt: catalog.fetchedAt,
           rpcSlotRead: catalog.rpcSlotRead || 1,
         },
-        userTicket: status?.status?.coupon || 0,
-        userDiamond: status?.status?.diamond || 0,
+        userTicket: latest.status?.coupon ?? null,
+        userDiamond: latest.status?.diamond ?? null,
       });
     } catch (error) {
       adminLogger.error("获取道具商城失败", {

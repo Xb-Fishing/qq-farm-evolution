@@ -1593,13 +1593,13 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ...(quoteId && { operationNotSent: true, quoteId }) };
     }
   }
-  async function loadFriendRoster(useKnown, force = false, incremental = false) {
-    const roster = await stage('friendRoster', 'request', () => readRoster(useKnown, force, incremental));
+  async function loadFriendRoster(force, beforeRequest) {
+    const roster = await stage('friendRoster', 'request', () => readRoster(false, force, !!beforeRequest, beforeRequest));
     return Array.isArray(roster) ? { friends: roster, knownOnly: false } : roster;
   }
   async function getFriends() {
     const scope = origin();
-    const roster = await loadFriendRoster(false, true);
+    const roster = await loadFriendRoster(true);
     const rows = roster.friends;
     if (scope !== origin()) throw error('RANCH_SESSION_CHANGED', '同步好友名单时连接已变化，请重新刷新');
     updateOwner();
@@ -1616,10 +1616,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       return detail ? { ...row, ranchSummary: detail } : row;
     }) };
   }
-  async function friendCandidates(incremental = false) {
+  async function friendCandidates(beforeRequest) {
     const self = String(network.getUserState().gid);
     const scope = origin();
-    const { friends: roster, partial } = await loadFriendRoster(false, false, incremental);
+    const { friends: roster, partial } = await loadFriendRoster(false, beforeRequest);
     if (scope !== origin()) throw error('RANCH_SESSION_CHANGED', '同步好友名单时连接已变化，请重新刷新');
     ranchRosterScope = scope;
     const targets = new Map();
@@ -1756,7 +1756,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         if (steal && now() < rosterRetryAt) return { skipped: true };
         if (steal && !resumePage && rosterGids?.length && !patrol.hasUnknownTimes(rosterGids)
           && !patrol.hasStealHint()) return { skipped: true };
-        ({ candidates, partial } = await friendCandidates(true));
+        ({ candidates, partial } = await friendCandidates(() =>
+          checkAutomaticAction(scheduleRecord, action, state.revision, index)));
       }
       const latest = read();
       if (!canAutomate() || !canVisitFriend() || unresolved(latest) || latest.automation?.revision !== state.revision)

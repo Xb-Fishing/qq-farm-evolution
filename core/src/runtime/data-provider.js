@@ -256,12 +256,7 @@ function createDataProvider(deps) {
         getMallGoods: (ref) => callWorkerApi(resolveAccountId(ref), 'getMallGoods'),
         getMallCatalog: (ref) => callWorkerApi(resolveAccountId(ref), 'getMallCatalog'),
         getMonthCardPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getMonthCardPanel'),
-        buyMallGoods: (ref, goodsId, count) => {
-            if (goodsId && typeof goodsId === 'object' && !Array.isArray(goodsId)) {
-                return callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId);
-            }
-            return callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count);
-        },
+        buyMallGoods: (ref, order) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', order),
         getMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'getMysteryShop'),
         buyMysteryShopGoods: (ref, npcId) => callWorkerApi(resolveAccountId(ref), 'buyMysteryShopGoods', npcId),
         abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),

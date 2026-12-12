@@ -49,7 +49,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     } catch { /* Logging does not change scan progress. */ }
     return roster;
   }
-  async function load(scope, incremental) {
+  async function load(scope, incremental, beforeRequest) {
     const self = gidOf(network.getUserState().gid);
     function check() {
       if (origin() !== scope || work !== progress) throw Object.assign(new Error('同步好友名单时连接已变化，请重新刷新'), { code: 'RANCH_SESSION_CHANGED' });
@@ -93,6 +93,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
         if (!work.listed) {
           const seeds = qq ? knownFriends() : [];
           let rows;
+          if (!work.syncPending) beforeRequest?.();
           try { rows = work.syncPending ? [] : await request('GetAll', {}); }
           catch (failure) {
             // Some QQ gateways only implement the newer per-GID request.
@@ -105,6 +106,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           if (qq && !rows.length && !seeds.length) {
             work.syncPending = true;
             if (calls === allowance) return {};
+            beforeRequest?.();
             rows = await request('SyncAll', { open_ids: [] });
             calls++;
             assertCurrent(); check();
@@ -127,6 +129,9 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           const page = work.ids.slice(work.offset, work.offset + BATCH_SIZE);
           const gids = page.filter(gid => !work.removed.has(gid));
           if (!gids.length) { work.offset += page.length; continue; }
+          // A pause can start while the preceding page is in flight. Keep its
+          // checked rows and resume at this unsent page on the next allowed turn.
+          beforeRequest?.();
           const rows = await readGameFriendsBatch(types, network.sendMsgAsync, gids, { timeout: 2500, sceneId: 2 });
           assertCurrent(); check();
           merge(rows, new Set(gids));
@@ -147,7 +152,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     progress = undefined;
     return report(work, saved.roster);
   }
-  async function getFriends(useKnown = false, force = false, incremental = false) {
+  async function getFriends(useKnown = false, force = false, incremental = false, beforeRequest) {
     const scope = origin();
     if (pending?.scope === scope) {
       const roster = await pending.promise;
@@ -160,7 +165,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     } else if (!force && saved?.scope === scope && (useKnown || now() - saved.at < SUMMARY_MAX_AGE_MS)) {
       return saved.roster;
     }
-    const task = { scope, promise: load(scope, incremental) };
+    const task = { scope, promise: load(scope, incremental, beforeRequest) };
     pending = task;
     try {
       return await task.promise;

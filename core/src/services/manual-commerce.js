@@ -134,18 +134,12 @@ async function guardedMallPurchase(request) {
     const list = await mall.getMallGoodsList(1);
     failurePhase = 'preflight';
     if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
-    const live = list.find(row => decimalOf(row.goods_id) === goodsId);
-    const entry = live && mall.buildMallGoodsPanelEntry(live, 0);
+    const offers = list.filter(row => decimalOf(row.goods_id) === goodsId);
+    const entry = offers.length === 1 && mall.buildMallGoodsPanelEntry(offers[0], 0);
     if (!entry || !entry.catalogMapped || !entry.enabled || entry.expired || entry.invalidReason) throw fail('商品已变化、资格未知或不可购买，请刷新', 'COMMERCE_STALE');
     if (entry.quoteFingerprint !== request.quoteFingerprint) throw fail('价格、奖励或限购已变化，请重新确认', 'COMMERCE_QUOTE_CHANGED');
-    const unlimited = !entry.limit.present && live.is_limited !== true && entry.catalogRestricted === null;
-    if (!unlimited && (!entry.limit.present || !entry.limit.limitCountDec || BigInt(entry.limit.limitCountDec) <= 0n)) throw fail('限购余量未知', 'COMMERCE_LIMIT');
-    if (!unlimited && BigInt(entry.limit.limitCountDec) - BigInt(entry.limit.boughtNumDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
-    if (!entry.isFree) requireAffordable(entry.price.currencyId, entry.price.amountDec, count);
     failurePhase = 'write_pending';
-    return await guardedWrite(owner, [`mall:${goodsId}`], { goodsId, count, quote: entry.quoteFingerprint }, request.operationId,
-      () => mall.purchaseMallGoods(goodsId, count), reply => decimalOf(reply?.goods_id) === goodsId && decimalOf(reply?.count) === count,
-      () => { mall.invalidateMallPanelCatalog(); require('./warehouse').invalidatePanelBagCache(); });
+    return await mall.placeMallOrder(owner, entry, count, request.operationId);
     } catch (error) {
       recordMallFailure(error?.code === 'COMMERCE_UNKNOWN' ? 'write_reply_unknown' : error?.code === 'COMMERCE_REJECTED' ? 'server_rejected' : failurePhase);
       throw error;

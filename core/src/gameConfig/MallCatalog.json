@@ -1359,6 +1359,7 @@
     {
       "id": 1052,
       "name": "看广告礼包",
+      "channel": "ad",
       "slotType": "礼包商店",
       "zone": "packages",
       "goodsType": "普通商品",
@@ -1549,6 +1550,21 @@
       "discountLabel": "8.8折",
       "startTimeSec": 1790611200,
       "endTimeSec": 1791820799,
+      "priceKnown": true
+    },
+    {
+      "id": 1059,
+      "name": "看广告礼包",
+      "slotType": "礼包商店",
+      "zone": "packages",
+      "goodsType": "普通商品",
+      "channel": "ad",
+      "items": [
+        { "id": 80001, "count": "5" },
+        { "id": 6011, "count": "2" }
+      ],
+      "price": { "currencyId": 0, "amount": "0" },
+      "restriction": { "type": 1, "times": 1 },
       "priceKnown": true
     },
     {

@@ -114,8 +114,11 @@ function createGameSceneCoordinator(options) {
     }
     const started = now();
     if (lease) {
-      if (priorityMethod(service, method)) lease.yieldRequested = true;
       const active = lease;
+      if (priorityMethod(service, method)) {
+        active.yieldRequested = true;
+        active.wakeDrain?.();
+      }
       waitingFarm++;
       let timer;
       try {
@@ -123,10 +126,10 @@ function createGameSceneCoordinator(options) {
           timer = setTimeout(() => reject(sceneError('LOCAL_REQUEST_TIMEOUT', '请求等待牧场场景恢复已超时，未发送')), timeout > 0 ? timeout : 20000);
         })]);
       } finally { clearTimeout(timer); waitingFarm--; }
-      if (syncIdentity().key !== active.identity.key)
+      const resumed = syncIdentity();
+      if (!resumed.connected || resumed.key !== active.identity.key)
         throw sceneError('RANCH_SESSION_CHANGED', '账号连接已变化，未发送排队的农场请求');
-    }
-    syncIdentity();
+    } else syncIdentity();
     if (scene !== 1) { scheduleRecovery(); throw localError(); }
     const remaining = timeout > 0 ? timeout - (now() - started) : timeout;
     if (timeout > 0 && remaining <= 0) throw sceneError('LOCAL_REQUEST_TIMEOUT', '请求已过期，未发送');
@@ -148,16 +151,22 @@ function createGameSceneCoordinator(options) {
     if (!profileAllows(maxCalls, 3, config.backgroundFriend)) throw sceneError('RANCH_BUDGET_BUSY', '本轮请求预算不足，已为农场与场景恢复保留额度');
     let release;
     const active = { identity: Object.freeze({ ...current }), live: true, calls: 0, maxCalls, deadline: now() + totalMs,
-      yieldRequested: false, released: new Promise(resolve => { release = resolve; }) };
+      yieldRequested: false, wakeDrain: null, released: new Promise(resolve => { release = resolve; }) };
     lease = active;
     let value; let failure; let changed = false; let restored = true;
     try {
       // New normal requests now wait; drain requests admitted before this lease.
       if (ordinary.size) {
         let timer;
-        try { await Promise.race([Promise.allSettled([...ordinary]), new Promise((_, reject) => {
-          timer = setTimeout(() => reject(sceneError('RANCH_FARM_BUSY', '农场请求尚未完成，请稍后重试')), Math.min(1500, totalMs));
-        })]); } finally { clearTimeout(timer); }
+        const interrupted = new Promise(resolve => { active.wakeDrain = resolve; });
+        try {
+          await Promise.race([Promise.allSettled([...ordinary]), interrupted, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(sceneError('RANCH_FARM_BUSY', '农场请求尚未完成，请稍后重试')), Math.min(1500, totalMs));
+          })]);
+        } finally {
+          clearTimeout(timer);
+          active.wakeDrain = null;
+        }
       }
       await context.run(active, async () => {
         checkOwner(active);

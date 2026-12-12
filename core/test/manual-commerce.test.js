@@ -32,13 +32,13 @@ function fixture() {
       state.sends.push({ method, body: Buffer.from(body) });
       if (['GetMallListBySlotType', 'ShopInfo', 'Bag'].includes(method)) { if (state.readGate) await state.readGate; if (state.readError) throw state.readError; }
       const encode = (type, object) => ({ body: type.encode(type.create(object)).finish() });
-      if (method === 'GetMallListBySlotType') return encode(types.GetMallListBySlotTypeResponse, { goods_list: [types.MallGoods.encode(types.MallGoods.create(state.goods)).finish()] });
+      if (method === 'GetMallListBySlotType') return encode(types.GetMallListBySlotTypeResponse, { goods_list: (state.list || [state.goods]).map(goods => types.MallGoods.encode(types.MallGoods.create(goods)).finish()) });
       if (method === 'ShopInfo') return encode(types.ShopInfoReply, { goods_list: [state.shopGoods] });
       if (method === 'Bag') return encode(types.BagReply, { item_bag: { items: state.bag } });
       if (state.writeGate) await state.writeGate;
       if (state.error) throw state.error;
       if (state.badReply) return { body: Buffer.alloc(0) };
-      if (method === 'Purchase') { const request = types.PurchaseRequest.decode(body); return encode(types.PurchaseResponse, { goods_id: request.goods_id, count: request.count }); }
+      if (method === 'Purchase') { const request = types.PurchaseRequest.decode(body); return encode(types.PurchaseResponse, state.reply?.(request) || { goods_id: request.goods_id, count: request.count }); }
       if (method === 'BuyGoods') { const request = types.BuyGoodsRequest.decode(body); return encode(types.BuyGoodsReply, { get_items: [{ id: state.shopGoods.item_id, count: String(BigInt(request.num.toString()) * BigInt(state.shopGoods.item_count)) }] }); }
       if (method === 'Sell') { const request = types.SellRequest.decode(body); if (state.saleReply) return encode(types.SellReply, state.saleReply(request)); return encode(types.SellReply, { sell_items: request.items, get_items: [{ id: '1001', count: '30' }] }); }
       throw new Error('Unexpected synthetic method');
@@ -50,7 +50,7 @@ function fixture() {
     return config.getItemById(id);
   }, getPlantByFruitId: id => [40001, 40002].includes(Number(id)) ? { id: 1 } : null };
   const mocks = { './stats': { recordOperation: (_kind, count) => { state.soldStats = (state.soldStats || 0) + count; } }, './mall': new Proxy({}, { get: (_, key) => mall[key] }), './farm-api': new Proxy({}, { get: (_, key) => farm[key] }), '../utils/network': network, '../config/gameConfig': gameConfig, '../utils/proto': proto,
-    './own-quiet-priority': { wrapSend: value => value }, '../models/store': { isAutomationOn: () => false },
+    './own-quiet-priority': { wrapSend: value => value }, '../models/store': { isAutomationOn: () => state.enabled === true, getFertilizerBuyOrganicCount: () => state.target, getPauseRemainMs: () => state.paused ? 60000 : 0 },
     '../config/runtime-paths': { getDataDir: () => dir } };
   const fakeFs = new Proxy(fs, { get(target, key) { if (key === 'renameSync') return (...args) => { assert.ok(path.resolve(args[0]).startsWith(dir + path.sep)); if (state.failWrite) throw new Error('synthetic persistence failure'); return fs.renameSync(...args); }; return target[key]; } });
   const scoped = { ...mocks, 'node:fs': fakeFs };
@@ -298,5 +298,169 @@ test('untrusted array values cannot act as prices, purchase IDs or quantities', 
   for (const input of [[1], ['13'], [0], [['3']], { toString: () => '4' }]) {
     assert.equal(decimalOf(input), '');
     assert.throws(() => assertPositiveInt(input, '数量'), { code: 'COMMERCE_ARGS' });
+  }
+});
+
+function dailyGift(fields = {}) {
+  return { goods_id: 1059, name: '看广告礼包', is_free: true, product_type: 1, ad_id: 19,
+    limit: Buffer.from([8, 1, 24, 1]), is_limited: true, item_ids: [itemBytes(80001, 5), itemBytes(6011, 2)], ...fields };
+}
+test('a live zero-cost gift uses the normal confirmed order and one quota even if the free price is omitted', async () => {
+  const f = fixture();
+  f.state.goods = dailyGift();
+  const entry = f.mall.buildMallGoodsPanelEntry(f.state.goods, 0);
+  assert.equal(entry.channel, 'ad');
+  assert.equal(entry.zone, 'packages');
+  assert.equal(entry.price.amountDec, '0');
+  assert.equal(entry.invalidReason, null);
+  assert.equal(await f.mall.buyFreeGifts(), 1);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+  assert.equal(f.writes().length, 1);
+  assert.deepEqual([...f.writes()[0].body], [8, ...varint(1059), 16, 1]);
+  assert.equal(await f.mall.buyFreeGifts(true), 0);
+  await assert.rejects(f.reload().guardedMallPurchase({ ...f.mallRequest(), count: '1' }), { code: 'COMMERCE_LIMIT' });
+  const panel = await f.mall.getMallCatalogForPanel();
+  assert.equal(panel.zones.packages[0].claimState, 'claimed');
+  assert.equal(f.writes().length, 1);
+});
+test('manual and automatic gift claims share the same lock and durable daily receipt', async () => {
+  const f = fixture();
+  f.state.goods = dailyGift({ goods_id: 1001, name: '每日福利', ad_id: 0, item_ids: [itemBytes(80001, 1)] });
+  const request = { ...f.mallRequest(), count: '1' };
+  const first = f.manual.guardedMallPurchase(request);
+  assert.equal(await f.mall.buyFreeGifts(true), 0);
+  await first;
+  assert.equal((await f.manual.guardedMallPurchase(request)).replayed, true);
+  assert.equal(await f.mall.buyFreeGifts(true), 0);
+  assert.equal(f.writes().length, 1);
+});
+test('unsafe goods and unavailable quotas never trigger an automatic or manual gift write', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const fields of [
+    { price: itemBytes(1002, 1) }, { price: Buffer.from([8]) }, { is_free: false }, { is_owned: true },
+    { item_ids: [] }, { item_ids: [Buffer.from([8, 1])] }, { goods_id: 199988 },
+    { promotion_start_time: now + 60 }, { promotion_end_time: now - 1 }, { end_time: now - 1 },
+    { limit: Buffer.alloc(0) }, { limit: Buffer.from([8, 1, 16, 1, 24, 1]) }, { limit: Buffer.from([8, 1]) },
+    { share: { share_only: true } }, { product_type: 0 },
+  ]) {
+    const f = fixture();
+    f.state.goods = dailyGift(fields);
+    assert.equal(await f.mall.buyFreeGifts(), 0, JSON.stringify(fields));
+    await assert.rejects(f.manual.guardedMallPurchase({ ...f.mallRequest(), count: '1' }));
+    assert.equal(f.writes().length, 0);
+  }
+  const f = fixture();
+  f.state.goods = dailyGift();
+  f.state.list = [f.state.goods, { ...f.state.goods, price: itemBytes(1002, 42) }];
+  assert.equal(await f.mall.buyFreeGifts(), 0);
+  await assert.rejects(f.manual.guardedMallPurchase({ ...f.mallRequest(), count: '1' }));
+  assert.equal(f.writes().length, 0);
+});
+test('unknown gift result blocks another send until a fresh quota proves collection, without a false daily success', async () => {
+  for (const mode of ['timeout', 'wrong id', 'empty', 'wrong count', 'switch']) {
+    const f = fixture();
+    f.state.goods = dailyGift();
+    if (mode === 'timeout') f.state.error = new Error('synthetic timeout');
+    if (mode === 'empty') f.state.badReply = true;
+    f.state.reply = () => {
+      if (mode === 'switch') f.state.epoch++;
+      return { goods_id: mode === 'wrong id' ? 1001 : 1059, count: mode === 'wrong count' ? 2 : 1 };
+    };
+    assert.equal(await f.mall.buyFreeGifts(), 0, mode);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+    assert.equal(f.mall.getFreeGiftDailyState().lastClaimAt, 0);
+    assert.equal(await f.mall.buyFreeGifts(true), 0);
+    assert.equal(f.writes().length, 1);
+    f.state.goods.limit = Buffer.from([8, 1, 16, 1, 24, 1]);
+    assert.equal(await f.mall.buyFreeGifts(true), 0);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+    assert.equal(f.writes().length, 1);
+  }
+});
+test('a rejected ad gift leaves regular benefits independent and explains the next step without replaying a rejection', async () => {
+  const f = fixture();
+  f.state.goods = dailyGift({ ad_only: true });
+  f.state.list = [f.state.goods, dailyGift({ goods_id: 1001, name: '每日福利', ad_id: 0, item_ids: [itemBytes(80001, 1)] })];
+  f.state.reply = req => {
+    if (Number(req.goods_id) === 1059) throw Object.assign(new Error('not eligible'), { isServerBusinessError: true, serverErrorCode: 18 });
+  };
+  assert.equal(await f.mall.buyFreeGifts(), 1);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+  const panel = await f.mall.getMallCatalogForPanel();
+  assert.equal(panel.zones.packages.find(e => e.goodsId === 1059).claimState, 'requiresAd');
+  assert.equal(await f.mall.buyFreeGifts(true), 0);
+  assert.equal(f.writes().length, 2);
+});
+test('free claim respects quiet mode, empty reads, connection rolls, persistence failure and unsent budgets', async () => {
+  for (const mode of ['paused', 'empty', 'login', 'persist', 'budget']) {
+    const f = fixture();
+    f.state.goods = dailyGift();
+    let release;
+    f.state.readGate = new Promise(resolve => { release = resolve; });
+    if (mode === 'paused') f.state.paused = true;
+    if (mode === 'empty') f.state.list = [];
+    if (mode === 'persist') f.state.failWrite = true;
+    if (mode === 'budget') f.state.error = Object.assign(new Error('pause'), { isGovernedRejection: true, governedReason: 'budget_total' });
+    const call = f.mall.buyFreeGifts();
+    if (mode === 'login') f.state.epoch++;
+    release();
+    assert.equal(await call, 0);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, false, mode);
+    assert.equal(f.writes().length, mode === 'budget' ? 1 : 0, mode);
+    Object.assign(f.state, { paused: false, list: null, failWrite: false, error: null });
+    assert.equal(await f.mall.buyFreeGifts(true), 1, mode);
+  }
+});
+test('mall batch supports a one-bit success with exact rewards, but never accepts partial or contradictory delivery', async () => {
+  for (const [units, allowed] of [[0, false], [1, false], [2, true], [3, false]]) {
+    const f = fixture();
+    f.state.reply = () => ({ goods_id: 1002, count: 1, reward_items: units ? [itemBytes(80011, 2 * units), itemBytes(80013, units)] : [] });
+    if (allowed) await f.manual.guardedMallPurchase(f.mallRequest());
+    else await assert.rejects(f.manual.guardedMallPurchase(f.mallRequest()), { code: 'COMMERCE_UNKNOWN' });
+    assert.equal(f.writes().length, 1);
+  }
+});
+
+test('fertilizer orders only spend confirmed coupons on the intended packs, with a positive target', async () => {
+  for (const mode of ['zero', 'unknown', 'short', 'diamond', 'swap', 'price', 'duplicate', 'limit', 'count', 'expired', 'flag', 'type']) {
+    const f = fixture();
+    const s = f.state;
+    if (mode === 'zero') s.wallet.coupon = '0';
+    if (mode === 'unknown') delete s.wallet.coupon;
+    if (mode === 'short') s.wallet.coupon = '41';
+    if (mode === 'diamond') s.goods.price = itemBytes(1004, 5);
+    if (mode === 'price') s.goods.price = itemBytes(1002, 43);
+    if (mode === 'swap') s.goods.item_ids = [itemBytes(6011, 2)];
+    if (mode === 'duplicate') s.list = [s.goods, s.goods];
+    if (mode === 'limit') s.goods.limit = Buffer.from([8, 1, 16, 1, 24, 1]);
+    if (mode === 'expired') s.goods.end_time = Math.floor(Date.now() / 1000) - 1;
+    s.wallet.ticket = 10000;
+    assert.equal(await f.mall.autoBuyFertilizer(true, mode === 'type' ? 'any' : 'organic', mode === 'count' ? -1 : 1, { automatic: mode === 'flag' }), 0, mode);
+    assert.equal(f.writes().length, 0, mode);
+  }
+});
+test('fertilizer purchase retains only the affordable confirmed batch and holds an uncertain reply', async () => {
+  const f = fixture();
+  f.state.wallet.coupon = '85';
+  assert.equal(await f.mall.autoBuyFertilizer(true, 'organic', 10), 2);
+  assert.equal(f.writes().length, 1);
+  assert.equal(proto.types.PurchaseRequest.decode(f.writes()[0].body).count, 2);
+  f.state.badReply = true;
+  assert.equal(await f.mall.autoBuyFertilizer(true, 'organic', 1), 0);
+  f.state.badReply = false;
+  assert.equal(await f.mall.autoBuyFertilizer(true, 'organic', 1), 0);
+  assert.equal(f.writes().length, 2);
+});
+test('fertilizer rechecks the connection and setting after the catalogue read', async () => {
+  for (const change of [{ enabled: false }, { epoch: 2 }, { target: 1 }, { paused: true }]) {
+    const f = fixture();
+    let resume;
+    Object.assign(f.state, { enabled: true, target: 2, readGate: new Promise(resolve => { resume = resolve; }) });
+    const task = f.mall.autoBuyFertilizer(true, 'organic', 2, { automatic: true });
+    assert.equal(f.state.sends[0].method, 'GetMallListBySlotType');
+    Object.assign(f.state, change);
+    resume();
+    assert.equal(await task, 0);
+    assert.equal(f.writes().length, 0);
   }
 });

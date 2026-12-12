@@ -3442,6 +3442,62 @@ for (const fromBag of [true, false]) {
   });
 }
 
+test('牧场自动名单逐页复核免打扰、停止和设置版本，恢复只读尚未发出的页', async () => {
+  const proto = require('../src/utils/proto');
+  const { createRanchFriendRoster } = require('../src/services/ranch-friend-roster');
+  await proto.loadProto();
+  const { types } = proto;
+  for (const reason of ['quiet', 'stop', 'settings', 'sync']) {
+    let now = 1800000000000;
+    let quiet = false;
+    let running = true;
+    const calls = [];
+    const pages = [];
+    const ws = {};
+    const file = fixturePath(`roster-${reason}.json`);
+    const ids = Array.from({ length: 85 }, (_, i) => String(1201 + i));
+    const network = {
+      getWs: () => ws, isConnected: () => true, getUserState: () => ({ gid: 43 }),
+      withRanchScene: callback => callback({ assertCurrent() {} }),
+      async sendMsgAsync(_, method, body) {
+        calls.push(method);
+        let rows;
+        if (method === 'GetAll') {
+          if (reason === 'quiet' || reason === 'sync') quiet = true;
+          rows = reason === 'sync' ? [] : ids.map(gid => ({ gid }));
+        } else if (method === 'SyncAll') {
+          rows = ids.map(gid => ({ gid, big_farm_status: {} }));
+        } else {
+          assert.equal(method, 'GetGameFriends');
+          const page = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          pages.push(...page);
+          if (calls.length === 2 && reason === 'stop') running = false;
+          if (calls.length === 2 && reason === 'settings') await service.setAutomation({ ...policy, enabled: false });
+          rows = page.map(gid => ({ gid, big_farm_status: {} }));
+        }
+        const reply = method === 'SyncAll' ? types.SyncAllFriendsReply : types.GetAllFriendsReply;
+        return { body: reply.encode(reply.fromObject({ game_friends: rows })).finish() };
+      },
+    };
+    const read = createRanchFriendRoster({ network, types, origin: () => 'session', platform: () => 'qq',
+      knownFriends: () => [], now: () => now });
+    const service = createRanchService({ network, file: () => file, now: () => now, wallNow: () => now,
+      canAutomate: () => running, canVisitFriend: () => !quiet, getFriendTargets: read });
+    const policy = { ...(await service.getAutomation()).data.policy, enabled: true, friendSteal: true };
+    assert.equal((await service.setAutomation(policy)).ok, true);
+    assert.equal((await service.automate('steal')).code, 'RANCH_AUTOMATION_PAUSED', reason);
+    assert.deepEqual(calls, quiet ? ['GetAll'] : ['GetAll', 'GetGameFriends']);
+    quiet = false;
+    running = true;
+    if (reason === 'settings') assert.equal((await service.setAutomation(policy)).ok, true);
+    now += 5000;
+    assert.equal((await service.automate('steal')).data?.skipped, true);
+    assert.deepEqual(calls, reason === 'sync' ? ['GetAll', 'SyncAll']
+      : ['GetAll', 'GetGameFriends', 'GetGameFriends', 'GetGameFriends']);
+    assert.deepEqual(pages, reason === 'sync' ? [] : ids);
+  }
+});
+
 test('500 人的全局牧场摘要只访问有货目标，读回货架后再采摘，清理不空跑', async () => {
   const f = fixture();
   f.wallNow = f.time;

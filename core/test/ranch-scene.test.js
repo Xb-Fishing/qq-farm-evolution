@@ -43,6 +43,90 @@ test('scene lease drains farm calls, reads ranch, and restores before queued far
   assert.deepEqual(f.saved.map(s => s.scene), [0, 1]);
 });
 
+test('优先农场请求在慢读结束前唤醒尚未切场的牧场，慢读晚失败后可以重新进入', async () => {
+  const f = fixture();
+  const gate = deferred();
+  const lateFailure = new Error('慢读晚失败');
+  f.handler(async (_, method) => method === 'GetAll' ? gate.promise : {});
+  const slowRead = f.scene.send('gamepb.friendpb.FriendService', 'GetAll', Buffer.alloc(0), 1000);
+  slowRead.catch(() => {});
+  const ranch = f.scene.run(() => assert.fail('牧场不应进入回调'));
+  ranch.catch(() => {});
+  const urgentMethods = ['Harvest', 'Steal', 'AllLands'];
+  const urgent = urgentMethods.map(method => f.scene.send('gamepb.plantpb.PlantService', method, Buffer.alloc(0), 1000));
+  urgent.forEach(request => request.catch(() => {}));
+  try {
+    await tick();
+    assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll', ...urgentMethods]);
+    assert.deepEqual(f.saved, []);
+    await assert.rejects(ranch, { code: 'RANCH_FARM_PRIORITY' });
+    await Promise.all(urgent);
+    gate.reject(lateFailure);
+    await assert.rejects(slowRead, error => error === lateFailure);
+    await f.scene.run(async () => ({}));
+    assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll', ...urgentMethods, 2, 1]);
+  } finally {
+    gate.resolve({});
+    await Promise.allSettled([slowRead, ranch, ...urgent]);
+  }
+});
+
+for (const change of ['断开', '更换']) {
+  test(`牧场等待慢读时连接${change}，旧连接的优先请求不会发出`, async () => {
+    const f = fixture();
+    const gate = deferred();
+    f.handler(async (_, method) => method === 'GetAll' ? gate.promise : {});
+    const slowRead = f.scene.send('gamepb.friendpb.FriendService', 'GetAll', Buffer.alloc(0), 1000);
+    const ranch = f.scene.run(() => assert.fail('牧场不应进入回调'));
+    ranch.catch(() => {});
+    const harvest = f.scene.send('gamepb.plantpb.PlantService', 'Harvest', Buffer.alloc(0), 1000);
+    harvest.catch(() => {});
+    if (change === '断开') f.identity.connected = false;
+    else f.identity.key = 'replacement';
+    try {
+      await tick();
+      assert.equal(f.scene.snapshot().busy, false);
+      await assert.rejects(ranch, { code: 'RANCH_SESSION_CHANGED' });
+      await assert.rejects(harvest, { code: 'RANCH_SESSION_CHANGED' });
+      assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll']);
+      assert.deepEqual(f.saved, []);
+      gate.resolve({});
+      await slowRead;
+      f.identity.connected = true;
+      await f.scene.run(async () => ({}));
+      assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll', 2, 1]);
+    } finally {
+      gate.resolve({});
+      await Promise.allSettled([slowRead, ranch, harvest]);
+    }
+  });
+}
+
+test('普通请求不提前结束切场等待，超时后不补发且可以重新进入', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  const gate = deferred();
+  f.handler(async (_, method) => method === 'GetAll' ? gate.promise : {});
+  const slow = f.scene.send('gamepb.friendpb.FriendService', 'GetAll', Buffer.alloc(0), 5000);
+  const ranch = assert.rejects(f.scene.run(() => assert.fail('旧请求未结束')), { code: 'RANCH_FARM_BUSY' });
+  const queued = assert.rejects(f.scene.send('gamepb.itempb.ItemService', 'GetBag', Buffer.alloc(0), 100),
+    { code: 'LOCAL_REQUEST_TIMEOUT', outcome: 'not_sent' });
+  try {
+    t.mock.timers.tick(100);
+    await queued;
+    assert.equal(f.scene.snapshot().busy, true);
+    t.mock.timers.tick(1400);
+    await ranch;
+    assert.equal(f.scene.snapshot().busy, false);
+    assert.deepEqual(f.saved, []);
+  } finally {
+    gate.resolve({});
+    await slow;
+  }
+  await f.scene.run(async () => ({}));
+  assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll', 2, 1]);
+});
+
 test('priority request during a ranch read cancels later ranch writes and runs after restoration', async () => {
   const f = fixture(); const gate = deferred(); const entered = deferred();
   f.handler(async (_s, m) => { if (m === 'GetBag') { entered.resolve(); return gate.promise; } return { body: Buffer.alloc(0) }; });

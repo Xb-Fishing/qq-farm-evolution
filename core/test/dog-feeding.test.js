@@ -295,7 +295,7 @@ test('自动补购不猜测钱包、资格、限购、内容或价格，保护�
     { count: 1 }, { capacity: 80000 }, { paused: true }, { missingBag: true },
     { now: Date.parse('2026-12-12T15:59:50Z') }, { coupon: '32' }, { coupon: undefined }, { duplicate: true },
     ...[{ price: itemBytes(1002, 34) }, { price: itemBytes(1004, 1) }, { price: itemBytes(1002, 0) },
-      { price: null }, { item_ids: [itemBytes(90004, 1)] }, { enabled: false }, { is_limited: true }, { is_free: true },
+      { price: null }, { item_ids: [itemBytes(90004, 1)] }, { product_type: 0 }, { is_limited: true }, { is_free: true },
     ].map(goods => ({ goods })),
   ];
   for (const options of cases) {

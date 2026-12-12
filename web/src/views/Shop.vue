@@ -15,7 +15,7 @@ import { useAccountStore } from '@/stores/account'
 import { useShopStore } from '@/stores/shop'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
-import { exactText, newOperationId, purchaseMaximum } from '@/utils/commerce-quantity'
+import { exactDecimal, exactText, newOperationId, purchaseMaximum } from '@/utils/commerce-quantity'
 
 const accountStore = useAccountStore()
 const shop = useShopStore()
@@ -28,7 +28,8 @@ const { status } = storeToRefs(statusStore)
 const { seeds, pets, decorations, mallGoods, mysteryOffer, monthCard, recharge } = storeToRefs(shop)
 const rarePanel = ref<InstanceType<typeof RareSeedPanel> | null>(null)
 const tab = ref<'seed' | 'rare' | 'pet' | 'decoration' | 'mall' | 'mystery'>('seed')
-const zone = ref('featured')
+const zone = ref('packages')
+const stockFilter = ref<'all' | 'free' | 'available'>('all')
 const ascending = ref(true)
 const busy = ref(false)
 const mysteryAutoBuy = ref(false)
@@ -45,9 +46,49 @@ const bean = computed(() => status.value?.status?.goldBean ?? shop.userGoldBean)
 const diamond = computed(() => status.value?.status?.diamond ?? shop.userDiamond)
 const loading = computed(() => tab.value === 'rare' ? !!rarePanel.value?.busy : shop.loading || shop.petLoading || shop.decorationLoading || shop.mallLoading || shop.mysteryLoading || shop.extraLoading)
 const rows = computed<any[]>(() => tab.value === 'seed' ? [...seeds.value].sort((a, b) => ascending.value ? a.seedLevel - b.seedLevel : b.seedLevel - a.seedLevel) : tab.value === 'pet' ? pets.value : decorations.value)
-const mallRows = computed(() => mallGoods.value.filter(item => (item.zone || 'unknown') === zone.value && (!item.endTime || nowSeconds.value < item.endTime)))
+const liveMall = computed(() => mallGoods.value.filter(item => !item.endTime || nowSeconds.value < item.endTime))
+const inZone = computed(() => liveMall.value.filter(item => (item.zone || 'unknown') === zone.value))
+const available = computed(() => inZone.value.filter(item => item.canBuy))
+const free = computed(() => inZone.value.filter(item => item.isFree && item.price?.free !== false))
+const filters = computed(() => [
+  { key: 'all', name: '全部', count: inZone.value.length },
+  { key: 'available', name: '可买可领', count: available.value.length },
+  { key: 'free', name: '免费', count: free.value.length },
+] as const)
+const mallRows = computed(() => {
+  const list = stockFilter.value === 'free' ? free.value : stockFilter.value === 'available' ? available.value : inZone.value
+  const order = (row: any) => row.canBuy ? row.isFree ? 0 : 1 : row.isFree ? 2 : 3
+  return [...list].sort((a, b) => order(a) - order(b))
+})
 const error = computed(() => tab.value === 'rare' ? '' : tab.value === 'seed' ? shop.error : tab.value === 'pet' ? shop.petError : tab.value === 'decoration' ? shop.decorationError : tab.value === 'mall' ? ['monthcard', 'recharge'].includes(zone.value) ? shop.extraError : shop.mallError : shop.mysteryError)
-const zones = computed(() => [{ key: 'featured', title: '特惠（限时）' }, { key: 'packages', title: '礼包' }, { key: 'monthcard', title: '月卡' }, { key: 'recharge', title: '充值' }, ...(mallGoods.value.some(row => !row.zone) ? [{ key: 'unknown', title: '未核实分类' }] : [])])
+const zones = computed(() => [
+  ...(liveMall.value.some(row => row.zone === 'featured') ? [{ key: 'featured', title: '特惠（限时）' }] : []),
+  ...(liveMall.value.some(row => row.zone === 'packages') ? [{ key: 'packages', title: '礼包' }] : []),
+  ...(liveMall.value.some(row => !row.zone) ? [{ key: 'unknown', title: '其他商品' }] : []),
+  { key: 'monthcard', title: '月卡' },
+  { key: 'recharge', title: '充值' },
+])
+watch(zones, (entries) => {
+  if (!entries.some(entry => entry.key === zone.value))
+    zone.value = entries.find(entry => !['monthcard', 'recharge'].includes(entry.key))?.key || 'packages'
+}, { immediate: true })
+function unavailable(item: any) {
+  if (item.isSoldOut || (item.limitCount > 0 && item.boughtNum >= item.limitCount))
+    return '本期已售罄'
+  if (item.requiredLevel > level.value)
+    return `达到 ${item.requiredLevel} 级后解锁`
+  if (item.unlocked === false)
+    return '尚未解锁'
+  if (!item.quoteKnown)
+    return '报价不完整，请刷新商品'
+  const unit = exactDecimal(item.priceDec ?? item.price)
+  const funds = exactDecimal(balanceFor(item))
+  if (!unit || !funds)
+    return '请刷新当前余额和报价'
+  if (BigInt(unit) > BigInt(funds))
+    return `还差 ${exactText(BigInt(unit) - BigInt(funds))} ${item.currencyId === 1005 ? '金豆豆' : '金币'}`
+  return '本期已无剩余额度'
+}
 function invalidate() {
   generation++
   selection.value = null
@@ -64,7 +105,7 @@ function maximum(item: any, mall = false) {
   return purchaseMaximum(item, balanceFor(item, mall), mall)
 }
 function choose(item: any, mall = false) {
-  if (busy.value || maximum(item, mall) === '0')
+  if (busy.value || (mall && (shop.mallLoading || shop.mallError)) || maximum(item, mall) === '0')
     return
   selection.value = { item: JSON.parse(JSON.stringify(item)), mall, account: String(currentAccountId.value), generation, operationId: newOperationId(), max: maximum(item, mall), balance: balanceFor(item, mall) }
 }
@@ -104,18 +145,22 @@ async function confirmQuantity(count: string) {
       return
     selection.value = null
     if (result?.ok === true) {
-      toast.success(result.data?.replayed ? '该操作已确认完成' : `已确认购买 ${item.name} × ${count} 份`)
+      toast.success(result.data?.replayed ? '该操作已确认完成' : `${item.isFree ? '已领取' : '已购买'} ${item.name} × ${count} 份`)
       // A refresh failure cannot undo a confirmed write or repeat it.
-      await Promise.all([shop.refreshAll(saved.account), statusStore.fetchStatus(saved.account)])
+      await Promise.allSettled([saved.mall ? shop.fetchMall(saved.account) : shop.refreshAll(saved.account), statusStore.fetchStatus(saved.account)])
     }
     else {
       toast.error(result?.error || '交易未确认，请刷新后核对，不会自动重试')
+      if (saved.mall)
+        await shop.fetchMall(saved.account)
     }
   }
   catch (error: any) {
     if (mounted && saved.account === String(currentAccountId.value) && saved.generation === generation) {
       selection.value = null
-      toast.error(error.message || '交易结果未确认，请在游戏内核对')
+      toast.error(error.response?.data?.error || error.message || '交易结果未确认，请在游戏内核对')
+      if (saved.mall)
+        await shop.fetchMall(saved.account)
     }
   }
   finally {
@@ -153,6 +198,7 @@ async function confirmMystery() {
 }
 watch([tab, zone], () => {
   invalidate()
+  stockFilter.value = 'all'
   if (tab.value === 'mall' && ['monthcard', 'recharge'].includes(zone.value) && currentAccountId.value)
     shop.fetchMallExtra(String(currentAccountId.value), zone.value as 'monthcard' | 'recharge')
 })
@@ -162,6 +208,8 @@ watch(() => [shop.seeds, shop.pets, shop.decorations, shop.mallGoods], () => {
 })
 watch(currentAccountId, () => {
   invalidate()
+  stockFilter.value = 'all'
+  zone.value = 'packages'
   shop.clearShopData()
   refresh()
   refreshSettings(String(currentAccountId.value || ''))
@@ -206,11 +254,23 @@ onUnmounted(() => {
         </p>
         <RareSeedPanel v-if="tab === 'rare'" :key="String(currentAccountId)" ref="rarePanel" :account-id="String(currentAccountId)" />
         <template v-else-if="tab === 'mall'">
-          <nav aria-label="商城分类" class="flex flex-wrap gap-2">
-            <BaseButton v-for="entry in zones" :key="entry.key" :variant="zone === entry.key ? 'primary' : 'outline'" :aria-pressed="zone === entry.key" @click="zone = entry.key">
-              {{ entry.title }}
-            </BaseButton>
-          </nav>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <nav aria-label="商城分类" class="flex flex-wrap gap-2">
+              <BaseButton v-for="entry in zones" :key="entry.key" :variant="zone === entry.key ? 'primary' : 'outline'" :aria-pressed="zone === entry.key" @click="zone = entry.key">
+                {{ entry.title }}
+              </BaseButton>
+            </nav>
+            <div v-if="inZone.length" role="group" aria-label="筛选商品" class="min-w-0 w-full flex flex-wrap gap-1 rounded-xl bg-gray-100 p-1 sm:w-auto dark:bg-gray-900">
+              <button
+                v-for="filter in filters" :key="filter.key" type="button" :aria-pressed="stockFilter === filter.key"
+                class="min-h-10 flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-sm"
+                :class="stockFilter === filter.key ? 'bg-white text-emerald-800 font-semibold shadow-sm dark:bg-gray-700 dark:text-emerald-300' : 'text-gray-600 dark:text-gray-300'"
+                @click="stockFilter = filter.key"
+              >
+                {{ filter.name }} <span class="text-xs tabular-nums">{{ filter.count }}</span>
+              </button>
+            </div>
+          </div>
           <template v-if="zone === 'monthcard'">
             <p class="text-sm">
               月卡购买需在游戏内打开「月卡商店」完成支付；此处只读取现有月卡信息。
@@ -245,14 +305,11 @@ onUnmounted(() => {
             </p>
           </template>
           <template v-else>
-            <p class="text-sm text-gray-500 dark:text-gray-300">
-              按当前商品和官方分类展示。每份奖励、可买数量以最新状态为准。
+            <p v-if="!loading && !error && !mallRows.length" role="status" class="py-5 text-center text-sm text-gray-600 dark:text-gray-300">
+              {{ inZone.length ? '没有符合筛选条件的商品' : '当前暂无上架商品' }}
             </p>
-            <p v-if="!loading && !mallRows.length">
-              当前未获取到此分类的可用商品状态，请在游戏内对应商店查看。
-            </p>
-            <div class="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3 max-[360px]:grid-cols-1">
-              <MallGoodsCard v-for="item in mallRows" :key="item.goodsId" :item="item" @buy="choose($event, true)" />
+            <div class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,238px),1fr))] gap-3">
+              <MallGoodsCard v-for="item in mallRows" :key="item.goodsId" :item="item" :disabled="busy || shop.mallLoading || !!shop.mallError" @buy="choose($event, true)" />
             </div>
           </template>
         </template>
@@ -293,7 +350,7 @@ onUnmounted(() => {
                 {{ item.desc || item.effectDesc }}
               </p>
               <p v-if="maximum(item) === '0'" class="text-sm text-red-600 dark:text-red-300">
-                额度已用尽、余额不足或资格未确认。
+                {{ unavailable(item) }}
               </p>
               <BaseButton class="mt-auto min-h-11" variant="primary" :disabled="busy || maximum(item) === '0'" @click="choose(item)">
                 选择购买数量
@@ -303,7 +360,7 @@ onUnmounted(() => {
         </template>
       </template>
     </div>
-    <PurchaseQuantityModal :show="!!selection" :item-name="selection?.item.name || ''" :unit-price="(selection?.item.isFree ? 0 : selection?.mall ? selection?.item.price.amountDec : selection?.item.priceDec) ?? null" :currency-label="selection?.mall ? selection?.item.currencyName || '' : selection?.item.currencyId === 1005 ? '金豆豆' : '金币'" :balance="selection?.balance" :max-quantity="selection?.max || '0'" :item-count="selection?.mall ? selection?.item.items.reduce((sum: bigint, item: any) => sum + BigInt(item.countDec), 0n).toString() : selection?.item.itemCountDec || '1'" :loading="busy" :is-free="!!selection?.item.isFree" @confirm="confirmQuantity" @close="!busy && (selection = null)" @cancel="!busy && (selection = null)" />
+    <PurchaseQuantityModal :contents="selection?.mall ? selection.item.items : undefined" :ad-gift="selection?.item.channel === 'ad'" :show="!!selection" :item-name="selection?.item.name || ''" :unit-price="(selection?.item.isFree ? 0 : selection?.mall ? selection?.item.price.amountDec : selection?.item.priceDec) ?? null" :currency-label="selection?.mall ? selection?.item.currencyName || '' : selection?.item.currencyId === 1005 ? '金豆豆' : '金币'" :balance="selection?.balance" :max-quantity="selection?.max || '0'" :item-count="selection?.mall ? selection?.item.items.reduce((sum: bigint, item: any) => sum + BigInt(item.countDec), 0n).toString() : selection?.item.itemCountDec || '1'" :loading="busy" :is-free="!!selection?.item.isFree" @confirm="confirmQuantity" @close="!busy && (selection = null)" @cancel="!busy && (selection = null)" />
     <ConfirmModal :show="!!mysteryAction" :title="mysteryAction === 'buy' ? '确认购买神秘商品' : '请离神秘商人'" :message="mysteryAction === 'buy' ? `购买 ${mysteryOffer?.itemName} × ${mysteryOffer?.itemCount}，总消耗 ${exactText(mysteryOffer?.price)} ${mysteryOffer?.currencyName}，完成后商人离开。` : '确定请离当前神秘商人？'" :loading="busy" @confirm="confirmMystery" @close="!busy && (mysteryAction = null)" @cancel="!busy && (mysteryAction = null)" />
   </section>
 </template>

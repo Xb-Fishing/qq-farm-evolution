@@ -24,7 +24,6 @@ const L = {
   mystery: '\u795E\u79D8\u5546\u4EBA',
   asc: '\u7B49\u7EA7\u5347\u5E8F',
   desc: '\u7B49\u7EA7\u964D\u5E8F',
-  sort: '\u6392\u5E8F',
   refresh: '\u5237\u65B0',
 }
 
@@ -45,32 +44,26 @@ function tabClasses(active: boolean) {
 </script>
 
 <template>
-  <div class="min-w-0 w-full flex flex-wrap items-center gap-2 xl:w-auto xl:justify-end">
-    <div class="max-w-full min-w-0 w-full flex-none overflow-x-auto pb-1 xl:w-auto">
-      <div class="h-9 min-w-max inline-flex overflow-hidden border border-gray-200 rounded-lg bg-white p-0.5 dark:border-gray-700 dark:bg-gray-800">
-        <button
-          v-for="item in tabs"
-          :key="item.value"
-          class="min-w-20 shrink-0 rounded-md px-3 text-sm font-medium transition"
-          :class="tabClasses(tab === item.value)"
-          :style="tab === item.value ? { backgroundColor: 'var(--theme-primary)' } : {}"
-          @click="emit('update:tab', item.value)"
-        >
-          {{ item.label }}
-        </button>
-      </div>
-    </div>
-
-    <BaseButton
-      variant="outline"
-      :disabled="tab !== 'seed'"
-      class="w-28"
-      @click="tab === 'seed' && emit('toggleAscending')"
-    >
-      {{ tab === 'seed' ? (ascending ? L.asc : L.desc) : L.sort }}
+  <div class="min-w-0 flex flex-wrap items-center gap-2">
+    <nav aria-label="切换商店" class="grid grid-cols-3 min-w-0 w-full gap-0.5 rounded-xl bg-gray-100 p-1 sm:grid-cols-6 lg:w-auto lg:flex-1 dark:bg-gray-900">
+      <button
+        v-for="item in tabs"
+        :key="item.value"
+        type="button"
+        :aria-pressed="tab === item.value"
+        class="min-h-10 min-w-0 rounded-lg px-1 text-sm font-medium transition"
+        :class="tabClasses(tab === item.value)"
+        :style="tab === item.value ? { backgroundColor: 'var(--theme-primary)' } : {}"
+        @click="emit('update:tab', item.value)"
+      >
+        {{ item.label }}
+      </button>
+    </nav>
+    <BaseButton v-if="tab === 'seed'" variant="outline" class="min-h-10 flex-1 lg:w-28 lg:flex-none" @click="emit('toggleAscending')">
+      {{ ascending ? L.asc : L.desc }}
     </BaseButton>
-    <BaseButton class="w-24" variant="primary" :loading="loading" :disabled="disabled" @click="emit('refresh')">
-      {{ L.refresh }}
+    <BaseButton class="min-h-10 flex-1 lg:w-24 lg:flex-none" variant="outline" :loading="loading" :disabled="disabled" @click="emit('refresh')">
+      <span class="i-carbon-renew mr-1" aria-hidden="true" />{{ L.refresh }}
     </BaseButton>
   </div>
 </template>

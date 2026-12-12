@@ -93,6 +93,12 @@ function readJournal(owner) {
         || !['mixed', 'single', 'explicit_open'].includes(entry.autoSaleLock)))) {
     throw fail('交易记录格式异常，已暂停提交', 'COMMERCE_JOURNAL');
   }
+  const date = day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day);
+  if (value.mallGiftClaims !== undefined && (!value.mallGiftClaims || typeof value.mallGiftClaims !== 'object' || Array.isArray(value.mallGiftClaims)
+    || Object.entries(value.mallGiftClaims).some(([id, day]) => !/^[1-9]\d{0,9}$/.test(id) || !date(day)))
+    || Object.entries(value.targets).some(([key, row]) => row.mallGiftDay !== undefined && (!/^mall:[1-9]\d{0,9}$/.test(key) || !date(row.mallGiftDay)))) {
+    throw fail('商城领取记录格式异常', 'COMMERCE_JOURNAL');
+  }
   if (value.saleReviews !== undefined && (!value.saleReviews || typeof value.saleReviews !== 'object' || Array.isArray(value.saleReviews)
     || Object.entries(value.saleReviews).some(([id, stamp]) => !/^[1-9]\d{0,9}$/.test(id) || typeof stamp !== 'string' || !/^[a-f0-9-]{36}$/.test(stamp))))
     throw fail('交易核对记录格式异常', 'COMMERCE_JOURNAL');
@@ -139,11 +145,20 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
     if (receipt.digest !== requestDigest) throw fail('操作标识与内容不匹配', 'COMMERCE_ARGS');
     return { commerceConfirmed: true, replayed: true };
   }
+  const giftDay = options.mallGiftDay;
+  const giftId = giftDay ? payload.goodsId : null;
+  if (giftDay && journal.mallGiftClaims?.[giftId] >= giftDay) throw fail('今日礼包已领取', 'COMMERCE_LIMIT');
   const priorLockClaims = new Map();
   for (const key of keys) {
     const previous = journal.targets[key];
     if (!previous) continue;
-    if (previous.status === 'rejected' && (options.automaticSale ? previous.autoSaleLock : previous.basis !== basis)) {
+    // Retire a prior day's one-per-day gift only on a fresh valid gift
+    // offer. Price changes never clear an unresolved paid purchase.
+    if (giftDay && previous.mallGiftDay && previous.mallGiftDay < giftDay) {
+      delete journal.targets[key];
+      continue;
+    }
+    if (previous.status === 'rejected' && !previous.mallGiftDay && (options.automaticSale ? previous.autoSaleLock : previous.basis !== basis)) {
       if (options.automaticSale) priorLockClaims.set(key, previous);
       delete journal.targets[key];
     } else throw Object.assign(fail('该目标有暂停或未确认交易，请刷新或在游戏内核对；不会重复发送', 'COMMERCE_PENDING'),
@@ -154,6 +169,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
   const previousSupplyDay = journal.dogSupplyDay;
   if (options.dogSupplyDay) journal.dogSupplyDay = options.dogSupplyDay;
   for (const key of keys) journal.targets[key] = { digest: requestDigest, basis, status: 'declared', at: Date.now(),
+    ...(giftDay && { mallGiftDay: giftDay }),
     ...(options.dogSupplyDay && { dogSupplyDay: options.dogSupplyDay, coupon: options.coupon }),
     ...(options.dogFeed && { dog: { ...options.dogFeed, operationId } }) };
   try { writeJournal(owner.account, journal); } catch { throw fail('交易声明保存失败，已取消提交', 'COMMERCE_PERSIST'); }
@@ -177,6 +193,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
       if (!options.automaticSale || owner.valid()) invalidate?.();
       if (options.automaticSale) throw Object.assign(fail('服务端拒绝了自动出售', 'COMMERCE_REJECTED'), { serverErrorCode: serverCode });
       if (options.manualBagSale && serverCode === AUTO_SALE_LOCK_CODE) throw fail('游戏提示所选物品已锁定，请解锁后刷新背包', 'COMMERCE_REJECTED');
+      if (giftDay) throw fail(options.adGift ? '商城未发放，请在游戏内核对广告领取条件' : '商城未发放，请在游戏内核对领取条件', 'COMMERCE_REJECTED');
       throw fail('服务端拒绝了交易；已暂停该目标，待新鲜价格或额度变化后重新确认', 'COMMERCE_REJECTED');
     }
     const unsent = definitelyUnsent(error) || ((options.automaticSale || options.manualBagSale || options.dogFeed || options.dogSupplyDay) && bagSaleNotSent(error));
@@ -190,7 +207,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
     }
     if (!options.automaticSale || owner.valid()) invalidate?.();
     if (options.automaticSale && unsent) throw error;
-    if ((options.dogFeed || options.dogSupplyDay) && unsent) throw fail('本次操作尚未发出，请稍后重试', 'COMMERCE_PAUSED');
+    if ((options.mallOrder || options.dogFeed || options.dogSupplyDay) && unsent) throw fail('本次操作尚未发出，请稍后重试', 'COMMERCE_PAUSED');
     if (options.manualBagSale && unsent) throw fail('本次出售尚未发送，请稍后刷新背包再试', 'COMMERCE_PAUSED');
     throw fail('交易结果未确认，已停止；请刷新或在游戏内核对，不会自动重试', 'COMMERCE_UNKNOWN');
   }
@@ -202,6 +219,10 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
     for (const key of keys) delete journal.targets[key];
   } else {
     for (const key of keys) journal.targets[key].receiptId = operationId;
+  }
+  if (giftDay) {
+    const days = Object.entries(journal.mallGiftClaims || {}).filter(([, day]) => day >= giftDay);
+    journal.mallGiftClaims = { ...Object.fromEntries(days), [giftId]: giftDay };
   }
   journal.receipts = [{ id: operationId, digest: requestDigest }, ...journal.receipts].slice(0, 64);
   try { writeJournal(owner.account, journal); } catch { /* confirmed effect remains confirmed; persistent declaration prevents repeats */ }

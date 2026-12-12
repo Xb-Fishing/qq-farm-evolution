@@ -37,10 +37,11 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
  * - 根据化肥容器剩余时间阈值自动补货
  */
 const { Buffer } = require('node:buffer');
-const { sendMsgAsync, getUserState } = require('../utils/network');
+const { sendMsgAsync } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { toNum, log, sleep } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
+const { giftDay, dailyGift, claimState, matchesReceipt } = require('./mall-orders');
 
 // ---- 商品 ID 常量 ----
 
@@ -132,7 +133,10 @@ async function getMallGoodsList(slotType = 1) {
   const goodsList = [];
   for (const raw of rawList) {
     try {
-      goodsList.push(types.MallGoods.decode(raw));
+      const row = types.MallGoods.decode(raw);
+      const id = toNum(row.goods_id);
+      if (!Number.isInteger(id) || id <= 0 || id > PURCHASE_COUNT_INT32_MAX) throw new Error('invalid identifier');
+      goodsList.push(row);
     } catch {
       throw new Error('商城目录包含无法解析的商品');
     }
@@ -140,7 +144,13 @@ async function getMallGoodsList(slotType = 1) {
   return goodsList;
 }
 
-// ---- 字节解析工具 ----
+function verifyDistinctGoods(list) {
+  if (new Set(list.map(row => toNum(row.goods_id))).size !== list.length) {
+    throw new Error('商品在目录中重复，请稍后刷新');
+  }
+}
+
+// ---- 字节解析工具// ---- 字节解析工具 ----
 // 2026-11-02：原 32 位位运算解析会在价格/限购 >2^31 时截断（截断值可能被当成
 // 低价/免费），宽整数也可能因 Number 舍入失真。这里全部改为严格 protobuf
 // wire 解析：BigInt 十字节 varint、截断/畸形整体判 invalid，绝不当作 0/免费。
@@ -386,6 +396,9 @@ function buildMallQuote(entry) {
   return {
     goodsId: entry.goodsId,
     free: entry.isFree,
+    channel: entry.channel,
+    adOnly: entry.adOnly,
+    productType: entry.productType,
     currencyId: entry.price.currencyIdDec,
     amount: entry.price.amountDec,
     items: entry.items.map((item) => `${item.idDec}x${item.countDec}`).sort().join(';'),
@@ -404,8 +417,8 @@ function mallQuoteFingerprint(quote) {
   return quoteCrypto.createHash('sha256').update(JSON.stringify(quote)).digest('hex');
 }
 
-// 仅展示已核验的日额度/商品总额度；2/3 不猜周期或重置时间。
-const LIMIT_PERIOD_LABELS = new Map([[1, '每日'], [4, '总限购']]);
+// 限购周期只展示协议描述，重置后的实际额度仍需重新读取。
+const LIMIT_PERIOD_LABELS = new Map([[1, '每日'], [2, '每周'], [3, '每月'], [4, '总限购']]);
 
 function getCurrencyName(currencyId) {
   const id = Number(currencyId) || 0;
@@ -422,7 +435,7 @@ function getCurrencyName(currencyId) {
  */
 function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
   const goodsId = toNum(liveGoods && liveGoods.goods_id);
-  if (!(goodsId > 0)) return null;
+  if (!Number.isInteger(goodsId) || goodsId <= 0 || goodsId > PURCHASE_COUNT_INT32_MAX) return null;
 
   const catalog = loadMallCatalog();
   const catalogEntry = (catalog.goods || []).find((entry) => entry.id === goodsId) || null;
@@ -431,24 +444,35 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
   const limit = parseMallLimitExact(liveGoods.limit);
   const items = parseMallItemsExact(liveGoods.item_ids);
 
+  // The service uses a non-positive timestamp for absent promotion bounds.
   const liveEnd = toNum(liveGoods.end_time) || 0;
-  const ends = [liveEnd, catalogEntry?.endTimeSec || 0].filter(value => value > 0);
+  const starts = toNum(liveGoods.promotion_start_time) || 0;
+  const stops = toNum(liveGoods.promotion_end_time) || 0;
+  const ends = [liveEnd, stops, catalogEntry?.endTimeSec || 0].filter(value => value > 0);
   const endTime = ends.length ? Math.min(...ends) : 0;
-  const startTime = catalogEntry?.startTimeSec || 0;
+  const startTime = Math.max(0, starts, catalogEntry?.startTimeSec || 0);
   const nowSeconds = Math.floor(Date.now() / 1000);
   const isFree = liveGoods.is_free === true;
-
-  const invalidReason = !catalogEntry || !['featured', 'packages'].includes(catalogEntry.zone) ? '商品分类尚未核实'
-    : !catalogEntry.priceKnown ? '此商品须在游戏内完成广告、分享或其他资格核验'
-    : !price.valid ? '价格数据畸形'
-    : !limit.valid ? '限购数据畸形'
-    : limit.present && !['1', '2', '3', '4'].includes(limit.limitType) ? '限购类型尚未核实'
-    : !items.valid ? '奖励数据畸形'
+  const adOnly = liveGoods.ad_only === true;
+  const productType = Object.hasOwn(liveGoods, 'product_type') ? toNum(liveGoods.product_type) : null;
+  const channel = liveGoods.share?.share_only === true ? 'share'
+    : adOnly || toNum(liveGoods.ad_id) > 0 || catalogEntry?.channel === 'ad' ? 'ad' : 'direct';
+  const zeroPrice = price.valid && (price.absent ? catalogEntry?.price?.amount === '0' : price.amount === '0');
+  const verifiedFree = isFree && zeroPrice && (catalogEntry?.price?.amount === '0'
+    || (catalogEntry?.channel === 'ad' && !price.absent));
+  const invalidReason = !catalogEntry || !['featured', 'packages'].includes(catalogEntry.zone) ? '新商品尚无匹配目录，暂只展示'
+    : channel === 'share' ? '需在游戏内完成分享'
+    : !catalogEntry.priceKnown && !verifiedFree ? '需在游戏内完成领取条件'
+    : !price.valid ? '价格数据不完整'
+    : !limit.valid ? '限购数据不完整'
+    : limit.present && !['1', '2', '3', '4'].includes(limit.limitType) ? '限购周期无法识别'
+    : !items.valid || !items.items.length ? '奖励明细不完整'
+    : ![liveEnd, starts, stops].every(Number.isSafeInteger) || (endTime && endTime <= startTime) ? '商品有效期异常'
     : (!price.absent && !isFree && price.currencyId === '0' && price.amount !== '0') ? '价格货币缺失'
-    : items.items.length === 0 ? '每份奖励未知'
-    : isFree && (price.absent ? catalogEntry.price?.amount !== '0' : price.amount !== '0') ? '免费标记与费用不一致'
-    : !isFree && (price.absent || price.amount === '0') ? '费用状态未知'
-    : liveGoods.is_limited === true && !limit.present ? '限购额度未知'
+    : isFree && !verifiedFree ? '免费标记与费用不一致'
+    : !isFree && (price.absent || price.amount === '0' || channel === 'ad') ? '商品没有有效的付费报价'
+    : liveGoods.is_limited === true && !limit.present ? '缺少限购额度'
+    : channel === 'ad' && (!limit.present || limit.limitType !== '1' || limit.limitCount !== '1') ? '广告礼包每日额度不匹配'
     : null;
 
   let soldOut = false;
@@ -474,13 +498,17 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
     catalogRestricted: catalogEntry ? catalogEntry.restriction : null,
     sourceOrder,
     isFree,
+    channel,
+    adOnly,
+    productType,
+    owned: liveGoods.is_owned === true,
     price: {
       valid: price.valid,
       present: !price.absent,
-      free: isFree || (price.valid && !price.absent && price.amount === '0'),
+      free: verifiedFree,
       currencyId: price.valid && !price.absent ? Number(price.currencyId) : 0,
       currencyIdDec: price.valid && !price.absent ? price.currencyId : '',
-      amountDec: price.valid && !price.absent ? price.amount : '', // 精确十进制，宽整数不丢
+      amountDec: verifiedFree ? '0' : price.valid && !price.absent ? price.amount : '', // 精确十进制，宽整数不丢
       currencyName: price.valid && !price.absent && price.currencyId !== '0' ? getCurrencyName(price.currencyId) : '',
     },
     items: items.valid ? items.items.map((item) => ({
@@ -495,7 +523,7 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
       valid: limit.valid,
       present: limit.present,
       limitType: period,
-      periodLabel: LIMIT_PERIOD_LABELS.get(period) || null, // 2/3 不猜中文
+      periodLabel: LIMIT_PERIOD_LABELS.get(period) || null,
       limitCountDec: limit.limitCount,
       boughtNumDec: limit.boughtNum,
       remainingDec: remaining,
@@ -506,7 +534,8 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
     endTime,
     startTime,
     expired: endTime > 0 && nowSeconds >= endTime,
-    enabled: (!Object.hasOwn(liveGoods, 'enabled') || liveGoods.enabled === true) && (!startTime || nowSeconds >= startTime),
+    enabled: (!Object.hasOwn(liveGoods, 'enabled') || liveGoods.enabled === true)
+      && (productType === null || productType > 0) && !liveGoods.is_owned && (!startTime || nowSeconds >= startTime),
     invalidReason,
   };
   entry.quote = buildMallQuote(entry);
@@ -531,7 +560,10 @@ async function getRegularShopForPanel(shopId) {
 
 async function buildMallPanelCatalog() {
   const goodsList = await getMallGoodsList(1);
+  verifyDistinctGoods(goodsList);
   const catalog = loadMallCatalog();
+  const ledger = require('./commerce-ledger');
+  const journal = ledger.readJournal(ledger.commerceAccountKey());
   const zones = { featured: [], packages: [], unknown: [] };
   let malformedCount = 0;
   let unmappedCount = 0;
@@ -539,6 +571,7 @@ async function buildMallPanelCatalog() {
     const entry = buildMallGoodsPanelEntry(live, sourceOrder);
     if (!entry) throw new Error('商城商品缺少有效标识');
     if (entry.expired) continue;
+    entry.claimState = claimState(entry, journal);
     if (entry.invalidReason) malformedCount += 1;
     if (!entry.catalogMapped) unmappedCount += 1;
     if (entry.zone === 'featured') zones.featured.push(entry);
@@ -575,153 +608,83 @@ function capturePanelCaches() {
 
 // ---- 自动购买 ----
 
-/**
- * 通过商城自动购买有机化肥
- */
 async function autoBuyOrganicFertilizerViaMall() {
-  const goodsList = await getMallGoodsList(1);
-  const goods = findOrganicFertilizerMallGoods(goodsList);
-  if (!goods) return 0;
-
-  const goodsId = toNum(goods.goods_id);
-  if (goodsId <= 0) return 0;
-
-  const price = parseMallPriceValue(goods.price);
-  let ticket = Math.max(0, toNum((getUserState() || {}).ticket));
-  let totalBought = 0;
-  let perRound = BUY_PER_ROUND;
-
-  // 根据余额调整每轮购买量
-  if (price > 0 && ticket > 0) {
-    perRound = Math.max(1, Math.min(BUY_PER_ROUND, Math.floor(ticket / price) || 1));
-  }
-
-  for (let round = 0; round < MAX_ROUNDS; round++) {
-    if (price > 0 && ticket > 0 && ticket < price) {
-      buyPausedNoGoldDateKey = getDateKey();
-      break;
-    }
-
-    try {
-      await purchaseMallGoods(goodsId, perRound);
-      totalBought += perRound;
-
-      if (price > 0 && ticket > 0) {
-        ticket = Math.max(0, ticket - price * perRound);
-        if (ticket < price) break;
-      }
-      await sleep(300);
-    } catch (err) {
-      const msg = String(err && err.message || '');
-      log('商城', `购买化肥失败: ${msg}`, {
-        module: 'warehouse', event: '购买化肥', result: 'error', error: msg,
-      });
-
-      if (msg.includes('余额不足') || msg.includes('点券不足') || msg.includes('code=1000019')) {
-        if (perRound > 1) {
-          perRound = 1;
-          continue;
-        }
-        buyPausedNoGoldDateKey = getDateKey();
-      }
-      break;
-    }
-  }
-
-  if (totalBought > 0) {
-    log('商城', `购买化肥成功，共购买 ${totalBought} 个`, {
-      module: 'warehouse', event: '购买化肥', result: 'ok', count: totalBought, type: 'organic', automationAction: true,
-    });
-  }
-  return totalBought;
+  const store = require('../models/store');
+  return autoBuyFertilizerViaMall('organic', store.getFertilizerBuyOrganicCount(), { automatic: true });
 }
 
-/**
- * 通过商城自动购买指定类型化肥
- */
 function isAutomaticMallPaused(options) {
   return options?.automatic === true
     && require('../models/store').getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0;
 }
 
+function fertilizerAllowed(type, target, options) {
+  if (options.automatic !== true) return true;
+  const store = require('../models/store');
+  const id = process.env.FARM_ACCOUNT_ID || '';
+  const cap = type === 'normal' ? store.getFertilizerBuyNormalCount(id) : store.getFertilizerBuyOrganicCount(id);
+  return store.isAutomationOn(`fertilizer_buy_${type}`, id) === true && cap === target;
+}
+
+function fertilizerEntry(list, type) {
+  verifyDistinctGoods(list);
+  const raw = findFertilizerMallGoods(list, type);
+  if (!raw) return null;
+  const entry = buildMallGoodsPanelEntry(raw, 0);
+  if (!entry?.enabled || entry.invalidReason || entry.expired || entry.soldOut || entry.isFree
+    || entry.channel !== 'direct' || entry.price.currencyId !== 1002
+    || (entry.endTime > 0 && entry.endTime <= Date.now() / 1000 + 30)) return null;
+  const expected = loadMallCatalog().goods.find(row => row.id === entry.goodsId);
+  if (expected?.price?.currencyId !== 1002 || BigInt(entry.price.amountDec) > BigInt(expected.price.amount)
+    || expected.items.length !== entry.items.length || !expected.items.every(({ id, count }) =>
+      entry.items.some(item => item.id === id && item.countDec === count))) return null;
+  return entry;
+}
+
 async function autoBuyFertilizerViaMall(type = 'organic', targetCount = 0, options = {}) {
-  if (isAutomaticMallPaused(options)) return 0;
-  const typeLabel = type === 'normal' ? '无机化肥' : '有机化肥';
-  log('商城', `开始购买化肥, 类型: ${typeLabel}, 数量: ${targetCount || '不限'}`, {
-    module: 'warehouse', event: '购买化肥', type, targetCount,
-  });
-
-  const goodsList = await getMallGoodsList(1);
-  if (isAutomaticMallPaused(options)) return 0;
-  const goods = findFertilizerMallGoods(goodsList, type);
-  if (!goods) {
-    log('商城', '未找到化肥商品', {
-      module: 'warehouse', event: '购买化肥', result: 'error', type, error: '商品不存在',
-    });
-    return 0;
-  }
-
-  const goodsId = toNum(goods.goods_id);
-  if (goodsId <= 0) return 0;
-
-  const price = parseMallPriceValue(goods.price);
-  let ticket = Math.max(0, toNum((getUserState() || {}).ticket));
+  if (!['organic', 'normal'].includes(type) || !Number.isSafeInteger(targetCount) || targetCount <= 0
+    || isAutomaticMallPaused(options) || !fertilizerAllowed(type, targetCount, options)) return 0;
+  const ledger = require('./commerce-ledger');
+  const owner = options.walletGuard?.owner || ledger.ownership();
+  const budget = options.walletGuard || { owner };
+  const active = () => owner.valid() && !budget.hold && !isAutomaticMallPaused(options)
+    && fertilizerAllowed(type, targetCount, options);
   let totalBought = 0;
-  let perRound = BUY_PER_ROUND;
-
-  if (price > 0 && ticket > 0) {
-    perRound = Math.max(1, Math.min(BUY_PER_ROUND, Math.floor(ticket / price) || 1));
-  }
-
-  log('商城', `准备购买化肥: goodsId=${goodsId}, 单价=${price}`, {
-    module: 'warehouse', event: '购买化肥', goodsId, singlePrice: price, ticket, perRound,
-  });
-
-  const limit = targetCount > 0 ? targetCount : Infinity;
-
-  for (let round = 0; round < MAX_ROUNDS; round++) {
-    if (isAutomaticMallPaused(options)) break;
-    if (targetCount > 0 && totalBought >= limit) break;
-
-    if (price > 0 && ticket > 0 && ticket < price) {
-      buyPausedNoGoldDateKey = getDateKey();
-      break;
-    }
-
-    const buyCount = targetCount > 0 ? Math.min(perRound, limit - totalBought) : perRound;
-
+  for (let round = 0; round < MAX_ROUNDS && totalBought < targetCount && active(); round++) {
     try {
-      await purchaseMallGoods(goodsId, buyCount);
-      totalBought += buyCount;
-
-      if (price > 0 && ticket > 0) {
-        ticket = Math.max(0, ticket - price * buyCount);
-        if (ticket < price) break;
-      }
-      await sleep(300);
-    } catch (err) {
-      const msg = String(err && err.message || '');
-      log('商城', `购买化肥失败: ${msg}`, {
-        module: 'warehouse', event: '购买化肥', result: 'error', error: msg, type,
-      });
-
-      if (msg.includes('余额不足') || msg.includes('点券不足') || msg.includes('code=1000019')) {
-        if (perRound > 1) {
-          perRound = 1;
-          continue;
+      const bought = await ledger.exclusive(async () => {
+        const list = await getMallGoodsList(1);
+        if (!active()) return 0;
+        const entry = fertilizerEntry(list, type);
+        if (!entry) return 0;
+        const balance = ledger.walletBalance(1002);
+        if (!balance.known) return 0;
+        const price = BigInt(entry.price.amountDec);
+        const funds = BigInt(balance.amount);
+        if (budget.left === undefined || funds < budget.left) budget.left = funds;
+        const affordable = budget.left / price;
+        if (affordable <= 0n) {
+          buyPausedNoGoldDateKey = getDateKey();
+          return 0;
         }
-        buyPausedNoGoldDateKey = getDateKey();
-      }
+        const remaining = entry.limit.present ? Number(entry.limit.remainingDec) : BUY_PER_ROUND;
+        const count = Math.min(BUY_PER_ROUND, targetCount - totalBought, remaining, Number(affordable));
+        if (!Number.isSafeInteger(count) || count <= 0 || !active()) return 0;
+        await placeMallOrder(owner, entry, count, quoteCrypto.randomUUID());
+        budget.left -= price * BigInt(count);
+        return count;
+      });
+      if (!bought) break;
+      totalBought += bought;
+      if (totalBought < targetCount && active() && budget.left > 0n) await sleep(300);
+    } catch (error) {
+      if (['COMMERCE_UNKNOWN', 'COMMERCE_PENDING'].includes(error?.code)) budget.hold = true;
+      if (owner.valid()) log('商城', budget.hold ? '化肥补购等待核对回执' : '化肥补购已暂缓', {
+        module: 'warehouse', event: '购买化肥', result: 'deferred', type,
+      });
       break;
     }
   }
-
-  if (totalBought > 0) {
-    log('商城', `购买化肥成功，共购买 ${totalBought} 个`, {
-      module: 'warehouse', event: '购买化肥', result: 'ok', count: totalBought, type, automationAction: true,
-    });
-  }
-
   return totalBought;
 }
 
@@ -777,75 +740,91 @@ async function autoBuyFertilizer(force = false, type = 'organic', targetCount = 
 
 // ---- 免费礼包 ----
 
-function isDoneTodayByKey(dateKey) {
-  return String(dateKey || '') === getDateKey();
+// Callers hold the account commerce lock and pass a freshly parsed quote.
+async function placeMallOrder(owner, entry, count, operationId, options = {}) {
+  const ledger = require('./commerce-ledger');
+  const { fail } = ledger;
+  const now = Date.now();
+  if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+  if (!entry?.catalogMapped || !entry.enabled || entry.expired || entry.invalidReason
+    || (entry.endTime > 0 && now / 1000 >= entry.endTime)) throw fail('商品已变化或不在开放时间，请刷新', 'COMMERCE_STALE');
+  const unlimited = !entry.limit.present && entry.catalogRestricted === null;
+  if (!unlimited && (!entry.limit.present || entry.limit.remainingDec === null)) throw fail('缺少限购额度', 'COMMERCE_LIMIT');
+  if (!unlimited && BigInt(entry.limit.remainingDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
+  if (!entry.isFree) ledger.requireAffordable(entry.price.currencyId, entry.price.amountDec, count);
+  const day = dailyGift(entry) ? giftDay(now) : '';
+  if (day && day !== giftDay(now + 30000)) throw fail('即将刷新今日额度，请稍后重试', 'COMMERCE_PAUSED');
+  if (options.day && (options.day !== day || isAutomaticMallPaused({ automatic: true }))) {
+    throw fail('领取时段已变化，请重新读取', 'COMMERCE_PAUSED');
+  }
+  const goodsId = String(entry.goodsId);
+  return ledger.guardedWrite(owner, [`mall:${goodsId}`], { goodsId, count: String(count), quote: entry.quoteFingerprint }, operationId,
+    () => purchaseMallGoods(goodsId, count),
+    reply => owner.valid() && matchesReceipt(entry, count, reply, parseMallItemsExact),
+    () => { invalidateMallPanelCatalog(); require('./warehouse').invalidatePanelBagCache(); },
+    { mallOrder: true, mallGiftDay: day, adGift: entry.channel === 'ad' });
 }
 
-/**
- * 自动购买免费礼包
- */
+async function collectDailyGifts(owner, day) {
+  const ledger = require('./commerce-ledger');
+  const list = await getMallGoodsList(1);
+  if (!owner.valid() || !list.length || giftDay() !== day) return { complete: false, claimed: 0 };
+  verifyDistinctGoods(list);
+  const gifts = list.map(buildMallGoodsPanelEntry).filter(entry => entry?.isFree && !entry.expired);
+  let claimed = 0;
+  let complete = true;
+  for (const entry of gifts) {
+    if (!owner.valid() || isAutomaticMallPaused({ automatic: true }) || giftDay() !== day) {
+      return { complete: false, claimed };
+    }
+    // Free supplies, one-off campaigns and daily quotas are different offers.
+    if (entry.channel === 'share' || entry.catalogRestricted?.type === 4) continue;
+    if (!dailyGift(entry) || !entry.enabled) { complete = false; continue; }
+    const state = claimState(entry, ledger.readJournal(owner.account), day);
+    if (state === 'claimed') continue;
+    if (state !== 'available') { complete = false; continue; }
+    try {
+      await placeMallOrder(owner, entry, 1, quoteCrypto.randomUUID(), { day });
+      claimed++;
+    } catch (error) {
+      complete = false;
+      if (owner.valid()) {
+        const reason = error?.code === 'COMMERCE_REJECTED' ? error.message
+          : error?.code === 'COMMERCE_UNKNOWN' ? '回执不完整，等待核对今日额度' : '本轮暂缓';
+        log('商城', `${entry.name} · ${reason}`, {
+          module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'deferred', goodsId: entry.goodsId,
+        });
+      }
+    }
+  }
+  return { complete, claimed };
+}
+
 async function buyFreeGifts(force = false) {
   const now = Date.now();
-
-  if (!force && isDoneTodayByKey(freeGiftDoneDateKey)) return 0;
-  if (!force && now - freeGiftLastCheckAt < BUY_COOLDOWN_MS) return 0;
-
-  freeGiftLastCheckAt = now;
-
+  const day = giftDay(now);
+  if (isAutomaticMallPaused({ automatic: true })) return 0;
+  if (!force && (day === freeGiftDoneDateKey || (giftDay(freeGiftLastCheckAt) === day
+    && now >= freeGiftLastCheckAt && now - freeGiftLastCheckAt < BUY_COOLDOWN_MS))) return 0;
+  const ledger = require('./commerce-ledger');
+  if (ledger.isCommerceBusy()) return 0;
   try {
-    // 抓包显示“每日福利”(goodsId=1001)位于 slot_type=1。
-    // 旧实现请求 slot_type=2，导致自动任务无法找到免费商品。
-    const reply = await getMallListBySlotType(1);
-    const rawList = Array.isArray(reply && reply.goods_list) ? reply.goods_list : [];
-    const goodsList = [];
-
-    for (const raw of rawList) {
-      try {
-        goodsList.push(types.MallGoods.decode(raw));
-      } catch {
-        // skip
-      }
-    }
-
-    const freeGoods = goodsList.filter(
-      (g) => !!g && g.is_free === true && Number(g.goods_id || 0) > 0
-    );
-
-    if (!freeGoods.length) {
-      freeGiftDoneDateKey = getDateKey();
-      log('商城', '今日暂无可领取免费礼包', {
-        module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'none',
-      });
-      return 0;
-    }
-
-    let claimed = 0;
-    for (const goods of freeGoods) {
-      try {
-        await purchaseMallGoods(Number(goods.goods_id || 0), 1);
-        claimed += 1;
-      } catch {
-        // skip failed
-      }
-    }
-
-    freeGiftDoneDateKey = getDateKey();
-
+    const owner = ledger.ownership();
+    freeGiftLastCheckAt = now;
+    freeGiftDoneDateKey = '';
+    const { claimed, complete } = await ledger.exclusive(() => collectDailyGifts(owner, day));
+    if (!owner.valid() || day !== giftDay()) return 0;
+    if (complete) freeGiftDoneDateKey = day;
     if (claimed > 0) {
       freeGiftLastAt = Date.now();
-      log('商城', `自动购买免费礼包 x${claimed}`, {
+      log('商城', `已领取免费礼包 × ${claimed}`, {
         module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'ok', count: claimed,
       });
-    } else {
-      log('商城', '本次未成功领取免费礼包', {
-        module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'none',
-      });
     }
-
     return claimed;
-  } catch (err) {
-    log('商城', `领取免费礼包失败: ${err.message}`, {
-      module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'error',
+  } catch {
+    log('商城', '免费礼包读取暂缓，下轮重新核对', {
+      module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'deferred',
     });
     return 0;
   }
@@ -908,13 +887,14 @@ async function checkAndBuyFertilizerBoth(options = {}) {
   if (!buyOrganic && !buyNormal || isAutomaticMallPaused(options)) return result;
 
   try {
+    const walletGuard = { owner: require('./commerce-ledger').ownership() };
     const bag = await getBag();
     const items = getBagItems(bag);
     const hours = getContainerHoursFromBagItems(items);
 
     result.organicCurrentHours = hours.organic;
     result.normalCurrentHours = hours.normal;
-    if (isAutomaticMallPaused(options)) return result;
+    if (!walletGuard.owner.valid() || isAutomaticMallPaused(options)) return result;
 
     // 有机化肥
     if (buyOrganic && organicCount > 0 && organicThresholdHours > 0) {
@@ -923,7 +903,7 @@ async function checkAndBuyFertilizerBoth(options = {}) {
       });
 
       if (hours.organic < organicThresholdHours) {
-        result.organicBought = await autoBuyFertilizer(true, 'organic', organicCount, options);
+        result.organicBought = await autoBuyFertilizer(true, 'organic', organicCount, { ...options, walletGuard });
       }
     }
 
@@ -933,7 +913,7 @@ async function checkAndBuyFertilizerBoth(options = {}) {
       await sleep(delay);
     }
 
-    if (isAutomaticMallPaused(options)) return result;
+    if (walletGuard.hold || !walletGuard.owner.valid() || isAutomaticMallPaused(options)) return result;
     // 无机化肥
     if (buyNormal && normalCount > 0 && normalThresholdHours > 0) {
       log('商城', `检测无机化肥容器: 剩余 ${hours.normal.toFixed(1)} 小时，阈值 ${normalThresholdHours} 小时`, {
@@ -941,7 +921,7 @@ async function checkAndBuyFertilizerBoth(options = {}) {
       });
 
       if (hours.normal < normalThresholdHours) {
-        result.normalBought = await autoBuyFertilizer(true, 'normal', normalCount, options);
+        result.normalBought = await autoBuyFertilizer(true, 'normal', normalCount, { ...options, walletGuard });
       }
     }
 
@@ -964,6 +944,7 @@ module.exports = {
   buyFreeGifts,
   getMallGoodsList,
   purchaseMallGoods,
+  placeMallOrder,
   parseMallPriceValue,
   parseMallPriceInfo,
   parseMallLimitInfo,
@@ -991,7 +972,7 @@ module.exports = {
 
   getFreeGiftDailyState: () => ({
     key: FREE_GIFTS_DAILY_KEY,
-    doneToday: freeGiftDoneDateKey === getDateKey(),
+    doneToday: freeGiftDoneDateKey === giftDay(),
     lastCheckAt: freeGiftLastCheckAt,
     lastClaimAt: freeGiftLastAt,
   }),

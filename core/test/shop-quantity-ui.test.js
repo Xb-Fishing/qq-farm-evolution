@@ -127,7 +127,7 @@ test('a verified free offer with sparse zero-price fields still opens a one-unit
   f.state.goods = { ...f.state.goods, isFree: true, price: { amountDec: '' }, balanceKnown: false, currencyBalance: '',
     limit: { present: true, limitCountDec: '1', boughtNumDec: '0', remainingDec: '1' }, catalogRestricted: { type: 1, times: 1 } };
   await f.shop.fetchMall('synthetic-a'); click(button(f.root, '道具商店')); await flush(); click(button(f.root, '礼包')); await flush();
-  click(button(f.root, '选择购买数量')); await flush(); assert.ok(quantity(f.root));
+  click(button(f.root, '领取礼包')); await flush(); assert.ok(quantity(f.root));
   click(button(f.root, '最大')); await flush(); assert.equal(String(quantity(f.root).value ?? quantity(f.root).props.value), '1');
   assert.match(textOf(f.root), /总消耗：免费/); assert.equal(f.api.calls.post.length, 0);
 });
@@ -159,4 +159,30 @@ test('Bag separates a held stack from sellable stock and explicitly reviews it w
   assert.deepEqual(f.api.calls.post.map(row => [row.url,row.accountId]), [['/api/bag/sell/review','synthetic-a']]);
   assert.deepEqual(f.api.calls.post[0].body, {id:item.id,quote:item.saleQuoteFingerprint,holds:[hold.token],confirmed:true});
   assert.equal(review(), undefined);
+});
+
+test('mall defaults to available goods, shows each free reward and refreshes only the mall after confirmation', async () => {
+  const f = setup(); await flush();
+  f.state.goods = { ...f.state.goods, name: '看广告礼包', goodsId: 1059, isFree: true, channel: 'ad', price: { amountDec: '0', free: true },
+    items: [{ id: 80001, name: '化肥', countDec: '5' }, { id: 6011, name: '小兔子', countDec: '2' }],
+    limit: { present: true, limitType: 1, limitCountDec: '1', boughtNumDec: '0', remainingDec: '1' } };
+  await f.shop.fetchMall('synthetic-a');
+  click(button(f.root, '道具商店')); await flush();
+  assert.equal(button(f.root, '特惠（限时）'), undefined);
+  assert.ok(button(f.root, '领取礼包'));
+  const n = f.api.calls.get.length;
+  click(buttonsOf(f.root).find(node => textOf(node).trim().startsWith('免费'))); await flush();
+  click(button(f.root, '领取礼包')); await flush();
+  assert.match(textOf(f.root), /小兔子/);
+  assert.match(textOf(f.root), /若需要观看广告/);
+  assert.doesNotMatch(textOf(f.root), /余额：未知/);
+  assert.equal(f.api.calls.post.length, 0);
+  f.api.setPost(async () => {
+    f.state.goods = { ...f.state.goods, canBuy: false, claimState: 'claimed' };
+    return { data: { ok: true } };
+  });
+  click(button(f.root, '确认领取')); await flush();
+  assert.equal(f.api.calls.post.length, 1);
+  assert.deepEqual(f.api.calls.get.slice(n).map(c => c.url), ['/api/shop/mall']);
+  assert.ok(button(f.root, '今日已领').props.disabled);
 });
