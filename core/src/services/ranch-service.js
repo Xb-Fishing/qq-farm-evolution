@@ -158,6 +158,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   const sockets = new WeakMap();
   const inFlight = new Set();
   let autoRunning = false;
+  let activePatrolTarget;
   const rediscoveryDelay = () => stealRediscoveryDelayMs(randomInterval, rediscoveryMinutes());
   const patrol = createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay });
   const husbandry = createHusbandryQueue();
@@ -247,14 +248,15 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       return expires ? at + Math.max(0, expires - quoteNow()) : 0;
     }, at);
     const pageAt = timedSteal && readRoster.nextPageAt?.();
-    const rosterAt = Math.min(timedSteal ? friendHintAt : Infinity, discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
-    const nextSteal = Math.min(shelfAt, Math.max(rosterRetryAt, rosterAt));
+    const rosterAt = Math.min(discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
+    const nextSteal = Math.min(knownStealAt, Math.max(rosterRetryAt, rosterAt));
     return { farm: farm || !!review || !!gift, help: policy.friendClean, steal,
       farmAt: Math.min(reviewAt, supplies.at + offset, timedFarm ? ownStage.at + offset : Infinity, gifts.dueAt(scheduleRecord, at) + offset),
       knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
   function removeFriend(value) {
     const gid = String(value);
+    if (activePatrolTarget === gid) activePatrolTarget = undefined;
     readRoster.remove?.(gid);
     farmHints?.rows.delete(gid);
     if (rosterGids) rosterGids = rosterGids.filter(id => id !== gid);
@@ -663,7 +665,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     friend.stealable = patrol.observe({ ...friend, detail });
     return { friend, result };
   }
-  async function visitFriend(hostGid, callback, maxCalls = 7, beforeEnter) {
+  async function visitFriend(hostGid, callback, maxCalls = 7, { beforeEnter, backgroundFriend } = {}) {
     const host = model.positiveId(hostGid, '好友');
     const self = String(network.getUserState().gid);
     if (host === self) throw error('RANCH_INVALID_ARGUMENT', '请选择好友牧场');
@@ -677,10 +679,12 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         const entry = await rpc('enterFriend', { host_gid: host, reason: 2 });
         entered = true;
         context.assertCurrent();
+        if (backgroundFriend) beforeEnter?.();
         friends.verifyEntry(entry, host);
         const detail = await rpc('friendDetail', { host_gid: host });
         context.assertCurrent();
         if (visitOrigin !== origin()) throw error('RANCH_SESSION_CHANGED', '账号连接已变化');
+        if (backgroundFriend) beforeEnter?.();
         const { friend } = await stage('friendDetail', 'normalize', () => observeFriendShelves(entry, detail, host, self));
         observedFriend = { ...friend, self };
         observedHoldId = read().friendCleanHolds?.[cleanHoldKey(self, host)]?.result.id;
@@ -694,7 +698,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           }
         }
       }
-    }, maxCalls);
+    }, maxCalls, backgroundFriend);
     if (observedHoldId && !result.sceneRecoveryRequired && visitOrigin === origin()) {
       const resolved = reconcileCleanHold(observedFriend, observedHoldId);
       if (resolved && result.host === observedFriend.host) {
@@ -763,7 +767,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       return { name: friend.name, host: friend.host, stealCount: friend.stealable.length, cleanCount: friend.hazards.length,
         ...(friend.stealOperation && { stealOperation: friend.stealOperation }),
         ...(friendCleanHeld(friend) && { cleanHeld: true }) };
-    }, 7, checkLookup);
+    }, 7, { beforeEnter: checkLookup });
     if (op?.friendGid === snapshot.host && !snapshot.sceneRecoveryRequired && currentOrigin === origin()) {
       const data = read();
       if (data.lastOperation?.id === op.id && unresolved(data) && !inFlight.has(op.id)) {
@@ -831,9 +835,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     for (const key of ['targets', 'taskIds']) if (input[key] && (!Array.isArray(input[key]) || input[key].length > 50))
       throw error('RANCH_INVALID_ARGUMENT', '本次目标数量过多，请分次操作');
   }
-  async function withScene(callback, maxCalls = 10) {
+  async function withScene(callback, maxCalls = 10, backgroundFriend = false) {
     if (typeof network.withRanchScene !== 'function') throw error('RANCH_CONNECTION_UPDATE_REQUIRED', '当前连接尚未支持牧场，请更新程序后重试');
-    return stage('scene', 'request', () => network.withRanchScene(callback, { maxCalls }));
+    return stage('scene', 'request', () => network.withRanchScene(callback, { maxCalls, backgroundFriend }));
   }
   async function reportFriendPanel() {
     const accountOrigin = origin();
@@ -1612,10 +1616,12 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       return detail ? { ...row, ranchSummary: detail } : row;
     }) };
   }
-  async function friendCandidates(useKnownRoster = false, incremental = false) {
+  async function friendCandidates(incremental = false) {
     const self = String(network.getUserState().gid);
-    const { friends: roster } = await loadFriendRoster(useKnownRoster, false, incremental);
-    ranchRosterScope = origin();
+    const scope = origin();
+    const { friends: roster, partial } = await loadFriendRoster(false, false, incremental);
+    if (scope !== origin()) throw error('RANCH_SESSION_CHANGED', '同步好友名单时连接已变化，请重新刷新');
+    ranchRosterScope = scope;
     const targets = new Map();
     for (const row of roster) {
       let gid;
@@ -1627,13 +1633,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         ? signal : row.ranchSummary;
       targets.set(gid, { gid, name: String(row.name || '').slice(0, 42), ranchSummary });
     }
-    return [...targets.values()].sort((a, b) => a.gid.length - b.gid.length || a.gid.localeCompare(b.gid));
+    const candidates = [...targets.values()].sort((a, b) => a.gid.length - b.gid.length || a.gid.localeCompare(b.gid));
+    return { candidates, partial };
   }
   async function runFriendTask(action, cursor, canSend) {
     if (!social.ACTIONS.has(action) && !friends.actions.has(action)) throw error('RANCH_INVALID_ARGUMENT', '不支持的好友牧场任务');
     if (!canSend() || !canVisitFriend()) throw error('RANCH_AUTOMATION_PAUSED', '好友牧场任务暂缓');
     if (unresolved(read())) throw error('RANCH_RESULT_UNCONFIRMED', '上一笔牧场操作待核对');
-    const candidates = await friendCandidates();
+    const { candidates } = await friendCandidates();
     if (!candidates.length) return { outcome: 'no_friends', nextCursor: cursor };
     const { target, nextCursor } = selectRanchFriend(candidates, cursor, [action]);
     if (!target) return { outcome: 'no_target', nextCursor };
@@ -1731,7 +1738,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const action = slot.action;
     const steal = action === 'stealFriend';
     let target;
-    let candidates;
+    let candidates, partial;
+    const turnScope = origin();
     const cursor = state.friendCursors[action];
     let nextCursor = cursor;
     let scouting = false;
@@ -1739,13 +1747,16 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       // A predicted shelf gets its own visit at maturity, even if listing
       // is currently out of quota. visitFriend verifies it before any action.
       if (steal) target = patrol.firstDueTarget(canVisitFriend);
-      else ({ target, nextCursor } = patrol.knownHelpTarget(rosterGids, cursor, canVisitFriend));
+      const pageAt = steal && readRoster.nextPageAt?.();
+      const resumePage = pageAt && pageAt <= wallNow() && now() >= rosterRetryAt;
+      // Consume a fresh signal without a second listing. An unfinished, due
+      // page still progresses even if the head of the list is always busy.
+      if (!target && !resumePage) ({ target, nextCursor } = patrol.knownTarget(rosterGids, cursor, canVisitFriend, steal));
       if (!target) {
         if (steal && now() < rosterRetryAt) return { skipped: true };
-        const pageAt = readRoster.nextPageAt?.();
-        if (steal && rosterGids?.length && !patrol.hasUnknownTimes(rosterGids)
-          && !patrol.hasStealHint() && (!pageAt || pageAt > wallNow())) return { skipped: true };
-        candidates = await friendCandidates(steal && patrol.hasStealHint(), true);
+        if (steal && !resumePage && rosterGids?.length && !patrol.hasUnknownTimes(rosterGids)
+          && !patrol.hasStealHint()) return { skipped: true };
+        ({ candidates, partial } = await friendCandidates(true));
       }
       const latest = read();
       if (!canAutomate() || !canVisitFriend() || unresolved(latest) || latest.automation?.revision !== state.revision)
@@ -1754,14 +1765,22 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         rosterGids = candidates.map(row => row.gid);
         patrol.retain(rosterGids);
         ({ target, nextCursor, scouting } = patrol.select(candidates, cursor, {
-          steal, help: !steal, discover: true, discoveryDue: steal && friendDiscoveryAt <= now(),
+          steal, help: !steal, discover: !partial, discoveryDue: steal && friendDiscoveryAt <= now(),
+          // Empty shelves cannot settle an earlier uncertain cleanup.
+          needsReview: steal ? undefined : gid => latest.friendCleanHolds?.[cleanHoldKey(patrolOwner, gid)],
         }));
       }
       if (!target) {
         noteAutoStatus(slot, candidates.length ? 'no_friend_targets' : 'no_ranch_friends', state.revision);
         return { skipped: true };
       }
+      activePatrolTarget = target.gid;
+      const admitted = () => activePatrolTarget === target.gid && canAutomate() && canVisitFriend(target.gid);
+      const checkTarget = () => {
+        if (!admitted()) throw error('RANCH_AUTOMATION_PAUSED', '好友牧场目标已变化或巡查已暂停');
+      };
       const scan = await visitFriend(target.gid, async scene => {
+        scene.taskAdmission = admitted;
         const friendName = target.name || String(scene.friend.name || '').slice(0, 42);
         if (!steal && friendCleanHeld(scene.friend)) {
           patrol.consume(target.gid, action);
@@ -1778,16 +1797,19 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           state.revision, index, friendName, markOperationNotSent, scene);
         noteAutoStatus(slot, undefined, state.revision);
         return { operation };
-      }, steal ? STEAL_VISIT_CALLS : 7);
+      }, steal ? STEAL_VISIT_CALLS : 7, { beforeEnter: checkTarget, backgroundFriend: true });
       patrol.finishTurn(scouting);
       const next = steal && patrol.firstDueTarget(canVisitFriend);
-      const anotherFriendDue = !!next && next.gid !== target.gid && !scan.sceneRecoveryRequired;
+      const anotherFriendDue = steal && !scan.sceneRecoveryRequired && (next ? next.gid !== target.gid : patrol.hasStealHint(target.gid));
       if (!scan.operation) return { skipped: true, anotherFriendDue, sceneRecoveryRequired: scan.sceneRecoveryRequired };
       const result = { ...scan.operation, results: [scan.operation], anotherFriendDue, sceneRecoveryRequired: scan.sceneRecoveryRequired };
       if (steal) scheduleProductSale(state.revision, result);
       return result;
     } catch (failure) {
-      if (failure.code === 'RANCH_AUTOMATION_PAUSED') throw failure;
+      if (failure.code === 'RANCH_AUTOMATION_PAUSED' || failure.code === 'RANCH_SESSION_CHANGED') {
+        nextCursor = cursor;
+        throw failure;
+      }
       const reason = failure.code === 'RANCH_FRIEND_UNAVAILABLE' ? 'friend_unavailable' : AUTO_SCAN_REASONS[failure.code]
         || (failure.isGovernedRejection ? 'request_budget' : 'read_failed');
       const deferred = ['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason);
@@ -1803,8 +1825,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (reason === 'friend_unavailable') return { skipped: true };
       throw failure;
     } finally {
+      activePatrolTarget = undefined;
       const latest = read();
-      if (latest.automation?.revision === state.revision) {
+      if (latest.automation?.revision === state.revision && network.isConnected() && origin() === turnScope) {
         // Only the ranch steal turn consumes its own discovery deadline.
         if (steal && friendRetryAt <= now() && friendDiscoveryAt <= now())
           friendDiscoveryAt = now() + rediscoveryDelay();

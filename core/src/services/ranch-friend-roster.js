@@ -23,6 +23,14 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     const { body } = await network.sendMsgAsync(FRIEND_SERVICE, method, req.encode(payload).finish(), 2500);
     return extractReplyFriends(rep.decode(body));
   }
+  // The transport remains authoritative. Check its remaining roster allowance
+  // before changing scene, so a long scan can sleep through the full window.
+  function pageAllowance() {
+    const profile = network.getRequestProfile?.();
+    const lane = profile?.rosterReads?.ranch;
+    if (!Number.isFinite(lane?.limit) || profile.enabled === false) return { remaining: Infinity, retryAt: 0 };
+    return { remaining: Math.max(0, lane.limit - (lane.count || 0) - (lane.pending || 0)), retryAt: lane.retryAt || 0 };
+  }
   function result(work, partial) {
     const stamp = now();
     // A long scan can outlive its first action hints. Keep those observations
@@ -33,7 +41,9 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
   }
   function report(work, roster) {
     try {
-      onRead?.({ checked: work.ids.length ? work.offset : roster.friends.length, total: work.ids.length || roster.friends.length,
+      const total = roster.friends.length;
+      const pending = work.ids.slice(work.offset).filter(gid => work.rows.has(gid)).length;
+      onRead?.({ checked: total - pending, total,
         canSteal: roster.friends.filter(row => (row.ranchSummary || row.scannedRanchSummary)?.canSteal).length,
         canHelp: roster.friends.filter(row => (row.ranchSummary || row.scannedRanchSummary)?.canHelp).length, complete: !roster.partial });
     } catch { /* Logging does not change scan progress. */ }
@@ -63,30 +73,57 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     }
     do {
       check();
+      const available = pageAllowance();
+      if (!available.remaining) {
+        const retryAt = Math.max(nextRosterPageAt(now()), available.retryAt);
+        if (incremental && work.listed) {
+          work.nextAt = retryAt;
+          return result(work, true);
+        }
+        throw Object.assign(new Error('牧场名单额度已用完，等待下次核对'), {
+          isGovernedRejection: true, governedReason: 'budget_method', governedRetryAt: retryAt,
+        });
+      }
+      const pagesLeft = Math.ceil((work.ids.length - work.offset) / BATCH_SIZE);
+      const wanted = work.listed ? Math.min(AUTO_BATCHES_PER_TURN, pagesLeft) : AUTO_BATCHES_PER_TURN + 1;
+      const allowance = Math.min(qq ? wanted : 1, available.remaining);
+      // Budget one scene entry and two possible restoration attempts separately.
       const lease = await network.withRanchScene(async ({ assertCurrent }) => {
         let calls = 0;
         if (!work.listed) {
           const seeds = qq ? knownFriends() : [];
           let rows;
-          try { rows = await request('GetAll', {}); }
+          try { rows = work.syncPending ? [] : await request('GetAll', {}); }
           catch (failure) {
             // Some QQ gateways only implement the newer per-GID request.
             if (!qq || failure.isServerBusinessError !== true || (!seeds.length
               && !/method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口/i.test(failure.message))) throw failure;
             rows = [];
           }
-          calls++;
-          if (qq && !rows.length && !seeds.length) { rows = await request('SyncAll', { open_ids: [] }); calls++; }
+          if (!work.syncPending) calls++;
           assertCurrent(); check();
+          if (qq && !rows.length && !seeds.length) {
+            work.syncPending = true;
+            if (calls === allowance) return {};
+            rows = await request('SyncAll', { open_ids: [] });
+            calls++;
+            assertCurrent(); check();
+          }
+          work.syncPending = false;
           const listedIds = new Set(rows.map(friend => gidOf(friend.gid)));
           work.knownOnly = qq && (!listedIds.size || seeds.some(row => !listedIds.has(gidOf(row.gid))));
           merge(seeds);
           merge(rows);
-          if (qq) work.ids = [...work.rows.keys()];
+          // A present BigFarmStatus (even an empty proto3 message) already
+          // answers both questions. Only page the gaps in this scene's reply.
+          if (qq) {
+            const covered = new Set(rows.filter(row => row.big_farm_status).map(row => gidOf(row.gid)));
+            work.ids = [...work.rows.keys()].filter(gid => !covered.has(gid));
+          }
           work.listed = true;
         }
         let pages = 0;
-        while (work.offset < work.ids.length && calls < 4 && pages < AUTO_BATCHES_PER_TURN) {
+        while (work.offset < work.ids.length && calls < allowance && pages < AUTO_BATCHES_PER_TURN) {
           const page = work.ids.slice(work.offset, work.offset + BATCH_SIZE);
           const gids = page.filter(gid => !work.removed.has(gid));
           if (!gids.length) { work.offset += page.length; continue; }
@@ -98,14 +135,14 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           calls++;
         }
         return {};
-      }, { maxCalls: qq ? 6 : 4 });
+      }, { maxCalls: allowance + 3, backgroundFriend: incremental });
       check();
       if (lease.sceneRecoveryRequired) throw Object.assign(new Error('正在恢复农场场景，请稍后刷新好友列表'), { code: 'RANCH_SCENE_RECOVERING' });
       if (incremental && work.offset < work.ids.length) {
-        work.nextAt = nextRosterPageAt(now());
+        work.nextAt = Math.max(nextRosterPageAt(now()), pageAllowance().retryAt);
         return report(work, result(work, true));
       }
-    } while (work.offset < work.ids.length);
+    } while (work.syncPending || work.offset < work.ids.length);
     saved = { scope, roster: result(work, false), at: now() };
     progress = undefined;
     return report(work, saved.roster);

@@ -85,9 +85,9 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
         && (hint.changedAt > visit.wallAt || at >= visit.revisitAt)));
   }
 
-  function hasStealHint() {
+  function hasStealHint(except) {
     const at = now(); const local = wallNow();
-    for (const gid of hints.keys()) if (stealSignaled(gid, at, local)) return true;
+    for (const gid of hints.keys()) if (gid !== except && stealSignaled(gid, at, local)) return true;
     return false;
   }
 
@@ -189,19 +189,18 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
     let target;
     for (const [gid, visit] of visits) {
       const due = stealAt(visit, delay);
+      if (due > at || due >= earliest) continue;
       if (!allowed(gid)) {
         visits.delete(gid);
         continue;
       }
-      if (due <= at && due < earliest) {
-        earliest = due;
-        target = { gid, name: visit.name || gid };
-      }
+      earliest = due;
+      target = { gid, name: visit.name || gid };
     }
     return target;
   }
 
-  function select(candidates, cursor, { steal, help, discover, discoveryDue }) {
+  function select(candidates, cursor, { steal, help, discover, discoveryDue, allowed, needsReview }) {
     noteHints(candidates);
     const at = now();
     const local = wallNow();
@@ -216,15 +215,20 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
       const age = local - hint?.observedAt;
       const fresh = age >= 0 && age <= SUMMARY_MAX_AGE_MS && (!visit || hint.observedAt > visit.wallAt);
       const due = stealAt(visit, delay);
-      const signaled = (help && (fresh ? hint.canHelp : detailSummary(row.gid, hint?.observedAt)?.canHelp))
-        || (steal && stealSignaled(row.gid, at, local));
-      const scout = discover && (!visit || (at > visit.checkedAt && (!steal || (!Number.isFinite(due) && (discoveryDue || at >= visit.revisitAt)))));
+      const evidence = fresh ? hint : detailSummary(row.gid, hint?.observedAt);
+      const signaled = (help && evidence?.canHelp) || (steal && stealSignaled(row.gid, at, local));
+      // A negative summary is useful too. Never spend a blind visit on it.
+      // Actual shelf deadlines still outrank the hint, even during pagination.
+      const empty = (help && evidence?.canHelp === false) || (steal && evidence?.canSteal === false);
+      const revisit = visit && at > visit.checkedAt && (!steal
+        || (!Number.isFinite(due) && (discoveryDue || at >= visit.revisitAt)));
+      const scout = discover && (!empty || needsReview?.(row.gid)) && (!visit || revisit);
       let rank;
       if (steal && due <= at) rank = 0;
       else if (signaled) rank = targetedTurns < 3 ? 1 : 2;
       else if (scout) rank = targetedTurns < 3 ? 2 : 1;
       else continue;
-      if (rank < bestRank) {
+      if (rank < bestRank && (!allowed || allowed(row.gid))) {
         bestRank = rank;
         selected = { target: row, nextCursor: (index + 1) % candidates.length, scouting: scout && !signaled && rank !== 0 };
         if (rank === 0) break;
@@ -266,13 +270,13 @@ function createFriendPatrol({ now, wallNow, stealDelay, rediscoveryDelay }) {
         wallAt: 0, shelves: new Map(), canHelp: false });
     }
   }
-  function knownHelpTarget(gids, cursor, allowed) {
-    // The help cursor belongs to the roster. Individual visits can supply
-    // evidence but cannot define a smaller rotation before the list is read.
-    const rows = (gids || []).filter(allowed).map(gid => ({ gid }));
-    return select(rows, cursor, { help: true, discover: false });
+  function knownTarget(gids, cursor, allowed, steal) {
+    // The cursor belongs to this ranch roster. A single detail read cannot
+    // redefine the rotation, and a hint never authorizes a write on its own.
+    const rows = (gids || []).map(gid => ({ gid }));
+    return select(rows, cursor, { steal, help: !steal, discover: false, allowed });
   }
-  return { observe, consume, unavailable, remove, retain, select, detailSummary, knownHelpTarget, noteHints, hasStealHint, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
+  return { observe, consume, unavailable, remove, retain, select, detailSummary, knownTarget, noteHints, hasStealHint, finishTurn, nextStealAt, firstDueTarget, hasUnknownTimes, upcoming, eligibleShelf, transitions, reset };
 }
 
 module.exports = { SUMMARY_MAX_AGE_MS, ranchSummary, ownDeadline, nextHarvestAt, createFriendPatrol };

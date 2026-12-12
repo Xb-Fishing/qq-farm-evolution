@@ -40,10 +40,18 @@ function createGameSceneCoordinator(options) {
   }
   const localError = () => sceneError('RANCH_SCENE_RECOVERING', '正在恢复农场场景，请稍后刷新；已发送操作不会自动重放');
   function save(value) { options.save?.({ version: 1, identity: connection, scene: value, updatedAt: now() }); }
-  function profileAllows(calls, sceneCalls = 2) {
+  function profileAllows(calls, sceneCalls, backgroundFriend) {
     const profile = options.profile?.();
     if (profile?.policySupported === true && profile.enabled === false) return true;
     if (!profile || !Number.isFinite(profile.totalLimit) || !Number.isFinite(profile.windowCount)) return false;
+    if (backgroundFriend && Number.isFinite(profile.friendLimit) && Number.isFinite(profile.friendCount)) {
+      // The total cap scales with roster size. The shared friend cap does not.
+      // Reserve a short visit for other work, including in-flight roster pages.
+      const pending = Object.values(profile.rosterReads || {}).reduce((n, lane) => n + (lane.pending || 0), 0);
+      const reserve = Math.min(8, Math.floor(profile.friendLimit / 4));
+      const needed = Math.min(profile.friendLimit, calls - sceneCalls + reserve);
+      if (profile.friendCount + pending + needed > profile.friendLimit) return false;
+    }
     const top = profile.top || [];
     const found = top.find(item => item.method === `${SCENE_SERVICE}.${SCENE_METHOD}`);
     const used = found ? found.count : top.length < 12 ? 0 : Math.floor(profile.windowCount / 13);
@@ -135,7 +143,9 @@ function createGameSceneCoordinator(options) {
     if (scene !== 1) { scheduleRecovery(); throw localError(); }
     const maxCalls = Math.min(10, Math.max(4, Number(config.maxCalls) || 7));
     if (options.priority?.(totalMs + 10000)) throw sceneError('RANCH_FARM_PRIORITY', '农场收获或好友抢收优先，请稍后重试');
-    if (!profileAllows(maxCalls, 3)) throw sceneError('RANCH_BUDGET_BUSY', '本轮请求预算不足，已为农场与场景恢复保留额度');
+    if (config.backgroundFriend && ordinary.size)
+      throw sceneError('RANCH_FARM_BUSY', '农场请求尚未完成，好友牧场稍后继续');
+    if (!profileAllows(maxCalls, 3, config.backgroundFriend)) throw sceneError('RANCH_BUDGET_BUSY', '本轮请求预算不足，已为农场与场景恢复保留额度');
     let release;
     const active = { identity: Object.freeze({ ...current }), live: true, calls: 0, maxCalls, deadline: now() + totalMs,
       yieldRequested: false, released: new Promise(resolve => { release = resolve; }) };

@@ -435,3 +435,36 @@ test('a farm summary already in progress prevents a manual ranch scene before an
     assert.equal(scene.snapshot().scene, 1);
   } finally { setFarmStealRunningProbe(undefined); }
 });
+
+test('牧场后台名单和好友访问额度不足时在切场景前退让，保留农场可用请求', async () => {
+  const profile = { totalLimit: 180, perMethodLimit: 30, windowCount: 70, friendCount: 68, friendLimit: 80,
+    rosterReads: { farm: { pending: 1 }, ranch: { pending: 0 } } };
+  const f = fixture({ profile: () => profile });
+  const action = () => f.scene.run(async () => ({}), { maxCalls: 8, backgroundFriend: true });
+  await assert.rejects(action(), { code: 'RANCH_BUDGET_BUSY' });
+  assert.deepEqual(f.calls, []);
+  profile.friendCount = 66;
+  await action();
+  assert.deepEqual(f.calls.map(call => call.id), [2, 1]);
+  Object.assign(profile, { friendCount: 80, enabled: false, policySupported: true });
+  await action();
+  assert.deepEqual(f.calls.map(call => call.id), [2, 1, 2, 1]);
+});
+
+test('农场已有在途调用，后台牧场不占用连接排队，下一次可正常切场景', async () => {
+  const f = fixture();
+  const gate = deferred();
+  f.handler(async (_, m) => m === 'GetAll' ? gate.promise : {});
+  const start = () => f.scene.run(async () => ({}), { maxCalls: 6, backgroundFriend: true });
+  const farm = f.scene.send('gamepb.friendpb.FriendService', 'GetAll', Buffer.alloc(0), 1000);
+  const turn = start();
+  turn.catch(() => {});
+  await tick();
+  const busy = f.scene.snapshot().busy;
+  gate.resolve({});
+  await farm;
+  await assert.rejects(turn, { code: 'RANCH_FARM_BUSY' });
+  assert.equal(busy, false);
+  await start();
+  assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll', 2, 1]);
+});

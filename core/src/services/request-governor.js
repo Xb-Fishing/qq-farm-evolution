@@ -299,11 +299,14 @@ function getRequestProfile(now = Date.now()) {
         effectiveFriendLimit: watchModeActive(now) ? Math.floor(policy.friend60s * 1.5) : policy.friend60s,
         friendCount: windowEvents.filter(e => e.friend).length,
         perMethodLimit: policy.method60s,
-        rosterReads: Object.fromEntries(['farm', 'ranch'].map(lane => [lane, {
-            count: windowEvents.filter(e => e.rosterLane === lane).length,
-            pending: [...pendingRosterReads].filter(e => e.rosterLane === lane).length,
-            limit: rosterLimit(lane),
-        }])),
+        rosterReads: Object.fromEntries(['farm', 'ranch'].map(lane => {
+            const sent = windowEvents.filter(e => e.rosterLane === lane);
+            const pending = [...pendingRosterReads].filter(e => e.rosterLane === lane).length;
+            const limit = rosterLimit(lane);
+            const index = sent.length + pending - limit;
+            const retryAt = index < 0 ? 0 : (sent[index] ? sent[index].at + WINDOW_MS + 1 : now + 3000);
+            return [lane, { count: sent.length, pending, limit, retryAt }];
+        })),
         watchModeActive: watchModeActive(now),
         contentionModeActive: contentionModeActive(now),
         watchModeBoost: WATCHMODE_BOOST,

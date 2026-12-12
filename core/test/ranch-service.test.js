@@ -3441,3 +3441,101 @@ for (const fromBag of [true, false]) {
     }
   });
 }
+
+test('500 人的全局牧场摘要只访问有货目标，读回货架后再采摘，清理不空跑', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.realScene = true;
+  f.friendRoster = Array.from({ length: 500 }, (_, i) => ({ gid: String(10001 + i) }));
+  f.friendHosts.push('10499', '10500');
+  await setOnlyAutomation(f, { friendSteal: true, friendClean: true });
+  for (const row of f.friendRoster) row.ranchSummary = { canSteal: Number(row.gid) >= 10499, canHelp: false, observedAt: f.time() };
+  await f.service.getFriends();
+  f.rosterError = new Error('不应重新读取已有全局摘要');
+  f.friendRanches.push({ ranch_inst_id: '51', shelves: [
+    { slot_index: 0, can_steal: true, lots: [{ item_id: '1060001', can_steal: true, remain_num: '2' }] },
+  ] });
+  const first = await f.service.automate('steal');
+  assert.equal(first.data?.friendGid, '10499', first.error);
+  assert.equal(first.data.anotherFriendDue, true);
+  f.friendRanches[0].shelves = [];
+  assert.equal((await f.service.automate('steal')).data?.skipped, true);
+  assert.deepEqual(f.friendVisits, ['10499', '10500']);
+  f.rosterError = null;
+  assert.equal((await f.service.automate('help')).data?.skipped, true);
+  assert.equal((await f.service.automate('steal')).data?.skipped, true);
+  assert.deepEqual(f.friendVisits, ['10499', '10500']);
+  assert.equal(f.calls.filter(name => name === 'GetRanchDetail').length, 2);
+  assert.equal(f.calls.filter(name => name === 'StealProduce').length, 1);
+  assert.equal(f.writes, 1);
+});
+
+test('明确空货不逐人进门，缺失摘要只在名单补齐后抽查，过期摘要不阻止重查', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  await setOnlyAutomation(f, { friendSteal: true, friendClean: true });
+  const row = { gid: '73', ranchSummary: { canSteal: false, canHelp: false, observedAt: f.time() } };
+  f.friendRoster = [row];
+  await f.service.automate('steal');
+  await f.service.automate('help');
+  assert.deepEqual(f.friendVisits, []);
+  f.friendRoster = { friends: [{ gid: '73' }, { gid: '74' }], partial: true };
+  f.friendHosts.push('74');
+  f.advance(91000);
+  await f.service.automate('steal');
+  await f.service.automate('help');
+  assert.deepEqual(f.friendVisits, []);
+  f.friendRoster = [row, { gid: '74' }];
+  await f.service.automate('steal');
+  assert.deepEqual(f.friendVisits, ['73']);
+  assert.equal(f.writes, 0);
+});
+
+test('名单额度用完后仍能处理新收到的采摘摘要，删除、黑名单与换连接立即生效', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.friendHosts.push('74', '75', '76');
+  await setOnlyAutomation(f, { friendSteal: true });
+  f.rosterError = Object.assign(new Error('名单暂缓'), {
+    governedReason: 'budget_method', isGovernedRejection: true, governedRetryAt: f.time() + 60001,
+  });
+  await f.service.automate('steal');
+  const gids = [73, 74, 75, 76];
+  f.service.observeRoster({ gids, at: f.time(), ranchSummaries: Object.fromEntries(gids.map(gid => [gid, { canSteal: true }])) });
+  f.service.removeFriend('73');
+  f.blockedFriends.push('74');
+  assert.equal(f.service.schedule().stealAt, f.time());
+  await f.service.automate('steal');
+  assert.deepEqual(f.friendVisits, ['75']);
+  f.reconnect();
+  await f.service.automate('steal');
+  assert.deepEqual(f.friendVisits, ['75']);
+  assert.equal(f.writes, 0);
+});
+
+test('全局目标在切场景、进门或货架读取时失效，立即停止后续请求并归还原场景', async () => {
+  for (const [stage, response] of [['PlayerSceneLogin', 'remove'], ['EnterHomestead', 'block'], ['GetRanchDetail', 'remove']]) {
+    const f = fixture();
+    f.realScene = true;
+    f.wallNow = f.time;
+    await setOnlyAutomation(f, { friendSteal: true });
+    f.friendRoster.push({ gid: '73', ranchSummary: { canSteal: true, observedAt: f.time() } });
+    await f.service.getFriends();
+    f.friendRanches.push({ ranch_inst_id: '51', shelves: [
+      { slot_index: 0, can_steal: true, lots: [{ item_id: '1060001', can_steal: true, remain_num: '2' }] },
+    ] });
+    f.onRead = method => {
+      if (method !== stage) return;
+      f.onRead = undefined;
+      if (response === 'remove') f.service.removeFriend('73');
+      else f.blockedFriends.push('73');
+    };
+    const result = await f.service.automate('steal');
+    assert.equal(result.code, 'RANCH_AUTOMATION_PAUSED', stage);
+    if (stage === 'PlayerSceneLogin') assert.deepEqual(f.friendVisits, []);
+    if (stage !== 'GetRanchDetail') assert.ok(!f.calls.includes('GetRanchDetail'));
+    assert.equal(f.writes, 0);
+    assert.equal(f.scene.snapshot().scene, 1);
+    if (response === 'remove') assert.equal(f.service.schedule().knownStealAt, Infinity);
+  }
+});

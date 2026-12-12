@@ -1,6 +1,9 @@
 'use strict';
-const test = require('node:test'), assert = require('node:assert/strict');
-const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
 const prefix = path.resolve(fs.realpathSync(os.tmpdir()), 'farm-request-policy-');
 assert.equal(path.dirname(prefix), fs.realpathSync(os.tmpdir()));
 const root = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = root;
@@ -136,7 +139,7 @@ test('farm and ranch roster reads reserve separate shares at the physical transp
   }
   assert.equal(admit('ranch').retryAt, at + 60001);
   assert.deepEqual(governor.getRequestProfile(at).rosterReads, {
-    farm: { count: 0, pending: 1, limit: 15 }, ranch: { count: 15, pending: 0, limit: 15 },
+    farm: { count: 0, pending: 1, limit: 15, retryAt: 0 }, ranch: { count: 15, pending: 0, limit: 15, retryAt: at + 60001 },
   });
   farm.release();
   assert.equal(admit('ranch', at + 60001).allowed, true);

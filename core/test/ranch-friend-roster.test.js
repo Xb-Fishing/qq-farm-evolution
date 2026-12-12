@@ -229,3 +229,137 @@ test('牧场缓存和进行中的查询只移除已确认删除的好友，新�
   assert.equal(reads, 2);
   assert.deepEqual(ids(await get(false, true)), ['11', '22', '33']);
 });
+
+for (const size of [300, 500]) {
+  test(`牧场独立读取 ${size} 人完整摘要，清理和采摘共用一次名单，不再逐批重读`, async () => {
+    const ids = Array.from({ length: size }, (_, index) => String(20000 + index));
+    const { types } = proto;
+    const calls = [];
+    const reports = [];
+    const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'session', knownFriends: () => [],
+      onRead: r => reports.push(r),
+      network: { getUserState: () => ({ gid: '7' }), withRanchScene: fn => fn({ assertCurrent() {} }),
+        async sendMsgAsync(_, method, body) {
+          calls.push(method);
+          const request = (method === 'GetAll' ? types.GetAllFriendsRequest : types.GetGameFriendsRequest).decode(body);
+          assert.equal(request.global_scene_id, 2);
+          const rows = (request.gids?.map(String) || ids).map(gid => ({ gid,
+            big_farm_status: gid === ids.at(-1) ? { steal_lot_count: 1 } : gid === ids.at(-2) ? { help_count: 3 } : {} }));
+          return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({ game_friends: rows })).finish() };
+        } },
+    });
+    const [steal, help] = await Promise.all([get(false, false, true), get(false, false, true)]);
+    assert.equal(steal, help);
+    assert.deepEqual(calls, ['GetAll']);
+    assert.equal(get.nextPageAt(), 0);
+    assert.equal(steal.friends.length, size);
+    assert.equal(steal.friends.at(-1).ranchSummary.canSteal, true);
+    assert.equal(help.friends.at(-2).ranchSummary.canHelp, true);
+    assert.deepEqual(reports, [{ checked: size, total: size, canSteal: 1, canHelp: 1, complete: true }]);
+  });
+}
+
+test('500 人中只补查缺少牧场摘要的好友，保留分页进度和大整数身份', async () => {
+  const ids = Array.from({ length: 500 }, (_, i) => String(9007199254741120n + BigInt(i)));
+  const gaps = ids.filter((_, index) => index % 4 === 1);
+  const calls = [];
+  const reports = [];
+  const { types } = proto;
+  let now = 1800000000000;
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'session', now: () => now,
+    knownFriends: () => ids.map(gid => ({ gid })), onRead: r => reports.push(r),
+    network: { getUserState: () => ({ gid: '7' }), withRanchScene: fn => fn({ assertCurrent() {} }),
+      async sendMsgAsync(_, method, body) {
+        const page = method === 'GetGameFriends' ? types.GetGameFriendsRequest.decode(body).gids.map(String) : null;
+        if (page) calls.push(page);
+        const rows = (page || ids).map(gid => ({ gid, ...(page || !gaps.includes(gid)
+          ? { big_farm_status: { can_steal: gid === gaps.at(-1) || gid === ids[0] } } : {}) }));
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({ game_friends: rows })).finish() };
+      } },
+  });
+  const first = await get(false, false, true);
+  assert.equal(first.partial, true);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(reports[0], { checked: 480, total: 500, canSteal: 1, canHelp: 0, complete: false });
+  now = get.nextPageAt();
+  const full = await get(false, false, true);
+  assert.deepEqual(calls.flat(), gaps);
+  assert.equal(full.friends.filter(row => row.ranchSummary?.canSteal).length, 2);
+  assert.deepEqual(reports[1], { checked: 500, total: 500, canSteal: 2, canHelp: 0, complete: true });
+});
+
+test('500 人没有初始摘要时沿用真实场景和每分钟额度，保留第 491 人断点', async t => {
+  const governor = require('../src/services/request-governor');
+  const { createGameSceneCoordinator } = require('../src/runtime/game-scene-coordinator');
+  governor.resetForTest();
+  t.after(() => governor.resetForTest());
+  governor.configurePolicy({ enabled: true, total60s: 80, method60s: 30, friend60s: 80 });
+  governor.setRosterSize(500);
+  let now = 1800000000000;
+  const ids = Array.from({ length: 500 }, (_, i) => String(41000 + i));
+  const { types } = proto;
+  const queried = [];
+  let switches = 0;
+  const profile = () => governor.getRequestProfile(now);
+  const scene = createGameSceneCoordinator({
+    now: () => now, identity: () => ({ key: 'qq', connected: true, level: 30, revision: 1 }), profile,
+    encodeScene: id => id, decodeScene: id => ({ global_scene_id: id, farm_scene_ext_data: [1], big_farm_scene_ext_data: [2] }),
+    async send(service, method, body) {
+      const lane = governor.getRosterReadLane(service, method, body);
+      const options = { friend: !!lane, rosterLane: lane };
+      assert.equal(governor.checkRequest(service, method, now, options).allowed, true, method);
+      governor.recordSent(service, method, true, now, options);
+      if (method === 'PlayerSceneLogin') { switches++; return { body }; }
+      const page = method === 'GetAll' ? null : types.GetGameFriendsRequest.decode(body).gids.map(String);
+      if (page) queried.push(...page);
+      const rows = (page || ids).map(gid => ({ gid, ...(page && { big_farm_status: { can_steal: gid === ids.at(-1) } }) }));
+      return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({ game_friends: rows })).finish() };
+    },
+  });
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'qq', now: () => now,
+    knownFriends: () => [], network: { getUserState: () => ({ gid: 7 }), getRequestProfile: profile,
+      withRanchScene: scene.run, sendMsgAsync: scene.send } });
+  const started = now;
+  for (let turn = 0; turn < 5; turn++) {
+    assert.equal((await get(false, false, true)).partial, true);
+    assert.equal(scene.snapshot().scene, 1);
+    if (turn < 4) now = get.nextPageAt();
+  }
+  assert.equal(queried.length, 490);
+  assert.equal(profile().rosterReads.ranch.count, 15);
+  assert.equal(get.nextPageAt(), started + 60001);
+  now = get.nextPageAt() - 1;
+  await get(false, false, true);
+  assert.equal(switches, 10);
+  now++;
+  const completed = await get(false, false, true);
+  assert.equal(completed.partial, undefined);
+  assert.equal(completed.friends.at(-1).ranchSummary.canSteal, true);
+  assert.deepEqual(queried, ids);
+  assert.equal(switches, 12);
+  assert.equal(profile().droppedTotal, 0);
+});
+
+test('单次名单额度的 QQ 兼容入口可以从 SyncAll 继续，不会无限重发 GetAll', async () => {
+  const { types } = proto;
+  const methods = [];
+  let now = 1800000000000;
+  let until = 0;
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'qq', now: () => now,
+    knownFriends: () => [], network: { getUserState: () => ({ gid: 7 }),
+      getRequestProfile: () => ({ enabled: true, rosterReads: { ranch: { limit: 1, count: Number(until > now), pending: 0, retryAt: until } } }),
+      withRanchScene: fn => fn({ assertCurrent() {} }),
+      async sendMsgAsync(_, method) {
+        methods.push(method);
+        until = now + 60001;
+        const type = method === 'GetAll' ? types.GetAllFriendsReply : types.SyncAllFriendsReply;
+        const rows = method === 'GetAll' ? [] : [{ gid: '55', big_farm_status: { can_help: true } }];
+        return { body: type.encode(type.fromObject({ game_friends: rows })).finish() };
+      } } });
+  await assert.rejects(get(false, false, true), { governedReason: 'budget_method' });
+  assert.equal(get.nextPageAt(), until);
+  now = until;
+  const full = await get(false, false, true);
+  assert.equal(full.friends[0].ranchSummary.canHelp, true);
+  assert.deepEqual(methods, ['GetAll', 'SyncAll']);
+});

@@ -118,7 +118,9 @@ test('history and compaction are bounded and preserve the newest records', () =>
 test('an unsafe history target cannot change an outside file or stop runtime log delivery', () => {
     const directory = fixture('unsafe-target');
     const outside = path.resolve(root, 'outside-fixture.txt'); assert.equal(path.dirname(outside), root);
-    fs.writeFileSync(outside, 'keep outside fixture', { mode: 0o640 });
+    fs.writeFileSync(outside, 'keep outside fixture');
+    // The test verifies an unchanged mode, including when the launcher masks group access.
+    fs.chmodSync(outside, 0o640);
     fs.symlinkSync(outside, path.join(directory, FILENAME));
     const first = state();
     assert.doesNotThrow(() => first.log('系统', 'still visible', { accountId: 'synthetic-one' }));
