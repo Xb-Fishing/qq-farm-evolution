@@ -317,8 +317,18 @@ async function checkQR(uuid, owner) {
         wxSessions.delete(sessionId);
         return { Success: false, Message: '二维码已过期，请重新获取' };
     }
+    if (!entry.checkPromise) {
+        entry.checkPromise = checkSession(sessionId, entry).finally(() => {
+            entry.checkPromise = null;
+        });
+    }
+    return entry.checkPromise;
+}
+async function checkSession(sessionId, entry) {
+    const expired = () => wxSessions.get(sessionId) !== entry || Date.now() - entry.createdAt > WX_SESSION_TTL_MS;
     try {
-        const status = await wxLogin.poll(entry.session);
+        const status = entry.confirmed ? 'authorized' : await wxLogin.poll(entry.session);
+        if (expired()) return { Success: false, Message: '二维码已过期，请重新获取' };
         switch (status) {
             case 'waiting':
                 // 等待扫码
@@ -353,6 +363,7 @@ async function checkQR(uuid, owner) {
                     }
                     try {
                         await entry.confirmPromise;
+                        if (expired()) return { Success: false, Message: '二维码已过期，请重新获取' };
                         entry.confirmed = true;
                     }
                     catch (error) {
@@ -371,6 +382,7 @@ async function checkQR(uuid, owner) {
                 };
             }
             case 'cancelled':
+                wxSessions.delete(sessionId);
                 return { Success: false, Message: '用户取消扫码' };
             case 'expired':
                 wxSessions.delete(sessionId);
@@ -381,6 +393,11 @@ async function checkQR(uuid, owner) {
     }
     catch (error) {
         if (error?.wxStage === 'oauth_callback') {
+            logger.warn('微信授权兑换未完成', {
+                stage: 'oauth_callback',
+                status: Number.isInteger(error.wxCode) ? error.wxCode : null,
+                upstreamCode: Number.isInteger(error.upstreamCode) ? error.upstreamCode : null,
+            });
             wxLogin.destroy(entry.session);
             wxSessions.delete(sessionId);
         }

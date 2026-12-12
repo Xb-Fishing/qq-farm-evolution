@@ -48,7 +48,7 @@ test('扫码 confirm 缓冲阶段临时失败重试不重放 OAuth，成功后�
     return buffers === 1 ? reply({}, 503)
       : reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['fixture-buffer'] } } } });
   });
-  const session = { cookies: new Map(), oauthCode: 'fixture-oauth' };
+  const session = { guid: 'a'.repeat(32), cookies: new Map(), oauthCode: 'fixture-oauth' };
   await assert.rejects(svc.confirm(session), /HTTP 503/);
   assert.equal(session.oauthCallbackComplete, true);
   const result = await svc.confirm(session);
@@ -61,8 +61,8 @@ test('扫码 confirm 缓冲阶段临时失败重试不重放 OAuth，成功后�
 test('OAuth 回调结果未知时不得重复消费一次性 code', async () => {
   let calls = 0;
   const svc = service(async () => { calls += 1; throw new Error('fixture transport timeout'); });
-  const session = { cookies: new Map(), oauthCode: 'fixture-oauth' };
-  await assert.rejects(svc.confirm(session), /timeout/);
+  const session = { guid: 'a'.repeat(32), cookies: new Map(), oauthCode: 'fixture-oauth' };
+  await assert.rejects(svc.confirm(session), /网络异常/);
   await assert.rejects(svc.confirm(session), /重新获取二维码/);
   assert.equal(calls, 1);
 });
@@ -73,7 +73,7 @@ test('OAuth 回调在 302 已设置凭据时直接换取缓冲，不访问会返
     const { pathname } = new URL(url);
     calls.push(pathname);
     if (pathname.endsWith('/pcyyb_oauth')) {
-      assert.equal(options.headers.has('Cookie'), false);
+      assert.equal(options.headers.get('Cookie'), `guid=${'a'.repeat(32)}`);
       const response = reply({}, 302, ['openid=fixture-openid', 'accesstoken=fixture-access']);
       response.headers.set('Location', '/forbidden');
       return response;
@@ -82,7 +82,7 @@ test('OAuth 回调在 302 已设置凭据时直接换取缓冲，不访问会返
     assert.match(options.headers.get('Cookie'), /openid=fixture-openid/);
     return reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['fixture-buffer'] } } } });
   });
-  const session = { cookies: new Map(), oauthCode: 'fixture-oauth' };
+  const session = { guid: 'a'.repeat(32), cookies: new Map(), oauthCode: 'fixture-oauth' };
   assert.deepEqual({ ...await svc.confirm(session) }, { openid: 'fixture-openid', loginBuffer: 'fixture-buffer' });
   assert.deepEqual(calls, ['/pc_yyb/pcyyb_oauth', '/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth']);
 });
@@ -95,7 +95,7 @@ test('真正拒绝或缺少新凭据的 OAuth 回调不会发送换缓冲请求'
       return reply({ msg: 'fixture-private-upstream' }, status, status === 403
         ? ['openid=fixture-openid', 'accesstoken=fixture-access'] : []);
     });
-    const session = { cookies: new Map([['openid', 'stale'], ['accesstoken', 'stale']]), oauthCode: 'fixture-oauth' };
+    const session = { guid: 'a'.repeat(32), cookies: new Map([['openid', 'stale'], ['accesstoken', 'stale']]), oauthCode: 'fixture-oauth' };
     await assert.rejects(svc.confirm(session), error => error.wxStage === 'oauth_callback'
       && error.wxCode === status && /重新获取二维码/.test(error.message) && !error.message.includes('fixture-private'));
     await assert.rejects(svc.confirm(session), /重新获取二维码/);
@@ -574,3 +574,111 @@ for (const failure of ['fork start IPC', 'fork config IPC', 'fork exit unconfirm
     else assert.ok(f.workers['1']);
   });
 }
+
+test('每次扫码先注册独立会话，收到响应后关闭，断线、超时与迟到响应都不放行', async () => {
+  const { registerQrSession } = require('../src/services/wx-login/qr-registration');
+  const ids = new Set();
+  for (const event of ['pong', 'pong', 'close', 'error', 'timeout', 'early']) {
+    const socket = new EventEmitter();
+    let sent;
+    let stops = 0;
+    socket.terminate = () => { stops++; };
+    socket.ping = (body) => { sent = JSON.parse(body); };
+    const next = registerQrSession({ connect(url) {
+      assert.equal(new URL(url).hostname, 'yybadaccessuse.3g.qq.com');
+      return socket;
+    }, timeoutMs: event === 'timeout' ? 8 : 1000 });
+    if (event === 'early') socket.emit('pong');
+    socket.emit('open');
+    if (event !== 'timeout' && event !== 'early') socket.emit(event);
+    if (event === 'pong') {
+      const id = await next;
+      assert.match(id, /^[a-f0-9]{32}$/);
+      assert.deepEqual(sent, { guid: id, type: 2 });
+      ids.add(id);
+    } else {
+      await assert.rejects(next, error => error.wxStage === 'qr_registration');
+    }
+    socket.emit('pong');
+    assert.equal(stops, 1);
+  }
+  assert.equal(ids.size, 2);
+});
+
+test('微信扫码从取码到授权回调使用同一注册会话，微信 cookie 不会交给应用宝', async () => {
+  const guid = 'b'.repeat(32);
+  const phases = [];
+  const svc = new (load('services/wx-login/service.js', {
+    './qr-registration': { async registerQrSession() { phases.push('register'); return guid; } },
+  }, { fetch: async (url, { headers }) => {
+    const { pathname, searchParams } = new URL(url);
+    phases.push(pathname);
+    if (pathname === '/connect/qrconnect') {
+      assert.equal(searchParams.get('state'), guid);
+      return reply('/connect/qrcode/fixture-image', 200, ['wx=private-cookie']);
+    }
+    if (pathname === '/connect/qrcode/fixture-image') return reply('image');
+    if (pathname === '/connect/l/qrconnect') return new Response('window.wx_errcode=405;window.wx_code="fixture";');
+    if (pathname.endsWith('/pcyyb_oauth')) {
+      assert.equal(headers.get('Cookie'), `guid=${guid}`);
+      assert.equal(headers.get('Ual-Access-Guid'), guid);
+      assert.match(headers.get('User-Agent'), /^YYBAppClient\//);
+      assert.equal(new URL(headers.get('Referer')).hostname, 'open.weixin.qq.com');
+      assert.equal(searchParams.get('state'), guid);
+      assert.equal(searchParams.get('code'), 'fixture');
+      return reply({}, 302, ['openid="fresh"', 'accesstoken="fresh"']);
+    }
+    assert.equal(headers.get('Cookie').includes('wx='), false);
+    return reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['fixture-buffer'] } } } });
+  } }).WxLoginService)();
+  const { session } = await svc.createQrSession();
+  assert.equal(await svc.poll(session), 'authorized');
+  assert.equal((await svc.confirm(session)).openid, 'fresh');
+  assert.equal(await svc.poll(session), 'authorized');
+  assert.equal(session.oauthCode, undefined);
+  assert.deepEqual(phases, ['register', '/connect/qrconnect', '/connect/qrcode/fixture-image',
+    '/connect/l/qrconnect', '/pc_yyb/pcyyb_oauth', '/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth']);
+  svc.destroy(session);
+  assert.equal(session.guid, undefined);
+});
+
+test('未注册扫码会话不发回调，回调拒绝时只保留状态和数字业务码', async () => {
+  let callbackCount = 0;
+  const svc = service(async () => {
+    callbackCount++;
+    return reply({ code: -107, msg: 'private-fixture' }, 403);
+  });
+  await assert.rejects(svc.confirm({ cookies: new Map(), oauthCode: 'fixture' }), /重新获取二维码/);
+  assert.equal(callbackCount, 0);
+  await assert.rejects(svc.confirm({ cookies: new Map(), oauthCode: 'fixture', guid: 'c'.repeat(32) }),
+    e => e.upstreamCode === -107 && e.wxCode === 403 && !e.message.includes('private-fixture'));
+  assert.equal(callbackCount, 1);
+});
+
+test('同二维码并发检查只产生一次轮询与兑换，取消后不再使用迟到的授权', async () => {
+  for (const cancel of [false, true]) {
+    let polls = 0;
+    let confirms = 0;
+    const gate = deferred();
+    class Fake {
+      async createQrSession() { return { session: {}, qr: Buffer.from('fixture') }; }
+      async poll() { polls++; await gate.promise; return 'authorized'; }
+      async confirm(s) { confirms++; s.loginBuffer = 'fixture'; return { openid: 'fixture' }; }
+      async fetchUserInfo() { return {}; }
+    }
+    const adapter = load('services/wx-login-adapter.js', {
+      './wx-login/service': { WxLoginService: Fake },
+      './logger': { createModuleLogger: () => ({ warn() {} }) },
+      '../models/store': {},
+    });
+    const { Data: { Uuid: id } } = await adapter.getQRCode('fixture');
+    const pending = Promise.all([adapter.checkQR(id, 'fixture'), adapter.checkQR(id, 'fixture')]);
+    assert.equal(polls, 1);
+    if (cancel) adapter.cancelWxSession(id, 'fixture');
+    gate.resolve();
+    assert.equal((await pending).every(item => item.Success === !cancel), true);
+    assert.equal((await adapter.checkQR(id, 'fixture')).Success, !cancel);
+    assert.equal(confirms, cancel ? 0 : 1);
+    assert.equal(polls, 1);
+  }
+});
