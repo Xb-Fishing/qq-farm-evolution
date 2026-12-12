@@ -23,7 +23,6 @@ const TSDK_BUILDS = Object.freeze({
     },
 });
 const DEFAULT_APP_IDS = Object.freeze({ qq: '1112386029', wx: 'wx5306c5978fdb76e4' });
-const DEFAULT_APP_ID = DEFAULT_APP_IDS.qq;
 // 兼容导出：默认（QQ）构建。
 const OFFICIAL_VERSION = TSDK_BUILDS.qq.version;
 const OFFICIAL_SHA256 = TSDK_BUILDS.qq.sha256;
@@ -176,6 +175,19 @@ class TsdkRuntime {
         return ptr;
     }
 
+    // A diagnostic trace can exceed the supplied space on deep installations.
+    // Buffer.write keeps whole UTF-8 characters. Return the byte count including
+    // the terminator, as required by the stack callback. Other fields still need
+    // an exact fit and continue to use writeCString.
+    writeDiagnosticStack(stack, ptr, capacity) {
+        if (ptr === 0 || capacity === 0) return 0;
+        this.ensureBounds(ptr, capacity);
+        const target = Buffer.from(this.memory.buffer, ptr, capacity);
+        const written = target.write(stack, 0, capacity - 1, 'utf8');
+        target[written] = 0;
+        return written + 1;
+    }
+
     writeBytes(value, ptr, capacity) {
         const data = asBuffer(value);
         if (data.length > capacity) return 0;
@@ -232,8 +244,7 @@ class TsdkRuntime {
                 },
                 c: (ptr, capacity) => {
                     const stack = new Error('TSDK stack capture').stack || '';
-                    return runtime.writeCString(stack, ptr, capacity)
-                        ? Buffer.byteLength(stack, 'utf8') + 1 : 0;
+                    return runtime.writeDiagnosticStack(stack, ptr, capacity);
                 },
                 d: stringProvider(() => runtime.version),
                 e: () => {
