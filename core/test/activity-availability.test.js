@@ -134,8 +134,23 @@ function compileSfcModule(absPath, resolve) {
 }
 
 // ===== 自定义渲染器节点树（既有模式）=====
+// Vue 的输入框更新会查询根节点和焦点。合成节点只在本套测试中提供 DOM 类型。
+for (const name of ['Document', 'ShadowRoot']) {
+  if (name in globalThis) continue;
+  globalThis[name] = class {};
+  test.after(() => { delete globalThis[name]; });
+}
 function makeNode(tag) {
-  return { tag, tagName: String(tag).toUpperCase(), children: [], props: {}, text: '', parent: null, addEventListener() {}, removeEventListener() {}, get options() { return this.children.filter(n => n.tag === 'option'); } };
+  return {
+    getRootNode() {
+      let node = this;
+      while (node.parent) node = node.parent;
+      return node;
+    },
+    tag, tagName: String(tag).toUpperCase(), children: [], props: {}, text: '', parent: null,
+    addEventListener() {}, removeEventListener() {},
+    get options() { return this.children.filter(n => n.tag === 'option'); },
+  };
 }
 const nodeOps = {
   createElement: tag => makeNode(tag),

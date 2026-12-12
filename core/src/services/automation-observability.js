@@ -34,10 +34,11 @@ const ACTIVITY_ACTIONS = {
 };
 const RANCH_FRIEND_ACTIONS = { stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 // Call only after a positive action is confirmed, never for a query or replay.
-function logActivityAction(action, count) {
+function logActivityAction(action, count, receipt) {
   if (!Object.hasOwn(ACTIVITY_ACTIONS, action) || !(Number(count) > 0)) return false;
   require('../utils/utils').log('活动', ACTIVITY_ACTIONS[action], {
     module: 'activity', event: 'activity_confirmed', action, count: Number(count), result: 'ok',
+    ...(receipt && { actionReceipt: { id: receipt.id, at: receipt.at } }),
   });
   return true;
 }
@@ -139,11 +140,21 @@ function observeAutomationLog(accountId, tag, message, isWarn, meta = {}, record
   if (['mall', 'shop'].includes(normalized.module)) normalized.module = 'warehouse';
   if (action) {
     normalized.logKind = 'action';
-    try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level); }
+    const receipt = meta.event === 'activity_confirmed' ? meta.actionReceipt : undefined;
+    delete normalized.actionReceipt;
+    try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level, receipt); }
     catch { /* Keep the original runtime log even when the event sink fails. */ }
   }
   const displayTag = ['mall', 'shop'].includes(meta.module) ? '仓库' : tag;
   return { tag: displayTag, meta: normalized };
+}
+
+// Rebuild the text from known actions. A retry must never emit another
+// runtime action log or accept message text from a journal file.
+function restoreActivityEvent(receipt) {
+  if (!Object.hasOwn(ACTIVITY_ACTIONS, receipt.action)) return false;
+  return require('./daily-events').recordAutomationEvent(process.env.FARM_ACCOUNT_ID || '',
+    'activity', ACTIVITY_ACTIONS[receipt.action], 'info', receipt);
 }
 
 function logAutomationQuery(category, message) {
@@ -161,4 +172,4 @@ function logAutomationQuery(category, message) {
   } catch { return false; }
 }
 
-module.exports = { logActivityAction, actionFromLog, observeAutomationLog, logAutomationQuery, snapshotAutomationConfig, logAutomationConfigChanges };
+module.exports = { logActivityAction, restoreActivityEvent, actionFromLog, observeAutomationLog, logAutomationQuery, snapshotAutomationConfig, logAutomationConfigChanges };

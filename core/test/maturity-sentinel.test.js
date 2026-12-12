@@ -168,10 +168,17 @@ test('unified scheduler has no global breaker branch that postpones all work', (
 });
 
 test('a successful friend visit clears only that friend cached due clock', () => {
-  assert.match(friendSrc, /const friendSummaryDueByGid = new Map\(\)/);
-  assert.match(friendSrc, /friendSummaryDueByGid\.delete\(id\)/);
+  const { createFriendSummarySchedule } = require('../src/services/friend-summary-schedule');
+  const schedule = createFriendSummarySchedule();
+  const now = Date.now();
+  schedule.update([{ gid: 20, plant: { stealPlantNum: 1 } }, { gid: 21, plant: { ripeTimeSec: 12 } }],
+    { now, myGid: 1, blacklist: new Set() });
+  assert.equal(schedule.nearest(now), now);
+  schedule.visit(20, { entered: true, stealSettled: true }, now, 300000);
+  assert.equal(schedule.nearest(now), now + 12000);
+  assert.deepEqual(schedule.entries().map(row => row.gid), [21]);
+  assert.equal(schedule.nearest(now + 102001), 0);
   assert.match(friendSrc, /applyStealVisitResult\(target\.gid, result(?:, Date\.now\(\), \{ lifecycleSeq: (?:seq|roundSeq|visitSeq) \})?\)/);
-  assert.match(friendSrc, /cachedDueWithinGrace\(dueAt, now, STEAL_OVERDUE_GRACE_MS\)/);
 });
 
 test('already-read ordinary friend lands join the steal clock and arm direct PREARM near maturity', () => {
@@ -185,7 +192,11 @@ test('already-read ordinary friend lands join the steal clock and arm direct PRE
 test('enter success with Harvest failure keeps the bounded mature retry', () => {
   assert.match(friendVisitSrc, /retryNeeded: stealAttemptFailed/);
   assert.match(friendSrc, /if \(result\.retryNeeded === true\)/);
-  assert.match(friendSrc, /friendSummaryDueByGid\.set\(id, visitedAt\)/);
+  const schedule = require('../src/services/friend-summary-schedule').createFriendSummarySchedule();
+  const now = Date.now();
+  schedule.visit(20, { entered: true, retryNeeded: true }, now, 0);
+  assert.equal(schedule.nearest(now + 90000), now);
+  assert.equal(schedule.nearest(now + 90001), 0);
 });
 
 test('persisted daily routines cannot enter or postpone the own maturity guard', () => {

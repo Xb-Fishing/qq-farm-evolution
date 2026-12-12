@@ -16,7 +16,7 @@ const growing = (id, at) => ({ id, unlocked: true, plant: { id: 1001, season: 1,
   phases: at <= base ? [{ phase: 6, begin_time: at }] : [{ phase: 2, begin_time: base - 100 }, { phase: 6, begin_time: at }] } });
 const empty = id => ({ id, unlocked: true });
 const dead = id => ({ id, unlocked: true, plant: { id: 1001, phases: [{ phase: 7, begin_time: base - 1 }] } });
-function harness({ initial = [growing(1, base)], snapshot, multiSeason = false } = {}) {
+function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, care = false } = {}) {
   let now = base; let lands = initial; let quiet = 600_000; let blockPlant; let failPlant = false; let failHarvest = false; let incomplete = false; let onPurchaseAttempt; let failBeforePurchase = false; let afterScope;
   const timers = new Map();
   const flags = { farm: true, harvest: true, plant: true, farm_push: false }; const calls = []; const events = new EventEmitter();
@@ -39,7 +39,7 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false }
         const seasonOf = id => multiSeason === true || (multiSeason instanceof Set && multiSeason.has(id));
         lands = lands.map(land => ids.includes(land.id) ? { ...land, ...(seasonOf(land.id) ? growing(land.id, now + 60) : dead(land.id)) } : land);
         return { land: lands.filter(land => ids.includes(land.id)) }; },
-      farming() { throw new Error('unexpected Farming'); }, unlockLand() { throw new Error('unexpected unlock'); }, upgradeLand() { throw new Error('unexpected upgrade'); } },
+      farming(ids) { if (!care) throw new Error('unexpected Farming'); calls.push(['Farming', [...ids]]); }, unlockLand() { throw new Error('unexpected unlock'); }, upgradeLand() { throw new Error('unexpected upgrade'); } },
     './farm-land-analyzer': analyzer,
     './farm-fertilizer': { runFertilizerByConfig: async ids => calls.push(['Fertilize', [...ids]]) },
     './planting-service': { autoPlantEmptyLands: async (deadIds, emptyIds, _lands, options) => {
@@ -435,7 +435,7 @@ test('merged 24-plot segment stays inside the real governor 80 total / 30 per-me
     // 明确的补种夹具：批量移除、一次商店读/买、每块一次 Plant。
     // 只证明这份回放的预算，不代表真实背包/策略的全部额外请求。
     sequence.push([PLANT_SVC, 'RemovePlant'], [SHOP_SVC, 'ShopInfo'], [SHOP_SVC, 'BuyGoods']);
-    for (const id of call[1]) sequence.push([PLANT_SVC, 'Plant']);
+    sequence.push(...call[1].map(() => [PLANT_SVC, 'Plant']));
   }
   for (const [service, method] of sequence) {
     assert.equal(governor.checkRequest(service, method, now).allowed, true, `${service}.${method}`);
@@ -481,4 +481,29 @@ test('governor keeps hard blocks while urgent, HOT and own-harvest chains pass',
   slowed.setUrgentMode(false); slowed.setWatchMode(true, now + 60_000);
   assert.equal(slowed.checkRequest(VISIT_SVC, 'Enter', now + 1).allowed, true);
   assert.equal(slowed.checkRequest(PLANT_SVC, 'AllLands', now + 1).allowed, true);
+});
+test('手动一键务农合并缺水、草和虫的地块，自动跳过草虫的设置只限制自动巡田', async () => {
+  const water = growing(1, base + 3600);
+  water.plant.dry_num = 1;
+  const weed = growing(2, base + 3600);
+  weed.plant.weed_owners = [42];
+  const insect = growing(3, base + 3600);
+  insect.plant.phases[0].insect_time = base - 8;
+  const mixed = growing(4, base + 3600);
+  Object.assign(mixed.plant.phases[0], { dry_time: base - 6, weeds_time: base - 2, insect_time: base - 4 });
+  const clear = growing(5, base + 3600);
+  clear.plant.phases[0].weeds_time = base + 100;
+  const h = harness({ initial: [water, weed, insect, mixed, clear], care: true });
+  h.quiet(0);
+  h.flags.plant = false;
+  h.flags.skip_own_weed_bug = true;
+  const manual = await h.farm.runFarmOperation('clear');
+  const automatic = await h.farm.runFarmOperation('all', { automatic: true });
+  h.flags.skip_own_weed_bug = false;
+  await h.farm.runFarmOperation('all', { automatic: true });
+  assert.deepEqual(h.calls.filter(([name]) => name === 'Farming').map(([, ids]) => ids.sort()), [
+    [1, 2, 3, 4], [1, 4], [1, 2, 3, 4],
+  ]);
+  assert.ok(manual.actions.includes('一键务农草2/虫2/水2'));
+  assert.ok(automatic.actions.includes('一键务农水2'));
 });

@@ -552,7 +552,13 @@ function buildTargetFixture(t, options = {}) {
     fs.appendFileSync(path.join(root, '.gitignore'), '\n/node_modules\n/core/node_modules\n/web/node_modules\n');
     for (const context of ['', 'core']) fs.writeFileSync(path.join(root, context, 'package.json'), JSON.stringify({ name: context || 'fixture', version: '1.0.0' }));
     fs.writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'synthetic-lock\n');
-    for (const context of ['', 'core', 'web']) fs.symlinkSync(fs.realpathSync(path.resolve(__dirname, '..', '..', context, 'node_modules')), path.join(root, context, 'node_modules'), 'dir');
+    for (const context of ['', 'core', 'web']) {
+      const source = path.resolve(__dirname, '..', '..', context, 'node_modules');
+      const target = path.join(root, context, 'node_modules');
+      // 分目录安装不会生成仓库根依赖，缓存测试只需独立的根目录。
+      if (!context && !fs.existsSync(source)) fs.mkdirSync(target);
+      else fs.symlinkSync(fs.realpathSync(source), target, 'dir');
+    }
     const build = path.join(root, 'web/build.cjs');
     fs.writeFileSync(build, `if(process.env.FIXTURE_BUILD_MUST_NOT_RUN==='1')process.exit(71);\n${fs.readFileSync(build, 'utf8')}`);
   }

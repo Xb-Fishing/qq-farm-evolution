@@ -21,16 +21,29 @@ function automationFile(accountId, day = todayKey()) {
   return getDataFile(`automation-actions-${id}-${day}.jsonl`);
 }
 
+function validActionReceipt(receipt) {
+  return Number.isSafeInteger(receipt?.at) && receipt.at > 0 && !!todayKeyAt(receipt.at)
+    && typeof receipt.id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(receipt.id);
+}
+
 // A separate append-only stream lets manager and business processes record
 // actions without replacing each other's cached daily-event snapshots.
-function recordAutomationEvent(accountId, category, message, level = 'info') {
+function recordAutomationEvent(accountId, category, message, level = 'info', receipt) {
   if (!AUTOMATION_CATEGORIES.has(category)) return false;
-  const at = Date.now();
+  if (receipt && !validActionReceipt(receipt)) return false;
+  const at = receipt ? receipt.at : Date.now();
   const operationDay = todayKeyAt(at);
+  if (receipt) {
+    // An acknowledged operation can outlive today's log. Never move it to a
+    // later day or append it twice after a restart between append and cleanup.
+    const current = todayKey();
+    if (operationDay !== current) return operationDay < current;
+    if (readAutomationEvents(accountId).some(row => row.id === receipt.id)) return true;
+  }
   try {
     const file = automationFile(accountId, operationDay);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const entry = { kind: 'automation-action', id: crypto.randomUUID(), at, category,
+    const entry = { kind: 'automation-action', id: receipt?.id || crypto.randomUUID(), at, category,
       level: ['warn', 'error'].includes(level) ? level : 'info', type: `auto_${category}`,
       message: String(message || '').slice(0, 300) };
     try { if (fs.lstatSync(file).isSymbolicLink()) return false; }
@@ -78,15 +91,18 @@ function readAutomationEvents(accountId) {
     const bytes = fs.readSync(fd, buffer, 0, buffer.length, start);
     const lines = buffer.subarray(0, bytes).toString('utf8').split('\n');
     if (start > 0) lines.shift();
+    const seen = new Set();
     return lines.flatMap(line => {
       try {
         const entry = JSON.parse(line);
         if (entry.kind !== 'automation-action' || !AUTOMATION_CATEGORIES.has(entry.category)
           || entry.type !== `auto_${entry.category}` || typeof entry.message !== 'string'
           || todayKeyAt(entry.at) !== todayKey()) return [];
+        if (entry.id && seen.has(entry.id)) return [];
+        if (entry.id) seen.add(entry.id);
         return [entry];
       } catch { return []; }
-    }).slice(-MAX_EVENTS);
+    }).sort((a, b) => a.at - b.at).slice(-MAX_EVENTS);
   } catch { return []; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }
@@ -317,6 +333,7 @@ function resetForTest() {
 
 module.exports = {
   recordAutomationEvent,
+  validActionReceipt,
   recordEvent,
   getTodayEvents,
   readPersistedTodayEvents,

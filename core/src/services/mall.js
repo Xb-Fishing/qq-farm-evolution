@@ -770,15 +770,17 @@ async function collectDailyGifts(owner, day) {
   const list = await getMallGoodsList(1);
   if (!owner.valid() || !list.length || giftDay() !== day) return { complete: false, claimed: 0 };
   verifyDistinctGoods(list);
-  const gifts = list.map(buildMallGoodsPanelEntry).filter(entry => entry?.isFree && !entry.expired);
+  // A partial catalogue (only paid, campaign or share offers) does not prove
+  // that today's gifts have been collected. Let the ordinary cooldown retry.
+  const gifts = list.map(buildMallGoodsPanelEntry).filter(entry => entry?.isFree && !entry.expired
+    && entry.channel !== 'share' && entry.catalogRestricted?.type !== 4);
+  if (!gifts.length) return { complete: false, claimed: 0 };
   let claimed = 0;
   let complete = true;
   for (const entry of gifts) {
     if (!owner.valid() || isAutomaticMallPaused({ automatic: true }) || giftDay() !== day) {
       return { complete: false, claimed };
     }
-    // Free supplies, one-off campaigns and daily quotas are different offers.
-    if (entry.channel === 'share' || entry.catalogRestricted?.type === 4) continue;
     if (!dailyGift(entry) || !entry.enabled) { complete = false; continue; }
     const state = claimState(entry, ledger.readJournal(owner.account), day);
     if (state === 'claimed') continue;

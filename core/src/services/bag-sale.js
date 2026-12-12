@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { isRanchCanBalance } = require('../config/ranch-cans');
 const {
   MAX_JOURNAL_TARGETS, AUTO_SALE_LOCK_COOLDOWN_MS, digest, fail, decimalOf, commerceAccountKey,
   ownership, exclusive, readJournal, writeJournal, guardedWrite,
@@ -9,7 +10,7 @@ const {
 function getSaleQualification(itemId) {
   const config = require('../config/gameConfig');
   const info = config.getItemById(Number(itemId));
-  if (info?.catalogOnly) return { sellable: false, priceId: 0, price: '' };
+  if (info?.catalogOnly || isRanchCanBalance(itemId)) return { sellable: false, priceId: 0, price: '' };
   const direct = /^(\d+):(\d+)$/.exec(String(info?.sells || ''));
   const conditional = Boolean(info?.sell_cond && !info?.sells);
   const sellable = !conditional && Boolean(direct || config.getPlantByFruitId(Number(itemId)));

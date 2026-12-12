@@ -2184,10 +2184,12 @@ async function handleApiCall(msg) {
         }
     } catch (err) {
         error = err.message;
-        // 业务码元数据优先；否则尝试严格预算拒绝元数据（governed/stage，
-        // 2026-10-30 奶茶 502 定位修复），二者按白名单互斥、附加属性不回传。
+        // 只传递当前方法允许的错误分类，保留已发未确认语义。
         errorMeta = ['sellItems', 'reviewBagSale'].includes(method) && require('../services/operation-error-meta').bagSaleErrorStatus(err.code)
             ? { bagSaleCode: err.code } : collectPetDiaryErrorMeta(err);
+        if (!errorMeta && ['getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)) {
+            errorMeta = require('../services/operation-error-meta').collectTravelErrorMeta(method, err);
+        }
     }
 
     if (isFriendSync) {

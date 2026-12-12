@@ -1,3 +1,4 @@
+const { isRanchCanBalance } = require("../config/ranch-cans");
 const { getItemById } = require("../config/gameConfig");
 const { bagSaleErrorStatus } = require("../services/operation-error-meta");
 const { toNum } = require("../utils/utils");
@@ -7,6 +8,10 @@ const {
   readPersistedTodayEvents,
   todayKey,
 } = require("../services/daily-events");
+
+function rejectBalance(res) {
+  return res.status(422).json({ ok: false, code: 'BAG_BALANCE_ONLY', error: '牧场罐头容器是时长余额，请在牧场使用' });
+}
 
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -165,8 +170,9 @@ function registerAdminBagRoutes({
       if (!itemId)
         return res.status(400).json({ ok: false, error: "缺少 itemId" });
 
-      const usedItemId = toNum(itemId);
       const { decimalOf, assertPositiveInt } = require('../services/manual-commerce');
+      const usedItemId = Number(assertPositiveInt(itemId, '物品编号', Number.MAX_SAFE_INTEGER));
+      if (isRanchCanBalance(usedItemId)) return rejectBalance(res);
       const countText = assertPositiveInt(count ?? 1, '使用数量');
       const usedCount = BigInt(countText) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(countText) : countText;
       const uidText = decimalOf(uid ?? 0);
@@ -219,6 +225,7 @@ function registerAdminBagRoutes({
       if (!Array.isArray(items) || items.length === 0)
         return res.status(400).json({ ok: false, error: "缺少出售物品列表" });
 
+      if (items.some(item => ['number', 'string'].includes(typeof item?.id) && isRanchCanBalance(item.id))) return rejectBalance(res);
       const result = await provider.sellItems(accountId, { items, quotes: req.body.quotes, operationId: req.body.operationId, explicitBatch: req.body.explicitBatch === true });
       res.json({ ok: true, data: result });
     }

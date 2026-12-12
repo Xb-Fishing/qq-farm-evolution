@@ -627,3 +627,61 @@ test('an actual milestone receipt takes precedence over a preview and survives r
   assert.equal(third(await f.make().panel()).rewards[0].name, '熊有成竹');
   assert.equal(f.writes.length, 1);
 });
+test('a confirmed batch survives an interrupted event append and replays only the local event on an inactive restart', async t => {
+  const f = setup(t);
+  const daily = require('../src/services/daily-events');
+  const previous = process.env.FARM_ACCOUNT_ID;
+  process.env.FARM_ACCOUNT_ID = 'replay';
+  t.after(() => {
+    if (previous === undefined) delete process.env.FARM_ACCOUNT_ID;
+    else process.env.FARM_ACCOUNT_ID = previous;
+  });
+  utils.log = (tag, message, meta) => observeAutomationLog('replay', tag, message, false, meta, () => false);
+  await f.claim();
+  assert.deepEqual(f.record().finished.pass, [1, 2]);
+  assert.equal(daily.getTodayEvents('replay').length, 0);
+  const saved = fs.readFileSync(f.file());
+  const traffic = f.reads.length;
+  f.account = 'other';
+  assert.equal(await f.make().tick(() => true), null);
+  assert.equal(daily.getTodayEvents('replay').length, 0);
+  f.account = 'unit';
+  assert.equal(await f.make().tick(() => true), null);
+  const rows = daily.getTodayEvents('replay');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].category, 'activity');
+  assert.match(rows[0].message, /川蜀纪行/);
+  // Losing the acknowledgement after the append must still leave a single row.
+  fs.writeFileSync(f.file(), saved);
+  await f.make().tick(() => true);
+  assert.deepEqual(daily.readPersistedTodayEvents('replay'), rows);
+  assert.equal(f.reads.length, traffic);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.record().pendingEvents?.length || 0, 0);
+});
+
+test('album replay keeps its receipt time and only the current day is visible', async t => {
+  const f = setup(t, 5);
+  const daily = require('../src/services/daily-events');
+  const previous = process.env.FARM_ACCOUNT_ID;
+  process.env.FARM_ACCOUNT_ID = 'album_replay';
+  t.after(() => {
+    if (previous === undefined) delete process.env.FARM_ACCOUNT_ID;
+    else process.env.FARM_ACCOUNT_ID = previous;
+  });
+  utils.log = (tag, message, meta) => observeAutomationLog('album_replay', tag, message, false, meta);
+  await f.claim('album');
+  const rows = daily.getTodayEvents('album_replay');
+  assert.equal(rows.length, 1);
+  assert.match(rows[0].message, /图册/);
+  const pending = f.record();
+  await f.make().tick(() => true);
+  assert.deepEqual(daily.getTodayEvents('album_replay'), rows);
+  assert.equal(pending.pendingEvents.length, 1);
+  pending.pendingEvents[0].at -= 86_400_000;
+  fs.writeFileSync(f.file(), JSON.stringify(pending));
+  await f.make().tick(() => true);
+  assert.deepEqual(daily.getTodayEvents('album_replay'), rows);
+  assert.equal(f.record().pendingEvents?.length || 0, 0);
+  assert.equal(f.writes.length, 1);
+});

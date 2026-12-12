@@ -140,7 +140,12 @@ function toSellItem(raw, exactMaterial = false) {
   return item;
 }
 
+const { isRanchCanBalance } = require('../config/ranch-cans');
+
 function assertBagItemActionable(itemId) {
+  if (isRanchCanBalance(itemId)) {
+    throw Object.assign(new Error('牧场罐头容器是时长余额，请在牧场使用'), { code: 'BAG_BALANCE_ONLY' });
+  }
   if (getItemById(itemId)?.catalogOnly) {
     throw Object.assign(new Error('该物品仅用于目录展示，暂无背包操作'), { code: 'BAG_ITEM_CATALOG_ONLY' });
   }
@@ -522,7 +527,7 @@ async function getBagDetail() {
     if (!name) name = `物品${  id}`;
 
     const interactionType = info && info.interaction_type ? String(info.interaction_type) : '';
-    const catalogOnly = info?.catalogOnly === true;
+    const catalogOnly = info?.catalogOnly === true || isRanchCanBalance(id);
     const priceInfo = catalogOnly ? undefined : info;
     const priceId = Number(priceInfo?.price_id) || 0;
     const directSell = String(priceInfo?.sells || '').match(/^(\d+):(\d+)$/);
@@ -656,7 +661,7 @@ async function runAutomaticFruitSale(sale, scope) {
       continue;
     }
     const info = getItemById(Number(id));
-    if (!count || count === '0' || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
+    if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
     const golden = isGoldenFruitItem(id, info);
     if (golden) {
       if (scope === 'normal' || !info || info.sell_cond) continue;

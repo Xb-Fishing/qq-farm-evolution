@@ -26,6 +26,8 @@ function countdown(seconds: number, enabled: boolean | undefined, steal = false)
     return '已关闭'
   if (steal && checks.value.stealScheduled === false)
     return '等待调度'
+  if (seconds == null || !Number.isFinite(Number(seconds)))
+    return '--:--:--'
   const left = remaining(seconds)
   if (steal && checks.value.stealPending) {
     if (props.ranch)
@@ -60,59 +62,110 @@ const nextStealKnown = computed(() => {
 </script>
 
 <template>
-  <div class="ui-card flex flex-col rounded-lg p-5">
-    <h3 class="mb-4 flex items-center gap-2 text-lg font-medium">
-      <div class="i-carbon-hourglass" />
-      <span>下次检查倒计时</span>
-    </h3>
-    <div v-if="nextHarvest" class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-50 px-3 py-2.5 text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300">
-      <span class="flex items-center gap-2 text-sm font-medium">
-        <span class="i-carbon-crop-growth text-lg" />最近收获
+  <section class="countdowns ui-card" aria-label="下次检查倒计时">
+    <header>
+      <h2 class="inline-flex items-center gap-2 text-base font-semibold">
+        <span class="i-carbon-time text-lg text-[var(--theme-primary)]" />下次检查
+      </h2>
+      <span v-if="helpExpCapped" class="text-xs text-amber-700 dark:text-amber-300" title="今日农场帮助经验已达上限，北京时间 0 点恢复。牧场好友清理照常。">
+        帮助经验上限
       </span>
-      <strong class="text-lg tabular-nums">{{ nextHarvest }}</strong>
+    </header>
+    <div v-if="nextHarvest" class="harvest">
+      <span class="inline-flex items-center gap-2"><span class="i-carbon-crop-growth text-lg" />最近收获</span>
+      <strong>{{ nextHarvest }}</strong>
     </div>
-    <div class="flex flex-col justify-center gap-4">
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-          <div class="text-lg text-green-500" :class="ranch ? 'i-fas-horse' : 'i-carbon-sprout'" />
-          <span>{{ ranch ? '牧场' : '农场' }}</span>
-        </div>
-        <div class="text-lg font-bold font-mono">
-          {{ nextFarmCheck }}
-        </div>
+    <dl>
+      <div>
+        <dt><span :class="ranch ? 'i-fas-horse' : 'i-carbon-sprout'" />{{ ranch ? '牧场' : '农场' }}</dt>
+        <dd>{{ nextFarmCheck }}</dd>
       </div>
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-          <div class="i-carbon-user-multiple text-lg text-blue-500" />
-          <span>帮助</span>
-          <span
-            v-if="helpExpCapped"
-            class="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
-            title="今日农场帮助经验已达上限，北京时间 0 点恢复。牧场好友清理照常。"
-          >经验上限</span>
-        </div>
-        <div class="text-lg font-bold font-mono" :class="helpExpCapped ? 'text-amber-500' : ''">
-          {{ nextHelpCheck }}
-        </div>
+      <div>
+        <dt><span class="i-carbon-user-multiple" />帮助</dt>
+        <dd>{{ nextHelpCheck }}</dd>
       </div>
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-2 text-gray-700 dark:text-gray-300">
-          <div class="i-carbon-run text-lg text-orange-500" />
-          <span>{{ ranch ? '偷产物' : '偷菜' }}</span>
-        </div>
-        <div class="flex flex-col items-end">
-          <div class="text-lg font-bold font-mono">
-            {{ nextStealCheck }}
-          </div>
-          <div
-            v-if="nextStealKnown"
-            class="max-w-36 text-right text-[11px] text-gray-400"
-            :title="ranch ? '根据好友动物生产和货架的最近一次观察安排复查' : '根据好友农田的最近一次观察安排检查'"
-          >
-            {{ nextStealKnown }}
-          </div>
-        </div>
+      <div>
+        <dt><span class="i-carbon-run" />{{ ranch ? '偷产物' : '偷菜' }}</dt>
+        <dd>{{ nextStealCheck }}</dd>
       </div>
-    </div>
-  </div>
+    </dl>
+    <p v-if="nextStealKnown" class="hint" :title="ranch ? '根据好友动物生产和货架的最近一次观察安排复查' : '根据好友农田的最近一次观察安排检查'">
+      <span class="i-carbon-information" />{{ nextStealKnown }}
+    </p>
+  </section>
 </template>
+
+<style scoped>
+.countdowns {
+  container-type: inline-size;
+  min-width: 0;
+  padding: 1rem 1.1rem;
+  border-radius: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.78rem;
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+header,
+.harvest,
+dt,
+.hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+header,
+.harvest {
+  justify-content: space-between;
+}
+.harvest {
+  font-size: 0.85rem;
+  font-weight: 550;
+  padding: 0.72rem 0.84rem;
+  border-radius: 0.8rem;
+  color: var(--theme-primary);
+  background: color-mix(in srgb, var(--theme-primary) 8%, transparent);
+}
+.harvest strong {
+  font-size: 1.15rem;
+  font-weight: 700;
+}
+dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+dt {
+  font-size: 0.78rem;
+  color: var(--muted-text);
+}
+dt > span {
+  font-size: 0.98rem;
+}
+dd {
+  font-size: clamp(0.76rem, 5cqi, 0.97rem);
+  font-weight: 650;
+  margin-top: 0.28rem;
+  overflow-wrap: anywhere;
+}
+.hint {
+  color: var(--muted-text);
+  font-size: 0.71rem;
+}
+@container (max-width: 17.5rem) {
+  dl {
+    grid-template-columns: 1fr;
+  }
+  dl > div {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  dd {
+    margin-top: 0;
+  }
+}
+</style>

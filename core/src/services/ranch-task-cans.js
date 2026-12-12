@@ -1,5 +1,6 @@
 'use strict';
 
+const { BUCKETS } = require('../config/ranch-cans');
 const model = require('./ranch-model');
 
 const SCHEMA = `
@@ -26,11 +27,6 @@ const ROUTES = Object.freeze({
   fillCan: { service: 'gamepb.itempb.ItemService', method: 'Use', request: 'RanchUseCanRequest', reply: 'RanchUseCanReply', writing: true },
 });
 
-// Scene 2 MCItemInfo lists can items by bucket type and the time each adds.
-const BUCKETS = [
-  { id: '7003', type: 2, cans: ['80021', '80022', '80023', '80024'] },
-  { id: '7004', type: 1, cans: ['80031', '80032', '80033', '80034'] },
-];
 const DURATIONS = [3600n, 14400n, 28800n, 43200n];
 const PHASE_END = [null, 'infant_ready_at_ms', 'grow_ready_at_ms', 'produce_ready_at_ms', 'mature_ready_at_ms'];
 

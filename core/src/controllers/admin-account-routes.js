@@ -40,7 +40,7 @@ function createLogSnapshotEmitter({
         history = Array.isArray(logs) ? logs : [];
       }
       socket.emit("account-logs:snapshot", {
-        ...(afterClear && { accountId: view }),
+        accountId: view,
         logs: history.filter(log => inScope(logAccountId(log))),
       });
     }

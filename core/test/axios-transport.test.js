@@ -241,6 +241,7 @@ test('pushoo form and OneBot callers retain serialization, Bearer headers and ti
     await pushoo('onebot', { token: 'https://example.invalid/send_private_msg?user_id=501&access_token=synthetic',
       title: '合成标题', content: '合成内容' });
     assert.equal(sent[1].headers.Authorization, 'Bearer synthetic');
+    assert.equal(new URL(sent[1].url).search, '');
     assert.equal(sent[1].timeout, 5000);
     assert.equal(JSON.parse(sent[1].data).user_id, 501);
   } finally { pushAxios.defaults.adapter = original; }

@@ -395,8 +395,10 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
       Operate: ['PassReceipt', { id: season, command: 76, rewards: { ids: [1], items: [gift] } }],
     };
     const commands = [];
+    let diaryError;
     async function offline(_service, method, bytes) {
       calls.push(method);
+      if (method === 'GetDiaries' && diaryError) throw diaryError;
       if (method === 'Operate') {
         const codec = type('FreeClaim');
         commands.push(codec.toObject(codec.decode(bytes), { longs: Number }));
@@ -433,12 +435,23 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     registerAdminGameUpdateRoutes({ app: { get: register, post: register }, provider,
       getAccountIdFromRequest: () => 'acct-1', canAccessAccount: () => true,
       sendProviderError: (res, err) => res.json({ ok: false, error: err.message }) });
-    async function request(suffix = '', body) {
+    let status;
+    async function request(suffix = '', body, query) {
+      status = 200;
       let payload;
-      const res = { status: () => res, json: value => { payload = value; } };
-      await routes.get(`/api/activity/pet-travel${suffix}`)({ body }, res);
+      const res = { status: value => { status = value; return res; }, json: value => { payload = value; } };
+      await routes.get(`/api/activity/pet-travel${suffix}`)({ body, query }, res);
       return payload;
     }
+
+    const busy = await require('../src/services/commerce-ledger').exclusive(() => request('/diaries'));
+    assert.equal(status, 409);
+    assert.equal(busy.code, 'COMMERCE_BUSY');
+    assert.equal(busy.ok, false);
+    assert.equal(calls.length, 0);
+    assert.equal((await request('/diaries', null, { cursor: 'bad' })).code, 'TRAVEL_CURSOR');
+    assert.equal(status, 400);
+    assert.equal(calls.length, 0);
 
     const initial = await request();
     assert.equal(initial.ok, true, initial.error);
@@ -452,7 +465,9 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     const saved = await request('/policy', { revision: initial.data.revision, policy });
     assert.deepEqual(saved.data.policy, policy);
     const old = { action: 'pass', stamp: initial.data.travel.stamp };
-    assert.equal((await request('/action', old)).ok, false);
+    assert.equal((await request('/action', old)).code, 'TRAVEL_STALE');
+    assert.equal(status, 409);
+    assert.equal(commands.length, 0);
     const current = { ...old, stamp: (await request()).data.travel.stamp };
     assert.equal((await request('/action', { ...current, command: 1 })).ok, false);
     const done = await request('/action', current);
@@ -464,6 +479,14 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     assert.equal(wakeups, 2);
     assert.deepEqual(commands, [{ id: season, command: 76 }]);
     assert.deepEqual(credits, ['travel_pass']);
+    diaryError = Object.assign(new Error('private upstream diagnostic'), { isGovernedRejection: true, governedReason: 'budget_method' });
+    const limited = await request('/diaries', null, { cursor: '123' });
+    assert.equal(status, 429);
+    assert.equal(limited.code, 'TRAVEL_READ_LIMIT');
+    assert.doesNotMatch(limited.error, /private/);
+    diaryError.unknown = true;
+    assert.equal((await request('/diaries', null, { cursor: '123' })).code, undefined);
+    assert.equal(commands.length, 1);
     socket.readyState = 3;
     assert.equal((await request()).ok, false);
   });

@@ -287,9 +287,9 @@ function dashboardHarness() {
         },
     });
     const useStatusStore = pinia.defineStore('status', {
-        state: () => ({ status: null, logs: [], accountLogs: [], realtimeConnected: true, currentStatusReady: true }),
+        state: () => ({ status: null, logs: [], accountLogs: [], realtimeConnected: true, realtimeLogsEnabled: true, currentStatusReady: true }),
         actions: {
-            setRealtimeLogsEnabled() {}, connectRealtime() {},
+            setRealtimeLogsEnabled(value) { this.realtimeLogsEnabled = value; }, connectRealtime() {},
             fetchStatus: async () => {}, fetchLogs: async () => {}, fetchAccountLogs: async () => {},
             clearAccountScopedData() { h.clearCalls.push(true); },
         },
@@ -301,7 +301,7 @@ function dashboardHarness() {
     });
     const filename = path.join(root, 'web/src/views/Dashboard.vue');
     const source = fs.readFileSync(filename, 'utf8')
-        .replace('</script>', '\ndefineExpose({ reloginFromHome, rescanFromHome, onAccountSaved, showReloginModal, dailyEvents, dailyEventCategory, visibleDailyEvents, events })\n</script>');
+        .replace('</script>', '\ndefineExpose({ reloginFromHome, rescanFromHome, onAccountSaved, showReloginModal, dailyEvents, dailyEventCategory, visibleDailyEvents, events, displayName, watchlistRipe, filter })\n</script>');
     const { descriptor } = compiler.parse(source, { filename });
     const code = compiler.compileScript(descriptor, { id: 'wx-dashboard-test' }).content;
     const stub = { __esModule: true, default: {} };
@@ -315,7 +315,8 @@ function dashboardHarness() {
         } },
         '@/components/ui/BaseButton.vue': stub, '@/components/ui/BaseInput.vue': stub,
         '@/components/ui/BaseSelect.vue': stub, '@/components/AccountModal.vue': stub,
-        '@/components/SessionRuntimeStatus.vue': stub, '@/components/CheckCountdowns.vue': stub, '@/components/DailyEarnings.vue': stub,
+        '@/components/overview/FarmHeader.vue': stub, '@/components/overview/RequestProfile.vue': stub,
+        '@/components/overview/ResourceBalances.vue': stub, '@/components/CheckCountdowns.vue': stub, '@/components/DailyEarnings.vue': stub,
         '@/utils/duration': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/duration.ts'), 'utf8'), {}),
         '@/stores/account': { useAccountStore },
         '@/stores/bag': { useBagStore },
@@ -335,7 +336,7 @@ function dashboardHarness() {
         accountStore.currentAccount = target;
         accountStore.currentAccountId = target.id;
     };
-    return { app, instance: () => instance, accountStore, statusStore: undefined, switchAccount, reloginCalls, toasts, fetchAccountCalls: h.fetchAccountCalls, clearCalls: h.clearCalls, setResponder: fn => { responder = fn; }, setFetchAccountsError: err => { h.fetchAccountsError = err; } };
+    return { app, instance: () => instance, accountStore, statusStore: useStatusStore(piniaInstance), switchAccount, reloginCalls, toasts, fetchAccountCalls: h.fetchAccountCalls, clearCalls: h.clearCalls, setResponder: fn => { responder = fn; }, setFetchAccountsError: err => { h.fetchAccountsError = err; } };
 }
 
 test('真实Dashboard按动作类别筛今日事件，运行查询单独筛选，切账号即时清旧事件', async () => {
@@ -464,15 +465,16 @@ function statusHarness(currentAccountId = 'account-a') {
         state: () => ({ currentAccountId, currentAccount: { id: currentAccountId, platform: 'wx' } }),
     });
     const pendingRequests = [];
+    const socketHandlers = new Map();
     const useStatusStore = evaluate(fs.readFileSync(path.join(root, 'web/src/stores/status.ts'), 'utf8'), {
         vue, pinia,
         '@vueuse/core': { useStorage: () => vue.ref('fixture-token') },
-        'socket.io-client': { io: () => ({ on() {}, off() {}, connect() {}, disconnect() {}, close() {} }) },
+        'socket.io-client': { io: () => ({ on(name, handler) { socketHandlers.set(name, handler); }, off() {}, connect() {}, disconnect() {}, close() {} }) },
         '@/api': { __esModule: true, default: { get: () => { const p = deferred(); pendingRequests.push(p); return p.promise; } } },
         '@/stores/account': { useAccountStore },
     }).useStatusStore;
     pinia.setActivePinia(piniaInstance);
-    return { store: useStatusStore(piniaInstance), pendingRequests, accountStore: useAccountStore(piniaInstance) };
+    return { store: useStatusStore(piniaInstance), pendingRequests, socketHandlers, accountStore: useAccountStore(piniaInstance) };
 }
 
 test('扫码清缓存后：旧 HTTP 成功/错误不回填，旧 finally 不结束新 loading', async () => {
@@ -892,4 +894,71 @@ test('旧服务保留大写 Data 的二维码，原生明确拒绝不能回退�
         assert.equal(await pending, valid);
         assert.equal(h.store.uuid, valid ? 'fixture-id' : '');
     }
+});
+
+test('运行日志只保留最新筛选结果，旧授权的日志不得在清空后回填', async () => {
+    const { store, pendingRequests } = statusHarness();
+    const first = store.fetchLogs('account-a', { module: 'farm' });
+    const second = store.fetchLogs('account-a', { module: 'ranch' });
+    pendingRequests[1].resolve({ data: { ok: true, data: [{ msg: 'ranch' }] } });
+    await second;
+    pendingRequests[0].resolve({ data: { ok: true, data: [{ msg: 'farm' }] } });
+    await first;
+    assert.equal(store.logs[0]?.msg, 'ranch');
+
+    const previous = store.fetchLogs('account-a');
+    const account = store.fetchAccountLogs('account-a');
+    store.clearAccountScopedData();
+    pendingRequests[2].resolve({ data: { ok: true, data: [{ msg: 'old' }] } });
+    pendingRequests[3].resolve({ data: [{ accountId: 'account-a', msg: 'old' }] });
+    await Promise.all([previous, account]);
+    assert.equal(store.logs.length, 0);
+    assert.equal(store.accountLogs.length, 0);
+});
+
+test('重点好友倒计时不改写实时快照，离开概览后恢复日志订阅', async () => {
+    const h = dashboardHarness();
+    const dash = h.instance();
+    await vue.nextTick();
+    const ripeAt = Date.now() + 65000;
+    const row = { gid: 123, name: '青山', ripeAt, remainSec: 12 };
+    h.statusStore.status = { connection: { connected: true }, status: { name: '同名' }, nextChecks: {}, watchlistRipe: [row] };
+    h.accountStore.currentAccount.name = '同名';
+    await vue.nextTick();
+    assert.equal(dash.displayName, '同名');
+    assert.equal(row.remainSec, 12);
+    assert.equal(dash.watchlistRipe.length, 1);
+    h.statusStore.status = { connection: { connected: false } };
+    await vue.nextTick();
+    assert.equal(dash.watchlistRipe.length, 0);
+    dash.filter.module = 'farm';
+    await vue.nextTick();
+    assert.equal(h.statusStore.realtimeLogsEnabled, false);
+    h.app.unmount();
+    assert.equal(h.statusStore.realtimeLogsEnabled, true);
+});
+
+
+test('切换账号后忽略旧房间与全局快照，当前账号的清空通知仍生效', () => {
+    const { store, socketHandlers } = statusHarness();
+    store.connectRealtime('account-a');
+    const push = accountId => {
+        for (const name of ['logs:snapshot', 'account-logs:snapshot']) {
+            socketHandlers.get(name)({ accountId, logs: [{ accountId, msg: accountId }] });
+        }
+    };
+    push('account-a');
+    push('all');
+    push('old-account');
+    assert.equal(store.logs[0]?.msg, 'account-a');
+    assert.equal(store.accountLogs[0]?.msg, 'account-a');
+    store.setRealtimeLogsEnabled(false);
+    socketHandlers.get('logs:snapshot')({ accountId: 'account-a', logs: [] });
+    assert.equal(store.logs.length, 1);
+    store.setRealtimeLogsEnabled(true);
+    for (const name of ['logs:snapshot', 'account-logs:snapshot']) {
+        socketHandlers.get(name)({ accountId: 'account-a', logs: [] });
+    }
+    assert.equal(store.logs.length, 0);
+    assert.equal(store.accountLogs.length, 0);
 });

@@ -185,7 +185,7 @@ function makeHarness(t, options = {}) {
     'services/friend-self-echo': { recordLandsBaseline: () => {} },
   })) overrides.set(path.join(root, 'core/src', `${rel  }.js`), exp);
   const modules = new Map();
-  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
+  const realVmNames = new Set(['friend-api', 'friend-orchestrator', 'friend-summary-schedule', 'friend-visit', 'friend-watchlist-state', 'governed-warn-aggregation', 'fertilizer-watch', 'steal-schedule', 'behavior']);
   function load(file) {
     if (overrides.has(file)) return overrides.get(file);
     if (modules.has(file)) return modules.get(file).exports;
@@ -929,4 +929,37 @@ test('500 QQ farm summaries resume at a denied page, preserve maturity times acr
   assert.equal(h.orchestrator.getNextStealDueAtMs(), firstAt + 180000);
   assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
   assert.equal(stateOf(h).gate.lastCleanSuccessAt, h.clock.now);
+});
+
+test('an old roster cannot rearm a stopped generation or overwrite current clocks', (t) => {
+  const h = makeHarness(t);
+  const old = stateOf(h).lifecycleSeq;
+  h.orchestrator.stopFriendCheckLoop();
+  seed(h, [dueFriend(81002, 600)]);
+  const next = h.orchestrator.getNextStealDueAtMs();
+  assert.equal(next, h.clock.now + 600000);
+  h.orchestrator.applyStealScheduleFromFriends([dueFriend(81001, 5)], {
+    myGid: 80001, blacklist: new Set(), lifecycleSeq: old,
+  });
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), next);
+  assert.deepEqual(stateOf(h).actionCache.map(row => row.gid), [81002]);
+});
+
+test('partial roster removes newly blocked targets even if they are not in this page', (t) => {
+  const h = makeHarness(t);
+  seed(h, [dueFriend(81001, 500), dueFriend(81002, 800)]);
+  h.orchestrator.applyStealScheduleFromFriends([dueFriend(81003, 900)], {
+    myGid: 80001, blacklist: new Set([81001]), partial: true,
+  });
+  assert.deepEqual(stateOf(h).actionCache.map(row => row.gid), [81002, 81003]);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now + 800000);
+});
+
+test('switching the friend session clears remaining clocks as well as actions', (t) => {
+  const h = makeHarness(t);
+  seed(h, [dueFriend(81001, 500)]);
+  h.orchestrator.stopFriendCheckLoop();
+  h.orchestrator.startFriendCheckLoop({ externalScheduler: true });
+  seed(h, [dueFriend(81002, 900)], true);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now + 900000);
 });

@@ -38,22 +38,30 @@ const progress = computed(() => {
 </script>
 
 <template>
-  <section aria-label="牧场统计" class="rounded-xl bg-white p-4 shadow-sm dark:bg-gray-800">
+  <section aria-label="牧场统计" class="ui-card rounded-2xl p-4 lg:p-5">
     <dl class="grid grid-cols-2 gap-x-5 gap-y-3 md:grid-cols-4">
       <div class="col-span-2">
-        <dt class="text-xs text-gray-500 dark:text-gray-400">牧场经验</dt>
+        <dt class="text-xs text-gray-500 dark:text-gray-400">
+          牧场经验
+        </dt>
         <dd v-if="progress" class="mt-1">
           <strong class="tabular-nums">{{ progress.current }} / {{ progress.needed }}</strong>
-          <progress aria-label="升到下一级的牧场经验" class="block h-1.5 w-full max-w-sm accent-emerald-600" :value="Number(progress.current)" :max="Number(progress.needed)" />
+          <progress aria-label="升到下一级的牧场经验" class="block h-1.5 max-w-sm w-full accent-[var(--theme-primary)]" :value="Number(progress.current)" :max="Number(progress.needed)" />
         </dd>
         <dd v-else-if="snapshot?.level && snapshot.neededExp === null && snapshot.exp != null" class="mt-1">
           已达最高等级 · 累计经验 {{ snapshot.exp }}
         </dd>
-        <dd v-else>—</dd>
+        <dd v-else>
+          —
+        </dd>
       </div>
       <div v-for="item in balances" :key="item.id">
-        <dt class="text-xs text-gray-500 dark:text-gray-400">{{ item.name }}余额</dt>
-        <dd class="mt-1 font-semibold tabular-nums">{{ snapshot?.currencies?.find(row => row.id === item.id)?.total ?? '—' }}</dd>
+        <dt class="text-xs text-gray-500 dark:text-gray-400">
+          {{ item.name }}余额
+        </dt>
+        <dd class="mt-1 font-semibold tabular-nums">
+          {{ snapshot?.currencies?.find(row => row.id === item.id)?.total ?? '—' }}
+        </dd>
       </div>
     </dl>
     <DailyEarningsPanel ranch :data="daily" class="mt-4 border-t border-gray-100 pt-4 dark:border-gray-700" />

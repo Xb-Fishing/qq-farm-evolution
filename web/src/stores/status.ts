@@ -44,6 +44,8 @@ export const useStatusStore = defineStore('status', () => {
   // 修订号保证旧回包不覆盖更新的实时状态、旧 finally 不结束新 loading
   let statusScopeEpoch = 0
   let fetchStatusSeq = 0
+  let logsRequest = 0
+  let accountLogsRequest = 0
   let realtimeStatusRevision = 0
 
   function getCurrentAccountId() {
@@ -70,6 +72,8 @@ export const useStatusStore = defineStore('status', () => {
     // finally 都不能再回填状态或结束新的 loading（仅 isCurrentAccount 同 id
     // 不足以挡住同账号扫码后的迟到回填）
     statusScopeEpoch += 1
+    logsRequest++
+    accountLogsRequest++
     fetchStatusSeq = 0
     status.value = null
     statusReceivedAt.value = 0
@@ -185,9 +189,12 @@ export const useStatusStore = defineStore('status', () => {
   function handleRealtimeLogsSnapshot(payload: any) {
     const body = (payload && typeof payload === 'object') ? payload : {}
     const accountId = String(body.accountId || '')
-    if (currentRealtimeAccountId.value && accountId && accountId !== 'all' && accountId !== currentRealtimeAccountId.value)
+    if (currentRealtimeAccountId.value && accountId !== currentRealtimeAccountId.value)
       return
     const list = Array.isArray(body.logs) ? body.logs : []
+    if (!realtimeLogsEnabled.value)
+      return
+    logsRequest++
     logs.value = list
       .map((item: any) => normalizeLogEntry(item))
       .filter((item: any) => !shouldHideLogEntryInFrontend(item))
@@ -195,7 +202,10 @@ export const useStatusStore = defineStore('status', () => {
 
   function handleRealtimeAccountLogsSnapshot(payload: any) {
     const body = (payload && typeof payload === 'object') ? payload : {}
+    if (currentRealtimeAccountId.value && body.accountId && String(body.accountId) !== currentRealtimeAccountId.value)
+      return
     const list = Array.isArray(body.logs) ? body.logs : []
+    accountLogsRequest++
     accountLogs.value = currentRealtimeAccountId.value
       ? list
           .filter((item: any) => String(item?.accountId || item?.id || '') === currentRealtimeAccountId.value)
@@ -250,7 +260,10 @@ export const useStatusStore = defineStore('status', () => {
   }
 
   function connectRealtime(accountId: string) {
-    currentRealtimeAccountId.value = String(accountId || '').trim()
+    const next = String(accountId || '').trim()
+    if (currentRealtimeAccountId.value && currentRealtimeAccountId.value !== next)
+      clearAccountScopedData()
+    currentRealtimeAccountId.value = next
     if (!tokenRef.value)
       return
 
@@ -329,6 +342,7 @@ export const useStatusStore = defineStore('status', () => {
     if (!accountId && options.accountId !== 'all')
       return
     const requestedId = String(accountId || options.accountId || '')
+    const request = ++logsRequest
     const params: any = { limit: 100, ...options }
     const headers: any = {}
     if (accountId && accountId !== 'all') {
@@ -340,7 +354,7 @@ export const useStatusStore = defineStore('status', () => {
 
     try {
       const { data } = await api.get('/api/logs', { headers, params })
-      if (requestedId && requestedId !== 'all' && !isCurrentAccount(requestedId))
+      if (request !== logsRequest || (requestedId && requestedId !== 'all' && !isCurrentAccount(requestedId)))
         return
       if (data.ok) {
         logs.value = Array.isArray(data.data)
@@ -377,13 +391,14 @@ export const useStatusStore = defineStore('status', () => {
 
   async function fetchAccountLogs(accountId = '', limit = 100) {
     const requestedId = String(accountId || '')
+    const request = ++accountLogsRequest
     try {
       const headers: Record<string, string> = {}
       if (requestedId)
         headers['x-account-id'] = requestedId
       const res = await api.get(`/api/account-logs?limit=${Math.max(1, Number(limit) || 100)}`, { headers })
       if (Array.isArray(res.data)) {
-        if (requestedId && !isCurrentAccount(requestedId))
+        if (request !== accountLogsRequest || (requestedId && !isCurrentAccount(requestedId)))
           return
         accountLogs.value = requestedId
           ? res.data
@@ -398,6 +413,8 @@ export const useStatusStore = defineStore('status', () => {
   }
 
   function setRealtimeLogsEnabled(enabled: boolean) {
+    if (realtimeLogsEnabled.value !== !!enabled)
+      logsRequest++
     realtimeLogsEnabled.value = !!enabled
   }
 

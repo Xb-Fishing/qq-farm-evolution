@@ -22,6 +22,30 @@ const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 
   && (p.foodId === 0 || model.foods.some(([id]) => id === p.foodId))
   && (p.toyId === 0 || model.toys.some(([id]) => id === p.toyId)) && isInt(p.count, 1, 9);
 const hasAutomation = p => access.active(p) || p.smart || p.autoClaim || p.autoDepart || p.autoRewards === true;
+const needsTravel = r => hasAutomation(r.policy) || r.sentInvite?.pending || cardLedger.hasPending(r)
+  || Object.keys(r.holds).some(key => !progress.isReward(key));
+
+// Reconcile the local append separately, also on a worker's first tick with
+// travel disabled. The commercial journal already committed the reward.
+function restoreEvents(ctx) {
+  const { record } = ctx;
+  if (!record.pendingEvents) return;
+  if (!Array.isArray(record.pendingEvents)) {
+    delete record.pendingEvents;
+    return;
+  }
+  if (!record.pendingEvents.length) return;
+  const { validActionReceipt } = require('./daily-events');
+  const { restoreActivityEvent } = require('./automation-observability');
+  const remaining = record.pendingEvents.slice(-200).filter(receipt => {
+    if (!validActionReceipt(receipt) || !['travel_album', 'travel_pass'].includes(receipt.action)) return false;
+    try { return !restoreActivityEvent(receipt); } catch { return true; }
+  });
+  if (remaining.length === record.pendingEvents.length) return;
+  if (remaining.length) record.pendingEvents = remaining;
+  else delete record.pendingEvents;
+  try { ctx.save(); } catch { /* The old journal can safely retry the same IDs. */ }
+}
 const schema = {
   bindConnection: true,
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
@@ -39,7 +63,7 @@ const schema = {
       Object.hasOwn(labels, key) && isInt(hold?.at, 1) && isInt(hold.checks)
       && (!progress.isReward(key) || (Array.isArray(hold.ids) && hold.ids.length > 0
         && hold.ids.every(id => isInt(id, 1)) && new Set(hold.ids).size === hold.ids.length))),
-  active: r => hasAutomation(r.policy) || r.sentInvite?.pending || cardLedger.hasPending(r) || Object.keys(r.holds).some(key => !progress.isReward(key)),
+  active: r => needsTravel(r) || r.pendingEvents?.length,
 };
 
 function view(ctx, state, gold) {
@@ -170,6 +194,8 @@ function createPetTravel(deps = {}) {
   }
   async function operate(ctx, command, request) {
     const { record } = ctx;
+    restoreEvents(ctx);
+    if (command === 'tick' && !needsTravel(record)) return record.pendingEvents?.length ? { retryEvents: true } : null;
     ctx.permission = deps.permission || access.permission;
     ctx.bag = deps.bag;
     const day = dayOf(ctx.now());
@@ -243,7 +269,7 @@ function createPetTravel(deps = {}) {
     if (command === 'panel' || (auto && resolved)) return payload();
     let panel = view(ctx, state, gold);
     let input = auto ? chooseAuto(record, panel) : request;
-    if (!auto && (!input || input.stamp !== panel.stamp)) throw new Error('行程、行囊或账号已变化，请刷新后重新确认');
+    if (!auto && (!input || input.stamp !== panel.stamp)) throw Object.assign(new Error('行程、行囊或账号已变化，请刷新后重新确认'), { code: 'TRAVEL_STALE' });
     if (!auto && cards.isCard(input.action)) {
       if (panel.starter) throw new Error('请先领取初始行囊');
       const outcome = await cards.manual(ctx, input);
@@ -294,7 +320,7 @@ function createPetTravel(deps = {}) {
       // bag, offer and guard immediately before spending or dispatching a pet.
       state = await fetchState(ctx, true);
       panel = view(ctx, state, gold);
-      if (!auto && input.stamp !== panel.stamp) throw new Error('行程或行囊已变化，请刷新邀请');
+      if (!auto && input.stamp !== panel.stamp) throw Object.assign(new Error('行程或行囊已变化，请刷新邀请'), { code: 'TRAVEL_STALE' });
       if (partner && flexible) {
         const foods = panel.foods.filter(food => food.count >= partner.count);
         const choice = smartPlan(record, { ...panel, foods, canBuy: false }, gold);

@@ -164,6 +164,7 @@ export const useFriendStore = defineStore('friend', () => {
     friends.value[idx] = {
       ...friends.value[idx],
       plant: nextPlant,
+      plantReceivedAt: Date.now(),
     }
   }
 
@@ -172,10 +173,10 @@ export const useFriendStore = defineStore('friend', () => {
   function mergeOnlineEvidence(list: any[], now = Date.now()) {
     const previous = new Map(friends.value.map(friend => [Number(friend.gid), friend]))
     const evidence = { ...onlineEvidence.value }
-    const merged = list.map(friend => {
+    const merged = list.map((friend) => {
       const gid = Number(friend.gid)
       const old = previous.get(gid)
-      const row = { ...friend }
+      const row = { ...friend, plantReceivedAt: now }
       if (old?.lastLoginAt > (row.lastLoginAt || 0))
         row.lastLoginAt = old.lastLoginAt
       if (row.online && Number.isSafeInteger(row.onlineAt)) {

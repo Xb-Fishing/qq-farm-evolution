@@ -46,16 +46,11 @@ const serverVersion = ref('')
 const lastPingTime = ref(Date.now())
 const now = useNow()
 const formattedTime = useDateFormat(now, 'YYYY-MM-DD HH:mm:ss')
-const fallbackAvatar = computed(() => userStore.isAdmin
-  ? '/admin-default-avatar.jpg'
-  : 'https://free.picui.cn/free/2026/03/10/69affe5755149.jpg')
-
-function handleAvatarError(event: Event) {
-  const image = event.target as HTMLImageElement
-  if (image.src.endsWith(fallbackAvatar.value))
-    return
-  image.src = fallbackAvatar.value
-}
+const avatarFailed = ref(false)
+const avatar = computed(() => userStore.avatar || (userStore.isAdmin ? '/admin-default-avatar.jpg' : ''))
+watch(avatar, () => {
+  avatarFailed.value = false
+})
 
 async function checkConnection() {
   try {
@@ -381,19 +376,19 @@ async function copyToken() {
 
 <template>
   <aside
-    class="fixed inset-y-0 left-0 z-50 h-full w-72 flex flex-col border-r border-gray-200/60 p-3 transition-transform duration-300 lg:static lg:translate-x-0 dark:border-gray-700/60"
+    class="fixed inset-y-0 left-0 z-50 h-full max-w-[90vw] w-68 flex flex-col border-r border-gray-200/60 p-3 transition-transform duration-300 lg:static lg:w-60 lg:translate-x-0 dark:border-gray-700/60"
     :class="sidebarOpen ? 'translate-x-0' : '-translate-x-full'"
-    :style="{ background: 'color-mix(in srgb, var(--surface-1) 90%, transparent)', color: 'var(--theme-text)' }"
+    :style="{ background: 'var(--surface-1)', color: 'var(--theme-text)' }"
   >
     <!-- Brand -->
     <div class="relative h-16 flex flex-none items-center justify-between px-2">
       <div class="min-w-0 flex items-center gap-3">
-        <div class="h-11 w-11 flex flex-none items-center justify-center overflow-hidden rounded-full shadow-sm ring-1 ring-gray-200 dark:ring-gray-700">
+        <div class="h-10 w-10 flex flex-none items-center justify-center overflow-hidden rounded-xl shadow-sm" :style="{ background: 'var(--theme-gradient)' }">
           <img
             v-if="loginPageConfig.logoUrl && !brandLogoFailed"
             :src="loginPageConfig.logoUrl"
             :alt="`${loginPageConfig.title || 'QQ农场智能助手'}图标`"
-            class="h-full w-full scale-150 object-cover"
+            class="h-full w-full object-cover"
             @error="brandLogoFailed = true"
           >
           <div v-else class="i-carbon-sprout text-xl text-white" />
@@ -402,7 +397,7 @@ async function copyToken() {
           <div class="truncate text-[15px] font-bold tracking-tight" style="color: var(--theme-text);">
             {{ loginPageConfig.title || 'QQ农场智能助手' }}
           </div>
-          <div class="truncate text-[11px] font-mono opacity-45" style="color: var(--theme-text);">
+          <div class="mt-1 truncate text-[9px] tracking-widest opacity-65" style="color: var(--theme-text);">
             QQ FARM ASSISTANT
           </div>
         </div>
@@ -432,10 +427,11 @@ async function copyToken() {
           <div class="flex items-center gap-3 overflow-hidden">
             <div class="h-9 w-9 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-200 ring-2 ring-white dark:bg-gray-600 dark:ring-gray-700">
               <img
-                :src="userStore.avatar || fallbackAvatar"
+                v-if="avatar && !avatarFailed" :src="avatar" alt=""
                 class="h-full w-full object-cover"
-                @error="handleAvatarError"
+                @error="avatarFailed = true"
               >
+              <span v-else class="i-carbon-user-avatar text-xl text-[var(--theme-primary)]" />
             </div>
             <div class="min-w-0 flex flex-col items-start">
               <span class="w-full truncate text-left text-sm font-medium">
@@ -493,14 +489,14 @@ async function copyToken() {
     </div>
 
     <!-- Navigation -->
-    <nav class="custom-scrollbar flex-1 overflow-y-auto px-1 py-1 space-y-1">
+    <nav aria-label="全部页面" class="custom-scrollbar flex-1 overflow-y-auto px-1 py-1 space-y-1">
       <router-link
         v-for="item in navItems"
         :key="item.path"
         :to="item.path"
         :active-class="item.path === '/' ? '' : 'router-link-active'"
         :exact-active-class="item.path === '/' ? 'router-link-active' : 'router-link-exact-active'"
-        class="nav-item group relative flex items-center gap-3 rounded-xl px-2 py-1.5 transition-colors duration-200"
+        class="nav-item group relative flex items-center gap-3 rounded-xl px-2 py-1.25 transition-colors duration-200"
         @click.left.exact="closeCurrentMenu(item.path)"
       >
         <span class="nav-icon h-9 w-9 flex flex-none items-center justify-center rounded-lg text-[22px] transition-colors duration-200">
@@ -791,16 +787,16 @@ async function copyToken() {
 
 /* 默认态 */
 .nav-item {
-  opacity: 0.82;
+  color: var(--muted-text);
 }
 .nav-item:hover {
   background: var(--surface-2);
-  opacity: 1;
+  color: var(--theme-text);
 }
 
 /* 图标容器 */
 .nav-item .nav-icon {
-  color: color-mix(in srgb, var(--theme-text) 58%, transparent);
+  color: var(--muted-text);
 }
 .nav-item:hover .nav-icon {
   background: color-mix(in srgb, var(--theme-text) 7%, transparent);

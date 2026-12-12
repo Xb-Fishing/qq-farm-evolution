@@ -326,11 +326,11 @@ test('首次订阅与清除后的快照核对当前授权，保存失败时不�
     for (const socket of [aggregate, targeted, unsigned, expired, revoked]) f.initialSnapshot(socket);
     assert.deepEqual(aggregate.received, [
       ['logs:snapshot', 'all', ['system runtime']],
-      ['account-logs:snapshot', undefined, []],
+      ['account-logs:snapshot', 'all', []],
     ]);
     assert.deepEqual(targeted.received, [
       ['logs:snapshot', '2', ['second runtime']],
-      ['account-logs:snapshot', undefined, ['second history']],
+      ['account-logs:snapshot', '2', ['second history']],
     ]);
     for (const socket of [unsigned, expired, revoked]) assert.deepEqual(socket.received, []);
 
@@ -339,7 +339,7 @@ test('首次订阅与清除后的快照核对当前授权，保存失败时不�
     f.initialSnapshot(departed);
     assert.deepEqual(departed.received, [
       ['logs:snapshot', '2', []],
-      ['account-logs:snapshot', undefined, []],
+      ['account-logs:snapshot', '2', []],
     ]);
   }
 });

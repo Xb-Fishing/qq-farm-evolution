@@ -63,7 +63,7 @@ function createFeatureJournal(kind, deps = {}) {
   return function run({ initial, validate, active, bindConnection }, task, current) {
     const owner = ownership();
     const assertCurrent = () => {
-      if (!owner.valid() || (current && !current())) throw new Error('账号连接或运行状态变化，请刷新');
+      if (!owner.valid() || (current && !current())) throw Object.assign(new Error('账号连接或运行状态变化，请刷新'), { code: 'COMMERCE_OWNER' });
     };
     const context = open(owner, initial, validate);
     if (current && !active(context.record)) return Promise.resolve(null);

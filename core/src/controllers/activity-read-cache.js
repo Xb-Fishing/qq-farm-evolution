@@ -33,7 +33,7 @@ function createActivityReadCache(options = {}) {
       }
       return { value, upstreamCached: false };
     } catch (error) {
-      if (inFlight.get(cacheKey) === pending) {
+      if (inFlight.get(cacheKey) === pending && options.cacheFailure?.(error) !== false) {
         failures.set(cacheKey, { error, storedAt: now() });
       }
       throw error;

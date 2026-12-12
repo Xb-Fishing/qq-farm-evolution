@@ -8,9 +8,11 @@ export const useBagStore = defineStore('bag', () => {
   const originalItems = ref<any[]>([])
   const loading = ref(false)
   const error = ref('')
+  const loadedAccountId = ref('')
   let requestId = 0
   function clearBag() {
     requestId++
+    loadedAccountId.value = ''
     loading.value = false
     error.value = ''
     allItems.value = []
@@ -41,6 +43,7 @@ export const useBagStore = defineStore('bag', () => {
       if (curId !== requestedId || sequence !== requestId)
         return
       if (res.data.ok === true && Array.isArray(res.data.data?.items) && res.data.data.items.every((row: any) => row && typeof row.name === 'string' && Number.isFinite(row.id) && row.id > 0) && Array.isArray(res.data.data?.originalItems) && res.data.data.originalItems.every((row: any) => row && Number.isFinite(row.id) && row.id > 0)) {
+        loadedAccountId.value = requestedId
         allItems.value = Array.isArray(res.data.data.items) ? res.data.data.items : []
         originalItems.value = Array.isArray(res.data.data.originalItems) ? res.data.data.originalItems : []
         error.value = ''
@@ -91,5 +94,5 @@ export const useBagStore = defineStore('bag', () => {
     }, { errorFeedback: 'consumer', headers: { 'x-account-id': accountId } })
     return data
   }
-  return { reviewBagSale, error, items, allItems, originalItems, dashboardItems, loading, fetchBag, clearBag, useItem, sellItems }
+  return { reviewBagSale, loadedAccountId, error, items, allItems, originalItems, dashboardItems, loading, fetchBag, clearBag, useItem, sellItems }
 })

@@ -61,13 +61,17 @@ function formatLastLogin(at: unknown) {
   <div
     v-for="friend in friends"
     :key="friend.gid"
-    class="friend-card overflow-hidden rounded-lg bg-white shadow dark:bg-gray-800"
+    class="friend-card ui-card overflow-hidden rounded-2xl"
   >
     <div
-      class="friend-card-layout grid cursor-pointer gap-3 p-3 transition sm:p-4 hover:bg-gray-50 dark:hover:bg-gray-700/50"
+      class="friend-card-layout grid cursor-pointer gap-3 p-3 transition hover:bg-gray-50 sm:p-4 dark:hover:bg-gray-700/50"
       @click="emit('toggleFriend', friend.gid)"
     >
-      <div class="min-w-0 flex items-start gap-3">
+      <div
+        class="min-w-0 flex items-start gap-3 rounded-xl" role="button" tabindex="0"
+        :aria-expanded="expandedFriends.has(friend.gid)" :aria-label="`查看${friend.name}的农场`"
+        @keydown.enter.prevent="emit('toggleFriend', friend.gid)" @keydown.space.prevent="emit('toggleFriend', friend.gid)"
+      >
         <div class="h-10 w-10 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-200 ring-1 ring-gray-100 dark:bg-gray-600 dark:ring-gray-700">
           <img
             v-if="canShowFriendAvatar(friend)"
@@ -76,9 +80,9 @@ function formatLastLogin(at: unknown) {
             loading="lazy"
             @error="emit('friendAvatarError', friend)"
           >
-          <div v-else class="i-carbon-user text-gray-400" />
+          <span v-else class="text-[var(--theme-primary)] font-semibold">{{ String(friend.name || '友').slice(0, 1) }}</span>
         </div>
-        <div class="min-w-0 [overflow-wrap:anywhere]">
+        <div class="[overflow-wrap:anywhere] min-w-0">
           <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
             <span class="min-w-0 font-bold">{{ friend.name }}</span>
             <span class="text-xs text-gray-600 dark:text-gray-300">({{ friend.gid }})</span>
@@ -119,7 +123,7 @@ function formatLastLogin(at: unknown) {
             >
               {{ friend.dogName }}
             </span>
-            <span v-if="friend.lastSeenAt > (friend.lastLoginAt || 0)" :title="friend.lastLoginAt ? '游戏最近登录 ' + formatLastLogin(friend.lastLoginAt) : '根据游戏回包确认的在线时间'">
+            <span v-if="friend.lastSeenAt > (friend.lastLoginAt || 0)" :title="friend.lastLoginAt ? `游戏最近登录 ${formatLastLogin(friend.lastLoginAt)}` : '根据游戏回包确认的在线时间'">
               最近在线 <span>{{ formatLastLogin(friend.lastSeenAt) }}</span>
             </span>
             <span v-else :title="friend.lastLoginAt == null ? '当前游戏名单未提供可用的最近登录时间' : undefined">
@@ -135,7 +139,7 @@ function formatLastLogin(at: unknown) {
         </div>
       </div>
 
-      <div class="friend-card-actions min-w-0 flex flex-wrap gap-2">
+      <div class="friend-card-actions min-w-0 flex flex-wrap gap-1.5">
         <button
           class="rounded bg-blue-100 px-3 py-2 text-sm text-blue-700 transition hover:bg-blue-200"
           @click="emit('operate', friend.gid, 'steal', $event)"
@@ -206,7 +210,7 @@ function formatLastLogin(at: unknown) {
         </button>
         <button
           type="button"
-          class="rounded border border-red-200 px-3 py-2 text-sm text-red-700 transition focus-visible:outline-red-600 disabled:cursor-not-allowed disabled:opacity-60 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-900/30"
+          class="border border-red-200 rounded px-3 py-2 text-sm text-red-700 transition disabled:cursor-not-allowed dark:border-red-900 hover:bg-red-50 dark:text-red-300 disabled:opacity-60 focus-visible:outline-red-600 dark:hover:bg-red-900/30"
           :disabled="deleteDisabled"
           @click.stop="emit('deleteFriend', friend)"
         >
@@ -306,8 +310,23 @@ function formatLastLogin(at: unknown) {
   align-items: center;
   justify-content: center;
   gap: 0.25rem;
-  min-height: 2.75rem;
+  min-height: 2.5rem;
+  border-radius: 0.65rem;
+  font-weight: 500;
+  font-size: 0.8rem;
   white-space: nowrap;
+}
+
+@container friend-card (max-width: 36rem) {
+  .friend-card-actions > button {
+    min-height: 2.75rem;
+    padding-inline: 0.6rem;
+    flex-grow: 1;
+  }
+  .friend-card-badges > span {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 @container friend-card (min-width: 50rem) {

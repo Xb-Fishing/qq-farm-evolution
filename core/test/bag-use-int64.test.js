@@ -106,3 +106,24 @@ test('bag-use feedback computes exact reward differences across multiple stacks'
     assert.equal(response.body.ok, true);
     assert.deepEqual(response.body.data.items.map(item => ({ id: item.id, count: item.count })), [{ id: 1001, count: 1 }]);
 });
+test('牧场容器记录剩余秒数，通用使用、批量使用与出售都不能把余额当作道具数量', async () => {
+    const f = fixture();
+    f.state.bagReplies.push({ originalItems: [] });
+    for (const itemId of [7003, '7004']) {
+        const body = { itemId, count: 1, uid: 123 };
+        const denied = await f.use(body);
+        assert.equal(denied.statusCode, 422);
+        assert.equal(denied.body.code, 'BAG_BALANCE_ONLY');
+        assert.equal(f.state.bagReplies.length, 1);
+        await assert.rejects(f.service.useItem(itemId), { code: 'BAG_BALANCE_ONLY' });
+        await assert.rejects(f.service.batchUseItems([{ ...body, itemId: 80021 }, body]), { code: 'BAG_BALANCE_ONLY' });
+        await assert.rejects(f.service.sellItems([{ id: itemId, count: 1 }]), { code: 'BAG_BALANCE_ONLY' });
+    }
+    for (const itemId of [[7003], '7.003e3', '9007199254740993']) {
+        assert.equal((await f.use({ itemId, count: 1, uid: 123 })).statusCode, 400);
+    }
+    assert.equal(f.writes.length, 0);
+    await f.service.useItem(80021, 1, 123);
+    assert.equal(f.writes.length, 1);
+    assert.equal(proto.types.UseRequest.decode(f.writes[0].body).item.id.toString(), '80021');
+});

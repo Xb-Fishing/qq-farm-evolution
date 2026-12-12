@@ -30,6 +30,8 @@ function layoutComponent() {
     return evaluate(result.content, {
         vue: { ...vue, Transition: { setup: (_props, { attrs, slots }) => () => vue.h(vue.BaseTransition, { ...attrs, onLeave: (_el, done) => queueMicrotask(done) }, slots) } },
         pinia: { storeToRefs: value => value },
+        'vue-router': routerLib,
+        '@/router/menu': evaluate(fs.readFileSync(path.join(root, 'web/src/router/menu.ts'), 'utf8'), {}),
         '@/stores/app': { useAppStore: () => store },
         '@/components/shop/MysteryMerchantBanner.vue': stub,
         '@/components/Sidebar.vue': stub,

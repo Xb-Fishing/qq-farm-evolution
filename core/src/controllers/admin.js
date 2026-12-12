@@ -14,6 +14,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const express = require("express");
+const { createRealtimePublisher } = require("./admin-realtime");
 const { Server: SocketIOServer } = require("socket.io");
 const {
   CONFIG,
@@ -97,31 +98,32 @@ let app = null;
 let server = null;
 let provider = null;
 let io = null;
+let publishToAccount = null;
 
 function emitRealtimeStatus(accountId, status) {
-  if (!io) return;
+  if (!publishToAccount) return;
   accountId = String(accountId || "").trim();
   if (!accountId) return;
-  io.to(`account:${  accountId}`).emit("status:update", {
+  publishToAccount(accountId, "status:update", {
     accountId,
     status,
   });
 }
 
 function emitRealtimeLog(logEntry) {
-  if (!io) return;
+  if (!publishToAccount) return;
   const safeLogEntry = logEntry && typeof logEntry === "object" ? logEntry : {};
   const accountId = String(safeLogEntry.accountId || "").trim();
   if (!accountId) return;
-  io.to(`account:${  accountId}`).emit("log:new", safeLogEntry);
+  publishToAccount(accountId, "log:new", safeLogEntry);
 }
 
 function emitRealtimeAccountLog(logEntry) {
-  if (!io) return;
+  if (!publishToAccount) return;
   const safeLogEntry = logEntry && typeof logEntry === "object" ? logEntry : {};
   const accountId = String(safeLogEntry.accountId || "").trim();
   if (!accountId) return;
-  io.to(`account:${  accountId}`).emit("account-log:new", safeLogEntry);
+  publishToAccount(accountId, "account-log:new", safeLogEntry);
 }
 
 function configureCorsMiddleware(expressApp) {
@@ -663,6 +665,7 @@ function startAdminServer(dataProvider) {
       allowedHeaders: ["x-admin-token", "x-account-id"],
     },
   });
+  publishToAccount = createRealtimePublisher({ io, getSocketSession, canAccessAccount });
   io.use((socket, next) => {
     const token = getSocketHandshakeToken(socket);
     if (!token || !hasAdminToken(token)) {

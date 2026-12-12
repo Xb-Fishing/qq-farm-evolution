@@ -47,7 +47,7 @@ const {
   knownFriendSettingsLoading,
   knownFriendSettingsSaving,
 } = storeToRefs(friendStore)
-const { status, loading: statusLoading, realtimeConnected, currentStatusReady } = storeToRefs(statusStore)
+const { status, loading: statusLoading, currentStatusReady } = storeToRefs(statusStore)
 
 const TABS = [
   { key: 'friends', label: '好友列表', icon: 'i-carbon-user-multiple' },
@@ -110,7 +110,7 @@ const isQqAccount = computed(() => {
 
 const knownFriendGidCount = computed(() => knownFriendGids.value.length)
 const knownFriendGidSet = computed(() => new Set(knownFriendGids.value.map(Number)))
-const friendGidSet = computed(() => new Set(friends.value.map(f => Number(f.gid))))
+const friendsByGid = computed(() => new Map(friends.value.map(f => [Number(f.gid), f] as const)))
 const blacklistGidSet = computed(() => new Set(blacklist.value.map(item => Number(item.gid))))
 const watchlistGidSet = computed(() => new Set(watchlist.value.map(item => Number(item.gid))))
 
@@ -119,7 +119,7 @@ const watchlistGidSet = computed(() => new Set(watchlist.value.map(item => Numbe
 const watchlistManageItems = computed(() =>
   watchlist.value.map((item: any) => {
     const gid = Number(item.gid)
-    const known = friends.value.find((f: any) => Number(f.gid) === gid)
+    const known = friendsByGid.value.get(gid)
     return {
       gid,
       name: String(item.name || known?.name || known?.remark || ''),
@@ -168,7 +168,7 @@ const filteredKnownFriendGids = computed(() => {
   const keyword = gidSearchKeyword.value.trim().toLowerCase()
   const list = knownFriendGids.value.map(gid => ({
     gid: Number(gid),
-    synced: friendGidSet.value.has(Number(gid)),
+    synced: friendsByGid.value.has(Number(gid)),
   }))
   if (!keyword)
     return list
@@ -272,8 +272,7 @@ function hasLastLoginTime(value: unknown, now: number): value is number {
 }
 
 function latestFriendTime(friend: any, now: number) {
-  return Math.max(hasLastLoginTime(friend.lastLoginAt, now) ? friend.lastLoginAt : 0,
-    hasLastLoginTime(friend.lastSeenAt, now) ? friend.lastSeenAt : 0)
+  return Math.max(hasLastLoginTime(friend.lastLoginAt, now) ? friend.lastLoginAt : 0, hasLastLoginTime(friend.lastSeenAt, now) ? friend.lastSeenAt : 0)
 }
 
 const noLoginTimeData = computed(() => friends.value.length > 0
@@ -281,19 +280,21 @@ const noLoginTimeData = computed(() => friends.value.length > 0
 const showLoginTimeHint = computed(() => loginFilter.value === 'unknown'
   || (loginFilter.value === 'inactive' && noLoginTimeData.value))
 
-const filteredFriends = computed(() => {
+const matchingFriends = computed(() => {
   const keyword = searchKeyword.value.trim().toLowerCase()
-  const now = filterNow.value
-  const list = loginFilter.value === 'all' ? dogFilteredFriends.value : dogFilteredFriends.value.filter((friend: any) => {
-    const at = latestFriendTime(friend, now)
-    const known = at > 0
-    if (loginFilter.value === 'unknown')
-      return !known
-    const isActive = Number.isFinite(friend.activeAt) && friend.activeAt >= now - ACTIVE_EVIDENCE_MS
-      && friend.activeAt <= now
-    return validInactiveDays.value && known && !friend.online && !isActive
-      && now - at > Number(inactiveDays.value) * DAY_MS
-  })
+  const now = loginFilter.value === 'all' ? 0 : filterNow.value
+  const list = loginFilter.value === 'all'
+    ? dogFilteredFriends.value
+    : dogFilteredFriends.value.filter((friend: any) => {
+        const at = latestFriendTime(friend, now)
+        const known = at > 0
+        if (loginFilter.value === 'unknown')
+          return !known
+        const isActive = Number.isFinite(friend.activeAt) && friend.activeAt >= now - ACTIVE_EVIDENCE_MS
+          && friend.activeAt <= now
+        return validInactiveDays.value && known && !friend.online && !isActive
+          && now - at > Number(inactiveDays.value) * DAY_MS
+      })
   if (!keyword)
     return list
 
@@ -306,6 +307,41 @@ const filteredFriends = computed(() => {
   })
 })
 
+const focusFilters = [
+  { key: 'all', label: '好友', icon: 'i-carbon-user-multiple' },
+  { key: 'steal', label: '可偷', icon: 'i-carbon-crop-growth' },
+  { key: 'help', label: '可帮忙', icon: 'i-carbon-rain-drop' },
+  { key: 'watch', label: '重点', icon: 'i-carbon-star' },
+] as const
+type FocusFilter = typeof focusFilters[number]['key']
+const focusFilter = ref<FocusFilter>('all')
+
+// 基于已拿到的摘要分组。黑名单仍可从全部与重点名单管理，不能计入可互动目标。
+const groups = computed(() => {
+  const result = { all: matchingFriends.value, steal: [] as any[], help: [] as any[], watch: [] as any[] }
+  for (const friend of matchingFriends.value) {
+    const gid = Number(friend.gid)
+    if (watchlistGidSet.value.has(gid))
+      result.watch.push(friend)
+    if (blacklistGidSet.value.has(gid))
+      continue
+    const plant = friend.plant
+    if (Number(plant?.stealNum) > 0)
+      result.steal.push(friend)
+    if (Number(plant?.dryNum) > 0 || Number(plant?.weedNum) > 0 || Number(plant?.insectNum) > 0)
+      result.help.push(friend)
+  }
+  return result
+})
+const filteredFriends = computed(() => groups.value[focusFilter.value])
+
+function resetFilters() {
+  searchKeyword.value = ''
+  dogFilter.value = 'all'
+  loginFilter.value = 'all'
+  focusFilter.value = 'all'
+}
+
 const totalPages = computed(() => Math.ceil(filteredFriends.value.length / pageSize) || 1)
 
 const paginatedFriends = computed(() => {
@@ -314,7 +350,7 @@ const paginatedFriends = computed(() => {
   return filteredFriends.value.slice(start, end)
 })
 
-watch([searchKeyword, dogFilter, loginFilter, inactiveDays], () => {
+watch([searchKeyword, dogFilter, loginFilter, inactiveDays, focusFilter], () => {
   currentPage.value = 1
   filterNow.value = Date.now()
 })
@@ -338,46 +374,25 @@ const filteredInteractRecords = computed(() => {
 
 const visibleInteractRecords = computed(() => filteredInteractRecords.value.slice(0, 50))
 
-async function loadData() {
-  if (currentAccountId.value) {
-    const acc = currentAccount.value
-    if (!acc)
-      return
-
-    if (!realtimeConnected.value) {
-      await statusStore.fetchStatus(currentAccountId.value)
-    }
-
-    // 重点名单管理块只依赖配置+暂停镜像的本地构建：停止状态也要能加载
-    // 与操作（不依赖 Worker 在线）；与好友列表读取互不阻塞、并发落地。
-    friendStore.fetchWatchlist(currentAccountId.value)
-
-    if (acc.running) {
-      avatarErrorKeys.value.clear()
-      friendStore.fetchFriends(currentAccountId.value)
-      friendStore.fetchBlacklist(currentAccountId.value)
-      friendStore.fetchAutoBad(currentAccountId.value)
-      friendStore.fetchInteractRecords(currentAccountId.value)
-      if (isQqAccount.value) {
-        friendStore.fetchKnownFriendSettings(currentAccountId.value)
-      }
-    }
-  }
+function loadData(id: string, running: boolean) {
+  void friendStore.fetchWatchlist(id)
+  if (!running)
+    return
+  avatarErrorKeys.value.clear()
+  void friendStore.fetchFriends(id)
+  void friendStore.fetchBlacklist(id)
+  void friendStore.fetchAutoBad(id)
+  void friendStore.fetchInteractRecords(id)
+  if (isQqAccount.value)
+    void friendStore.fetchKnownFriendSettings(id)
 }
 
 useIntervalFn(() => {
   filterNow.value = Date.now()
   // 10 秒过期的实时在线证据在这里撤销在线标记，回落到 30 秒快照兜底
   friendStore.expireOnlineEvidence()
-  friends.value = friends.value.map((friend: any) => {
-    if (!friend?.plant || Number(friend.plant.matureInSec) <= 0)
-      return friend
-    return {
-      ...friend,
-      plant: { ...friend.plant, matureInSec: Math.max(0, Number(friend.plant.matureInSec) - 1) },
-    }
-  })
-  for (const gid in friendLands.value) {
+  // 倒计时只计算当前可见的好友，展开过又收起的地块无需每秒整表复制。
+  for (const gid of expandedFriends.value) {
     if (friendLands.value[gid]) {
       friendLands.value[gid] = friendLands.value[gid].map((l: any) =>
         l.matureInSec > 0 ? { ...l, matureInSec: l.matureInSec - 1 } : l,
@@ -440,19 +455,14 @@ watch(currentAccountId, (newId, oldId) => {
     friendStore.clearFriendData()
     statusStore.clearAccountScopedData()
   }
-  loadData()
+  focusFilter.value = 'all'
 }, { immediate: true, flush: 'sync' })
 
-watch(() => [currentAccount.value?.id, currentAccount.value?.running] as const, ([id, running], [oldId, oldRunning]) => {
-  if (!id)
-    return
-
-  if (oldId !== undefined && id !== oldId)
-    expandedFriends.value.clear()
-
-  if (id !== oldId || running !== oldRunning)
-    loadData()
-})
+// 切换账号时 id 与账号对象可能在同一轮更新，只为最终选中的账号读取一次。
+watch([() => currentAccount.value?.id, () => currentAccount.value?.running], ([id, running]) => {
+  if (id && String(id) === String(currentAccountId.value))
+    loadData(String(id), !!running)
+}, { immediate: true })
 
 function requestFriendDeletion(friend: { gid: unknown, name?: string }) {
   const accountId = currentAccountId.value
@@ -619,8 +629,10 @@ function getFriendStatusHint(friend: any) {
   const plant = friend?.plant || {}
   if (Number(plant.stealNum || 0) > 0)
     return `当前可偷 ${plant.stealNum} 块地，适合优先展开查看。`
-  if (Number(plant.matureInSec || 0) > 0) {
-    const minutes = Math.max(1, Math.ceil(Number(plant.matureInSec) / 60))
+  const elapsed = Math.max(0, Math.floor((filterNow.value - (friend.plantReceivedAt || filterNow.value)) / 1000))
+  const remaining = Number(plant.matureInSec || 0) - elapsed
+  if (remaining > 0) {
+    const minutes = Math.max(1, Math.ceil(remaining / 60))
     return plant.timeSource === 'lands'
       ? `已读取地块成熟时刻，约 ${minutes} 分钟后可偷。`
       : `已知摘要成熟时刻，约 ${minutes} 分钟后可偷。`
@@ -869,7 +881,7 @@ async function handleBatchAddKnownFriendGids() {
 </script>
 
 <template>
-  <div class="p-4">
+  <div class="friends-page">
     <FriendsPageHeader
       v-model:search-keyword="searchKeyword"
       :active-tab="activeTab"
@@ -915,7 +927,18 @@ async function handleBatchAddKnownFriendGids() {
     </div>
 
     <template v-else>
-      <div v-if="activeTab === 'friends'" class="space-y-4">
+      <div v-if="activeTab === 'friends'" class="space-y-3">
+        <div v-if="friends.length" class="focus-tabs" role="group" aria-label="按好友摘要筛选">
+          <button
+            v-for="item in focusFilters" :key="item.key" type="button"
+            class="ui-card focus-tab" :aria-pressed="focusFilter === item.key"
+            @click="focusFilter = item.key"
+          >
+            <span class="focus-icon" :class="item.key"><span :class="item.icon" /></span>
+            <span>{{ item.label }}</span>
+            <strong>{{ groups[item.key].length }}</strong>
+          </button>
+        </div>
         <FriendsSyncSettings
           v-if="currentAccountId && isQqAccount"
           v-model:known-friend-gid-sync-cooldown-sec="localKnownFriendGidSyncCooldownSec"
@@ -932,22 +955,22 @@ async function handleBatchAddKnownFriendGids() {
 
         <!-- 重点名单管理块（2026-10-07 陈旧名单治理）：配置+暂停镜像本地构建，
              账号停止/好友列表为空时也可加载与操作；暂停只拦普通基线巡田 -->
-        <div class="rounded-lg bg-white p-4 shadow dark:bg-gray-800">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <span class="text-sm font-medium text-gray-800 dark:text-gray-200">重点监控管理</span>
-              <span class="ml-2 text-xs text-gray-400">{{ watchlistManageItems.length }} 个目标</span>
-            </div>
-            <span
-              v-if="watchlistNotifyText"
-              class="rounded px-2 py-0.5 text-xs"
-              :class="watchlistNotifyText === '已生效'
-                ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                : 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'"
-            >
-              {{ watchlistNotifyText }}
+        <details class="ui-card rounded-2xl px-4 py-3" :open="watchlistManageItems.some(item => item.paused)">
+          <summary class="cursor-pointer text-sm">
+            <span class="inline-flex flex-wrap items-center gap-2">
+              <span class="font-semibold">重点监控管理</span>
+              <span class="text-xs text-[var(--muted-text)]">{{ watchlistManageItems.length }} 个目标</span>
+              <span
+                v-if="watchlistNotifyText"
+                class="rounded px-2 py-0.5 text-xs"
+                :class="watchlistNotifyText === '已生效'
+                  ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
+                  : 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'"
+              >
+                {{ watchlistNotifyText }}
+              </span>
             </span>
-          </div>
+          </summary>
 
           <div v-if="watchlistManageItems.length === 0" class="mt-3 text-sm text-gray-400">
             暂无重点监控好友；在下方好友列表点"重点"即可添加。
@@ -960,7 +983,7 @@ async function handleBatchAddKnownFriendGids() {
               class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-700/50"
             >
               <div class="min-w-0 flex flex-wrap items-center gap-2">
-                <span class="min-w-0 text-sm font-medium text-gray-800 [overflow-wrap:anywhere] dark:text-gray-200">
+                <span class="[overflow-wrap:anywhere] min-w-0 text-sm text-gray-800 font-medium dark:text-gray-200">
                   {{ item.name || `GID:${item.gid}` }}
                 </span>
                 <span
@@ -973,13 +996,13 @@ async function handleBatchAddKnownFriendGids() {
               <div class="flex items-center gap-2">
                 <button
                   v-if="item.paused"
-                  class="rounded bg-green-100 px-2.5 py-1 text-xs text-green-700 transition dark:bg-green-900/30 dark:text-green-400 hover:bg-green-200 dark:hover:bg-green-900/50"
+                  class="rounded bg-green-100 px-2.5 py-1 text-xs text-green-700 transition dark:bg-green-900/30 hover:bg-green-200 dark:text-green-400 dark:hover:bg-green-900/50"
                   @click="handleResumeWatchlist(item.gid)"
                 >
                   恢复巡田
                 </button>
                 <button
-                  class="rounded bg-red-100 px-2.5 py-1 text-xs text-red-600 transition dark:bg-red-900/30 dark:text-red-400 hover:bg-red-200 dark:hover:bg-red-900/50"
+                  class="rounded bg-red-100 px-2.5 py-1 text-xs text-red-600 transition dark:bg-red-900/30 hover:bg-red-200 dark:text-red-400 dark:hover:bg-red-900/50"
                   @click="handleRemoveWatchlist(item.gid)"
                 >
                   移出名单
@@ -991,7 +1014,7 @@ async function handleBatchAddKnownFriendGids() {
           <p class="mt-3 text-xs text-gray-400">
             好友删除后连续三次进门被拒才会暂停，且只暂停普通基线巡田；在线、活跃、观察窗、成熟到点与手动操作照常，真实进门成功自动恢复。
           </p>
-        </div>
+        </details>
 
         <div v-if="friends.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
           <div class="i-carbon-user-multiple mx-auto mb-3 text-4xl text-gray-300" />
@@ -1004,15 +1027,15 @@ async function handleBatchAddKnownFriendGids() {
         </div>
 
         <template v-else>
-          <div class="flex flex-wrap items-center gap-2 rounded-lg bg-white p-3 shadow dark:bg-gray-800">
+          <div class="ui-card flex flex-wrap items-center gap-2 rounded-2xl p-3">
             <button
               v-for="filter in dogFilters"
               :key="filter.key"
-              class="rounded-full px-3 py-1 text-xs transition"
+              class="min-h-9 rounded-xl px-3 py-1 text-xs transition" :aria-pressed="dogFilter === filter.key"
               :class="dogFilter === filter.key
                 ? 'text-white'
                 : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'"
-              :style="dogFilter === filter.key ? { backgroundColor: 'var(--theme-primary)' } : {}"
+              :style="dogFilter === filter.key ? { background: 'var(--theme-gradient)' } : {}"
               @click="dogFilter = filter.key"
             >
               {{ filter.label }}
@@ -1028,7 +1051,7 @@ async function handleBatchAddKnownFriendGids() {
             </button>
             <label class="max-w-full flex flex-wrap items-center gap-2 text-sm">
               最近登录或在线
-              <select :value="loginFilter" :aria-describedby="showLoginTimeHint ? 'friend-login-missing-hint' : undefined" class="min-w-0 max-w-full border border-gray-200 rounded px-2 py-1 dark:border-gray-700 dark:bg-gray-800" @change="setLoginFilter">
+              <select :value="loginFilter" :aria-describedby="showLoginTimeHint ? 'friend-login-missing-hint' : undefined" class="max-w-full min-w-0 border border-gray-200 rounded px-2 py-1 dark:border-gray-700 dark:bg-gray-800" @change="setLoginFilter">
                 <option value="all">全部</option>
                 <option value="inactive">超过指定天数未见在线</option>
                 <option value="unknown">暂无登录或在线时间</option>
@@ -1069,6 +1092,13 @@ async function handleBatchAddKnownFriendGids() {
                 ? '好友名单暂无可用的登录或在线时间，暂时无法按天数筛选。'
                 : '这些好友暂无登录或在线记录，按天数筛选时会跳过。' }}
             </p>
+          </div>
+
+          <div v-if="!filteredFriends.length" class="ui-card rounded-2xl px-3 py-7 text-center text-sm" role="status">
+            当前筛选没有匹配的好友
+            <button type="button" class="ml-2 min-h-9 text-[var(--theme-primary)] font-medium underline" @click="resetFilters">
+              清除筛选
+            </button>
           </div>
 
           <FriendsFriendList
@@ -1166,7 +1196,7 @@ async function handleBatchAddKnownFriendGids() {
                 >
                 <div v-else class="i-carbon-user text-gray-400" />
               </div>
-              <div class="min-w-0 [overflow-wrap:anywhere]">
+              <div class="[overflow-wrap:anywhere] min-w-0">
                 <span class="font-medium">{{ item.name || `GID:${item.gid}` }}</span>
                 <span class="ml-2 text-sm text-gray-400">({{ item.gid }})</span>
               </div>
@@ -1221,11 +1251,11 @@ async function handleBatchAddKnownFriendGids() {
           <button
             v-for="item in interactFilters"
             :key="item.key"
-            class="rounded-full px-3 py-1 text-xs transition"
+            class="min-h-9 rounded-xl px-3 py-1 text-xs transition" :aria-pressed="interactFilter === item.key"
             :class="interactFilter === item.key
               ? 'text-white'
               : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'"
-            :style="interactFilter === item.key ? { backgroundColor: 'var(--theme-primary)' } : {}"
+            :style="interactFilter === item.key ? { background: 'var(--theme-gradient)' } : {}"
             @click="interactFilter = item.key"
           >
             {{ item.label }}
@@ -1359,7 +1389,7 @@ async function handleBatchAddKnownFriendGids() {
             <button
               class="rounded-lg px-4 py-2 text-sm text-white transition disabled:opacity-50"
               :disabled="knownFriendSettingsSaving || !batchGidInput.trim()"
-              :style="{ backgroundColor: 'var(--theme-primary)' }"
+              :style="{ background: 'var(--theme-gradient)' }"
               @click="handleBatchAddKnownFriendGids"
             >
               <div v-if="knownFriendSettingsSaving" class="i-svg-spinners-90-ring-with-bg mr-1 inline-block align-text-bottom" />
@@ -1463,3 +1493,100 @@ async function handleBatchAddKnownFriendGids() {
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+.friends-page {
+  container: friends / inline-size;
+}
+.focus-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.focus-tab {
+  display: flex;
+  align-items: center;
+  gap: 0.72rem;
+  min-width: 0;
+  padding: 1.15rem;
+  border-radius: 1rem;
+  color: var(--muted-text);
+  font-size: 0.87rem;
+}
+.focus-tab:hover {
+  border-color: var(--surface-border-strong);
+}
+.focus-tab[aria-pressed='true'] {
+  color: var(--theme-primary);
+  border-color: var(--theme-primary);
+  box-shadow: inset 0 0 0 1px var(--theme-primary);
+}
+.focus-tab strong {
+  color: var(--theme-text);
+  font-size: 1.32rem;
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+}
+.focus-icon {
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 0.85rem;
+  background: var(--surface-3);
+  font-size: 1.35rem;
+}
+.focus-icon.all {
+  color: var(--theme-primary);
+}
+.focus-icon.steal {
+  color: #178054;
+  background: #e0f6eb;
+}
+.focus-icon.help {
+  color: #2269a1;
+  background: #e1f2ff;
+}
+.focus-icon.watch {
+  color: #a25c17;
+  background: #fff1d1;
+}
+.dark .focus-icon {
+  background: var(--surface-3);
+}
+.dark .focus-icon.steal {
+  color: #6ce4b5;
+}
+.dark .focus-icon.help {
+  color: #8dc9ff;
+}
+.dark .focus-icon.watch {
+  color: #fbd389;
+}
+@container friends (max-width: 52rem) {
+  .focus-tab {
+    padding: 0.85rem;
+    gap: 0.5rem;
+  }
+  .focus-icon {
+    width: 1.8rem;
+    height: 1.8rem;
+    font-size: 1.1rem;
+  }
+}
+@container friends (max-width: 42rem) {
+  .focus-tabs {
+    gap: 0.4rem;
+  }
+  .focus-tab {
+    padding: 0.68rem 0.12rem;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.76rem;
+  }
+  .focus-tab strong {
+    margin: 0;
+    font-size: 1.1rem;
+  }
+}
+</style>

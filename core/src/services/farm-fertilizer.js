@@ -1,10 +1,8 @@
-const { sendMsgAsync } = require('../utils/network');
-const { types } = require('../utils/proto');
 const { PlantPhase } = require('../config/config');
 const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay } = require('../utils/utils');
 const { getAutomation } = require('../models/store');
 const { recordOperation } = require('./stats');
-const { getAllLands, fertilize, NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID } = require('./farm-api');
+const { getAllLands, fertilize, fertilizeOrganicOnce, NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID } = require('./farm-api');
 const { getCurrentPhase } = require('./farm-land-analyzer');
 
 // ─── 常量 ───
@@ -34,34 +32,70 @@ function isTransientNetworkError(err) {
   ].some(pattern => msg.includes(pattern));
 }
 
-/**
- * 有机化肥循环施肥（逐块施肥直到失败）
- * @param {number[]} landIds - 地块 ID 列表
- * @returns {number} 成功施肥次数
- */
-async function fertilizeOrganicLoop(landIds) {
-  const ids = (Array.isArray(landIds) ? landIds : []).filter(Boolean);
-  if (ids.length === 0) return 0;
+// 同一块地可能同时来自多份快照。相同记录合并，资格冲突等下一轮新快照。
+function fertilizerLands(input) {
+  const byId = new Map();
+  const slaves = new Set();
+  for (const land of Array.isArray(input) ? input : []) {
+    const id = toNum(land?.id);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const master = toNum(land.master_land_id);
+    if (master && master !== id) slaves.add(id);
+    for (const linked of Array.isArray(land.slave_land_ids) ? land.slave_land_ids : []) {
+      const other = toNum(linked);
+      if (other !== id) slaves.add(other);
+    }
+    if (!byId.has(id)) byId.set(id, land);
+    else if (byId.get(id) && JSON.stringify(byId.get(id)) !== JSON.stringify(land)) byId.set(id, null);
+  }
+  for (const [id, land] of byId) {
+    if (!land || slaves.has(id) || land.unlocked === false) byId.delete(id);
+  }
+  return byId;
+}
 
+function organicQuota(plant) {
+  if (!plant || !Object.hasOwn(plant, 'left_inorc_fert_times')) return null;
+  const left = toNum(plant.left_inorc_fert_times);
+  return Number.isSafeInteger(left) && left > 0 ? left : 0;
+}
+
+// 只对本轮已选地块轮转。旧协议省略次数时最多施一次，不能靠循环到报错推算余量。
+async function fertilizeOrganicLoop(landIds, lands) {
+  const queue = landIds.map(id => {
+    const plant = lands.get(id)?.plant;
+    return { id, plant, left: organicQuota(plant) ?? 1 };
+  }).filter(row => row.plant && row.left > 0);
   let successCount = 0;
-  let index = 0;
-  while (true) {
-    const landId = ids[index];
+  while (queue.length) {
+    const { id, plant, left } = queue.shift();
+    let reply;
     try {
-      const payload = types.FertilizeRequest.encode(types.FertilizeRequest.create({
-        land_ids: [toNum(landId)],
-        fertilizer_id: toNum(ORGANIC_FERTILIZER_ID)
-      })).finish();
-      await sendMsgAsync('gamepb.plantpb.PlantService', 'Fertilize', payload);
-      successCount++;
-    } catch {
+      reply = await fertilizeOrganicOnce(id);
+    } catch { break; }
+    const updated = reply?.land?.filter(land => toNum(land.id) === id);
+    if (updated?.length !== 1) {
+      logWarn('施肥', '有机肥回执未能确认目标地块，暂停本轮施肥', {
+        module: 'farm', event: '常规施肥', result: 'unknown', type: 'organic',
+      });
       break;
     }
-    index = (index + 1) % ids.length;
-    await randomDelay(200, 300);
+    successCount++;
+    if (Object.hasOwn(reply, 'fertilizer') && toNum(reply.fertilizer) <= 0) break;
+    const next = updated[0].plant;
+    const remaining = organicQuota(next);
+    if (left > 1 && remaining > 0 && remaining < left && updated[0].unlocked
+      && toNum(plant.id) > 0 && toNum(next.id) === toNum(plant.id) && toNum(next.season) === toNum(plant.season)) {
+      const phase = getCurrentPhase(next.phases, false, '', next.id);
+      if (phase && ![PlantPhase.UNKNOWN, PlantPhase.MATURE, PlantPhase.DEAD].includes(phase.phase)) {
+        queue.push({ id, plant: next, left: remaining });
+      }
+    }
+    if (queue.length) await randomDelay(200, 300);
   }
   return successCount;
 }
+
 
 /**
  * 从地块列表获取可施有机肥的目标
@@ -81,7 +115,7 @@ function getOrganicFertilizerTargetsFromLands(lands) {
 
     const currentPhase = getCurrentPhase(plant.phases, false, '', plant.id);
     if (!currentPhase) continue;
-    if (currentPhase.phase === PlantPhase.DEAD) continue;
+    if ([PlantPhase.UNKNOWN, PlantPhase.MATURE, PlantPhase.DEAD].includes(currentPhase.phase)) continue;
 
     // 检查剩余有机肥次数
     if (Object.hasOwn(plant, 'left_inorc_fert_times')) {
@@ -98,7 +132,7 @@ function getOrganicFertilizerTargetsFromLands(lands) {
  * @param {Array} lands - 地块数据
  * @param {number} thresholdSec - 距成熟时间阈值（秒），默认 3600（1小时）
  */
-function getFastMatureLands(lands, thresholdSec = 3600) {
+function getFastMatureLands(lands, thresholdSec = 3600, organicOnly = true) {
   const list = Array.isArray(lands) ? lands : [];
   const result = [];
   const serverTime = getServerTimeSec();
@@ -114,7 +148,7 @@ function getFastMatureLands(lands, thresholdSec = 3600) {
 
     const currentPhase = getCurrentPhase(plant.phases, false, '', plant.id);
     if (!currentPhase) continue;
-    if (currentPhase.phase === PlantPhase.DEAD) continue;
+    if (currentPhase.phase === PlantPhase.UNKNOWN || currentPhase.phase === PlantPhase.DEAD) continue;
     if (currentPhase.phase === PlantPhase.MATURE) continue;
 
     // 查找成熟阶段
@@ -129,7 +163,7 @@ function getFastMatureLands(lands, thresholdSec = 3600) {
     const remaining = matureTime - serverTime;
     if (remaining <= threshold && remaining >= 0) {
       // 检查剩余有机肥次数
-      if (Object.hasOwn(plant, 'left_inorc_fert_times')) {
+      if (organicOnly && Object.hasOwn(plant, 'left_inorc_fert_times')) {
         const left = toNum(plant.left_inorc_fert_times);
         if (left <= 0) continue;
       }
@@ -190,21 +224,6 @@ function normalizeFertilizerLandTypes(types) {
   return result;
 }
 
-/** 按土地类型过滤地块 ID */
-function filterLandIdsByTypes(landIds, landTypeMap, allowedTypes) {
-  const ids = Array.isArray(landIds) ? landIds : [];
-  const typeSet = new Set(normalizeFertilizerLandTypes(allowedTypes));
-  if (typeSet.size === 0) return [];
-
-  const result = [];
-  for (const landId of ids) {
-    const landType = String(landTypeMap.get(landId) || '');
-    if (!landType) continue;
-    if (typeSet.has(landType)) result.push(landId);
-  }
-  return result;
-}
-
 /** 格式化土地类型为中文标签 */
 function formatFertilizerLandTypes(types) {
   return normalizeFertilizerLandTypes(types).map(t => FERTILIZER_LAND_TYPE_LABELS[t] || t);
@@ -237,8 +256,9 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
   const explicitIds = [...new Set(
     (Array.isArray(explicitLandIds) ? explicitLandIds : [])
       .map(id => toNum(id))
-      .filter(Boolean)
+      .filter(id => Number.isSafeInteger(id) && id > 0)
   )];
+  if (explicitLandIds?.length && !explicitIds.length) return { normal: 0, organic: 0 };
 
   // 没有选中土地类型 → 跳过
   if (landTypes.length === 0) {
@@ -258,37 +278,27 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
     return { normal: 0, organic: 0 };
   }
 
-  // 获取全农场土地信息构建类型映射
-  let allLands = [];
-  const landTypeMap = new Map();
-  try {
-    const landsReply = await getAllLands();
-    allLands = Array.isArray(landsReply && landsReply.lands) ? landsReply.lands : [];
-    for (const land of allLands) {
-      if (!land) continue;
-      const landId = toNum(land.id);
-      if (!landId) continue;
-      landTypeMap.set(landId, getLandTypeByLevel(land.level));
+  const requested = new Set(explicitIds);
+  async function readTargets() {
+    try {
+      const reply = await getAllLands();
+      const allowed = fertilizerLands(reply?.lands);
+      for (const [id, land] of allowed) {
+        if ((requested.size && !requested.has(id)) || !landTypes.includes(getLandTypeByLevel(land.level))) allowed.delete(id);
+      }
+      return allowed;
+    } catch (err) {
+      if (!isTransientNetworkError(err)) {
+        logWarn('施肥', `${label}：获取土地信息失败，跳过本轮施肥`, {
+          module: 'farm', event: eventLabel, result: 'error', reason,
+        });
+      }
+      return new Map();
     }
-  } catch (err) {
-    if (!isTransientNetworkError(err)) {
-      logWarn('施肥', `${label}：获取土地信息失败，按已知地块继续: ${err.message}`, {
-        module: 'farm', event: eventLabel, result: 'error', reason
-      });
-    }
   }
-
-  if (landTypeMap.size === 0) {
-    logWarn('施肥', `${label}：无法确认土地类型，已跳过本轮施肥`, {
-      module: 'farm', event: eventLabel, result: 'skip', reason, landTypes
-    });
-    return { normal: 0, organic: 0 };
-  }
-
-  let targetIds = explicitIds;
-  if (landTypeMap.size > 0) {
-    targetIds = filterLandIdsByTypes(explicitIds, landTypeMap, landTypes);
-  }
+  let targets = await readTargets();
+  if (!targets.size) return { normal: 0, organic: 0 };
+  const targetIds = explicitIds.filter(id => targets.has(id));
 
   let normalCount = 0;
   let organicCount = 0;
@@ -305,16 +315,12 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
     }
   }
 
-  // 有机化肥
+  // 普通肥会改变作物阶段。仅在实际施用后重新读取，纯选地不再多查一次。
+  if (normalCount > 0 && (mode === 'both' || mode === 'smart')) targets = await readTargets();
+  const allLands = [...targets.values()];
   if (mode === 'organic' || mode === 'both') {
-    let organicTargets = explicitIds;
-    if (allLands.length > 0) {
-      organicTargets = getOrganicFertilizerTargetsFromLands(allLands);
-    }
-    if (landTypeMap.size > 0) {
-      organicTargets = filterLandIdsByTypes(organicTargets, landTypeMap, landTypes);
-    }
-    organicCount = await fertilizeOrganicLoop(organicTargets);
+    const organicTargets = getOrganicFertilizerTargetsFromLands(allLands);
+    organicCount = await fertilizeOrganicLoop(organicTargets, targets);
     if (organicCount > 0) {
       log('施肥', `${label}：有机化肥循环施肥完成，共施 ${organicCount} 次（范围: ${landTypeLabels.join('、')}）`, {
         module: 'farm', event: eventLabel, result: 'ok', reason, type: 'organic',
@@ -325,40 +331,19 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
   } else if (mode === 'smart' || mode === 'smart_only' || mode === 'smart_normal' ||
       mode === 'final_normal' || mode === 'final_organic') {
     // 智能/最终阶段施肥：寻找目标作物施肥
-    let targetFertilizerLands = [];
     const isFinalStageMode = mode === 'final_normal' || mode === 'final_organic';
-    const explicitIdSet = new Set(explicitIds);
-
-    if (isFinalStageMode) {
-      targetFertilizerLands = getFinalStageLands(allLands, { organicOnly: mode === 'final_organic' });
-      if (explicitIdSet.size > 0) {
-        targetFertilizerLands = targetFertilizerLands.filter(id => explicitIdSet.has(id));
-      }
-    } else {
-      const smartSeconds = toNum(automation.fertilizer_smart_seconds) || 3600;
-
-      try {
-        const landsReply = await getAllLands();
-        targetFertilizerLands = getFastMatureLands(landsReply && landsReply.lands, smartSeconds);
-      } catch (err) {
-        if (!isTransientNetworkError(err)) {
-          logWarn('施肥', `获取全农场地块失败: ${err.message}`);
-        }
-      }
-    }
-
-    if (landTypeMap.size > 0) {
-      targetFertilizerLands = filterLandIdsByTypes(targetFertilizerLands, landTypeMap, landTypes);
-    }
+    const useOrganic = mode === 'smart' || mode === 'smart_only' || mode === 'final_organic';
+    const targetFertilizerLands = isFinalStageMode
+      ? getFinalStageLands(allLands, { organicOnly: useOrganic })
+      : getFastMatureLands(allLands, toNum(automation.fertilizer_smart_seconds) || 3600, useOrganic);
 
     if (targetFertilizerLands.length > 0) {
-      const useOrganic = mode === 'smart' || mode === 'smart_only' || mode === 'final_organic';
       const typeLabel = useOrganic ? '有机' : '普通';
       const fertId = useOrganic ? ORGANIC_FERTILIZER_ID : NORMAL_FERTILIZER_ID;
       const modeLabel = isFinalStageMode ? '最终阶段' : '快成熟';
 
       if (useOrganic) {
-        organicCount = await fertilizeOrganicLoop(targetFertilizerLands);
+        organicCount = await fertilizeOrganicLoop(targetFertilizerLands, targets);
       } else {
         normalCount = await fertilize(targetFertilizerLands, fertId);
       }

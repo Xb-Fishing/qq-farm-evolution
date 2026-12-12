@@ -1,6 +1,7 @@
 'use strict';
-const fs = require('node:fs');
-const path = require('node:path');
+const { createRanchOperationStore } = require('./ranch-operation-store');
+const { planIdentity, sumItems, verifyReply } = require('./ranch-operation-receipt');
+const { createAutomationStatus, automaticLabel, automationLog, automationTarget, logAutomationResult, readFailure, readMessage } = require('./ranch-automation-log');
 const crypto = require('node:crypto');
 const codec = require('./ranch-codec');
 const model = require('./ranch-model');
@@ -32,67 +33,12 @@ const STEAL_VISIT_CALLS = 8;
 const FRIEND_PANEL_TASK_ID = '300008';
 const FRIEND_PANEL_TASK_RECHECK_MS = 30000;
 const FRIEND_SLOTS = policyTools.SLOTS.flatMap((slot, index) => slot.friend ? [index] : []);
-const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
-  addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
-  claimMallGift: '自动领取牧场每日礼包',
-  stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
-const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
-const AUTO_STATUS = {
-  full: '栏舍已满', no_facility: '没有可用设施', facility_inactive: '栏舍尚未启用，已保留补栏设置',
-  facility_unconfirmed: '设施或空位未确认',
-  no_inventory: '没有可放养的库存幼崽', inventory_covers_vacancy: '现有库存已覆盖空位',
-  inventory_reserve: '购买后仍达不到可放养的库存量', place_daily_limit: '今日放养额度已用完',
-  buy_daily_limit: '今日购买额度不足', insufficient_balance: '可用余额不足', shop_limit: '商品达到限购',
-  no_product: '没有适配且可购买的商品', shop_unconfirmed: '商店货架未确认', pack_exceeds_vacancy: '商品整组数量超过可补空位',
-  no_grass: '可用牧草不足', grass_daily_limit: '今日补草额度已用完',
-  no_animals: '暂未放养动物', grass_sufficient: '牧草机还有余草，用完后再补',
-  grass_pack_exceeds_deficit: '商品整包数量超过牧草缺口',
-  farm_priority: '农场操作优先', request_budget: '本轮请求预算不足', scene_recovery: '等待农场场景恢复',
-  shop_unavailable: '牧场未提供所需商店', read_failed: '本轮状态查询失败',
-  no_sellable_eggs: '缺少已确认售价的未锁定鸡蛋',
-  no_sellable_products: '没有可出售的剩余产物',
-  no_ranch_friends: '当前没有可巡查的好友',
-  no_friend_targets: '本次巡查没有可操作目标',
-  friend_unavailable: '该好友的牧场尚未开放或无法访问',
-  friend_quiet: '好友静默时段',
-  manual_review: '等待手动确认',
-  result_unconfirmed: '程序正在核验上一笔牧场操作',
-  scene_busy: '场景正在处理其他操作',
-  mall_gift_claimed: '牧场每日礼包已领取', mall_gift_unavailable: '今日暂不可领取牧场礼包',
-  mall_gift_unconfirmed: '商城未返回完整的免费领取条件，稍后自动复查',
-};
 const AUTO_SCAN_REASONS = { RANCH_FARM_PRIORITY: 'farm_priority', RANCH_BUDGET_BUSY: 'request_budget',
   RANCH_SCENE_RECOVERING: 'scene_recovery', RANCH_SHOP_UNAVAILABLE: 'shop_unavailable',
   RANCH_BUSY: 'scene_busy', RANCH_FARM_BUSY: 'scene_busy' };
-const READ_STAGES = { scene: '场景切换', scene_data: '场景数据', cells: '地块', facilityDetail: '设施详情', bag: '背包',
-  shopProfiles: '商店目录', shop: '商店', mallGift: '牧场每日礼包', tasks: '任务', reportTaskProgress: '任务进度上报', state: '状态整理', friendRoster: '好友名单',
-  enterFriend: '进入好友牧场', friendDetail: '好友牧场详情', leaveFriend: '离开好友牧场' };
-const readStage = failure => Object.hasOwn(READ_STAGES, failure?.ranchStage) ? failure.ranchStage : 'unknown';
-const readKind = failure => ['encode', 'request', 'decode', 'normalize'].includes(failure?.ranchFailureKind) ? failure.ranchFailureKind : 'unknown';
 const AUTOMATION_NOT_SENT = new Set(['RANCH_AUTOMATION_PAUSED', 'RANCH_STATE_CHANGED', 'RANCH_QUOTE_EXPIRED',
   'RANCH_RESULT_UNCONFIRMED', 'RANCH_FARM_PRIORITY', 'RANCH_BUDGET_BUSY', 'RANCH_MANUAL_REVIEW', 'RANCH_NO_ELIGIBLE_TARGET']);
-const AUTOMATION_RESULT_LABELS = { confirmed: '已确认', reconciled: '已自动核验', partial: '部分确认，程序将自动复查',
-  unknown: '回执未确认，程序将自动复查', not_sent: '请求未发出', error: '操作预检失败' };
-const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const planIdentity = plan => digest({ action: plan.action, route: plan.route, payload: plan.payload,
-  costs: plan.costItems, rewards: plan.expectedRewards, targets: plan.resultKeys || null,
-  ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
-  ...(plan.taskSale && { taskSale: plan.taskSale }),
-  ...(plan.mallGiftDay && { mallGiftDay: plan.mallGiftDay, mallGiftTerms: plan.mallGiftTerms }) });
-function sumItems(items = []) {
-  const values = new Map();
-  for (const item of items) {
-    const parsed = model.itemDto(item); const count = BigInt(parsed.count);
-    if (count <= 0n) continue;
-    values.set(parsed.id, (values.get(parsed.id) || 0n) + count);
-  }
-  return [...values].sort(([a], [b]) => a.localeCompare(b)).map(([id, count]) => model.itemDto({ id, count }));
-}
-const sameItems = (a, b) => JSON.stringify(sumItems(a).map(({ id, count }) => ({ id, count })))
-  === JSON.stringify(sumItems(b).map(({ id, count }) => ({ id, count })));
-
-function selectRanchFriend(candidates, cursor, actions) {
-  const now = Date.now();
+function selectRanchFriend(candidates, cursor, actions, now) {
   const needsSummary = actions.every(action => friends.actions.has(action));
   for (let offset = 0; offset < candidates.length; offset++) {
     const index = (cursor + offset) % candidates.length;
@@ -104,51 +50,6 @@ function selectRanchFriend(candidates, cursor, actions) {
     return { target, nextCursor: (index + 1) % candidates.length };
   }
   return { target: null, nextCursor: cursor };
-}
-
-function automationLog(message, meta, warn = false) {
-  try {
-    const { log, logWarn } = require('../utils/utils');
-    (warn ? logWarn : log)('牧场', message, { module: 'ranch', automationCategory: 'ranch', ...meta });
-  } catch { /* Observation cannot affect an operation's result. */ }
-}
-
-function automationItemName(item) {
-  const name = String(item.name).slice(0, 40);
-  return policyTools.targetTypes.cubs[item.id] && !name.endsWith('幼崽') ? `${name}幼崽` : name;
-}
-
-function automationTarget({ input }, snapshot) {
-  const room = snapshot.facilities.find(row => row.id === (input.ranchId || input.facilityId));
-  const cub = snapshot.cubs.find(row => row.id === input.itemId);
-  const product = snapshot.shop?.goods.find(row => row.id === input.goodsId)?.reward;
-  return [room?.name, cub && automationItemName(cub), product && automationItemName(product)]
-    .filter(Boolean).map(name => String(name).slice(0, 42)).join(' · ');
-}
-
-function automationItems(items) {
-  return (items || []).slice(0, 5).map(item => ({ name: automationItemName(item), count: String(item.count) }));
-}
-
-function logAutomationResult(context, operation, fallback = 'error') {
-  if (operation?.replayed) return;
-  const { action, target } = context;
-  const outcome = Object.hasOwn(AUTOMATION_RESULT_LABELS, operation?.outcome) ? operation.outcome : fallback;
-  const completed = operation?.completed || 0;
-  const requested = operation?.requested ?? context.requested;
-  const costs = automationItems(operation?.costs);
-  const rewards = automationItems(operation?.rewards);
-  const details = [];
-  if (action === 'cleanFriend' && completed > requested) details.push(`清理 ${completed} 项`);
-  else if (requested || completed) details.push(`${completed}/${requested || completed} 项`);
-  const format = items => items.map(item => `${item.name}×${item.count}`).join('、');
-  if (costs.length) details.push(`消耗 ${format(costs)}`);
-  if (rewards.length) details.push(`获得 ${format(rewards)}`);
-  if (operation?.reconciliation || operation?.shelfReview) details.push(operation.message);
-  automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
-    { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards,
-      ...(operation?.stealReceipt && { receiptedShelves: operation.stealReceipt.keys.length }) },
-    outcome !== 'confirmed' && outcome !== 'reconciled');
 }
 
 /** Intents are persisted before writes; a late response or process replacement never replays them. */
@@ -176,7 +77,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
   let rosterGids = null;
   let ranchRosterScope;
   let farmHints;
-  const reportedStatuses = new Map();
+  const { read, save } = createRanchOperationStore({
+    file, now, gifts, owner: () => network.isConnected?.() ? network.getUserState()?.gid : undefined,
+    onSaved: data => { scheduleRecord = data; },
+  });
+  const { noteAutoStatus, resetReportedStatuses } = createAutomationStatus({ read, save, wallNow });
   const readRoster = getFriendTargets || require('./ranch-friend-roster').createRanchFriendRoster({
     checkManualResume() {
       if (!canAutomate() || !canVisitFriend()) throw error('RANCH_AUTOMATION_PAUSED', '好友巡查已暂停，请稍后刷新');
@@ -321,7 +226,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     patrolOwner = owner;
     patrolSocket = socket;
     automaticRevision = 0;
-    reportedStatuses.clear();
+    resetReportedStatuses();
     const record = scheduleRecord ??= read();
     patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
     ownStage = { at: Infinity };
@@ -335,42 +240,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     farmHints = undefined;
   }
 
-  function noteAutoStatus(slot, reason, revision, { friendName, failure } = {}) {
-    if (reason && !Object.hasOwn(AUTO_STATUS, reason)) return;
-    const failureStage = readStage(failure);
-    const failureKind = readKind(failure);
-    const serverErrorCode = Number.isSafeInteger(failure?.serverErrorCode) ? failure.serverErrorCode : undefined;
-    const status = reason === 'read_failed' ? [reason, failureStage, failureKind, serverErrorCode].join(':') : reason && friendName ? [reason, friendName].join(':') : reason;
-    const emptyPatrol = reason === 'no_friend_targets';
-    try {
-      const data = read();
-      if (data.automation?.revision !== revision) return;
-      const statuses = data.automationStatuses || {};
-      if (statuses[slot.key] !== status) {
-        if (status) statuses[slot.key] = status;
-        else delete statuses[slot.key];
-        data.automationStatuses = statuses;
-        save(data);
-      }
-      const rateLimited = emptyPatrol || ['farm_priority', 'request_budget', 'scene_busy'].includes(reason);
-      const reportKey = rateLimited ? `${slot.key}:${reason}` : slot.key;
-      const last = reportedStatuses.get(reportKey);
-      const reportStatus = rateLimited ? reason : status;
-      if (reportStatus && last?.status === reportStatus && wallNow() - last.at < 600_000) return;
-      if (reportStatus) reportedStatuses.set(reportKey, { status: reportStatus, at: wallNow() });
-      else reportedStatuses.delete(reportKey);
-    } catch { return; /* Observation must never block or corrupt automation. */ }
-    if (!reason) return;
-    const target = emptyPatrol ? '好友牧场巡查'
-      : slot.feed ? '智能供草' : slot.type === 1 ? '窝补齐' : slot.type === 2 ? '棚补齐' : automaticLabel(slot);
-    const result = ['facility_unconfirmed', 'shop_unconfirmed', 'scene_recovery', 'read_failed', 'result_unconfirmed'].includes(reason) ? 'paused' : 'skipped';
-    const step = reason === 'read_failed' && READ_STAGES[failureStage] ? ` · ${READ_STAGES[failureStage]}` : '';
-    const subject = friendName ? `${target}（${friendName}）` : target;
-    const disposition = emptyPatrol ? '' : '暂缓';
-    automationLog(`${subject}${disposition} · ${AUTO_STATUS[reason]}${step}`,
-      { event: 'ranch_automation_status', logKind: emptyPatrol ? 'query' : 'status', action: slot.feed ? 'smartFeed' : slot.action || 'stock', result, reason, target,
-        ...(reason === 'read_failed' && { failureStage, failureKind, serverErrorCode }) }, result === 'paused');
-  }
   function autoState(data) {
     const state = data.automation || { policy: { ...policyTools.DEFAULT_POLICY }, revision: 0, cursor: 0, day: '', usage: {} };
     try {
@@ -459,32 +328,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       sockets.set(socket, id);
     }
     return `${String(network.getUserState().gid)}:${sockets.get(socket)}`;
-  }
-  function read() {
-    try {
-      const data = JSON.parse(fs.readFileSync(file(), 'utf8'));
-      if (data.version !== 1 || !Array.isArray(data.quotes) || data.quotes.length > 30) throw new Error('invalid');
-      // Import saved receipts before a new preview can evict old quotes.
-      if (data.dailyEarnings?.version !== 2 || data.dailyEarnings.day !== model.ranchDay(now()))
-        dailyEarnings.collect(data, now(), network.isConnected?.() ? network.getUserState()?.gid : undefined);
-      const migratedGift = gifts.track(data);
-      if (stealAudit.migrate(data) || migratedGift) save(data);
-      return data;
-    } catch (failure) {
-      if (failure.code === 'ENOENT') return { version: 1, quotes: [], lastOperation: null, lastObservedAt: 0 };
-      throw error('RANCH_STORAGE_ERROR', '牧场操作记录暂不可读，已停止新操作');
-    }
-  }
-  function save(data) {
-    gifts.track(data);
-    dailyEarnings.collect(data, now(), network.isConnected?.() ? network.getUserState()?.gid : undefined);
-    const target = file(); fs.mkdirSync(path.dirname(target), { recursive: true });
-    const temporary = `${target}.${crypto.randomUUID()}.tmp`;
-    const fd = fs.openSync(temporary, 'wx', 0o600);
-    try { fs.writeFileSync(fd, JSON.stringify(data)); fs.fsyncSync(fd); }
-    finally { fs.closeSync(fd); }
-    try { fs.renameSync(temporary, target); } finally { fs.rmSync(temporary, { force: true }); }
-    scheduleRecord = data;
   }
   function visibleOperation(value, quote) {
     if (!value) return null;
@@ -991,97 +834,6 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     // Device clocks can differ from the game clock. Report time left after scene restoration.
     return { ...prepared, validForMs: Math.min(QUOTE_TTL_MS, Math.max(0, prepared.expiresAt - quoteNow())) };
   }
-  function verifyReply(plan, reply, before, after, afterFriend) {
-    if (Object.hasOwn(cans.ROUTES, plan.action)) return cans.verifyStep(plan, before, reply, after);
-    const unknown = message => { throw error('RANCH_RESULT_UNKNOWN', message); };
-    let rewards = []; let costs = plan.costItems; let completed = plan.count; let stealReceipt;
-    if (plan.action === 'claimMallGift') {
-      if (reply.success !== true || reply.goods_id !== plan.payload.goods_id
-        || !model.dailyMallLimit(reply.purchase_limit, '1') || !model.mallGiftReward(reply.reward_items, plan.expectedRewards[0]))
-        unknown('礼包回执未完全匹配，请刷新商城核对领取状态');
-      rewards = reply.reward_items;
-    } else if (plan.action === 'buy') {
-      if (String(reply.goods?.id) !== plan.payload.goods_id || !sameItems(reply.cost_items, plan.costItems)
-        || !sameItems(reply.get_items, plan.expectedRewards)) unknown('购买回执的商品、费用或数量未完全匹配，请核对库存');
-      rewards = reply.get_items;
-    } else if (plan.action === 'sell') {
-      const stacks = rows => JSON.stringify((rows || []).map(row => [String(row.id), String(row.uid), String(row.count)])
-        .sort((a, b) => a[1].localeCompare(b[1])));
-      if (stacks(reply.sell_items) !== stacks(plan.payload.items) || !sameItems(reply.get_items, plan.expectedRewards))
-        unknown('出售回执的产物、数量或所得未完全匹配，请刷新核对');
-      rewards = reply.get_items;
-    } else if (social.ACTIONS.has(plan.action)) {
-      ({ rewards, completed } = social.verify(plan, reply, afterFriend));
-    } else if (friends.actions.has(plan.action)) {
-      ({ rewards, completed, stealReceipt } = friends.verify(plan, reply));
-    } else if (plan.action === 'claimTasks') {
-      rewards = reply.items || [];
-      if (!sameItems(rewards, plan.expectedRewards)) unknown('任务奖励回执未完全匹配，请核对领取状态');
-      const remaining = model.normalizeState({ ...before, tasks: reply }, now()).tasks;
-      if (remaining.some(row => plan.payload.ids.includes(row.id) && !row.claimed)) unknown('任务仍显示未领取，请核对结果');
-    } else if (plan.upgradeTarget) {
-      const target = plan.upgradeTarget;
-      const matchesTarget = row => String(row?.instance_id) === target.instanceId && row.facility_id === target.toId && row.level === target.toLevel;
-      const current = after && model.selectedFacility(after.cells.facilities, target.instanceId);
-      if (plan.action === 'upgrade') {
-        const start = reply.upgrade;
-        if (String(start?.inst_id) !== target.instanceId || start.target_facility_id !== target.toId || start.target_level !== target.toLevel)
-          unknown('升级回执的设施或目标等级不匹配，请刷新核对');
-        const progressing = current?.facility_id === target.fromId && current.level === target.fromLevel && [1, 2].includes(current.upgrade_state);
-        if (!progressing && !matchesTarget(current)) unknown('设施尚未显示本次升级，请刷新核对');
-      } else if (!matchesTarget(reply.facility) || (after && !matchesTarget(current))) {
-        unknown('设施实际等级与升级目标不匹配，请刷新核对');
-      }
-    } else if (plan.action === 'addGrass') {
-      if (!sameItems(reply.consumed, plan.costItems)) unknown('补草扣除回执未匹配，请核对牧草数量');
-    } else {
-      if (!Array.isArray(reply.op_results) || !reply.op_results.length) unknown('游戏尚未返回明确完成的目标');
-      const keys = reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`);
-      if (new Set(keys).size !== keys.length) unknown('游戏回执包含重复目标');
-      if (plan.action === 'place' && reply.op_results.length !== plan.count) unknown('放养数量未匹配，请核对栏舍');
-      if (plan.action === 'place') {
-        const target = plan.payload.items[0];
-        const prior = before.cells.facilities.find(row => String(row.instance_id) === target.ranch_inst_id)?.ranch;
-        const current = after?.cells.facilities.find(row => String(row.instance_id) === target.ranch_inst_id)?.ranch;
-        for (const row of reply.op_results) {
-          const animal = current?.animals.find(value => String(value.animal_inst_id) === String(row.target_id));
-          if (String(row.facility_inst_id) !== target.ranch_inst_id || row.kind !== 1
-            || !animal || String(animal.animal_id) !== target.animal_id
-            || prior?.animals.some(value => String(value.animal_inst_id) === String(row.target_id)))
-            unknown('放养回执与新增动物或目标栏舍不匹配，请核对结果');
-        }
-      }
-      if (plan.resultKeys) {
-        const facilities = new Map(before.cells.facilities.map(row => [String(row.instance_id), row]));
-        for (const [index, key] of keys.entries()) {
-          if (plan.resultKeys.includes(key)) continue;
-          const row = reply.op_results[index]; const facility = facilities.get(String(row.facility_inst_id));
-          const knownAnimal = row.kind === 1 && facility?.ranch?.animals.some(animal => String(animal.animal_inst_id) === String(row.target_id));
-          const knownShelf = row.kind === 2 && facility?.ranch?.shelves.some(shelf => String(shelf.slot_index) === String(row.target_id));
-          const allAction = plan.payload.op === 1 || plan.action === 'produce' && !plan.payload.targets.length;
-          if (allAction && (knownAnimal || plan.action === 'harvest' && knownShelf)) continue;
-          if (plan.action === 'clean' && row.kind === 3 && plan.payload.ranch_inst_ids.includes(String(row.facility_inst_id))) continue;
-          unknown('回执目标超出本次操作范围');
-        }
-      }
-      completed = reply.op_results.length;
-      rewards = reply.op_results.flatMap(row => row.rewards || []);
-      if (!costs.length) {
-        try { costs = sumItems(reply.op_results.flatMap(row => row.costs || [])); }
-        catch { /* Missing cost evidence must not undo a confirmed game result. */ }
-      }
-    }
-    if (['place', 'addGrass', 'upgrade'].includes(plan.action)) {
-      if (!after) unknown('写入已回复，但新库存未能读取，请刷新核对');
-      for (const cost of plan.costItems) if (BigInt(model.balance(before.bag, cost.id).total) - BigInt(model.balance(after.bag, cost.id).total) !== BigInt(cost.count))
-        unknown('库存变化与本次费用未匹配，请核对结果');
-    }
-    const success = { upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
-    const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;
-    return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count, ...(stealReceipt && { stealReceipt }),
-      ...(partial && ['harvest', 'produce', 'clean'].includes(plan.action) && { verifiedKeys: reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`) }),
-      rewards: sumItems(rewards), costs, message: partial ? `已确认 ${completed} 项，其余状态发生变化，请刷新核对` : success[plan.action] || '操作已确认' };
-  }
   function checkQuote(data, quote, id) {
     if (!quote) {
       if (data.lastOperation?.id === id && !friends.actions.has(data.lastOperation.action))
@@ -1216,7 +968,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
             result = feedResult(quote, comparison, pending);
           } else {
             try {
-              result = { ...pending, ...verifyReply(plan, reply, before, after, afterFriend) };
+              result = { ...pending, ...verifyReply(plan, reply, before, after, afterFriend, now()) };
               if (plan.taskSale && !taskSaleProgressReached(plan, after)) {
                 result.outcome = 'unknown';
                 result.taskSaleReceipt = true;
@@ -1584,13 +1336,12 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     catch (failure) {
       const deferral = getGameRequestDeferral(failure);
       const known = Boolean(deferral) || /^RANCH_[A-Z_]{1,64}$/.test(failure.code || '') || LOCAL_CODES.has(failure.code);
-      const failureStage = readStage(failure);
-      const failureKind = readKind(failure);
+      const detail = readFailure(failure);
       if (!known && logReadFailure) {
-        try { require('../utils/utils').logWarn('牧场', '牧场读取失败', { module: 'ranch', event: 'ranch_read_failed', failureStage, failureKind }); } catch { /* Diagnostics cannot change request results. */ }
+        try { require('../utils/utils').logWarn('牧场', '牧场读取失败', { module: 'ranch', event: 'ranch_read_failed', ...detail }); } catch { /* Diagnostics cannot change request results. */ }
       }
-      return { ok: false, failureStage, failureKind, code: deferral?.code || (known ? (failure.code.startsWith('RANCH_') ? failure.code : `RANCH_${failure.code}`) : 'RANCH_READ_FAILED'),
-        error: deferral?.message || (known ? failure.message : `牧场${READ_STAGES[failureStage] || '读取'}失败，请稍后重试`), sceneRecoveryRequired: failure.sceneRecoveryRequired === true,
+      return { ok: false, ...detail, code: deferral?.code || (known ? (failure.code.startsWith('RANCH_') ? failure.code : `RANCH_${failure.code}`) : 'RANCH_READ_FAILED'),
+        error: deferral?.message || (known ? failure.message : `牧场${readMessage(detail)}，请稍后重试`), sceneRecoveryRequired: failure.sceneRecoveryRequired === true,
         ...(exposeBudget && failure.isGovernedRejection === true && { deferred: true,
           ...(failure.governedRetryAt > wallNow() && { retryAfterMs: Math.ceil(failure.governedRetryAt - wallNow()) }) }),
         ...(quoteId && { operationNotSent: true, quoteId }) };
@@ -1645,7 +1396,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     if (unresolved(read())) throw error('RANCH_RESULT_UNCONFIRMED', '上一笔牧场操作待核对');
     const { candidates } = await friendCandidates();
     if (!candidates.length) return { outcome: 'no_friends', nextCursor: cursor };
-    const { target, nextCursor } = selectRanchFriend(candidates, cursor, [action]);
+    const { target, nextCursor } = selectRanchFriend(candidates, cursor, [action], wallNow());
     if (!target) return { outcome: 'no_target', nextCursor };
     const taskAdmission = () => canSend() && canVisitFriend(target.gid) && !manualReviewOwns(read(), { friend: true });
     if (!taskAdmission()) throw error('RANCH_AUTOMATION_PAUSED', '好友牧场任务暂缓');

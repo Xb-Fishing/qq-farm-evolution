@@ -1,5 +1,6 @@
 const { capturePanelAccess, getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 const { getUpdateCatalog: readLocalUpdateCatalog } = require('../services/update-catalog');
+const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 
 function registerAdminGameUpdateRoutes(context) {
@@ -31,7 +32,10 @@ function registerAdminGameUpdateRoutes(context) {
         if (access.rejectChanged(res)) return;
         return res.json({ ok: true, data: result });
       } catch (error) {
-        if (!access.rejectChanged(res)) return sendProviderError(res, error);
+        if (access.rejectChanged(res)) return;
+        const detail = travelPanelError(error?.travelCode);
+        if (detail) return res.status(detail.status).json({ ok: false, code: error.travelCode, error: detail.message });
+        return sendProviderError(res, error);
       }
     });
   }

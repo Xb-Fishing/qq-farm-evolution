@@ -1302,7 +1302,7 @@ function getIsometricBubbleClass(targetLand: any) {
   opacity: 0.35;
 }
 
-:global(.dark) .land-bubble {
+.dark .land-bubble {
   border-color: #475569;
   background: rgb(31 41 55 / 0.98);
   color: #e5e7eb;
@@ -1359,9 +1359,9 @@ function getIsometricBubbleClass(targetLand: any) {
     0 0 5px rgba(255, 255, 255, 0.88);
 }
 
-:global(.dark) .land-card-name,
-:global(.dark) .land-card-meta,
-:global(.dark) .land-card-season {
+.dark .land-card-name,
+.dark .land-card-meta,
+.dark .land-card-season {
   text-shadow:
     0 1px 2px rgba(0, 0, 0, 0.95),
     0 0 5px rgba(0, 0, 0, 0.8);
@@ -1395,9 +1395,9 @@ function getIsometricBubbleClass(targetLand: any) {
   color: #475569;
 }
 
-:global(.dark) .land-level-black .land-card-id,
-:global(.dark) .land-level-black .land-card-meta,
-:global(.dark) .land-level-black .land-card-season {
+.dark .land-level-black .land-card-id,
+.dark .land-level-black .land-card-meta,
+.dark .land-level-black .land-card-season {
   color: #cbd5e1;
 }
 
@@ -1406,7 +1406,7 @@ function getIsometricBubbleClass(targetLand: any) {
   text-shadow: none;
 }
 
-:global(.dark) .land-level-black .land-card-name {
+.dark .land-level-black .land-card-name {
   color: #f8fafc;
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.65);
 }
@@ -1415,12 +1415,18 @@ function getIsometricBubbleClass(targetLand: any) {
   background: rgba(255, 255, 255, 0.78);
 }
 
-:global(.dark) .land-level-black .land-action-button {
+.dark .land-level-black .land-action-button {
   background: rgba(255, 255, 255, 0.9);
 }
 </style>
 
 <style scoped>
-.land-level-6 { border-color: #38bdf8; background-color: #e0f2fe; }
-:global(.dark) .land-level-6 { background-color: #082f49; border-color: #38bdf8; }
+.land-level-6 {
+  border-color: #38bdf8;
+  background-color: #e0f2fe;
+}
+.dark .land-level-6 {
+  background-color: #082f49;
+  border-color: #38bdf8;
+}
 </style>

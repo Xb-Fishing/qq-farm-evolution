@@ -692,7 +692,7 @@ test('page: 最近登录严格超过门槛且排除活跃证据，和狗、搜�
         assert.ok(h.text().includes(displayed), h.text().slice(-525));
         const days = find(h.container, node => node.tag === 'input' && node.props.type === 'number' && node.props.min === '1');
         assert.ok(days);
-        for (const valueAsNumber of [0, 1.5, 3651, NaN]) {
+        for (const valueAsNumber of [0, 1.5, 3651, Number.NaN]) {
             days.props.onInput({ target: { valueAsNumber } });
             await vue.nextTick();
             assert.deepEqual(state.paginatedFriends, []);
@@ -741,7 +741,7 @@ function isInsideOrEqualDir(candidate, base) {
 // 预期目标任一越界/非法，都在调用创建原语之前拒绝
 function createBackendDataDir(prefix) {
     if (typeof prefix !== 'string' || prefix.includes('..')
-        || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(prefix))
+        || !/^[a-z0-9][\w.-]*$/i.test(prefix))
         throw new Error(`非法创建前缀: ${prefix}`);
     const tempRoot = fs.realpathSync(path.resolve(os.tmpdir()));
     if (isInsideOrEqualDir(tempRoot, rootReal))
@@ -1249,4 +1249,56 @@ test('store: 版本相等的保存失败回滚如实应用；consumed 只前进�
         assert.equal(h.store.watchlist[0].paused, false, '写响应版本更新 → 覆盖在途 GET');
         assert.equal(h.store.watchlistMeta.opSeq, 7);
     }
+});
+
+test('500 位好友按摘要筛选和翻页只读已有数据，黑名单不计可互动数', async () => {
+    const h = watchlistPageHarness({ running: true, renderFriendList: true });
+    try {
+        const now = Date.now();
+        h.friendStore.friends = Array.from({ length: 500 }, (_, i) => ({
+            gid: 1001 + i, level: 1, name: `好友${i + 1}`, plantReceivedAt: now,
+            plant: { stealNum: i % 4 === 0 ? 1 : 0, dryNum: i % 5 === 0 ? 2 : 0, matureInSec: 122 },
+        }));
+        h.friendStore.blacklist = [{ gid: 1001 }];
+        h.friendStore.watchlist = [{ gid: 1001 }, { gid: 1002 }];
+        await vue.nextTick();
+        const state = h.app._instance.subTree.component.setupState;
+        const initialReads = h.urls.slice();
+        const initial = state.sortedFriends;
+        const groups = state.groups;
+        assert.equal(groups.all.length, 500);
+        assert.equal(groups.steal.length, 124);
+        assert.equal(groups.help.length, 99);
+        assert.equal(groups.watch.length, 2);
+        state.currentPage = 20;
+        state.focusFilter = 'help';
+        await vue.nextTick();
+        assert.equal(state.currentPage, 1);
+        assert.equal(state.totalPages, 4);
+        assert.equal(state.paginatedFriends.length, 25);
+        state.filterNow = now + 66000;
+        await vue.nextTick();
+        assert.equal(state.sortedFriends, initial);
+        assert.equal(state.groups, groups);
+        assert.match(state.getFriendStatusHint(initial[1]), /约 1 分钟/);
+        assert.equal(initial[1].plant.matureInSec, 122);
+        state.searchKeyword = '不存在';
+        await vue.nextTick();
+        assert.match(h.text(), /清除筛选/);
+        state.resetFilters();
+        await vue.nextTick();
+        assert.equal(state.filteredFriends.length, 500);
+        assert.deepEqual(h.urls, initialReads);
+    } finally { h.app.unmount(); }
+});
+
+test('一次计时不会替换整个好友快照或改写到期秒数', async () => {
+    const h = pageHarness();
+    try {
+        h.friendStore.friends = Array.from({ length: 500 }, (_, i) => ({ gid: 1000 + i, plant: { matureInSec: 25 } }));
+        const list = h.friendStore.friends;
+        h.intervals[0].callback();
+        assert.equal(h.friendStore.friends, list);
+        assert.equal(list[0].plant.matureInSec, 25);
+    } finally { h.app.unmount(); }
 });

@@ -10,6 +10,7 @@ const { ownership } = require('./manual-commerce');
 
 function delayFor(kind, result) {
   if (!result) return Infinity;
+  if (result.retryEvents) return 60_000;
   if (result.attempted && !result.failed && !result.travel?.reviews?.length) return 5000;
   if (result.attempted || result.changed || result.travel?.pendingTrip
     || result.shop?.slots?.some(slot => slot.outcome === 'reserved')) return 30_000;
@@ -46,11 +47,15 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
     const owner = getOwner();
     if (!reads || reads.owner.key !== owner.key || reads.owner.account !== owner.account
       || reads.owner.connection !== owner.connection || !reads.owner.valid()) {
-      reads = { owner, cache: createActivityReadCache({ ttlMs: 15000, now }) };
+      // A busy local mutex never sent a read. It should not poison a fresh
+      // panel for the rest of the upstream cooldown.
+      reads = { owner, cache: createActivityReadCache({
+        ttlMs: 15000, now, cacheFailure: error => error?.code !== 'COMMERCE_BUSY',
+      }) };
     }
     const slot = reads;
     function check() {
-      if (reads !== slot || !owner.valid()) throw new Error('行程或连接已变化，请刷新');
+      if (reads !== slot || !owner.valid()) throw Object.assign(new Error('行程或连接已变化，请刷新'), { code: 'TRAVEL_STALE' });
     }
     let snapshot;
     try {
@@ -81,7 +86,7 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
       case 'getPetTravel': return readTravel(method, travel.panel);
       case 'getPetDiaries': {
         const cursor = quantity(request?.cursor ?? 0);
-        if (cursor === null) throw new Error('日记页码无效');
+        if (cursor === null) throw Object.assign(new Error('日记页码无效'), { code: 'TRAVEL_CURSOR' });
         // Keep at most one historical page per connection.
         if (cursor !== '0') return travel.diaries({ cursor });
         return readTravel(method, () => travel.diaries({ cursor }));

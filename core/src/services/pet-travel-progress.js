@@ -1,5 +1,6 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
 const { milestones, skills, experience, keepsakes } = require('./pet-travel-guide');
 const { cities } = require('./pet-travel-model');
 const { routes, albumOf, mapOf, passOf, travelPass, rewardsAt } = require('./pet-travel-planner');
@@ -149,10 +150,17 @@ function settle(ctx, kind, confirmed, rewards) {
     : `已核对${label(kind)}的领取状态${remaining.length ? '，仍有档位待确认' : ''}`;
   record.recent = { at: seconds(ctx), message, rewards: rewards || [] };
   record.seq++;
+  // Commit the local event with the exact positive receipt. A later read of
+  // claimed tiers is never evidence of a new reward.
+  const receipt = rewards && { id: randomUUID(), at: Date.now(), action: `travel_${kind}` };
+  if (receipt) {
+    const pending = Array.isArray(record.pendingEvents) ? record.pendingEvents : [];
+    record.pendingEvents = [...pending, receipt].slice(-200);
+  }
   ctx.save();
-  if (rewards) {
+  if (receipt) {
     require('./warehouse').invalidatePanelBagCache?.();
-    require('./automation-observability').logActivityAction(`travel_${kind}`, found.length);
+    require('./automation-observability').logActivityAction(receipt.action, found.length, receipt);
   }
   return true;
 }

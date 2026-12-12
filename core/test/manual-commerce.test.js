@@ -464,3 +464,16 @@ test('fertilizer rechecks the connection and setting after the catalogue read', 
     assert.equal(f.writes().length, 0);
   }
 });
+test('missing daily offers do not close the day for later confirmed gifts', async () => {
+  for (const fields of [{ is_free: false }, { end_time: Math.floor(Date.now() / 1000) - 5 }, { share: { share_only: true } }]) {
+    const f = fixture();
+    f.state.goods = dailyGift(fields);
+    assert.equal(await f.mall.buyFreeGifts(), 0);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, false, JSON.stringify(fields));
+    assert.equal(f.writes().length, 0);
+    f.state.goods = dailyGift();
+    assert.equal(await f.mall.buyFreeGifts(true), 1);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+    assert.equal(f.writes().length, 1);
+  }
+});

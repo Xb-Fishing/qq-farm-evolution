@@ -3701,3 +3701,44 @@ test('全局目标在切场景、进门或货架读取时失效，立即停止�
     if (response === 'remove') assert.equal(f.service.schedule().knownStealAt, Infinity);
   }
 });
+
+test('读取失败显示首错类别，服务拒绝优先于本地标志且不暴露原文', async () => {
+  for (const [flags, category, label] of [
+    [{ isServerBusinessError: true, serverErrorCode: 104, isGovernedRejection: true }, 'business', '服务端拒绝'],
+    [{ code: 'LOCAL_REQUEST_TIMEOUT' }, 'timeout', '请求超时'],
+    [{ code: 'SESSION_CONNECTION_CHANGED' }, 'connection', '连接发生变化'],
+    [{ isGovernedRejection: true }, 'budget', '请求额度不足'],
+    [{ code: 'LOCAL_BUSINESS_PAUSED' }, 'paused', '重点防护'],
+    [{ code: 'UNRECOGNIZED' }, 'unknown', '地块失败'],
+  ]) {
+    const f = fixture();
+    f.onRead = method => {
+      if (method === 'AllCells') throw Object.assign(new Error('secret upstream detail'), flags);
+    };
+    const result = await f.service.getState();
+    assert.equal(result.ok, false);
+    assert.equal(result.failureStage, 'cells');
+    assert.equal(result.failureKind, 'request');
+    assert.equal(result.failureCategory, category);
+    assert.equal(result.error.includes(label), true, result.error);
+    assert.doesNotMatch(JSON.stringify(result), /secret upstream detail/);
+    assert.equal(f.writes, 0);
+  }
+});
+
+test('保存失败清理临时文件且保留可继续使用的原有操作记录', async (t) => {
+  const f = fixture();
+  const quote = await quoteBuy(f);
+  const before = fs.readFileSync(f.file);
+  const fsync = fs.fsyncSync;
+  const mocked = t.mock.method(fs, 'fsyncSync', () => { throw Object.assign(new Error('synthetic'), { code: 'ENOSPC' }); });
+  const result = await f.service.cancel(quote);
+  mocked.mock.restore();
+  assert.equal(fs.fsyncSync, fsync);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'RANCH_STORAGE_ERROR');
+  assert.deepEqual(fs.readFileSync(f.file), before);
+  assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith(`${path.basename(f.file)  }.`)), []);
+  assert.equal((await f.service.cancel(quote)).ok, true);
+  assert.equal(f.writes, 0);
+});
