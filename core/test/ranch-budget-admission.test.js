@@ -149,7 +149,7 @@ for (const [label, code, invalidate] of [
   ['login key', 'RANCH_SESSION_CHANGED', f => { f.identity.key = 'replacement-login'; }],
   ['revision', 'RANCH_SETTINGS_CHANGED', f => { f.identity.revision++; }],
   ['priority', 'RANCH_FARM_PRIORITY', f => { f.urgent = true; }],
-  ['deadline', 'RANCH_FARM_PRIORITY', f => { f.time += f.totalMs; }],
+  ['deadline', 'RANCH_BUSY', f => { f.time += f.totalMs; }],
 ]) {
   test(`${label} still invalidates ownership at full capacity`, async () => {
     const f = fixture();

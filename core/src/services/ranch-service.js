@@ -1774,8 +1774,7 @@ let automationWake;
 module.exports = { createRanchService, planIdentity, sumItems,
   runRanchFriendTask: (...args) => service().runFriendTask(...args),
   runRanchOwnTask: (...args) => service().runOwnTask(...args),
-  bindRanchAutomation: (callback, wake, farmStealRunning) => {
-    require('../runtime/ranch-scene-binding').setFarmStealRunningProbe(farmStealRunning);
+  bindRanchAutomation: (callback, wake) => {
     automationAdmission = callback;
     automationWake = wake;
     const friendApi = require('./friend-api');

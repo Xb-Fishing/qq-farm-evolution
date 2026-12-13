@@ -379,8 +379,10 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   ctx.nextStealRunAt = cropMaturity = friendMaturity = tiedAt;
   ctx.onRanchScheduleChanged();
   ctx.scheduleUnifiedNextTick();
+  const beforeTie = runtimeLogs.length;
   await fire(ranchKey, tiedAt); // Both are due, even if the ranch callback wins the event loop.
   assert.deepEqual(calls, []);
+  assert.ok(runtimeLogs.slice(beforeTie).some(row => row.meta.result === 'farm_priority'));
   await fire(farmKey, tiedAt);
   assert.deepEqual(calls.splice(0), ['steal']);
   await fire(ranchKey, tiedAt + 1);
@@ -418,23 +420,18 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   await fire(ranchKey, now + 1);
   assert.deepEqual(calls.splice(0), ['ranch-steal']);
 
-  // Discovery owns the farm scene even before it finds a maturity deadline.
+  // Ordinary discovery does not own the scene between requests.
   holdFarm = new Promise(resolve => { releaseFarm = resolve; });
   ctx.nextStealRunAt = now + 1000;
   friendMaturity = now + 1500;
   ctx.scheduleUnifiedNextTick();
   ctx.onRanchScheduleChanged();
   const discovery = fire(farmKey, ctx.nextStealRunAt);
-  const beforeWait = runtimeLogs.length;
   await fire(ranchKey, friendMaturity);
-  assert.deepEqual(calls.splice(0), ['steal']);
-  assert.equal(status('ranch').stealPending, true);
-  assert.ok(runtimeLogs.slice(beforeWait).some(row => row.tag === '牧场' && row.meta.event === 'ranch_schedule'
-    && row.meta.result === 'farm_priority' && row.msg.includes('等待农场')));
+  assert.deepEqual(calls.splice(0), ['steal', 'ranch-steal']);
+  assert.equal(status('ranch').stealPending, false);
   releaseFarm();
   await discovery;
-  await fire(ranchKey, now + 1);
-  assert.deepEqual(calls.splice(0), ['ranch-steal']);
 
   // A deferred farm help opportunity does not duplicate the shared ranch cleaning turn.
   ctx.nextHelpRunAt = now + 1000;

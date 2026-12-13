@@ -18,7 +18,7 @@ const AUTO_STATUS = {
   no_grass: '可用牧草不足', grass_daily_limit: '今日补草额度已用完',
   no_animals: '暂未放养动物', grass_sufficient: '牧草机还有余草，用完后再补',
   grass_pack_exceeds_deficit: '商品整包数量超过牧草缺口',
-  farm_priority: '农场操作优先', request_budget: '本轮请求预算不足', scene_recovery: '等待农场场景恢复',
+  farm_priority: '等待到点收获或抢收结束', request_budget: '本轮请求预算不足', scene_recovery: '等待农场场景恢复',
   shop_unavailable: '牧场未提供所需商店', read_failed: '本轮状态查询失败',
   no_sellable_eggs: '缺少已确认售价的未锁定鸡蛋',
   no_sellable_products: '没有可出售的剩余产物',

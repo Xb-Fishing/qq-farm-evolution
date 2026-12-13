@@ -5,23 +5,17 @@ const crypto = require('node:crypto');
 const { createGameSceneCoordinator } = require('./game-scene-coordinator');
 const RECOVERY_TASK = 'recover_farm_scene';
 
-// 牧场让位判定。免打扰/待机保护期间偷菜调度不会运行，过期的 steal due
-// 只反映"本来该偷了但被暂停"，不能让牧场整夜无法进入。
-function ranchPriorityReasons({ behavior, ownQuietActive, paused, stealEnabled = true, urgent, withinMs }) {
-  const harvestDue = behavior.ownHarvestIsDue();
-  const stealDue = stealEnabled && !paused && behavior.stealIsDue();
+// Cover a tie between maturity timers, never reserve the scene for a future
+// patrol. Active harvest scopes continue to protect longer operations.
+function ranchPriorityReasons({ behavior, ownQuietActive, paused, stealEnabled = true, urgent, now = Date.now() }) {
+  const justDue = at => at > 0 && at <= now && now - at <= 1500;
   return [
     ownQuietActive && 'own_harvest_active',
-    harvestDue && 'harvest_due',
-    !harvestDue && behavior.ownHarvestIsImminent(withinMs) && 'harvest_imminent',
-    stealDue && 'steal_due',
-    stealEnabled && !paused && !stealDue && behavior.stealIsImminent(withinMs) && 'steal_imminent',
+    justDue(behavior.getOwnHarvestDueAt()) && 'harvest_due',
+    stealEnabled && !paused && justDue(behavior.getStealDueAt()) && 'steal_due',
     urgent && 'urgent',
   ].filter(Boolean);
 }
-
-let farmStealRunning;
-function setFarmStealRunningProbe(probe) { farmStealRunning = probe; }
 
 function bindRanchScene(options) {
   const scheduler = require('../services/scheduler').createScheduler('ranch_scene');
@@ -70,8 +64,7 @@ function bindRanchScene(options) {
       finally { fs.closeSync(fd); }
       try { fs.renameSync(temporary, target); } finally { fs.rmSync(temporary, { force: true }); }
     },
-    priority: ms => {
-      if (farmStealRunning?.()) return true;
+    priority: () => {
       const behavior = require('../utils/behavior');
       let paused = false;
       let stealEnabled = true;
@@ -84,14 +77,14 @@ function bindRanchScene(options) {
       } catch { /* 读不到暂停状态时保持原有让位逻辑 */ }
       const reasons = ranchPriorityReasons({
         behavior, ownQuietActive: require('../services/own-priority-scope').isActive(),
-        paused, stealEnabled, urgent: options.urgent?.() === true, withinMs: ms,
+        paused, stealEnabled, urgent: options.urgent?.() === true,
       });
       if (reasons.length && Date.now() - lastPriorityLogAt >= 30_000) {
         lastPriorityLogAt = Date.now();
         try {
-          require('../utils/utils').logWarn('牧场', '牧场操作让位于农场或抢收', { module: 'ranch',
+          require('../utils/utils').logWarn('牧场', '牧场等待到点收获或抢收结束', { module: 'ranch',
             event: 'ranch_farm_priority', reasons,
-            harvestDueAt: behavior.getOwnHarvestDueAt(), stealDueAt: behavior.getStealDueAt(), withinMs: ms });
+            harvestDueAt: behavior.getOwnHarvestDueAt(), stealDueAt: behavior.getStealDueAt() });
         } catch { /* Diagnostics cannot change scheduling. */ }
       }
       return reasons.length > 0;
@@ -109,4 +102,4 @@ function bindRanchScene(options) {
   });
   return coordinator;
 }
-module.exports = { bindRanchScene, ranchPriorityReasons, setFarmStealRunningProbe };
+module.exports = { bindRanchScene, ranchPriorityReasons };

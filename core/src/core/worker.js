@@ -414,12 +414,12 @@ const ranchScheduler = require('../services/ranch-scheduler').createRanchSchedul
     pauseMs: pauseRemainMsNow,
     farmStrikeDue() {
         const auto = getAutomation();
-        if (ownHarvestStrikeRunning || stealTaskRunning) return true;
+        if (ownHarvestStrikeRunning) return true;
         if (auto.friend === false || !auto.friend_steal) return false;
         const reserved = getStealDueAt();
         const now = Date.now();
-        return reserved > 0 && reserved <= now + 1500
-            && nextStealRunAt > 0 && nextStealRunAt <= now;
+        return reserved > 0 && reserved <= now && now - reserved <= 1500
+            && (stealTaskRunning || (nextStealRunAt > 0 && nextStealRunAt <= now));
     },
     run: lane => require('../services/ranch-service').runRanchAutomation(lane),
     arm: delay => workerScheduler.setTimeoutTask('ranch_next_tick', delay, onTimer_ranch_next_tick),
@@ -427,7 +427,7 @@ const ranchScheduler = require('../services/ranch-scheduler').createRanchSchedul
     retryMs: () => randInt(3000, 12000),
     onStatus(reason, lane, knownAt) {
         const action = { farm: '自家牧场巡查', help: '好友牧场清理', steal: '好友牧场采摘' }[lane];
-        const message = reason === 'farm_priority' ? `${action}暂缓，等待农场巡查结束`
+        const message = reason === 'farm_priority' ? `${action}暂缓，等待到点抢收结束`
             : reason === 'discover' ? '好友牧场暂无已知成熟时刻，按名单分批核对'
             : knownAt <= Date.now() ? '好友牧场已到采摘时刻，准备检查货架'
             : `好友牧场下次到点检查货架 ${formatLocalDateTime24(new Date(knownAt))}`;
@@ -536,7 +536,7 @@ async function onTimer_shop_travel() {
 }
 
 function startRanchAutomationTimer() {
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
     retireRanchInterval();
     retireSweetPotatoInterval();
     if (!loginReady) return;
@@ -2683,7 +2683,7 @@ function onTimer_ws_error_cleanup() {
 
 function bindWorkerSessionState() {
     initializeScheduledRipen();
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
     workerScheduler.bindIntervalTask('ranch_automation', retireRanchInterval);
     workerScheduler.bindTimeoutTask('ranch_next_tick', onTimer_ranch_next_tick);
     workerScheduler.bindIntervalTask('sweet_potato_automation', retireSweetPotatoInterval);

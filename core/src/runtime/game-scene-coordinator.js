@@ -11,7 +11,7 @@ const INITIAL_RECOVERY_DELAY = 1000;
 const nextRecoveryDelay = delay => Math.min(30000, delay * 2);
 const maintenance = (service, method) => (service === 'gamepb.userpb.UserService' && method === 'Heartbeat')
   || (service === 'gamepb.acepb.AceService' && method === 'AntiData');
-const priorityMethod = (service, method) => service === 'gamepb.plantpb.PlantService' && ['Harvest', 'Steal', 'AllLands'].includes(method);
+const priorityMethod = (service, method) => service === 'gamepb.plantpb.PlantService' && ['Harvest', 'Steal'].includes(method);
 
 /** One physical connection can only have one confirmed active gameplay scene. */
 function createGameSceneCoordinator(options) {
@@ -101,7 +101,8 @@ function createGameSceneCoordinator(options) {
     if (!current.live || context.getStore() !== current || state.key !== current.identity.key || !state.connected)
       throw sceneError('RANCH_SESSION_CHANGED', '账号连接已变化，未继续发送牧场操作');
     if (state.revision !== current.identity.revision) throw sceneError('RANCH_SETTINGS_CHANGED', '账号设置已变化，请刷新后重试');
-    if (current.yieldRequested || options.priority?.(totalMs + 10000) || now() >= current.deadline)
+    if (now() >= current.deadline) throw sceneError('RANCH_BUSY', '本次牧场场景处理超时，请稍后重试');
+    if (current.yieldRequested || options.priority?.())
       throw sceneError('RANCH_FARM_PRIORITY', '农场收获或好友抢收优先，请稍后重试');
     if (forSend && current.calls >= current.maxCalls - 2) throw sceneError('RANCH_REQUEST_BOUND', '本次牧场读取已达上限，请分次操作');
   }
@@ -115,7 +116,9 @@ function createGameSceneCoordinator(options) {
     const started = now();
     if (lease) {
       const active = lease;
-      if (priorityMethod(service, method)) {
+      // Normal AllLands reads queue like other farm traffic. A real
+      // harvest may still interrupt before the next ranch request.
+      if (priorityMethod(service, method) || (method === 'AllLands' && options.priority?.())) {
         active.yieldRequested = true;
         active.wakeDrain?.();
       }
@@ -145,9 +148,7 @@ function createGameSceneCoordinator(options) {
     if (Number(current.level) < 25) throw sceneError('RANCH_LEVEL_REQUIRED', '农场达到25级后可开启牧场');
     if (scene !== 1) { scheduleRecovery(); throw localError(); }
     const maxCalls = Math.min(10, Math.max(4, Number(config.maxCalls) || 7));
-    if (options.priority?.(totalMs + 10000)) throw sceneError('RANCH_FARM_PRIORITY', '农场收获或好友抢收优先，请稍后重试');
-    if (config.backgroundFriend && ordinary.size)
-      throw sceneError('RANCH_FARM_BUSY', '农场请求尚未完成，好友牧场稍后继续');
+    if (options.priority?.()) throw sceneError('RANCH_FARM_PRIORITY', '农场收获或好友抢收优先，请稍后重试');
     if (!profileAllows(maxCalls, 3, config.backgroundFriend)) throw sceneError('RANCH_BUDGET_BUSY', '本轮请求预算不足，已为农场与场景恢复保留额度');
     let release;
     const active = { identity: Object.freeze({ ...current }), live: true, calls: 0, maxCalls, deadline: now() + totalMs,
@@ -167,6 +168,8 @@ function createGameSceneCoordinator(options) {
           clearTimeout(timer);
           active.wakeDrain = null;
         }
+        if (!active.yieldRequested && !profileAllows(maxCalls, 3, config.backgroundFriend))
+          throw sceneError('RANCH_BUDGET_BUSY', '本轮请求预算不足，请稍后重试');
       }
       await context.run(active, async () => {
         checkOwner(active);

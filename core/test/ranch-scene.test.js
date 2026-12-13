@@ -476,19 +476,16 @@ for (const session of [false, true]) {
   });
 }
 
-test('stale steal due yields only while stealing can actually run', () => {
+test('仅保护到点交接和实际抢收，不因未来、过期或暂停的计划占位', () => {
   const { ranchPriorityReasons } = require('../src/runtime/ranch-scene-binding');
-  const behavior = { ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false,
-    stealIsDue: () => true, stealIsImminent: () => true };
-  assert.deepEqual(ranchPriorityReasons({ behavior, ownQuietActive: false, paused: false, urgent: false, withinMs: 22000 }), ['steal_due']);
-  // 免打扰/待机保护期间偷菜调度暂停，牧场不应整夜让位。
-  assert.deepEqual(ranchPriorityReasons({ behavior, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), []);
-  assert.deepEqual(ranchPriorityReasons({ behavior, stealEnabled: false, paused: false, withinMs: 22000 }), []);
-  // 自己的成熟收获在暂停期间仍然受保护。
-  const ownDue = { ...behavior, ownHarvestIsDue: () => true };
-  assert.deepEqual(ranchPriorityReasons({ behavior: ownDue, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_due']);
-  const ownSoon = { ...behavior, stealIsDue: () => false, ownHarvestIsImminent: ms => ms === 22000 };
-  assert.deepEqual(ranchPriorityReasons({ behavior: ownSoon, ownQuietActive: false, paused: true, urgent: false, withinMs: 22000 }), ['harvest_imminent']);
+  const reasons = (at, overrides = {}) => ranchPriorityReasons({ now: 50000,
+    behavior: { getOwnHarvestDueAt: () => at, getStealDueAt: () => at }, ...overrides });
+  for (const at of [0, 48499, 50001, 71000]) assert.deepEqual(reasons(at), []);
+  assert.deepEqual(reasons(50000), ['harvest_due', 'steal_due']);
+  assert.deepEqual(reasons(50000, { paused: true }), ['harvest_due']);
+  assert.deepEqual(reasons(50000, { stealEnabled: false }), ['harvest_due']);
+  assert.deepEqual(reasons(0, { urgent: true }), ['urgent']);
+  assert.deepEqual(reasons(0, { ownQuietActive: true }), ['own_harvest_active']);
 });
 
 test('farm work waiting for a ranch lease cannot cross into a replacement connection', async () => {
@@ -505,19 +502,19 @@ test('farm work waiting for a ranch lease cannot cross into a replacement connec
   assert.equal(f.calls.filter(call => call.method === 'Harvest').length, 0);
 });
 
-test('a farm summary already in progress prevents a manual ranch scene before any transport or lease', async () => {
-  const { bindRanchScene, setFarmStealRunningProbe } = require('../src/runtime/ranch-scene-binding');
-  let sends = 0;
-  const scene = bindRanchScene({
-    identity: () => ({ key: 'fixture-summary', connected: true, level: 30, revision: 1 }),
-    send: async () => { sends++; },
+test('普通查地在牧场收获后再发，保留牧场本轮操作且不跨场景发送', async () => {
+  const f = fixture(); const gate = deferred();
+  const turn = f.scene.run(async () => {
+    await gate.promise;
+    await f.scene.send('gamepb.animalpb.AnimalService', 'Harvest', Buffer.alloc(0), 1000);
   });
-  setFarmStealRunningProbe(() => true);
-  try {
-    await assert.rejects(scene.run(async () => {}), { code: 'RANCH_FARM_PRIORITY' });
-    assert.equal(sends, 0);
-    assert.equal(scene.snapshot().scene, 1);
-  } finally { setFarmStealRunningProbe(undefined); }
+  await tick();
+  const lands = f.scene.send('gamepb.plantpb.PlantService', 'AllLands', Buffer.alloc(0), 1000);
+  await tick();
+  assert.deepEqual(f.calls.map(c => c.id || c.method), [2]);
+  gate.resolve();
+  await Promise.all([turn, lands]);
+  assert.deepEqual(f.calls.map(c => c.id || c.method), [2, 'Harvest', 1, 'AllLands']);
 });
 
 test('牧场后台名单和好友访问额度不足时在切场景前退让，保留农场可用请求', async () => {
@@ -535,7 +532,7 @@ test('牧场后台名单和好友访问额度不足时在切场景前退让，�
   assert.deepEqual(f.calls.map(call => call.id), [2, 1, 2, 1]);
 });
 
-test('农场已有在途调用，后台牧场不占用连接排队，下一次可正常切场景', async () => {
+test('农场名单读取在途时，后台牧场短暂排队后在同一轮进入', async () => {
   const f = fixture();
   const gate = deferred();
   f.handler(async (_, m) => m === 'GetAll' ? gate.promise : {});
@@ -547,8 +544,7 @@ test('农场已有在途调用，后台牧场不占用连接排队，下一次�
   const busy = f.scene.snapshot().busy;
   gate.resolve({});
   await farm;
-  await assert.rejects(turn, { code: 'RANCH_FARM_BUSY' });
-  assert.equal(busy, false);
-  await start();
+  await turn;
+  assert.equal(busy, true);
   assert.deepEqual(f.calls.map(call => call.id || call.method), ['GetAll', 2, 1]);
 });
