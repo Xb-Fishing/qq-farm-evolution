@@ -281,7 +281,7 @@ const mysteryShopSettingsVisible = ref(false)
             </div>
             <p class="text-xs text-gray-500 dark:text-gray-400">
               <span class="text-amber-700 font-semibold dark:text-amber-300">仅微信账号可用。</span>
-              微信登录凭据会持续检查，并按服务端有效期决定续期，在线时不会换 Code、不会重启。本开关只控制真实断线后的自动换 Code 与重登；QQ 账号会跳过。
+              短时断线会先由连接自动重试。开启后，微信账号在连接重试耗尽或被顶号时可以自动换 Code 重登。长凭据仍按有效期续期，QQ 账号只走连接重试。
             </p>
           </div>
 

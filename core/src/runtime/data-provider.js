@@ -32,6 +32,22 @@ function createDataProvider(deps) {
         needsWxRescan
     } = deps;
 
+    const pendingStarts = new Set();
+
+    function canCleanStoppedAccount(account, recovery) {
+        const id = String(account.id);
+        return !workers[id] && !pendingStarts.has(id) && !recovery
+            && !deps.hasCodeRefresh?.(id) && deps.canCleanStoppedAccount?.(account) === true;
+    }
+
+    function reconcileRecoverySettings(id, refreshChanged) {
+        const current = refreshChanged && findAccount(id);
+        if (current?.platform === 'wx' && current.wxDefaultsApplied !== true) {
+            store.addOrUpdateAccount({ id, wxDefaultsApplied: true });
+        }
+        deps.updateRecoverySettings?.(id);
+    }
+
     /** 获取账号列表 */
     function getAllAccountList() {
         const data = getAccounts();
@@ -342,8 +358,8 @@ function createDataProvider(deps) {
             store.applyConfigSnapshot(patch, { accountId: id });
             const rev = nextConfigRevision();
             broadcastConfigToWorkers(id);
-            if (s.autoCodeRefresh && typeof scheduleAutoCodeRefresh === 'function') {
-                scheduleAutoCodeRefresh(id);
+            if (s.autoCodeRefresh !== undefined || s.kickoutRelogin !== undefined) {
+                reconcileRecoverySettings(id, s.autoCodeRefresh !== undefined);
             }
             return {
                 requestPolicy: store.getConfigSnapshot(id).requestPolicy,
@@ -384,7 +400,7 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
             const data = store.setAutoCodeRefresh(id, config || {});
-            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(id);
+            reconcileRecoverySettings(id, true);
             return { autoCodeRefresh: data };
         },
 
@@ -417,9 +433,11 @@ function createDataProvider(deps) {
                 catch { return { state: 'unknown' }; }
                 if (!isCurrent() || workers[id] !== legacy || legacy.process !== legacyProcess || legacy.stopping)
                     return { state: 'cancelled' };
-                if (local?.state === 'online' && local.connected === true)
+                if (local?.state === 'online' && local.connected === true) {
+                    if (local.businessReady === true) deps.cancelAccountRecovery?.(id);
                     return local.businessReady === true ? { state: 'restored', connected: true, businessReady: true }
                         : { state: 'unhealthy', connected: true };
+                }
                 if (local?.state === 'offline' && local.connected === false) return offline;
                 return { state: 'unknown' };
             }
@@ -443,8 +461,10 @@ function createDataProvider(deps) {
                     value.game?.connectionEpoch, value.game?.loginEpoch,
                     value.business?.epoch, value.business?.commit, value.business?.sourceFingerprint]);
                 if (identity(live) !== identity(facts)) return { state: 'cancelled' };
-                if (facts.game?.connected === true && facts.game.terminal !== true && facts.business?.ready === true)
+                if (facts.game?.connected === true && facts.game.terminal !== true && facts.business?.ready === true) {
+                    deps.cancelAccountRecovery?.(id);
                     return { state: 'restored', connected: true, businessReady: true };
+                }
                 return { state: 'unhealthy', connected: live.game?.connected === true };
             }
             if (['absent', 'offline'].includes(result?.state)) return offline;
@@ -456,6 +476,13 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
             if (typeof refreshAccountCode !== 'function') throw new Error('自动刷新服务不可用');
+            if (reason === 'manual_relogin' && options?.isCurrent?.() !== false
+                && findAccount(id)?.platform === 'wx' && findAccount(id)?.autoLogin !== false) {
+                if (deps.getAccountRecovery?.(id)?.state === 'retrying' || deps.hasCodeRefresh?.(id)) {
+                    return { ok: false, recoveryPending: true };
+                }
+                deps.cancelAccountRecovery?.(id);
+            }
             const ok = options
                 ? await refreshAccountCode(id, reason || 'manual', options)
                 : await refreshAccountCode(id, reason || 'manual');
@@ -500,9 +527,23 @@ function createDataProvider(deps) {
         // ========== 账号管理 ==========
         getAccounts: () => {
             const data = getAccounts();
-            data.accounts.forEach(acc => {
+            data.accounts = data.accounts.map(account => {
+                const acc = { ...account };
                 const worker = workers[acc.id];
-                acc.running = !!worker;
+                const game = worker?.sessionFacts?.game;
+                const recovery = deps.getAccountRecovery?.(acc.id);
+                acc.running = worker ? true : (canCleanStoppedAccount(account, recovery) ? false : undefined);
+                acc.connected = worker && !worker.stopping
+                    && (worker.process?.persistentSession ? game?.connected === true && game.terminal !== true
+                        : worker.status?.connection?.connected === true && !worker.wsError) || false;
+                delete acc.recovery;
+                if (!acc.connected && acc.platform === 'wx' && ['waiting', 'retrying'].includes(recovery?.state)
+                    && ['disconnect', 'kickout'].includes(recovery.kind)) {
+                    acc.recovery = {
+                        kind: recovery.kind, state: recovery.state,
+                        nextAt: recovery.state === 'waiting' && Number.isSafeInteger(recovery.nextAt) ? recovery.nextAt : null,
+                    };
+                }
                 acc.autoLogin = store.isAccountAutoLogin(acc);
                 acc.hasWxCredential = !!acc.loginBuffer;
                 // 微信账号凭据已被判定明确失效、等待用户重新扫码。
@@ -519,8 +560,15 @@ function createDataProvider(deps) {
                 if (worker && worker.status && worker.status.status && worker.status.status.name) {
                     acc.nick = worker.status.status.name;
                 }
+                return acc;
             });
             return data;
+        },
+
+        canCleanStoppedAccount: ref => {
+            const account = findAccount(ref);
+            return !!account && String(account.id) === String(ref)
+                && canCleanStoppedAccount(account, deps.getAccountRecovery?.(account.id));
         },
 
         // 自助扫码已换发并落盘新 Code，直接沿现有 Worker 路径恢复，避免再次换码。
@@ -557,20 +605,35 @@ function createDataProvider(deps) {
         startAccount: async (ref) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
-            if (!account) return false;
-            enableAccountAutoLogin(account.id);
-            const latest = findAccount(id || ref) || account;
-            if (typeof deps.tryAdoptAccountSession === 'function') {
-                const adoption = await deps.tryAdoptAccountSession(latest);
-                if (adoption.state === 'adopted'
-                    && (!latest.credentialGeneration || adoption.facts?.game?.loginCredentialGeneration === latest.credentialGeneration)) return true;
-                if (!['adopted', 'absent'].includes(adoption.state)) return false;
+            if (!account || pendingStarts.has(id)) return false;
+            if (deps.getAccountRecovery?.(id)?.state === 'retrying') {
+                // Joining a live exchange must happen before enabling auto-login
+                // resets its generation. A dispatched Worker is already starting.
+                if (!deps.hasCodeRefresh?.(id) || typeof refreshAccountCode !== 'function') return false;
+                const joined = await refreshAccountCode(id, 'manual_start');
+                return joined === true || joined?.ok === true;
             }
-            if (latest.platform === 'wx' && latest.loginBuffer && typeof refreshAccountCode === 'function') {
-                const refreshed = await refreshAccountCode(latest.id, 'manual_start');
-                if (refreshed) return true;
-            }
-            return await startWorker(latest);
+            invalidateConnectionRecovery(id);
+            const generation = connectionRecoveryGeneration.get(id);
+            const isCurrent = () => connectionRecoveryGeneration.get(id) === generation;
+            pendingStarts.add(id);
+            try {
+                enableAccountAutoLogin(account.id);
+                const latest = findAccount(id || ref) || account;
+                if (typeof deps.tryAdoptAccountSession === 'function') {
+                    const adoption = await deps.tryAdoptAccountSession(latest, { isCurrent });
+                    if (!isCurrent()) return false;
+                    if (adoption.state === 'adopted'
+                        && (!latest.credentialGeneration || adoption.facts?.game?.loginCredentialGeneration === latest.credentialGeneration)) return true;
+                    if (!['adopted', 'absent'].includes(adoption.state)) return false;
+                }
+                if (latest.platform === 'wx' && latest.loginBuffer && typeof refreshAccountCode === 'function') {
+                    const refreshed = await refreshAccountCode(latest.id, 'manual_start');
+                    if (!isCurrent()) return false;
+                    return refreshed === true || refreshed?.ok === true;
+                }
+                return await startWorker(latest);
+            } finally { pendingStarts.delete(id); }
         },
 
         stopAccount: (ref) => {
@@ -578,6 +641,8 @@ function createDataProvider(deps) {
             const account = findAccount(id || ref);
             if (!account) return false;
             invalidateConnectionRecovery(id);
+            // A normal stop cancels work in this process. The explicit
+            // hold-offline operation below also changes the next startup.
             if (account.loginType === 'mengka_nt') store.addOrUpdateAccount({ id: account.id, autoLogin: false });
             const result = id ? stopWorker(id) : null;
             return result && typeof result.then === 'function' ? result.then(() => true) : true;
@@ -601,6 +666,7 @@ function createDataProvider(deps) {
             // restartWorker：true/false = 同步 startWorker 的结果；undefined = 重启
             // 已排队（等旧进程退出后拉起）。原样透传，调用方据此区分「已提交
             // 重连」与「真正启动」，绝不把排队冒充已连接。
+            deps.cancelAccountRecovery?.(id);
             return restartWorker(account, options);
         },
 

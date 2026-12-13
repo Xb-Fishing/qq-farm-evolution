@@ -2,6 +2,7 @@
 
 const { items } = require('./pet-travel-model');
 const progress = require('./pet-travel-progress');
+const { saveResult } = require('./pet-travel-events');
 
 const labels = { initial: '初始行囊', letter: '旅途来信', settle: '归家结算', start: '出发', buy: '购买食物',
   album: '图册奖励', pass: '纪行奖励' };
@@ -36,27 +37,52 @@ function stopUnverified(record, key, hold) {
   }
 }
 
+// Display rows omit malformed items. A receipt must account for every row.
+function receiptItems(rows) {
+  if (!Array.isArray(rows)) return [];
+  const parsed = items(rows);
+  return parsed.length === rows.length ? parsed : [];
+}
+
+function settlementItems(groups) {
+  if (!Array.isArray(groups)) return [];
+  const result = [];
+  for (const group of groups) {
+    if (!Array.isArray(group?.items)) return [];
+    for (const row of group.items) result.push(row?.item);
+  }
+  return receiptItems(result);
+}
+
 function checkedReceipt(record, state, key, hold, reply) {
   if (key === 'letter') {
-    const rewards = items(reply?.items);
+    const rewards = receiptItems(reply?.items);
     if (rewards.length || !state.letters.some(row => row.ready && row.key === hold.key)) {
       rememberLetter(record, hold.key);
       record.progress.checked.pass = 0;
-      return { message: rewards.length ? '已领取来信奖励' : '原来信已不在可领列表，未重复领取', rewards };
+      return { message: rewards.length ? '已领取来信奖励' : '原来信已不在可领列表，未重复领取', rewards,
+        action: rewards.length ? 'travel_letter' : null };
     }
   }
   if (key === 'settle') {
-    const rewards = items((reply?.claimed?.rewards || []).flatMap(group => group.items?.map(row => row.item) || []));
+    const rewards = settlementItems(reply?.claimed?.rewards);
     if (rewards.length || (state.settlementKey !== hold.key && state.stage !== 'returning')) {
       record.settled = hold.key;
       record.progress.checked = {};
-      return { message: '归家结算已更新，可以查看游历日记', rewards };
+      return { message: '归家结算已更新，可以查看游历日记', rewards,
+        action: rewards.length ? 'travel_settle' : null };
     }
   }
-  if (key === 'initial' && (!state.starter || initialStock(state) > hold.total)) {
+  if (key === 'initial') {
+    // A successful reply may be followed by two different snapshots. Keep
+    // the original stock baseline until both the flag and inventory agree.
+    const increased = initialStock(state) > hold.total;
+    if (state.starter && !increased) return null;
+    if (hold.acknowledgedAt && (state.starter || !increased)) return null;
     record.initialChecked = true;
     record.progress.checked = {};
-    return { message: initialStock(state) > hold.total ? '初始行囊已到账' : '初始行囊已不在可领列表' };
+    return { message: increased ? '初始行囊已到账' : '初始行囊已不在可领列表',
+      action: !state.starter && increased ? 'travel_initial' : null };
   }
   if (key === 'start') {
     const inTrip = state.stage === 'preparing' ||
@@ -64,21 +90,23 @@ function checkedReceipt(record, state, key, hold, reply) {
     if (inTrip && (state.travelingId === hold.dog || (!state.travelingId && state.luggage.some(row => row.id === hold.food)))) {
       record.lastDog = hold.dog;
       if (hold.partner) {
-        if (state.tripProof.partners.includes(hold.partner)) return { message: '已接受邀请，宠物正与好友同游' };
+        if (state.tripProof.partners.includes(hold.partner)) return { message: '已接受邀请，宠物正与好友同游',
+          action: 'travel_join' };
         if (state.stage === 'preparing' || (!state.tripProof.partners.length && state.now - hold.at < 60)) return null;
         return { message: '已核实行程，同行人没有匹配原邀请，未重复出发' };
       }
-      return { message: state.stage === 'preparing' ? '行囊已装好，宠物正在准备出发' : '宠物已出发，行程时间已更新' };
+      return { message: state.stage === 'preparing' ? '行囊已装好，宠物正在准备出发' : '宠物已出发，行程时间已更新',
+        action: 'travel_start' };
     }
     if (state.stage === 'settle' || (state.start > hold.at && state.travelingId && state.travelingId !== hold.dog))
       return { message: '行程已经变化，未重复派出' };
   }
   if (key === 'buy') {
-    const received = items(reply?.received);
-    const paid = items(reply?.paid);
+    const received = receiptItems(reply?.received);
+    const paid = receiptItems(reply?.paid);
     if (received.length === 1 && paid.length === 1 && received[0].id === hold.food
       && Number(received[0].count) === hold.count && paid[0].id === 1001 && Number(paid[0].count) === hold.cost)
-      return { rewards: received, message: `已购入游历食物，消耗 ${hold.cost} 金币` };
+      return { rewards: received, message: `已购入游历食物，消耗 ${hold.cost} 金币`, action: 'travel_buy' };
     if (stock(state, hold.food) >= hold.before + hold.count)
       return { message: '行囊食物已增加，未再次购买' };
   }
@@ -136,8 +164,12 @@ function reconcile(ctx, state, direct) {
     if (!result) continue;
     delete record.holds[key];
     record.seq++;
-    record.recent = { rewards: [], ...result, at: state.now };
-    changed = true;
+    record.recent = { rewards: result.rewards || [], message: result.message, at: state.now };
+    if (result.action) {
+      const source = key === 'initial' || key === 'start' ? hold : undefined;
+      saveResult(ctx, result.action, { source });
+      changed = false;
+    } else changed = true;
     resolved = true;
   }
   if (!direct && !Object.keys(record.holds).some(key => !progress.isReward(key))) {

@@ -41,7 +41,9 @@ function assertWriteInsidePrivateDir(target) {
 // 候选源码指纹：全部用例结束后内容与权限不得被夹具改变
 const CANDIDATE_SOURCES = [
   path.join(repoRoot, 'core', 'src', 'services', 'milk-tea-activity.js'),
-  path.join(repoRoot, 'core', 'src', 'proto', 'milk-tea.proto'),
+  path.join(__dirname, 'fixtures', 'milk-tea.proto'),
+  path.join(__dirname, 'fixtures', 'milk-tea-service.js'),
+  path.join(__dirname, 'fixtures', 'MilkTeaActivity.json'),
   path.join(repoRoot, 'core', 'src', 'gameConfig', 'MilkTeaActivity.json'),
   path.join(repoRoot, 'core', 'src', 'gameConfig', 'EventItems.json'),
   path.join(repoRoot, 'core', 'src', 'gameConfig', 'EventPlants.json'),
@@ -56,8 +58,8 @@ function fingerprintOf(file) {
 }
 const fingerprintsBefore = new Map(CANDIDATE_SOURCES.map(file => [file, fingerprintOf(file)]));
 
-const { loadProto, types } = require('../src/utils/proto');
-const CONFIG = require('../src/gameConfig/MilkTeaActivity.json');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
+const CONFIG = require('./fixtures/MilkTeaActivity.json');
 const EVENT_ITEMS = require('../src/gameConfig/EventItems.json');
 const EVENT_PLANTS = require('../src/gameConfig/EventPlants.json');
 
@@ -76,9 +78,9 @@ const ANCHOR_NOW_MS = ANCHOR_NOW_SEC * 1000;
 
 /** 每个用例取全新服务实例：模块级租约/结束证据随 require 缓存重置。 */
 function freshService() {
-  const servicePath = require.resolve('../src/services/milk-tea-activity');
+  const servicePath = require.resolve('./fixtures/milk-tea-service');
   delete require.cache[servicePath];
-  return require('../src/services/milk-tea-activity');
+  return require('./fixtures/milk-tea-service');
 }
 
 // ===== 官方编码器重构固定向量（公开参考项目 milk-tea-protocol-vectors.json，

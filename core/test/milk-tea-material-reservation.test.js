@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { fixture } = require('./milk-tea-full-loop.test');
 const { proto } = require('./milk-tea-autonomy-baseline.test');
-const config = require('../src/gameConfig/MilkTeaActivity.json');
+const config = require('./fixtures/MilkTeaActivity.json');
 const fruits = config.recipes.filter(row => row.fruitItemId > 0).map(row => row.fruitItemId);
 const input = rows => ({ fruitUids: rows.map(row => String(row.uid)), confirmedFruits: rows.map(row => ({ uid: String(row.uid), itemId: row.id, count: String(row.count) })) });
 function plainBag(f) {

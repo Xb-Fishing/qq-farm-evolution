@@ -55,7 +55,7 @@ function fingerprintOf(file) {
 }
 const fingerprintsBefore = new Map(CANDIDATE_SOURCES.map(file => [file, fingerprintOf(file)]));
 
-const { loadProto, types } = require('../src/utils/proto');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
 const { registerAdminMilkTeaActivityRoutes } = require('./fixtures/admin-milk-tea-activity-routes');
 const { createActivityReadCache } = require('../src/controllers/activity-read-cache');
 
@@ -262,14 +262,14 @@ async function withFreshService(overrides, run) {
   await loadProto();
   const networkPath = require.resolve('../src/utils/network');
   const protoPath = require.resolve('../src/utils/proto');
-  const servicePath = require.resolve('../src/services/milk-tea-activity');
+  const servicePath = require.resolve('./fixtures/milk-tea-service');
   const previous = [networkPath, protoPath, servicePath].map(p => [p, require.cache[p]]);
   const env = buildEnv(overrides);
   require.cache[networkPath] = mockModule(networkPath, { ...env.network, sendMsgAsync: (...args) => env.network.sendMsgAsync(...args) });
   require.cache[protoPath] = mockModule(protoPath, { types });
   delete require.cache[servicePath];
   try {
-    const service = require('../src/services/milk-tea-activity');
+    const service = require('./fixtures/milk-tea-service');
     await run(service, env);
   } finally {
     if (previousAccount === undefined) delete process.env.FARM_ACCOUNT_ID;

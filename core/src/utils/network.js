@@ -931,11 +931,13 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             logLoginSummary(loginTimeMs);
 
             // 两段式登录必须先把农场场景登录完成，业务请求才能下发。
+            let sceneReady = !modern;
             if (modern) {
                 stage = '农场场景登录';
                 try {
                     await loginGameScene(1, current);
                     if (!current()) return;
+                    sceneReady = true;
                     log('登录', '农场场景登录完成');
                 } catch (sceneError) {
                     if (!current()) return;
@@ -952,6 +954,7 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             stage = '启动登录后服务';
             startHeartbeat();
             startAceService();
+            if (sceneReady) reconnectAttempts = 0;
             if (onLoginSuccess) onLoginSuccess();
         } catch (e) {
             if (!current()) return;
@@ -1117,7 +1120,6 @@ function connect(code, onLoginSuccess, walletReader = null) {
 
     socket.on('open', async () => {
         if (ws !== socket) return;
-        reconnectAttempts = 0;
         try {
             await startSecurityRuntime(deviceProtocol);
             if (ws !== socket || networkStopped) return;

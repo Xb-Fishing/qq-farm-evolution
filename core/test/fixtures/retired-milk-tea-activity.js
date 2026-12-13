@@ -1,7 +1,7 @@
 'use strict';
 // Explicit historical reader: production activity discovery stays generic.
 const shared = require('../../src/services/activity');
-const legacy = require('../../src/services/milk-tea-activity');
+const legacy = require('./milk-tea-service');
 async function getActivityGroupSnapshot(activityId, uid = '', options = {}) {
   let raw;
   const snapshot = await shared.getActivityGroupSnapshot(activityId, uid, {

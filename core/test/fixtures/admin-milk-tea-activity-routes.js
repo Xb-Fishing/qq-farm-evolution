@@ -21,7 +21,7 @@ const { createActivityReadCache, ACTIVITY_UPSTREAM_CACHE_MS } = require('../../s
 const { strictBudgetRejection } = require('../../src/services/operation-error-meta');
 const { beginMilkTeaRequestFeedback } = require('./milk-tea-request-feedback');
 
-const { QUERY_KINDS, MANUAL_ACTIONS } = require('../../src/services/milk-tea-activity');
+const { QUERY_KINDS, MANUAL_ACTIONS } = require('./milk-tea-service');
 
 // 严格本地预算拒绝（budget_total/budget_method，零发送可证）→ 429 + 固定本地码。
 // 与服务端业务码（400）区分；缓存保留、不自动重试。普通错误仍走 502。

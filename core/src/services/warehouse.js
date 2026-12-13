@@ -153,22 +153,21 @@ function assertBagItemActionable(itemId) {
 
 async function sellItems(items, guard, automaticScope) {
   for (const item of items) assertBagItemActionable(item?.id);
-  const materials = require('../gameConfig/MilkTeaActivity.json').recipes;
-  const includesMaterials = items.some(item => materials.some(row => row.fruitItemId > 0 && row.fruitItemId === toNum(item?.id)));
+  const materialIds = require('../gameConfig/MilkTeaActivity.json').fruitItemIds;
+  const includesMaterials = items.some(item => materialIds.includes(toNum(item?.id)));
   // Guarded sales invalidate the cache only while their connection still owns the operation.
   const send = guard
-    ? () => guard(() => sendSellItems(items, includesMaterials, false, automaticScope))
-    : () => sendSellItems(items, includesMaterials);
+    ? () => guard(() => sendSellItems(items, materialIds, false, automaticScope))
+    : () => sendSellItems(items, materialIds);
   if (includesMaterials) {
     return require('./milk-tea-activity').withMilkTeaMaterialSale(items, send);
   }
   return send();
 }
 
-async function sendSellItems(items, exactMaterials = false, invalidateCache = true, automaticScope) {
-  const materialIds = exactMaterials ? new Set(require('../gameConfig/MilkTeaActivity.json').recipes.map(row => row.fruitItemId).filter(id => id > 0)) : null;
+async function sendSellItems(items, materialIds, invalidateCache = true, automaticScope) {
   const request = types.SellRequest.encode(
-    types.SellRequest.create({ items: items.map(item => toSellItem(item, materialIds?.has(toNum(item?.id)) === true)) })
+    types.SellRequest.create({ items: items.map(item => toSellItem(item, materialIds.includes(toNum(item?.id)))) })
   ).finish();
   const { body } = automaticScope === undefined
     ? await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request)

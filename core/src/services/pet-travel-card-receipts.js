@@ -4,6 +4,7 @@ const { uint, rewardRows } = require('./pet-travel-season');
 const { items } = require('./pet-travel-model');
 const { seconds, day, optional, allowed } = require('./pet-travel-access');
 const read = require('./pet-travel-card-state');
+const { rememberReply, saveResult } = require('./pet-travel-events');
 
 const actions = {
   unlockCard: ['UnlockCardByFragment', '碎片解锁', 'unlock'],
@@ -111,7 +112,8 @@ function finish(ctx, hold, message, unclear = false) {
   if (!unclear && hold.fragments) message = '已收取重复明信片的碎片奖励';
   record.recent = { message, at: seconds(ctx), rewards };
   record.progress.checked.album = 0;
-  ctx.save();
+  const action = hold.fragments ? 'travel_fragments' : `travel_${hold.key}`;
+  saveResult(ctx, unclear ? null : action, { source: hold });
   require('./warehouse').invalidatePanelBagCache?.();
 }
 
@@ -184,7 +186,7 @@ async function submit(ctx, plan, auto) {
     return { attempted: true, failed: true, message };
   }
   giftRewards(hold, reply);
-  if (hold.received) ctx.save();
+  if (!reply?.card || uint(reply.card.id) === hold.id) rememberReply(ctx, hold, reply);
   if (direct(hold, reply) || await optional(ctx, () => observed(ctx, hold))) {
     const message = `已完成${label(key)}${meta.cost ? `，消耗 ${meta.cost} 碎片` : ''}`;
     finish(ctx, hold, message);

@@ -540,6 +540,8 @@ test('unlocked pass benefits share the zero-cost batch, including a tier with th
   assert.equal(out.pending, false);
   assert.equal(out.travel.progress.pass.bonusReady, 0);
   assert.deepEqual(f.record().finished.bonus, [1, 2]);
+  assert.equal(f.events.length, 1);
+  assert.match(f.events[0][2], /免费档和进阶档/);
   assert.deepEqual(f.writes.map(w => w.input), [{ id: season, command: 76 }]);
   f.now += 61;
   await f.make().tick(() => true);
@@ -575,6 +577,10 @@ test('free receipt does not hide benefits unlocked later and a change during pre
   f.result = () => ({ id: season, command: 76, rewards: { ids: [1], items: [item(3, 1008)] } });
   assert.equal((await f.claim()).pending, false);
   assert.equal(f.writes.length, 2);
+  assert.equal(f.events.length, 2);
+  assert.match(f.events[0][2], /免费档/);
+  assert.match(f.events[1][2], /进阶档/);
+  assert.doesNotMatch(f.events[1][2], /免费档/);
 });
 
 test('short receipt on a combined pass is resolved only when both eligible sides are confirmed', async t => {

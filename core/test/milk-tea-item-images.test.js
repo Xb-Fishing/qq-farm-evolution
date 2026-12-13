@@ -86,7 +86,7 @@ test.after(() => {
 });
 
 const config = require('../src/config/gameConfig');
-const { loadProto, types } = require('../src/utils/proto');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
 const { pngResourceInfo } = require('../src/services/privacy-guard');
 const registry = JSON.parse(fs.readFileSync(path.join(base, 'event-seed-sources.json')));
 test.before(async () => { await loadProto(); });
@@ -128,7 +128,7 @@ test('204011 金露云酪 keeps its direct coin price 1001:1000000 and stays out
 });
 
 function fixture(t, bagError, additionalBagItems = []) {
-  const paths = ['../src/utils/network', '../src/services/warehouse', '../src/services/activity', '../src/services/milk-tea-activity', './fixtures/retired-milk-tea-activity']
+  const paths = ['../src/utils/network', '../src/services/warehouse', '../src/services/activity', './fixtures/milk-tea-service', './fixtures/retired-milk-tea-activity']
     .map(name => require.resolve(name));
   const saved = paths.map(file => [file, require.cache[file]]);
   const calls = [];

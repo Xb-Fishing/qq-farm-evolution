@@ -4,12 +4,12 @@ const prefix = path.resolve(os.tmpdir(), 'session-packet-equivalence-');
 assert.equal(path.dirname(prefix), path.resolve(os.tmpdir()));
 const temporary = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = path.join(temporary, 'isolated-state');
 const { createSessionBusinessRuntime } = require('../src/runtime/session-business-runtime');
-const { loadProto, types } = require('../src/utils/proto');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
 const actualSource = path.resolve(__dirname, '../src');
 const actorRoot = path.join(temporary, 'actor');
 const entry = path.resolve(actorRoot, 'core/src/runtime/session-business-entry.js');
 assert.ok(entry.startsWith(temporary + path.sep)); fs.mkdirSync(path.dirname(entry), { recursive: true, mode: 0o700 });
-// Run the same real warehouse and milk-tea services through a direct local
+// Run the real warehouse and historical milk-tea fixture through a direct local
 // facade and the production session bridge. Only the upstream transport replies
 // are synthetic; no gateway, authorization or real game operation is performed.
 fs.writeFileSync(entry, `
@@ -32,7 +32,7 @@ if(local){network={networkEvents:new EventEmitter(),getWs:socket,getUserState:()
  if(result.error)callback.reject(result.error);else{facts=result.value.facts;Object.assign(user,facts.game.userState);callback.resolve(result.value.value);}});
 }else{gate=require(path.join(root,'runtime/business-gate')).createBusinessGate(workerData.epoch);require(path.join(root,'services/business-state')).setBusinessGate(gate);
  bridge=require(path.join(root,'runtime/session-business-bridge')).createSessionBusinessBridge({port:parentPort,gate,initialFacts:facts});bridge.setAppliedRevision(1);network=bridge.network;}
-async function run(){const warehouse=require(path.join(root,'services/warehouse'));const milk=require(path.join(root,'services/milk-tea-activity'));
+async function run(){const warehouse=require(path.join(root,'services/warehouse'));const milk=require(${JSON.stringify(require.resolve('./fixtures/milk-tea-service'))});
  const second=Math.floor(Date.UTC(2026,10,2)/1000);const now=()=>second*1000;const start=second-86400,end=second+20*86400;
  const result=await milk.runManualMilkTeaAction('craft',{fruitUids:['23563','9007199254741017','23565'],confirmedFruits:[
  {uid:'23563',itemId:40525,count:'7'},{uid:'9007199254741017',itemId:40525,count:'9'},{uid:'23565',itemId:40526,count:'11'}]},
@@ -41,7 +41,7 @@ async function run(){const warehouse=require(path.join(root,'services/warehouse'
  getActivityGroupSnapshot:async()=>({id:2026110100,startTime:start,endTime:end,children:[{id:2026110101,details:{milkTea:{shopOpenAt:start,level:1}}}],milkTeaTiming:{settleStartTime:end-4*86400}})});
  return result;}
 parentPort.on('message',m=>{if(m.kind!=='business_control')return;const task=(async()=>{
- if(m.method==='prepare'){await require(path.join(root,'utils/proto')).loadProto();return true;}
+ if(m.method==='prepare'){await require(${JSON.stringify(require.resolve('./fixtures/milk-tea-proto'))}).loadProto();return true;}
  if(m.method==='activate'){if(gate)gate.activate();try{return await (gate?gate.run('real-craft',run):run());}catch(error){return {failed:true,message:error.message,code:error.code||'',business:error.business===true,isGovernedRejection:error.isGovernedRejection===true,governedReason:error.governedReason||''};}}
  return true;})();task.then(value=>({value}),error=>({error})).then(result=>parentPort.postMessage({kind:'business_reply',id:m.id,body:encode(result)}));});
 parentPort.postMessage({kind:'business_boot'});

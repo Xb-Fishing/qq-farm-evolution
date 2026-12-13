@@ -653,3 +653,70 @@ test('a login without a valid player identity never starts business with a previ
     });
   }
 });
+
+async function openWithoutLoginReply(h) {
+  const socket = h.network.getWs();
+  const before = h.transmissions.length;
+  assert.ok(socket);
+  socket.emit('open');
+  await settle(() => h.transmissions.length > before);
+  assert.deepEqual(h.transmissions.slice(before).map(row => row.method), ['PlayerLogin']);
+  return socket;
+}
+
+test('transport opens without a login reply exhaust the five reconnect delays once', () => fixture(async h => {
+  h.config.tsdkAceEnabled = true;
+  h.config.clientVersion = '1.18.1.14_20261210';
+  const failures = [];
+  h.network.networkEvents.on('reconnect_failed', event => failures.push(event.attempts));
+  h.network.reconnect();
+  const initial = h.metrics.websocketConstructions;
+  let elapsed = 0;
+  for (const [index, delay] of [2000, 4000, 8000, 16000, 30000].entries()) {
+    const socket = await openWithoutLoginReply(h);
+    socket.emit('close', 1006);
+    await h.at(elapsed + delay - 1);
+    assert.equal(h.metrics.websocketConstructions, initial + index);
+    elapsed += delay;
+    await h.at(elapsed);
+    assert.equal(h.metrics.websocketConstructions, initial + index + 1);
+  }
+  const last = await openWithoutLoginReply(h);
+  last.emit('close', 1006);
+  last.emit('close', 1006);
+  await h.at(elapsed + 60000);
+  assert.deepEqual(failures, [5]);
+  assert.equal(h.metrics.websocketConstructions, initial + 5);
+}));
+
+test('a current completed login restores the first reconnect delay and stop cancels it', () => fixture(async h => {
+  h.config.tsdkAceEnabled = true;
+  h.config.clientVersion = '1.18.1.14_20261210';
+  h.network.reconnect();
+  const old = await openWithoutLoginReply(h);
+  old.emit('close', 1006);
+  await h.at(2000);
+  const candidate = await openWithoutLoginReply(h);
+  old.emit('close', 1006);
+  candidate.emit('close', 1006);
+  await h.at(5999);
+  assert.equal(h.network.getWs(), null);
+  await h.at(6000);
+  const live = h.network.getWs();
+  assert.notEqual(live, candidate);
+  h.setReplies(packet => h.respond(packet, 0, packet.meta.method_name.endsWith('Login')
+    && packet.meta.method_name !== 'PlayerSceneLogin' ? { basic: { gid: 2, name: 'fixture' } } : { global_scene_id: 1 }));
+  live.emit('open');
+  await settle(() => h.logs.some(entry => entry.message.includes('农场场景登录完成')));
+  assert.ok(h.logs.some(entry => entry.message.includes('农场场景登录完成')));
+  live.emit('close', 1006);
+  await h.at(7999);
+  assert.equal(h.network.getWs(), null);
+  await h.at(8000);
+  assert.ok(h.network.getWs() && h.network.getWs() !== live);
+  h.network.getWs().emit('close', 1006);
+  const count = h.metrics.websocketConstructions;
+  await h.stop();
+  await h.at(78000);
+  assert.equal(h.metrics.websocketConstructions, count);
+}));

@@ -10,6 +10,14 @@ const { createPetTravel } = require('../src/services/pet-travel');
 const { snapshot, guardId } = require('../src/services/pet-travel-model');
 const { rpc, type } = require('../src/services/shop-travel-rpc');
 
+function activityActions(t) {
+  const observed = [];
+  t.mock.method(require('../src/utils/utils'), 'log', (_tag, _message, meta) => {
+    if (meta?.event === 'activity_confirmed') observed.push(meta.action);
+  });
+  return observed;
+}
+
 function setup(t) {
   const previous = process.env.FARM_DATA_DIR;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-travel-'));
@@ -201,6 +209,7 @@ test('an unsubstantiated launch is retired on repeated independent reads and aut
 
 test('initial pack and explicit gold purchases use the travel inventory, actual price, balance and receipt', async t => {
   const f = setup(t);
+  const observed = activityActions(t);
   assert.equal((await f.api.panel()).travel.canInitial, false);
   f.data.starter = { pending: true };
   const first = await f.act({ action: 'initial' });
@@ -218,6 +227,7 @@ test('initial pack and explicit gold purchases use the travel inventory, actual 
   assert.match(result.message, /20000 金币/);
   assert.deepEqual(f.writes.at(-1), ['BuyGoods', { goods: 30001, quantity: 2 }]);
   assert.equal(f.writes.length, 2);
+  assert.deepEqual(observed, ['travel_initial', 'travel_buy']);
 });
 
 test('travel stage uses current trip, not the serial, and settlement markers cannot revive old claims', t => {
@@ -251,6 +261,7 @@ test('one switch refills only an empty pack, travels, reads each letter once, se
   const f = setup(t);
   f.data.inventory = [{ id: 8010011, count: 0 }];
   await assert.rejects(f.configure({ smart: true }), /上限/);
+  const observed = activityActions(t);
   await smart(f, 10000);
   const tick = async () => f.make().tick(() => true);
   assert.equal((await tick()).spent, 10000);
@@ -267,6 +278,8 @@ test('one switch refills only an empty pack, travels, reads each letter once, se
   await tick();
   assert.match((await tick()).travel.plan.reason, /额度/);
   assert.deepEqual(f.writes.map(row => row[0]), ['BuyGoods', 'PlaceItem', 'ClaimLetter', 'ClaimLetter', 'ClaimSettle']);
+  // A settlement state change alone is not a receipt of items.
+  assert.deepEqual(observed, ['travel_buy', 'travel_start', 'travel_letter', 'travel_letter']);
   assert.deepEqual(f.writes.slice(2, 4).map(row => row[1].letter), ['9007199254740994', '9007199254740995']);
   f.now = Date.parse('2026-12-12T16:00:02Z') / 1000;
   assert.equal((await tick()).spent, 10000);
@@ -304,6 +317,7 @@ test('the panda route uses embroidery and a suitable pet, and excludes resting a
 
 test('preparation counts as a successful launch, a pending trip with no red dots still settles', async t => {
   const f = setup(t);
+  const observed = activityActions(t);
   await smart(f, 0);
   f.response = () => {
     f.data.trip.roster = [{ dog: 90002, state: 1 }];
@@ -325,6 +339,7 @@ test('preparation counts as a successful launch, a pending trip with no red dots
   const settled = await f.make().tick(() => true);
   assert.deepEqual(f.writes.map(row => row[0]), ['PlaceItem', 'ClaimSettle']);
   assert.equal(settled.travel.recent.rewards[0].name, '探险经验');
+  assert.deepEqual(observed, ['travel_start', 'travel_settle']);
 });
 
 test('a free pass tier resolves its point voucher to the packaged local PNG', async t => {

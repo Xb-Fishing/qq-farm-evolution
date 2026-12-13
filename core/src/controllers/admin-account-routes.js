@@ -190,7 +190,12 @@ function registerAdminAccountRoutes({
     const visible = isAdminUser(currentUser) && req.mengkaNtBridge !== true
       ? data.accounts
       : data.accounts.filter(account => account.username === currentUser.username);
-    return { ...data, accounts: visible.map(stripProtectedWxCredentials) };
+    return { ...data, accounts: visible.map(account => {
+      const safe = stripProtectedWxCredentials(account);
+      delete safe.sessionGeneration;
+      delete safe.credentialGeneration;
+      return safe;
+    }) };
   }
 
   app.get("/api/accounts", (req, res) => {
@@ -315,6 +320,7 @@ function registerAdminAccountRoutes({
         if (bridgeAccount.error) return res.status(bridgeAccount.status).json({ ok: false, error: bridgeAccount.error });
       }
       const body = stripHarvestLinkFields(stripProtectedWxCredentials(bridgeAccount ? bridgeAccount.body : rawBody));
+      for (const field of ["running", "connected", "recovery", "needsWxRescan", "sessionGeneration", "credentialGeneration"]) delete body[field];
       const gateway = parseOfficialGatewayUrl(body.gatewayUrl);
       if (body.gatewayUrl && !gateway) {
         return res.status(400).json({ ok: false, error: "WebSocket URL 无效或缺少有效的 code/ver" });
@@ -666,9 +672,25 @@ function registerAdminAccountRoutes({
         return res.status(403).json({ ok: false, error: "无权访问此账号" });
       }
 
+      const cleanupOnly = req.query?.ifStopped === "1";
+      if (req.query?.ifStopped !== undefined && !cleanupOnly) {
+        return res.status(400).json({ ok: false, error: "清理条件无效" });
+      }
+      if (cleanupOnly && !isAdminUser(req.currentUser)) {
+        return res.status(403).json({ ok: false, error: "仅管理员可批量清理账号" });
+      }
       const accounts = provider.getAccounts();
       const account = findAccountByRef(accounts.accounts || [], req.params.id);
-      await provider.stopAccount(accountId);
+      if (cleanupOnly) {
+        if (!account || String(account.id) !== String(req.params.id) || String(account.id) !== String(accountId)
+            || provider.canCleanStoppedAccount?.(accountId) !== true) {
+          return res.status(409).json({ ok: false, skipped: true, error: "账号状态已变化，已跳过清理" });
+        }
+        // No await between rechecking the stopped account and removal.
+        provider.invalidateAccountCredentialTasks?.(accountId);
+      } else {
+        await provider.stopAccount(accountId);
+      }
       deleteAccount(accountId);
       if (provider.addAccountLog) {
         provider.addAccountLog(

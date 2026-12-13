@@ -16,6 +16,7 @@ import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
+import { recoveryLabel } from '@/utils/accountRecovery'
 import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory, matchesRuntimeLogFilter, RANCH_LOG_EVENT_LABELS } from '@/utils/automation-observability'
 import { formatDuration } from '@/utils/duration'
 
@@ -241,7 +242,13 @@ const displayName = computed(() => {
     return `${name} (${label})`
   return name || label || (account ? '未命名' : '尚未选择账号')
 })
-const connected = computed(() => status.value?.connection?.connected === true)
+const connected = computed(() => {
+  const account = currentAccount.value
+  if (!account || account.recovery || account.autoLogin === false || account.running === false)
+    return false
+  return status.value?.connection ? status.value.connection.connected === true : account.connected === true
+})
+const recoveryText = computed(() => !connected.value ? recoveryLabel(currentAccount.value) : '')
 const accountState = computed(() => {
   if (!currentAccount.value)
     return currentAccountId.value || accountStore.loading ? '加载账号中' : '暂无账号'
@@ -251,6 +258,10 @@ const accountState = computed(() => {
     return '需要重新扫码'
   if (currentAccount.value.autoLogin === false && !currentAccount.value.running)
     return '已手动停用'
+  if (recoveryText.value)
+    return currentAccount.value.recovery?.state === 'retrying' ? '重连中' : '等待重连'
+  if (currentAccount.value.running === false)
+    return '已停止'
   return currentStatusReady.value ? '离线' : '检查中'
 })
 
@@ -792,6 +803,9 @@ useIntervalFn(updateRuntimeCounters, 1000)
         </p>
         <p v-else-if="!currentAccountId" class="mt-3 text-sm">
           从右上角添加农场账号。
+        </p>
+        <p v-else-if="recoveryText" class="mt-3 break-words text-sm" role="status">
+          {{ recoveryText }}。可在「设置 → 自动控制」调整微信断线自动恢复。
         </p>
         <p v-else-if="currentAccountDisconnected" class="mt-3 text-sm">
           {{ currentAccount?.running ? '连接暂时中断，等待恢复。' : '账号未运行，可在设置中启动。' }}

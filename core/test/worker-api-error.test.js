@@ -5,7 +5,7 @@ const tmp = fs.realpathSync(os.tmpdir()); const prefix = path.resolve(tmp, 'farm
 assert.ok(prefix.startsWith(tmp + path.sep));
 const dataDir = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = dataDir;
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-const { loadProto, types } = require('../src/utils/proto');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
 const { createScheduler, getSchedulerRegistrySnapshot } = require('../src/services/scheduler');
 const { createWorkerManager } = require('../src/runtime/worker-manager');
 const { createDataProvider } = require('../src/runtime/data-provider');
@@ -305,7 +305,7 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     process.env.FARM_ACCOUNT_ID = `synthetic-milk-wire-${++milkWireCase}`;
     await loadProto();
     const ws = { readyState: 1 }; const calls = []; let mode = 'ok'; let serverVersion = 0;
-    const files = ['../src/utils/network','../src/services/activity','../src/services/milk-tea-activity'].map(require.resolve);
+    const files = ['../src/utils/network','../src/services/activity','./fixtures/milk-tea-service'].map(require.resolve);
     const previous = files.map(file => [file, require.cache[file]]);
     const network = { getWs: () => ws, isConnected: () => true, sendMsgAsync: async (_service, method, payload) => {
       calls.push(method);
@@ -320,7 +320,7 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     } };
     require.cache[files[0]] = { id:files[0],filename:files[0],loaded:true,exports:network };
     delete require.cache[files[1]]; delete require.cache[files[2]];
-    const service = require('../src/services/milk-tea-activity');
+    const service = require('./fixtures/milk-tea-service');
     const { manager, proc, cleanup } = buildManagerHarness();
     let ready = true;
     const responses = [];

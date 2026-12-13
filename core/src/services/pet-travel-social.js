@@ -4,6 +4,7 @@ const { fingerprint, isInt } = require('./feature-journal');
 const { uint } = require('./pet-travel-season');
 const { allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
 const { withInvitation } = require('./shop-travel-rpc');
+const { rememberReply, saveResult } = require('./pet-travel-events');
 
 const windowSeconds = 3600;
 const guardSeconds = 15;
@@ -101,10 +102,10 @@ function attach(ctx, plan, partner) {
   plan.hold.partner = fingerprint(partner.gid);
 }
 
-function mark(ctx, message) {
+function mark(ctx, message, confirmed = false) {
   ctx.record.seq++;
   ctx.record.recent = { at: seconds(ctx), message, rewards: [] };
-  ctx.save();
+  saveResult(ctx, confirmed ? 'travel_invite' : null, { source: ctx.record.sentInvite });
 }
 
 async function reconcile(ctx, state, force = false) {
@@ -113,14 +114,15 @@ async function reconcile(ctx, state, force = false) {
   const together = state.tripProof.partners.includes(sent.who);
   if (together || !acted(ctx, state) || !open(ctx, state)) {
     sent.pending = false;
-    mark(ctx, together ? '好友已加入本次游历' : '本次邀请窗口已结束，未重复发送');
+    mark(ctx, together ? '好友已加入本次游历' : '本次邀请窗口已结束，未重复发送',
+      together && acted(ctx, state));
     return true;
   }
   sent.checkAt = seconds(ctx) + 90;
   const list = await optional(ctx, () => contacts(ctx));
   if (list?.friends.some(f => fingerprint(f.id) === sent.who && f.sent === 1)) {
     sent.pending = false;
-    mark(ctx, '同游邀请已发出，等待好友回应');
+    mark(ctx, '同游邀请已发出，等待好友回应', true);
     return true;
   }
   ctx.save();
@@ -161,10 +163,13 @@ async function send(ctx, state, manual, fresh) {
     return { attempted: true, failed: true, message };
   }
   record.inviteHistory = [...(record.inviteHistory || []).filter(row => row.at > at - 86400), { at, who }].slice(-100);
+  if ((!reply?.trip || keyOf(reply.trip) === current.tripProof.serial)
+    && (!reply?.token || (validToken(reply.token) && fingerprint(reply.token) === current.tripProof.token)))
+    rememberReply(ctx, sent, reply);
   if (keyOf(reply?.trip) === current.tripProof.serial && validToken(reply?.token)
     && current.tripProof.token && fingerprint(reply.token) === current.tripProof.token) {
     sent.pending = false;
-    mark(ctx, '同游邀请已发出，等待好友回应');
+    mark(ctx, '同游邀请已发出，等待好友回应', true);
   } else {
     await reconcile(ctx, current, true);
   }

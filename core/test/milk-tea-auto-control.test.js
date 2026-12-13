@@ -11,7 +11,7 @@ process.env.FARM_DATA_DIR = data;
 process.env.FARM_ACCOUNT_ID = 'synthetic-milk-auto-control';
 after(() => fs.rmSync(data, { recursive: true, force: true }));
 const store = require('../src/models/store');
-const milk = require('../src/services/milk-tea-activity');
+const milk = require('./fixtures/milk-tea-service');
 
 test('activity rewards default off and enabling them leaves disabled ordinary tasks unchanged', () => {
   assert.equal(store.getAutomation().milk_tea_auto_rewards, false);

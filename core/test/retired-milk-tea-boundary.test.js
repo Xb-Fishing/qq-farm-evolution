@@ -69,14 +69,14 @@ test('current automation route rejects retired and mixed settings before persist
   assert.equal(calls, 1); assert.equal(revision, 1); assert.equal(broadcasts, 1);
 });
 test('public activity retains shared reads, exports no retired gameplay and never invokes the retired decoder', async () => {
-  const { loadProto, types } = require('../src/utils/proto'); await loadProto();
+  const { loadProto, types } = require('./fixtures/milk-tea-proto'); await loadProto();
   const networkPath = require.resolve('../src/utils/network'), activityPath = files[0], legacyPath = files[1];
   const saved = [networkPath, activityPath, legacyPath].map(p => [p, require.cache[p]]);
   let requests = 0, decodes = 0;
   const raw = types.MilkTeaGetGroupReply.encode(types.MilkTeaGetGroupReply.create({ group: {
     head: { activity_id: 2026110100 }, children: [{ head: { activity_id: 2026110101 }, milk_tea: { summary: { level: 2 } } }],
   } })).finish();
-  const legacy = require('../src/services/milk-tea-activity');
+  const legacy = require('./fixtures/milk-tea-service');
   require.cache[legacyPath] = { id: legacyPath, filename: legacyPath, loaded: true, exports: { ...legacy,
     normalizeMilkTeaDiscovery(...args) { decodes++; return legacy.normalizeMilkTeaDiscovery(...args); },
   } };

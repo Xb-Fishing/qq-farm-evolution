@@ -4,7 +4,7 @@ const fs = require('node:fs'); const path = require('node:path'); const os = req
 const prefix = path.resolve(os.tmpdir(), 'activity-rewards-fixture-');
 assert.equal(path.dirname(prefix), fs.realpathSync(os.tmpdir()));
 const data = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = data;
-const { loadProto, types } = require('../src/utils/proto');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
 before(loadProto); after(() => fs.rmSync(data, { recursive: true, force: true }));
 let ordinal = 0;
 function fixture() {
@@ -17,7 +17,7 @@ function fixture() {
     next_full_at: Math.floor(clock.now / 1000) + 172700, pending_rewards: [{ id: 1041, count: 10 }] };
   const share = { currentScore: 30, daily: { rewardClaimed: true, firstShareAwarded: true, claimedCount: 1, claimLimit: 1 }, milestones: [] };
   const requests = [];
-  const serviceFile = require.resolve('../src/services/milk-tea-activity');
+  const serviceFile = require.resolve('./fixtures/milk-tea-service');
   const networkFile = require.resolve('../src/utils/network'); const saved = require.cache[networkFile];
   const network = { getWs: () => socket, sendMsgAsync: async (_service, method, bytes) => {
     assert.equal(method, 'Operate'); const req = types.MilkTeaOperateRequest.decode(bytes); const cmd = Number(req.operate_type); requests.push(cmd);

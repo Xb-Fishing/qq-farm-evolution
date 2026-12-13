@@ -113,6 +113,7 @@ test('被踢等待接管期间继续滚动长凭据但不提前申请 Code 或�
     const svc = createAutoCodeRefreshService({
         store: {
             getKickoutRelogin: () => ({ delayMinutes: 0, validUntil: '' }),
+            getAutoCodeRefresh: () => ({ enabled: true }),
             isAccountAutoLogin: () => true,
         },
         getAccounts: () => ({ accounts: [account] }),
@@ -217,6 +218,7 @@ test('明确授权失效且 refresh token 已滚动时不重复排程接管', as
     const svc = createAutoCodeRefreshService({
         store: {
             getKickoutRelogin: () => ({ delayMinutes: 0.0005, validUntil: '' }),
+            getAutoCodeRefresh: () => ({ enabled: true }),
             isAccountAutoLogin: () => true,
         },
         getAccounts: () => ({ accounts: [account] }),

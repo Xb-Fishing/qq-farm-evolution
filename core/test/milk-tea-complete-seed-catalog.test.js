@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture } = require('./milk-tea-autonomy-baseline.test');
-const policy = require('../src/services/milk-tea-auto-policy');
+const policy = require('./fixtures/milk-tea-policy');
 const config = require('../src/config/gameConfig');
 test('complete registered seed targets, including experience mushroom and more than eight entries, persist through account and default-plan reload', () => {
   const ids = [...new Set([20523, ...config.getAllSeeds().slice(0, 12).map(seed => seed.seedId)])];

@@ -8,7 +8,7 @@ const prefix = path.join(fs.realpathSync(os.tmpdir()), 'farm-milk-overview-');
 assert.ok(path.resolve(prefix).startsWith(fs.realpathSync(os.tmpdir()) + path.sep));
 const dataDir = fs.mkdtempSync(prefix);
 process.env.FARM_DATA_DIR = dataDir;
-const { loadProto, types } = require('../src/utils/proto');
+const { loadProto, types } = require('./fixtures/milk-tea-proto');
 const sourceFiles = [__filename, '../src/services/activity.js', '../src/services/milk-tea-activity.js', '../src/core/worker.js'].map(file => path.resolve(__dirname, file));
 const fingerprint = () => sourceFiles.map(file => ({ file, mode: fs.statSync(file).mode & 0o777,
   sha: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') }));
@@ -22,7 +22,7 @@ const ROOT = 2026110100;
 const MAIN = 2026110101;
 const NOW = 2_000_000_000;
 function fixture(t) {
-  const paths = ['../src/utils/network', '../src/services/bag-reader', '../src/services/activity', '../src/services/milk-tea-activity'].map(name => require.resolve(name));
+  const paths = ['../src/utils/network', '../src/services/bag-reader', '../src/services/activity', './fixtures/milk-tea-service'].map(name => require.resolve(name));
   const saved = paths.map(file => [file, require.cache[file]]);
   const counts = { list: 0, group: 0, bag: 0, commands: [] };
   const clock = { now: NOW };
@@ -35,7 +35,7 @@ function fixture(t) {
     getWs: () => connection, getUserState: () => ({ gid: 7 }), isConnected: () => true } };
   require.cache[paths[1]] = { exports: { getBag, getBagItems } };
   const activity = require('../src/services/activity');
-  const milk = require('../src/services/milk-tea-activity');
+  const milk = require('./fixtures/milk-tea-service');
   t.after(() => { for (const [file, value] of saved) { if (value) require.cache[file] = value; else delete require.cache[file]; } });
   const snapshot = { id: ROOT, parentId: 0, startTime: NOW - 100, endTime: NOW + 100,
     children: [{ id: MAIN, details: { milkTea: { shopOpenAt: 1, shopName: '测试小店', level: 1, totalRevenue: 1560 } } }] };

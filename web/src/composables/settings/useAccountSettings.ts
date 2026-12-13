@@ -1,9 +1,10 @@
 import { useIntervalFn } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useUserStore } from '@/stores/user'
+import { canStopAccount } from '@/utils/accountRecovery'
 
 type AlertType = 'primary' | 'danger'
 
@@ -23,8 +24,33 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
   const refreshWxCodesLoading = ref(false)
 
   const userIsAdmin = computed(() => userStore.isAdmin)
-  const stoppedAccounts = computed(() => accounts.value.filter((acc: any) => !acc.running))
-  const stoppedAccountsCount = computed(() => stoppedAccounts.value.length)
+  const stoppedAccounts = computed(() => accounts.value.filter(acc => acc.running === false && !acc.connected && !acc.recovery))
+  const clearTargets = ref<string[]>([])
+  const stoppedAccountsCount = computed(() => showClearStoppedConfirm.value ? clearTargets.value.length : stoppedAccounts.value.length)
+  let cleanupGeneration = 0
+  let disposed = false
+
+  function cancelCleanup() {
+    cleanupGeneration++
+    clearTargets.value = []
+    showClearStoppedConfirm.value = false
+  }
+
+  watch([currentAccountId, userIsAdmin, () => userStore.username], cancelCleanup, { flush: 'sync' })
+  watch(showClearStoppedConfirm, (shown) => {
+    if (!shown && !clearStoppedLoading.value)
+      clearTargets.value = []
+  }, { flush: 'sync' })
+  watch(stoppedAccounts, (stopped) => {
+    if (clearTargets.value.length) {
+      const eligible = new Set(stopped.map(acc => String(acc.id)))
+      clearTargets.value = clearTargets.value.filter(id => eligible.has(id))
+    }
+  }, { flush: 'sync' })
+  onScopeDispose(() => {
+    disposed = true
+    cancelCleanup()
+  })
   const currentAccountName = computed(() => {
     const acc = accounts.value.find((item: any) => item.id === currentAccountId.value)
     return acc ? (acc.name || acc.nick || acc.id) : null
@@ -79,7 +105,7 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
   }
 
   async function toggleAccount(account: any) {
-    if (account.running) {
+    if (canStopAccount(account)) {
       await accountStore.stopAccount(account.id)
       return
     }
@@ -163,30 +189,50 @@ export function useAccountSettings(showAlert: (message: string, type?: AlertType
   }
 
   function openClearStoppedConfirm() {
-    if (stoppedAccountsCount.value === 0) {
+    if (disposed || !userIsAdmin.value || clearStoppedLoading.value || showClearStoppedConfirm.value)
+      return
+    if (!stoppedAccounts.value.length) {
       showAlert('没有已停止的账号需要清理', 'primary')
       return
     }
+    clearTargets.value = stoppedAccounts.value.map(acc => String(acc.id))
     showClearStoppedConfirm.value = true
   }
 
   async function confirmClearStopped() {
+    if (disposed || !userIsAdmin.value || !showClearStoppedConfirm.value || clearStoppedLoading.value)
+      return
     clearStoppedLoading.value = true
+    const generation = cleanupGeneration
+    const targets = [...clearTargets.value]
+    let deleted = 0
+    let skipped = 0
+    let failed = 0
     try {
-      const stoppedIds = stoppedAccounts.value.map((acc: any) => acc.id)
-      let deletedCount = 0
-      for (const id of stoppedIds) {
-        try {
-          await accountStore.deleteAccount(id)
-          deletedCount++
+      for (const id of targets) {
+        if (generation !== cleanupGeneration || !showClearStoppedConfirm.value)
+          break
+        if (!clearTargets.value.includes(id)) {
+          skipped++
+          continue
         }
-        catch (e) {
-          console.error(`删除账号 ${id} 失败:`, e)
+        try {
+          const result = await accountStore.deleteStoppedAccount(id)
+          if (result === 'deleted')
+            deleted++
+          else
+            skipped++
+        }
+        catch {
+          failed++
         }
       }
-      showClearStoppedConfirm.value = false
-      showAlert(`成功清理 ${deletedCount} 个已停止的账号`, 'primary')
-      await accountStore.fetchAccounts()
+      if (!disposed && generation === cleanupGeneration && showClearStoppedConfirm.value) {
+        showAlert(`清理完成，删除 ${deleted} 个，跳过 ${skipped} 个，失败 ${failed} 个`, failed ? 'danger' : 'primary')
+        cancelCleanup()
+      }
+      if (!disposed)
+        await accountStore.fetchAccounts()
     }
     finally {
       clearStoppedLoading.value = false

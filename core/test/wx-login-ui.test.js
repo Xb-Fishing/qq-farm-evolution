@@ -324,6 +324,7 @@ function dashboardHarness() {
         '@/stores/toast': { useToastStore },
         '@/utils/number-format': { formatCouponAmount: v => v, formatGoldAmount: v => v, formatGoldBeanAmount: v => v },
         '@/utils/automation-observability': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/automation-observability.ts'), 'utf8'), {}),
+        '@/utils/accountRecovery': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/accountRecovery.ts'), 'utf8'), {}),
     }, { localStorage: storage, window: { setInterval: () => 0, clearInterval: () => {} } }).default;
     Dashboard.render = () => null;
     const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null });

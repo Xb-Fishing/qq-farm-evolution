@@ -19,7 +19,7 @@ function fixturePath(relative) {
   return target;
 }
 test.after(() => { assert.deepEqual(fingerprints(), before); fs.rmSync(data, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); });
-const proto = require('../src/utils/proto');
+const proto = require('./fixtures/milk-tea-proto');
 let ordinal = 0;
 async function fixture(flags = {}) {
   await proto.loadProto();
@@ -38,7 +38,7 @@ async function fixture(flags = {}) {
   const work = { interact_done: false, my_shift: { shift_id: '7001', employer: { gid: '9001' }, end_at: 1793275200,
     interact_count: 0, interact_limit: 1, interact_previews: [{ interaction_type: 1 }, { interaction_type: 2 }] } };
   const bag = [{ id: 1001, count: '2000000', uid: '1' }, { id: 1041, count: '16000', uid: '2' }];
-  const paths = ['../src/utils/network', '../src/services/warehouse', '../src/services/milk-tea-activity'].map(name => require.resolve(name));
+  const paths = ['../src/utils/network', '../src/services/warehouse', './fixtures/milk-tea-service', '../src/services/milk-tea-activity'].map(name => require.resolve(name));
   const previous = paths.map(file => [file, require.cache[file]]);
   let unknown = 0; let responseChange = null; let readHook = null;
   const network = { getWs: () => socket, networkEvents: new (require('node:events').EventEmitter)(), getUserState: () => ({}), isConnected: () => true, sendMsgAsync: async (_service, method, body) => {
@@ -60,7 +60,14 @@ async function fixture(flags = {}) {
     return { body: proto.types.MilkTeaOperateReply.encode(reply).finish() };
   } };
   require.cache[paths[0]] = { exports: network }; delete require.cache[paths[1]]; delete require.cache[paths[2]];
-  let service = require(paths[2]);
+  // Historical craft and the real warehouse must share the same account lease.
+  function loadService() {
+    delete require.cache[paths[2]];
+    const legacy = require(paths[2]);
+    require.cache[paths[3]] = { exports: legacy };
+    return legacy;
+  }
+  let service = loadService();
   const deps = { now: () => clock.now, getAutomation: () => store.getAutomation(id), isReady: () => true, getConnection: () => socket,
     getActivityDiscoveryList: async () => { calls.push('List'); if (readHook) await readHook('list'); return [{ id: 2026110100, parentId: 0, enabled: true, startTime: 1792029600, endTime: 1794844799 }]; },
     getActivityGroupSnapshot: async () => { calls.push('Group'); if (readHook) await readHook('group'); return { id: 2026110100, startTime: 1792029600, endTime: 1794844799,
@@ -71,7 +78,7 @@ async function fixture(flags = {}) {
     setFlags: patch => store.applyConfigSnapshot({ automation: patch }, { persist: false, accountId: id }),
     unknown: cmd => { unknown = cmd; }, response: fn => { responseChange = fn; }, hook: fn => { readHook = fn; },
     journal: () => fixturePath(`milk-tea-auto-${id}.json`),
-    reload: () => { delete require.cache[paths[2]]; service = require(paths[2]); return service; },
+    reload: () => { service = loadService(); return service; },
     tick: async () => { clock.now += 16 * 60000; return service.runAutomaticMilkTea(deps); },
     close: () => { for (const [file, entry] of previous) { if (entry) require.cache[file] = entry; else delete require.cache[file]; } },
   };

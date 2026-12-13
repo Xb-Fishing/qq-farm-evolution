@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { fixture, fixturePath, proto } = require('./milk-tea-autonomy-baseline.test');
-const policy = require('../src/services/milk-tea-auto-policy');
+const policy = require('./fixtures/milk-tea-policy');
 const seedFlags = { milk_tea_auto_seeds: true };
 async function using(flags, run) { const f = await fixture(flags); try { await run(f); } finally { f.close(); } }
 const journal = f => JSON.parse(fs.readFileSync(f.journal(), 'utf8'));
