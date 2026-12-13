@@ -145,6 +145,10 @@ function configure(ctx, request) {
     && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
+  for (const key of access.lists) {
+    if (input[key] !== undefined || record.policy[key] !== undefined)
+      policy[key] = input[key] === undefined ? record.policy[key] : input[key];
+  }
   policy.autoRewards = input.autoRewards === true;
   if (policy.smart) Object.assign(policy, { autoClaim: true, autoDepart: true });
   delete record.inviteAfter;

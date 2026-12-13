@@ -2,7 +2,7 @@
 
 const { fingerprint, isInt } = require('./feature-journal');
 const { uint } = require('./pet-travel-season');
-const { allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
+const { contactKey, included, allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
 const { withInvitation } = require('./shop-travel-rpc');
 const { rememberReply, saveResult } = require('./pet-travel-events');
 
@@ -80,8 +80,8 @@ async function panel(ctx, state, canStart) {
   const incoming = quiet ? [] : (offers || []).map(({ ref, name, count, ends }) => ({
     ref, name, count, ends, available: ready && fits(state, count),
   }));
-  const friends = quiet ? [] : inviteTargets(ctx, state, list).map(({ name, ref, level, stateName, available }) =>
-    ({ name, ref, level, stateName, available }));
+  const friends = quiet ? [] : inviteTargets(ctx, state, list).map(({ id, name, ref, level, stateName, available }) =>
+    ({ key: contactKey(ctx, id), name, ref, level, stateName, available }));
   return { now, quiet, failed: offers === null, pending: list.pending, ...status(ctx, state), incoming, friends };
 }
 
@@ -90,7 +90,7 @@ async function selectPartner(ctx, state, selection, manualRef) {
   const roster = await contacts(ctx);
   if (!roster.friends.length) return null;
   const offers = await inbox(ctx, roster);
-  return offers.find(offer => (!manualRef || manualRef === offer.ref)
+  return offers.find(offer => (manualRef ? manualRef === offer.ref : included(ctx, 'joinList', offer.gid))
     && (!selection.count || selection.count === offer.count) && fits(state, offer.count, selection.foodId)
     && allowed(ctx, offer.gid)) || null;
 }
@@ -138,7 +138,7 @@ async function send(ctx, state, manual, fresh) {
   const roster = auto ? await optional(ctx, () => contacts(ctx)) : await contacts(ctx);
   if (!roster) return null;
   const candidate = inviteTargets(ctx, state, roster).find(friend => friend.available
-    && (auto ? seconds(ctx) - friend.prior > 86400 : friend.ref === manual.ref));
+    && (auto ? included(ctx, 'inviteList', friend.id) && seconds(ctx) - friend.prior > 86400 : friend.ref === manual.ref));
   if (!candidate) {
     if (auto) {
       record.inviteAfter = Math.min(deadline(state), seconds(ctx) + 180);

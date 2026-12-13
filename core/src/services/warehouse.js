@@ -143,6 +143,8 @@ function toSellItem(raw, exactMaterial = false) {
 const { isRanchCanBalance } = require('../config/ranch-cans');
 
 function assertBagItemActionable(itemId) {
+  if (Object.hasOwn(require('./friend-item-catalog.json'), String(itemId)))
+    throw new Error('互动道具请在好友页指定目标农场');
   if (isRanchCanBalance(itemId)) {
     throw Object.assign(new Error('牧场罐头容器是时长余额，请在牧场使用'), { code: 'BAG_BALANCE_ONLY' });
   }
@@ -259,24 +261,6 @@ function isFertilizerRelatedItemId(itemId) {
   return interactionType === 'fertilizer' || interactionType === 'fertilizerpro';
 }
 
-/**
- * 从背包物品中收集化肥类物品的使用负载
- */
-function collectFertilizerUsePayload(items) {
-  const map = new Map();
-  for (const item of items || []) {
-    const id = toNum(item && item.id);
-    const count = Math.max(0, toNum(item && item.count));
-    if (id <= 0 || count <= 0) continue;
-    if (!isFertilizerRelatedItemId(id)) continue;
-    map.set(id, (map.get(id) || 0) + count);
-  }
-  return Array.from(map.entries()).map(([id, count]) => ({ id, count }));
-}
-
-/**
- * 从背包物品计算化肥容器剩余时间（小时）
- */
 function getContainerHoursFromBagItems(items) {
   let normal = 0;
   let organic = 0;
@@ -317,96 +301,32 @@ function getFertilizerItemTypeAndHours(itemId) {
   return { type: 'other', perItemHours: 0 };
 }
 
-/**
- * 判断是否为容器已满错误
- */
-function isFertilizerContainerFullError(err) {
-  const msg = String(err && err.message || '');
-  return (
-    msg.includes('code=1003002') ||
-    msg.includes('普通化肥容器已达到上限') ||
-    msg.includes('普通化肥容器已满') ||
-    msg.includes('有机化肥容器已达到上限') ||
-    msg.includes('有机化肥容器已满')
-  );
-}
-
-// ---- 自动使用化肥 ----
+// Read a fresh bag for every turn and issue at most one stack per pass.
+const refill = require('./fertilizer-refill').createRefill({
+  getBag, batchUseItems,
+  eligible: isFertilizerRelatedItemId,
+  capacity(id, items) {
+    const { type, perItemHours } = getFertilizerItemTypeAndHours(id);
+    if (type === 'other') return Number.MAX_SAFE_INTEGER;
+    const hours = getContainerHoursFromBagItems(items)[type];
+    return Math.floor((FERTILIZER_CONTAINER_LIMIT_HOURS - hours) / perItemHours);
+  },
+  notify: message => require('./automation-observability').logAutomationQuery('fertilizer', message),
+});
 
 async function autoOpenFertilizerGiftPacks() {
   try {
-    require('./automation-observability').logAutomationQuery('fertilizer', '正在查询背包化肥道具与容器余量');
-    const bag = await getBag();
-    const items = getBagItems(bag);
-    const payloads = collectFertilizerUsePayload(items);
-
-    if (payloads.length <= 0) {
-      require('./automation-observability').logAutomationQuery('fertilizer', '化肥查询完成：没有可使用的化肥道具');
-      return 0;
-    }
-
-    const containerHours = getContainerHoursFromBagItems(items);
-    let totalUsed = 0;
-    let attempted = 0;
-    const usedLabels = [];
-
-    for (const payload of payloads) {
-      const itemId = Number(payload.id) || 0;
-      let count = Math.max(0, Number(payload.count) || 0);
-      const { type, perItemHours } = getFertilizerItemTypeAndHours(itemId);
-
-      // 自适应调整使用量（不超过容器上限）
-      if (type === 'normal' || type === 'organic') {
-        const current = type === 'normal' ? containerHours.normal : containerHours.organic;
-        if (current >= FERTILIZER_CONTAINER_LIMIT_HOURS) continue;
-
-        if (perItemHours > 0) {
-          const maxNeeded = Math.max(0, FERTILIZER_CONTAINER_LIMIT_HOURS - current);
-          const maxByHours = Math.floor(maxNeeded / perItemHours);
-          count = Math.max(0, Math.min(count, maxByHours));
-          if (count <= 0) continue;
-        }
-      }
-
-      const info = getItemById(itemId);
-      const label = info && info.name ? String(info.name) : `物品#${itemId}`;
-
-      let used = 0;
-      try {
-        attempted += 1;
-        await batchUseItems([{ itemId, count, uid: 0 }]);
-        used = count;
-      } catch {
-        used = 0;
-      }
-
-      if (used > 0) {
-        totalUsed += used;
-        usedLabels.push(`${label}x${used}`);
-
-        if (type === 'normal' && perItemHours > 0) containerHours.normal += used * perItemHours;
-        if (type === 'organic' && perItemHours > 0) containerHours.organic += used * perItemHours;
-      }
-
-      await sleep(100);
-    }
-
-    if (totalUsed > 0) {
+    const used = await refill();
+    if (used > 0) {
       fertilizerGiftDoneDateKey = getDateKey();
       fertilizerGiftLastOpenAt = Date.now();
-      log('仓库', `自动使用化肥类道具 x${totalUsed}${usedLabels.length ? ` [${usedLabels.join('，')}]` : ''}`, {
-        module: 'warehouse', event: '开启化肥礼包', result: 'ok', count: totalUsed,
+      log('仓库', `自动使用化肥类道具 x${used}`, {
+        module: 'warehouse', event: '开启化肥礼包', result: 'ok', count: used,
       });
-    } else {
-      require('./automation-observability').logAutomationQuery('fertilizer', attempted > 0
-        ? '化肥使用结果尚未确认，请按后续背包状态核对'
-        : '化肥查询完成：容器余量或道具条件不满足，本轮未填充');
     }
-
-    return totalUsed;
+    return used;
   } catch (err) {
-    if (isFertilizerContainerFullError(err)) return 0;
-    logWarn('仓库', `开启化肥礼包失败: ${err.message}`, {
+    if (err.code !== 'COMMERCE_BUSY') logWarn('仓库', '化肥填充暂缓，等待下次背包核对', {
       module: 'warehouse', event: '开启化肥礼包', result: 'error',
     });
     return 0;

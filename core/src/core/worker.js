@@ -652,6 +652,10 @@ async function runFarmTick(autoConfig, onPatrol) {
         if (autoConfig.email) await checkAndClaimEmails();
         if (pauseRemainMsNow() > 0) return;
         if (autoConfig.fertilizer_gift) await openFertilizerGiftPacksSilently();
+        if (autoConfig.friend !== false && !ownHarvestIsImminent(10000)) {
+            await require('../services/friend-farm-items').tick(() => isRunning && loginReady && !friendSyncPaused
+                && pauseRemainMsNow() <= 0 && getAutomation().friend !== false && !ownHarvestIsImminent(10000));
+        }
     } catch { } finally {
         const patrol = randomIntervalMs(
             CONFIG.farmCheckIntervalMin || CONFIG.farmCheckInterval || 8000,
@@ -1746,7 +1750,7 @@ async function handleApiCall(msg) {
 
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
-        || ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
+        || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -1780,6 +1784,15 @@ async function handleApiCall(msg) {
                 break;
             case 'feedDog':
                 result = await require('../services/manual-commerce').guardedDogFeeding(args[0]);
+                break;
+            case 'getFriendItems':
+                result = await require('../services/friend-farm-items').panel();
+                break;
+            case 'setFriendItemPolicy':
+                result = await require('../services/friend-farm-items').configure(args[0]);
+                break;
+            case 'useFriendItem':
+                result = await require('../services/friend-farm-items').manual(args[0]);
                 break;
             case 'getRareSeedShop':
             case 'setRareSeedPolicy':

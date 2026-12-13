@@ -8,6 +8,9 @@ function registerAdminGameUpdateRoutes(context) {
   const routeContext = { getAccountIdFromRequest, canAccessAccount };
   const panelReads = createActivityReadCache();
   const actions = [
+    ['get', '/api/friend-items', 'getFriendItems'],
+    ['post', '/api/friend-items/policy', 'setFriendItemPolicy'],
+    ['post', '/api/friend-items/use', 'useFriendItem'],
     ['get', '/api/shop/rare', 'getRareSeedShop'],
     ['post', '/api/shop/rare/policy', 'setRareSeedPolicy'],
     ['get', '/api/activity/pet-travel', 'getPetTravel'],

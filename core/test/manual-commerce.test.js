@@ -477,3 +477,22 @@ test('missing daily offers do not close the day for later confirmed gifts', asyn
     assert.equal(f.writes().length, 1);
   }
 });
+
+test('featured 1047 checks gold beans and deduplicates the quantity order', async () => {
+  const f = fixture();
+  const { decorateMallEntry } = require('../src/controllers/admin-mall-routes');
+  f.state.goods = { goods_id: 1047, enabled: true, price: itemBytes(1005, 300),
+    limit: Buffer.from([8, 2, 24, 50]), is_limited: true, item_ids: [itemBytes(101619, 1)] };
+  const row = f.mall.buildMallGoodsPanelEntry(f.state.goods, 0);
+  assert.equal(row.zone, 'featured');
+  const panel = goldBean => decorateMallEntry(row, { status: { goldBean } });
+  assert.equal(panel(299).canBuy, false);
+  assert.equal(panel(300).canBuy, true);
+  const req = f.mallRequest();
+  await f.manual.guardedMallPurchase(req);
+  await f.manual.guardedMallPurchase(req);
+  assert.equal(f.writes().length, 1);
+  const order = proto.types.PurchaseRequest.decode(f.writes()[0].body);
+  assert.equal(String(order.goods_id), '1047');
+  assert.equal(String(order.count), '2');
+});

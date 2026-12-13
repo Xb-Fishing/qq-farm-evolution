@@ -8,6 +8,7 @@ import ConfirmModal from '@/components/ConfirmModal.vue'
 import FriendsFriendList from '@/components/friends/FriendsFriendList.vue'
 import FriendsPageHeader from '@/components/friends/FriendsPageHeader.vue'
 import FriendsSyncSettings from '@/components/friends/FriendsSyncSettings.vue'
+import FriendItems from '@/components/friends/FriendItems.vue'
 import FriendsTabs from '@/components/friends/FriendsTabs.vue'
 import { useAccountStore } from '@/stores/account'
 import { useFriendStore } from '@/stores/friend'
@@ -896,6 +897,11 @@ async function handleBatchAddKnownFriendGids() {
       v-model:active-tab="activeTab"
       :tabs="TABS"
       :blacklist-count="blacklist.length"
+    />
+
+    <FriendItems
+      v-if="activeTab === 'friends' && currentAccountId && !currentAccountDisconnected"
+      :key="String(currentAccountId)" :account-id="String(currentAccountId)"
     />
 
     <div v-if="showInitialLoading" class="flex justify-center py-12">

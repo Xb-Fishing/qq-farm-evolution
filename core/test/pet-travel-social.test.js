@@ -253,3 +253,24 @@ test('new-content fields survive the travel wire and do not expose marker bytes 
   assert.deepEqual((await f.api.panel()).travel.unread, { party: false, diary: false, trip: false, atlas: false });
   assert.equal(f.writes.length, 0);
 });
+
+test('automatic invite and join use separate account-scoped selections and ignore unselected peers', async t => {
+  const f = setup(t);
+  const roster = (await f.api.friends()).friends;
+  const chosen = roster.find(r => r.name === '小青').key;
+  assert.match(chosen, /^[0-9a-f]{64}$/);
+  await f.configure({ autoInvite: true, autoJoin: true, inviteList: [chosen], joinList: [] });
+  await f.tick();
+  assert.equal(f.writes.length, 0);
+  await assert.rejects(f.configure({ joinList: [chosen] }, false), /确认/);
+  await assert.rejects(f.configure({ joinList: ['bad'] }), /检查/);
+  await f.configure({ joinList: [chosen] });
+  await f.make().tick(() => true);
+  assert.equal(String(f.writes[0].input.host), friend);
+  const g = setup(t);
+  const peer = (await g.api.friends()).friends.find(r => r.name === '小青');
+  await g.configure({ autoInvite: true, inviteList: [peer.key] });
+  g.travel();
+  await g.tick();
+  assert.deepEqual(g.writes.map(w => w.input.gids), [[Number(friend)]]);
+});

@@ -9,7 +9,7 @@ const fingerprint = () => files.map(file => ({ mode: fs.statSync(file).mode & 0o
 const before = fingerprint(); const config = require('../src/config/gameConfig');
 const { loadProto, types } = require('../src/utils/proto');
 const displayItems = new Map([
-  [6011, '小兔子'], [1009, '纪行之证'], [1010, '卡牌碎片·川蜀'], [1103, '探险经验'],
+  [6011, '小兔子'], [6012, '发疯大葱'], [1009, '纪行之证'], [1010, '卡牌碎片·川蜀'], [1103, '探险经验'],
   [8010011, '宠物香肠'], [8010014, '麻婆豆腐'], [8010021, '红薯干'], [8010024, '钵钵鸡'],
   [8010031, '大鸡腿'], [8010034, '张飞牛肉'], [8010041, '奶酪'], [8010044, '担担面'],
   [8010051, '肉干'], [8010054, '回锅肉'], [70110000, '绣花'], [70110001, '茶杯'],

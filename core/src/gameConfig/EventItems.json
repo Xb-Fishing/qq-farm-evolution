@@ -652,6 +652,7 @@
   {"id": 46084, "type": 6, "name": "山茶花", "asset_name": "Crop_6084", "icon_res": null, "bundle_name": null, "level": 41, "sells": "1001:280", "sell_cond": null, "cond_sells": null, "desc": "卖给商人后，可以获得金币。"},
   {"id": 1046084, "type": 17, "name": "黄金·山茶花", "asset_name": "gold/Crop_6084", "icon_res": null, "bundle_name": null, "level": 200, "sells": "1005:6", "sell_cond": null, "cond_sells": null, "desc": "黄金变异获得的果实，卖给商人后，可以获得金豆豆。", "auto_sell": false},
   {"id": 6011, "name": "小兔子", "auto_sell": false},
+  {"id": 6012, "name": "发疯大葱", "auto_sell": false},
   {"id": 1009, "name": "纪行之证", "auto_sell": false},
   {"id": 1010, "name": "卡牌碎片·川蜀", "auto_sell": false},
   {"id": 1103, "name": "探险经验", "auto_sell": false},

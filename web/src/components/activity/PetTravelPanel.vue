@@ -77,6 +77,8 @@ const controls = [
 const extras = { autoInvite: false, autoJoin: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
 type ExtraPolicy = typeof extras
 interface Policy extends ExtraPolicy {
+  inviteList?: string[] | null
+  joinList?: string[] | null
   smart: boolean
   dailyGold: number
   autoClaim: boolean
@@ -143,6 +145,17 @@ const stageNames = { home: '在家', preparing: '准备出发', traveling: '游�
 const dogStates = { idle: '空闲', rest: '休息中', guard: '守卫中', away: '游历中', unknown: '状态未知' }
 
 const party = ref<TravelPartyState | null>(null)
+const contactFilters = [
+  { key: 'inviteList', label: '自动邀请', flag: 'autoInvite' },
+  { key: 'joinList', label: '自动接受', flag: 'autoJoin' },
+] as const
+const searchContact = ref('')
+const contactOptions = computed(() => (party.value?.friends || [])
+  .filter(row => row.key && row.name.toLowerCase().includes(searchContact.value.trim().toLowerCase())))
+function toggleContact(field: 'inviteList' | 'joinList', key: string) {
+  const selected = policy.value[field] || []
+  policy.value[field] = selected.includes(key) ? selected.filter(item => item !== key) : [...selected, key]
+}
 const book = ref<Book | null>(null)
 const diaryCursor = ref<string | null>(null)
 type SocialTab = 'party' | 'book'
@@ -205,8 +218,11 @@ function useFood(id: number) {
 }
 function socialText(value: Policy) {
   const enabled = controls.filter(row => value[row.key]).map(row => row.label)
+  const limits = contactFilters.filter(row => value[row.flag] && value[row.key] != null)
+    .map(row => `${row.label}仅限所选 ${value[row.key]?.length} 位好友。`)
+    .join('')
   const cost = value.dailyFragments ? `每天最多使用 ${amount(value.dailyFragments)} 枚碎片解锁缺卡。` : ''
-  return enabled.length ? `将启用${enabled.join('、')}。${value.autoJoin ? '接受邀请会消耗行囊并直接出发。' : ''}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
+  return enabled.length ? `将启用${enabled.join('、')}。${limits}${value.autoJoin ? '接受邀请会消耗行囊并直接出发。' : ''}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
 }
 function checkBudget(value: Policy) {
   if (Number.isInteger(value.dailyFragments) && value.dailyFragments >= 0 && value.dailyFragments <= 1000000)
@@ -836,6 +852,40 @@ defineExpose({ refresh, busy })
           <p class="travel-hint">
             只在好友免打扰时段外联系，每趟最多自动邀请一位。接受邀请会用现有行囊直接出发。单独开启接受邀请时，没有合适邀请就留在家里。赠卡至少保留一张，求卡只选有多余卡的好友。
           </p>
+          <div class="grid gap-2 rounded-xl bg-slate-50 p-3 dark:bg-slate-800">
+            <label v-for="row in contactFilters" :key="row.key" class="flex items-center gap-2">
+              <input type="checkbox" :checked="policy[row.key] != null" @change="policy[row.key] = policy[row.key] == null ? [] : null">
+              {{ row.label }}仅限指定好友{{ policy[row.key] != null ? `（${policy[row.key]?.length}）` : '' }}
+            </label>
+            <template v-if="policy.inviteList != null || policy.joinList != null">
+              <p class="travel-hint">
+                空名单暂停对应自动操作。黑名单和免打扰仍生效，手动操作不受名单限制。
+              </p>
+              <BaseButton variant="outline" :disabled="busy || !!state?.starter" @click="readExtra('party')">
+                {{ state?.starter ? '领取初始行囊后可选择好友' : '读取同游好友' }}
+              </BaseButton>
+              <p v-if="party?.quiet" class="travel-hint">
+                免打扰时段结束后再读取名单。
+              </p>
+              <template v-else-if="party">
+                <input v-model="searchContact" type="search" placeholder="搜索同游好友" aria-label="搜索同游好友">
+                <div class="max-h-60 overflow-y-auto">
+                  <p v-if="!contactOptions.length" class="travel-hint">
+                    当前没有匹配的好友
+                  </p>
+                  <div v-for="person in contactOptions" :key="person.key" class="flex flex-wrap items-center gap-3 border-b border-slate-200 py-2 dark:border-slate-600">
+                    <span class="min-w-0 flex-1 break-all">{{ person.name }} · Lv.{{ person.level }}</span>
+                    <template v-for="row in contactFilters" :key="row.key">
+                      <label v-if="policy[row.key] != null" class="flex items-center gap-1">
+                        <input type="checkbox" :aria-label="`${row.label} ${person.name}`" :checked="policy[row.key]?.includes(person.key)" @change="toggleContact(row.key, person.key)">
+                        {{ row.key === 'inviteList' ? '邀请' : '接受' }}
+                      </label>
+                    </template>
+                  </div>
+                </div>
+              </template>
+            </template>
+          </div>
           <label>每日自动解锁上限（碎片）
             <input v-model.number="policy.dailyFragments" type="number" min="0" max="1000000" inputmode="numeric" step="10">
             <span class="travel-hint">今日已用 {{ data.fragmentsSpent || 0 }} 枚 · 填 0 关闭 · 北京时间零点重置</span>

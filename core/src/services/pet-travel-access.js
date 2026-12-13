@@ -8,7 +8,16 @@ const defaults = {
   autoDecline: false, autoMark: false, dailyFragments: 0,
 };
 const flags = Object.keys(defaults).filter(k => k !== 'dailyFragments');
-const valid = p => flags.every(k => p[k] === undefined || typeof p[k] === 'boolean')
+// null keeps the original unrestricted policy. An empty selection allows nobody.
+const lists = ['inviteList', 'joinList'];
+const contactKey = (ctx, gid) => fingerprint(['party', ctx.owner, gid]);
+const included = (ctx, field, gid) => {
+  const selected = ctx.record.policy[field];
+  return selected == null || selected.includes(contactKey(ctx, gid));
+};
+const validList = list => list == null || (Array.isArray(list) && list.length <= 1000
+  && new Set(list).size === list.length && list.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)));
+const valid = p => lists.every(k => validList(p[k])) && flags.every(k => p[k] === undefined || typeof p[k] === 'boolean')
   && (p.dailyFragments === undefined || isInt(p.dailyFragments, 0, 1_000_000));
 const cardsEnabled = p => p.autoReceive || p.autoGive || p.autoAsk || p.autoDecline || p.autoMark || p.dailyFragments > 0;
 const active = p => cardsEnabled(p) || p.autoInvite || p.autoJoin;
@@ -19,7 +28,9 @@ const keyOf = id => quantity(id) && String(id) !== '0' ? String(id) : '';
 const nameOf = raw => String(raw || '').replace(/[\p{Cc}\u202A-\u202E\u2066-\u2069]/gu, '').trim().slice(0, 32) || '农场好友';
 
 function authorize(before, policy, request) {
-  if (flags.some(k => policy[k] && !before[k]) && request.acceptSocial !== true)
+  const targetsChanged = lists.some((k, i) => policy[i ? 'autoJoin' : 'autoInvite'] && policy[k] !== undefined
+    && JSON.stringify(before[k] ?? null) !== JSON.stringify(policy[k]));
+  if ((targetsChanged || flags.some(k => policy[k] && !before[k])) && request.acceptSocial !== true)
     throw new Error('请先确认本次启用的同游、明信片操作');
   if (policy.dailyFragments > (before.dailyFragments || 0) && request.acceptFragments !== true)
     throw new Error('请确认每天可自动消耗的碎片上限');
@@ -64,5 +75,5 @@ async function optional(ctx, task, fallback = null) {
   }
 }
 
-module.exports = { defaults, valid, cardsEnabled, active, authorize, permission, allowed, contacts, ref,
+module.exports = { lists, contactKey, included, defaults, valid, cardsEnabled, active, authorize, permission, allowed, contacts, ref,
   seconds, day, keyOf, nameOf, optional };

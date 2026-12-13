@@ -11,6 +11,7 @@ export interface TravelOffer {
   ref: string
 }
 export interface TravelContact {
+  key: string
   name: string
   stateName: string
   available: boolean
