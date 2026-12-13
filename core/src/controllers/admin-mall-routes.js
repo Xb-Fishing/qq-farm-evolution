@@ -173,6 +173,8 @@ function registerAdminMallRoutes({
           unmappedCount: catalog.unmappedCount || 0,
           fetchedAt: catalog.fetchedAt,
           rpcSlotRead: catalog.rpcSlotRead || 1,
+          rpcSlotsRead: catalog.rpcSlotsRead || [1],
+          featuredUnavailable: catalog.featuredUnavailable === true,
         },
         userTicket: latest.status?.coupon ?? null,
         userDiamond: latest.status?.diamond ?? null,

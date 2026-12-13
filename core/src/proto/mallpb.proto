@@ -14,7 +14,9 @@ service MallService {
 
 // 获取商场列表请求
 message GetMallListBySlotTypeRequest {
-  int32 slot_type = 1;  // 商场类型
+  int32 slot_type = 1;  // 1=礼包，5=限时特惠
+  bool is_manual_open = 2;
+  int32 global_scene_id = 3;
 }
 
 // 获取商场列表响应

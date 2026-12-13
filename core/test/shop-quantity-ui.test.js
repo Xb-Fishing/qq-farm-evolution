@@ -19,7 +19,7 @@ function setup(kind = 'shop', options = {}) {
     if (options.getGate) await options.getGate.promise;
     if (state.failRead) return { data: { ok: false, error: '合成读取失败' } };
     if (url === '/api/shop/seed') return { data: { ok: true, data: [state.ordinary] } };
-    if (url === '/api/shop/mall') return { data: { ok: true, data: { zones: { featured: [], packages: [state.goods], unknown: [] } } } };
+    if (url === '/api/shop/mall') return { data: { ok: true, data: { zones: { featured: state.featured || [], packages: [state.goods], unknown: [] } } } };
     if (url === '/api/shop/mall/monthcard') return { data: { ok: true, data: { cards: [], ownershipKnown: false } } };
     if (url === '/api/shop/mall/recharge') return { data: { ok: true, data: { tiers: [{ id: 1, priceYuan: '1', gainDiamond: 10, firstChargeBonusDiamond: 10 }], notes: [] } } };
     if (url === '/api/bag') return { data: { ok: true, data: state.bag } };
@@ -185,4 +185,19 @@ test('mall defaults to available goods, shows each free reward and refreshes onl
   assert.equal(f.api.calls.post.length, 1);
   assert.deepEqual(f.api.calls.get.slice(n).map(c => c.url), ['/api/shop/mall']);
   assert.ok(button(f.root, '今日已领').props.disabled);
+});
+
+test('the live featured section exposes the gold bean collection pack and confirms its actual currency', async () => {
+  const f = setup();
+  f.state.featured = [{ ...f.state.goods, goodsId: 1047, zone: 'featured', name: '金豆豆藏品礼包',
+    price: { currencyId: 1005, amountDec: '300' }, currencyName: '金豆豆', currencyBalance: '900',
+    items: [{ id: 101619, name: '藏品礼包', countDec: '1' }] }];
+  await flush(); await f.shop.fetchMall('synthetic-a'); click(button(f.root, '道具商店')); await flush();
+  click(button(f.root, '特惠（限时）')); await flush();
+  assert.match(textOf(f.root), /金豆豆藏品礼包/);
+  click(button(f.root, '选择购买数量')); await flush();
+  quantity(f.root).props['onUpdate:modelValue']('2'); await flush();
+  assert.match(textOf(f.root), /600 金豆豆/);
+  click(button(f.root, '取消')); await flush();
+  assert.equal(f.api.calls.post.length, 0);
 });

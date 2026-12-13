@@ -131,7 +131,7 @@ async function guardedMallPurchase(request) {
     let failurePhase = 'fresh_read';
     try {
     const mall = require('./mall');
-    const list = await mall.getMallGoodsList(1);
+    const list = await mall.getMallGoodsList(mall.mallSlotForGoods(goodsId));
     failurePhase = 'preflight';
     if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
     const offers = list.filter(row => decimalOf(row.goods_id) === goodsId);

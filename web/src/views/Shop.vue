@@ -247,7 +247,7 @@ onUnmounted(() => {
       </p>
       <template v-else>
         <p v-if="error" role="alert" class="break-words rounded-lg bg-red-50 p-3 text-red-700 dark:bg-red-900/30 dark:text-red-200">
-          {{ error }}；可刷新，保留上次可用数据。
+          {{ error }}<span v-if="tab !== 'mall'">；可刷新，保留上次可用数据。</span>
         </p>
         <p v-if="loading && tab !== 'rare'" role="status" class="text-sm text-gray-500 dark:text-gray-300">
           正在读取商品状态…

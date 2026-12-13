@@ -88,7 +88,10 @@ function getDateKey() {
 
 async function getMallListBySlotType(slotType = 1) {
   const request = types.GetMallListBySlotTypeRequest.encode(
-    types.GetMallListBySlotTypeRequest.create({ slot_type: Number(slotType) || 1 })
+    types.GetMallListBySlotTypeRequest.create({
+      slot_type: Number(slotType) || 1,
+      ...(slotType === 5 && { is_manual_open: true, global_scene_id: 1 }),
+    })
   ).finish();
   const { body } = await sendMsgAsync('gamepb.mallpb.MallService', 'GetMallListBySlotType', request);
   return types.GetMallListBySlotTypeResponse.decode(body);
@@ -429,7 +432,7 @@ function getCurrencyName(currencyId) {
 }
 
 /**
- * 把服务端 slot_type=1 实际下发商品与官方静态目录交叉，产出面板条目。
+ * 把服务端实际下发商品与官方静态目录交叉，产出面板条目。
  * 静态目录只用于分类/命名/限购语义佐证：当前 List 不存在的商品不会出现，
  * 未映射进官方目录的商品标记 catalogMapped=false 且禁止购买。
  */
@@ -558,10 +561,38 @@ async function getRegularShopForPanel(shopId) {
   });
 }
 
-async function buildMallPanelCatalog() {
-  const goodsList = await getMallGoodsList(1);
-  verifyDistinctGoods(goodsList);
-  const catalog = loadMallCatalog();
+// Derive the order's source from the reviewed catalogue, never a client slot.
+function mallSlotForGoods(goodsId) {
+  const item = loadMallCatalog().goods.find(row => String(row.id) === String(goodsId));
+  return item?.zone === 'featured' ? 5 : 1;
+}
+
+async function buildMallPanelCatalog(owner) {
+  const packages = await getMallGoodsList(1);
+  verifyDistinctGoods(packages);
+  if (!owner.valid()) throw new Error('账号连接已变更，请刷新');
+  let featured = [];
+  let featuredUnavailable = false;
+  try {
+    const offers = await getMallGoodsList(5);
+    verifyDistinctGoods(offers);
+    featured = offers;
+  } catch {
+    // Never fabricate an offer from the static catalogue or an old price.
+    featuredUnavailable = true;
+  }
+  if (!owner.valid()) throw new Error('账号连接已变更，请刷新');
+  const zonesById = new Map(loadMallCatalog().goods.map(row => [row.id, row.zone]));
+  const goods = new Map();
+  for (const row of packages) {
+    const id = toNum(row.goods_id);
+    if (zonesById.get(id) !== 'featured') goods.set(id, row);
+  }
+  for (const row of featured) {
+    const id = toNum(row.goods_id);
+    if (zonesById.get(id) === 'featured' || (!zonesById.has(id) && !goods.has(id))) goods.set(id, row);
+  }
+  const goodsList = [...goods.values()];
   const ledger = require('./commerce-ledger');
   const journal = ledger.readJournal(ledger.commerceAccountKey());
   const zones = { featured: [], packages: [], unknown: [] };
@@ -580,7 +611,9 @@ async function buildMallPanelCatalog() {
   }
   return {
     source: 'mall-service',
-    rpcSlotRead: catalog.rpcSlotRead || 1,
+    rpcSlotRead: 1,
+    rpcSlotsRead: featuredUnavailable ? [1] : [1, 5],
+    featuredUnavailable,
     zones,
     malformedCount,
     unmappedCount,
@@ -590,7 +623,7 @@ async function buildMallPanelCatalog() {
 
 function getMallCatalogForPanel() {
   const owner = require('./commerce-ledger').ownership();
-  return mallCatalog.read('catalog', owner, MALL_PANEL_CACHE_MS, buildMallPanelCatalog);
+  return mallCatalog.read('catalog', owner, MALL_PANEL_CACHE_MS, () => buildMallPanelCatalog(owner));
 }
 const invalidateMallPanelCatalog = mallCatalog.clear;
 
@@ -960,6 +993,7 @@ module.exports = {
   getMallCatalogForPanel,
   invalidateMallPanelCatalog,
   loadMallCatalog,
+  mallSlotForGoods,
   buildMallGoodsPanelEntry,
   buildMallQuote,
   mallQuoteFingerprint,

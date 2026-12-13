@@ -241,6 +241,8 @@ export const useShopStore = defineStore('shop', () => {
           mallError.value = '商城目录结构不完整，保留上次数据'
           return
         }
+        if (data.data.featuredUnavailable)
+          mallError.value = '限时特惠暂时读取失败，普通礼包仍可用。一分钟后可刷新重试。'
         mallGoods.value = [...data.data.zones.featured, ...data.data.zones.packages, ...data.data.zones.unknown]
         userTicket.value = data.userTicket || 0
         userDiamond.value = data.userDiamond || 0
