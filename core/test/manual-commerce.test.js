@@ -39,6 +39,7 @@ function fixture() {
         return encode(types.GetMallListBySlotTypeResponse, { goods_list: goods.map(item => types.MallGoods.encode(types.MallGoods.create(item)).finish()) });
       }
       if (method === 'ShopInfo') return encode(types.ShopInfoReply, { goods_list: [state.shopGoods] });
+      if (method === 'Bag' && state.bagFailure) throw state.bagFailure;
       if (method === 'Bag') return encode(types.BagReply, { item_bag: { items: state.bag } });
       if (state.writeGate) await state.writeGate;
       if (state.error) throw state.error;
@@ -490,13 +491,18 @@ test('featured 1047 checks gold beans and deduplicates the quantity order', asyn
     limit: Buffer.from([8, 2, 24, 50]), is_limited: true, item_ids: [itemBytes(101619, 1)] };
   f.state.list = [];
   f.state.featured = [f.state.goods];
+  f.state.wallet.goldBean = 0;
+  f.state.bag = [{ id: 1005, count: 900 }];
   const catalog = await f.mall.getMallCatalogForPanel();
   assert.deepEqual(catalog.rpcSlotsRead, [1, 5]);
   const row = catalog.zones.featured[0];
   assert.equal(row.goodsId, 1047);
+  assert.equal(catalog.goldBean, '900');
+  assert.equal(f.state.wallet.goldBean, 0, 'display correction does not create earnings');
   assert.equal(row.zone, 'featured');
   const panel = goldBean => decorateMallEntry(row, { status: { goldBean } });
   assert.equal(panel(299).canBuy, false);
+  assert.equal(panel(catalog.goldBean).canBuy, true);
   assert.equal(panel(300).canBuy, true);
   const req = f.mallRequest();
   await f.manual.guardedMallPurchase(req);
@@ -525,5 +531,41 @@ test('no invented featured inventory on failure, no purchase after withdrawal or
   await assert.rejects(f.manual.guardedMallPurchase({ ...request, slot: 1 }), /商品已变化/);
   f.state.featured = [{ ...f.state.goods, price: itemBytes(1005, 350) }];
   await assert.rejects(f.manual.guardedMallPurchase(request), /重新确认/);
+  assert.equal(f.writes().length, 0);
+});
+
+test('bean checkout rereads inventory and blocks stale, missing and ambiguous balances', async () => {
+  const f = fixture();
+  f.state.goods = { goods_id: 1047, enabled: true, price: itemBytes(1005, 300),
+    limit: Buffer.from([8, 2, 24, 50]), is_limited: true, item_ids: [itemBytes(101619, 1)] };
+  f.state.list = [];
+  f.state.featured = [f.state.goods];
+  f.state.bag = [{ id: 1005, count: 601 }];
+  assert.equal((await f.mall.getMallCatalogForPanel()).goldBean, '601');
+  for (const rows of [[599], [0], [], [600, 600]]) {
+    f.state.bag = rows.map(count => ({ id: 1005, count }));
+    await assert.rejects(f.manual.guardedMallPurchase(f.mallRequest()), /余额/);
+  }
+  assert.equal(f.writes().length, 0);
+  f.state.bag = [{ id: 1005, count: 800 }];
+  await f.warehouse.getBagDetail();
+  assert.equal((await f.mall.getMallCatalogForPanel()).goldBean, '800');
+  f.state.wallet.goldBean = 2;
+  assert.equal((await f.mall.getMallCatalogForPanel()).goldBean, '');
+});
+
+test('unreadable bean balance cannot borrow an old login balance or suppress other offers', async () => {
+  const f = fixture();
+  const { decorateMallEntry } = require('../src/controllers/admin-mall-routes');
+  f.state.featured = [{ goods_id: 1047, enabled: true, price: itemBytes(1005, 300),
+    limit: Buffer.from([8, 2, 24, 50]), is_limited: true, item_ids: [itemBytes(101619, 1)] }];
+  f.state.bagFailure = new Error('synthetic bag failure');
+  const catalog = await f.mall.getMallCatalogForPanel();
+  assert.equal(catalog.zones.packages.length, 1);
+  const row = decorateMallEntry(catalog.zones.featured[0], { status: { goldBean: catalog.goldBean } });
+  assert.equal(row.balanceKnown, false);
+  assert.match(row.purchaseBlockedReason, /刷新金豆豆余额/);
+  f.state.goods = f.state.featured[0];
+  await assert.rejects(f.manual.guardedMallPurchase(f.mallRequest()), /synthetic bag failure/);
   assert.equal(f.writes().length, 0);
 });

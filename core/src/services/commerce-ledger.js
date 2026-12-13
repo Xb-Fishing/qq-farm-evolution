@@ -28,9 +28,18 @@ function walletBalance(currencyId, state = require('../utils/network').getUserSt
   const amount = key ? decimalOf(state?.[key]) : '';
   return { known: amount !== '', amount };
 }
-function requireAffordable(currency, unit, count) {
+async function readGoldBean(owner) {
+  const bag = require('./bag-reader');
+  const reply = await bag.getBag();
+  if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+  const amount = bag.beanAmount(reply);
+  if (!amount || amount !== bag.observedGoldBean())
+    throw fail('金豆豆余额未确认，请刷新后重试', 'COMMERCE_BALANCE_UNKNOWN');
+  return amount;
+}
+function requireAffordable(currency, unit, count, state) {
   if (unit === '0') return;
-  const balance = walletBalance(currency);
+  const balance = walletBalance(currency, state);
   if (!balance.known) throw fail('余额未知，请刷新后确认', 'COMMERCE_BALANCE_UNKNOWN');
   if (BigInt(balance.amount) < BigInt(unit) * BigInt(count)) throw fail('余额不足，已取消交易', 'COMMERCE_INSUFFICIENT');
 }
@@ -233,7 +242,7 @@ async function guardedWrite(owner, keys, payload, operationId, send, confirmed, 
 module.exports = {
   assertConfirmation,
   MAX_COUNT_PER_ORDER, MAX_JOURNAL_TARGETS, AUTO_SALE_LOCK_COOLDOWN_MS, digest,
-  quoteFingerprint, fail, decimalOf, assertPositiveInt, walletBalance, requireAffordable,
+  quoteFingerprint, fail, decimalOf, assertPositiveInt, walletBalance, readGoldBean, requireAffordable,
   commerceAccountKey, ownership, isCommerceBusy, exclusive, safeTarget, readJournal,
   writeJournal, writeCommerceRecord, guardedWrite,
 };

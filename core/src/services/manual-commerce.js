@@ -175,7 +175,9 @@ async function guardedShopPurchase(request) {
     if (!fields.quoteKnown || fields.quoteFingerprint !== request.quoteFingerprint) throw fail('商品价格、数量或条件已变化，请刷新', 'COMMERCE_QUOTE_CHANGED');
     if (Math.max(level, illustrated?.requiredLevel || 0) > Number(require('../utils/network').getUserState()?.level || 0)) throw fail('等级不足', 'COMMERCE_COND');
     if (BigInt(fields.limitCountDec) > 0n && BigInt(fields.limitCountDec) - BigInt(fields.boughtNumDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
-    requireAffordable(fields.currencyId, fields.priceDec, count);
+    const beanWallet = fields.currencyId === 1005
+      ? { goldBean: await require('./commerce-ledger').readGoldBean(owner) } : undefined;
+    requireAffordable(fields.currencyId, fields.priceDec, count, beanWallet);
     const expected = BigInt(fields.itemCountDec) * BigInt(count);
     const payload = { kind, goodsId, count, quote: fields.quoteFingerprint,
       ...(illustrated ? { deliveryId: request.operationId } : {}) };

@@ -609,7 +609,15 @@ async function buildMallPanelCatalog(owner) {
     else if (entry.zone === 'packages') zones.packages.push(entry);
     else zones.unknown.push(entry);
   }
+  const needsBeans = [...zones.featured, ...zones.packages].some(row => row.price?.currencyId === 1005);
+  // A failed balance read only disables bean offers.
+  let goldBean = '';
+  if (needsBeans) {
+    try { goldBean = await ledger.readGoldBean(owner); }
+    catch { if (!owner.valid()) throw ledger.fail('账号连接已变化', 'COMMERCE_OWNER'); }
+  }
   return {
+    goldBean,
     source: 'mall-service',
     rpcSlotRead: 1,
     rpcSlotsRead: featuredUnavailable ? [1] : [1, 5],
@@ -621,9 +629,12 @@ async function buildMallPanelCatalog(owner) {
   };
 }
 
-function getMallCatalogForPanel() {
+async function getMallCatalogForPanel() {
   const owner = require('./commerce-ledger').ownership();
-  return mallCatalog.read('catalog', owner, MALL_PANEL_CACHE_MS, () => buildMallPanelCatalog(owner));
+  const catalog = await mallCatalog.read('catalog', owner, MALL_PANEL_CACHE_MS, () => buildMallPanelCatalog(owner));
+  if (!catalog.goldBean) return catalog;
+  const goldBean = require('./bag-reader').observedGoldBean();
+  return goldBean === catalog.goldBean ? catalog : { ...catalog, goldBean };
 }
 const invalidateMallPanelCatalog = mallCatalog.clear;
 
@@ -777,6 +788,8 @@ async function autoBuyFertilizer(force = false, type = 'organic', targetCount = 
 async function placeMallOrder(owner, entry, count, operationId, options = {}) {
   const ledger = require('./commerce-ledger');
   const { fail } = ledger;
+  const beanWallet = !entry?.isFree && entry?.price?.currencyId === 1005
+    ? { goldBean: await ledger.readGoldBean(owner) } : undefined;
   const now = Date.now();
   if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
   if (!entry?.catalogMapped || !entry.enabled || entry.expired || entry.invalidReason
@@ -784,7 +797,7 @@ async function placeMallOrder(owner, entry, count, operationId, options = {}) {
   const unlimited = !entry.limit.present && entry.catalogRestricted === null;
   if (!unlimited && (!entry.limit.present || entry.limit.remainingDec === null)) throw fail('缺少限购额度', 'COMMERCE_LIMIT');
   if (!unlimited && BigInt(entry.limit.remainingDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
-  if (!entry.isFree) ledger.requireAffordable(entry.price.currencyId, entry.price.amountDec, count);
+  if (!entry.isFree) ledger.requireAffordable(entry.price.currencyId, entry.price.amountDec, count, beanWallet);
   const day = dailyGift(entry) ? giftDay(now) : '';
   if (day && day !== giftDay(now + 30000)) throw fail('即将刷新今日额度，请稍后重试', 'COMMERCE_PAUSED');
   if (options.day && (options.day !== day || isAutomaticMallPaused({ automatic: true }))) {

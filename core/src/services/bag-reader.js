@@ -33,13 +33,44 @@ function observeUnknownBagItems(rawBody, reply) {
   }
 }
 
+// Keep a display observation separate from the host's earnings baseline.
+// A new socket, login, player or wallet notification invalidates it.
+let observation;
+let sequence = 0;
+function walletOrigin(network) {
+  const game = globalThis.__farmSessionBridge?.readFacts()?.game;
+  const state = game?.userState || network.getUserState?.();
+  return { connection: game ? game.connectionEpoch : network.getWs?.(), login: game?.loginEpoch,
+    gid: state?.gid, raw: state?.goldBean };
+}
+function sameWallet(a, b) {
+  return !!a?.gid && a.connection != null && a.connection === b.connection
+    && a.login === b.login && a.gid === b.gid && a.raw === b.raw;
+}
+function observedGoldBean() {
+  if (!observation) return '';
+  if (!sameWallet(observation.origin, walletOrigin(require('../utils/network')))) observation = undefined;
+  return observation?.amount ?? '';
+}
+function beanAmount(reply) {
+  const rows = getBagItems(reply).filter(row => Number(row?.id) === 1005);
+  if (rows.length !== 1 || !Object.hasOwn(rows[0], 'count')) return '';
+  return require('./item-amounts').decimalOf(rows[0].count);
+}
+
 async function getBag(timeout) {
   const { types } = require('../utils/proto');
-  const sendMsgAsync = wrapSend(require('../utils/network').sendMsgAsync);
+  const network = require('../utils/network');
+  const sendMsgAsync = wrapSend(network.sendMsgAsync);
+  const origin = walletOrigin(network);
+  const serial = ++sequence;
   const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
   const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request, timeout);
   const reply = types.BagReply.decode(body);
   observeUnknownBagItems(body, reply);
+  if ((!observation || serial > observation.serial) && sameWallet(origin, walletOrigin(network))) {
+    observation = { origin, serial, amount: beanAmount(reply) };
+  }
   return reply;
 }
 
@@ -47,4 +78,4 @@ async function getBag(timeout) {
 const tracked = globalThis.process?.env?.FARM_SESSION_BUSINESS === '1'
   ? require('./business-state').wrapBusinessFunction('services/warehouse.js:getBag', getBag) : getBag;
 
-module.exports = { getBag: tracked, getBagItems, inspectBagItemShows, bagShowStates };
+module.exports = { getBag: tracked, getBagItems, beanAmount, observedGoldBean, inspectBagItemShows, bagShowStates };

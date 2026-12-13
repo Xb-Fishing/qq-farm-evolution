@@ -2345,6 +2345,11 @@ function syncStatus() {
 
     const limits = require('../services/friend').getOperationLimits();
     const stats = require('../services/stats').getStats(statusData, userState, connected, limits);
+    // Synchronizing a previously missing balance is not a daily earning.
+    if (connected) {
+        const beans = require('../services/bag-reader').observedGoldBean();
+        if (beans && Number.isSafeInteger(Number(beans))) stats.status.goldBean = Number(beans);
+    }
 
     const now = Date.now();
     const checks = sharedCheckTimes(now, ranchScheduler);
