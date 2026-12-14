@@ -6,7 +6,8 @@ const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: t
   placeEnabled: false, cubId: '', ranchId: '', cubDailyLimit: 0, cubReserve: 0,
   buyEnabled: false, shopId: '5', goodsId: '', purchaseCount: 1, currencyId: '1007', currencyDailyLimit: 0, currencyReserve: 0,
   stockCoop: false, stockShed: false, buyMissingCubs: true, stockBudgetMode: 'live', eggSale: false,
-  sellProducts: false, friendSteal: false, friendClean: false, mallGift: false });
+  sellProducts: false, friendSteal: false, friendClean: false, mallGift: false,
+  friendMosquito: false, mosquitoTarget: '', mosquitoDailyLimit: 0 });
 const SLOTS = [
   { action: 'harvest', key: 'harvest' }, { action: 'produce', key: 'produce' },
   { action: 'clean', key: 'clean' }, { action: 'claimTasks', key: 'tasks', view: 'tasks' },
@@ -18,6 +19,7 @@ const SLOTS = [
   { action: 'stealFriend', key: 'friendSteal', friend: true },
   { action: 'cleanFriend', key: 'friendClean', friend: true },
   { action: 'claimMallGift', key: 'mallGift', view: 'mallGift' },
+  { action: 'placeMosquito', key: 'friendMosquito', friend: true },
 ];
 const STOCK_SHOP = '5';
 const STOCK_CURRENCY = '1007';
@@ -84,6 +86,9 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
   }
+  if (result.friendMosquito && (!result.mosquitoTarget || !Number.isInteger(value.mosquitoDailyLimit)
+    || result.mosquitoDailyLimit < 1 || result.mosquitoDailyLimit > 3))
+    throw new Error('请指定牧场好友，并设置每天放蚊子 1 至 3 次');
   if (result.purchaseCount < 1 || result.purchaseCount > 99)
     throw new Error('购买数量应为1至99');
   if (!['5', '6'].includes(result.shopId) || !['1007', '1002', '1005', '1008', '7002'].includes(result.currencyId))
@@ -345,6 +350,8 @@ function allowance(policy, plan, raw, usage, slot, now) {
   if (currentSlot.key === 'eggSale') return plan.taskSale?.id === model.EGG_SALE_TASK
     && plan.costItems.every(row => row.id === model.EGG_ITEM);
   if (currentSlot.key === 'sellProducts') return plan.productSale === true && plan.costItems.length > 0;
+  if (plan.action === 'placeMosquito') return plan.payload.host_gid === policy.mosquitoTarget
+    && plan.count === 1 && !plan.costItems.length && BigInt(usage.mosquito || 0) < BigInt(policy.mosquitoDailyLimit);
   if (currentSlot.friend) return !!plan.payload.host_gid && plan.costItems.length === 0;
   if (currentSlot.feed || currentSlot.type || plan.action === 'buy' || plan.action === 'addGrass') {
     const state = model.normalizeState(raw, now);

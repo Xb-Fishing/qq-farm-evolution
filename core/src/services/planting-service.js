@@ -46,6 +46,7 @@ const { buildLandMap, getDisplayLandContext } = require('./farm-land-analyzer');
 const { runFertilizerByConfig } = require('./farm-fertilizer');
 const { removePlant } = require('./farm-api');
 
+const { getLandTypeByLevel } = require('../config/land-types');
 const FARM_COLUMNS = 4;
 const FARM_ROWS = 6;
 let reserved2x2GroupKeys = [];
@@ -606,6 +607,9 @@ async function plantSeeds(seedId, landIds, options = {}) {
   const accountId = getCurrentAccountId();
   const ids = (Array.isArray(landIds) ? landIds : []).map(id => toNum(id)).filter(Boolean);
   if (getPlantOrderRandom(accountId)) shuffleInPlace(ids);
+  // Keep the selected order within each tier, including a randomized order.
+  if (options.bluePlots?.size)
+    ids.sort((a, b) => Number(options.bluePlots.has(b)) - Number(options.bluePlots.has(a)));
   const remainingLandIds = new Set(ids);
 
   for (const landId of ids) {
@@ -677,7 +681,7 @@ function sortBagSeedsForPlanting(bagSeeds, priorityList) {
  * 使用背包种子种植（bag_priority 策略）
  * @param {number[]} emptyLandIds - 空地 ID 列表
  */
-async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()) {
+async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId(), lands = []) {
   const landIds = (Array.isArray(emptyLandIds) ? emptyLandIds : [])
     .map(id => Number(id))
     .filter(id => id > 0);
@@ -713,6 +717,8 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
     });
   }
 
+  const bluePlots = new Set(lands.filter(row => row?.unlocked && getLandTypeByLevel(toNum(row.level)) === 'blue')
+    .map(row => toNum(row.id)));
   let remainingIds = [...landIds];
   let fallbackAllowed = true;
   let totalPlanted = 0;
@@ -730,7 +736,10 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
     );
     if (maxCount <= 0) continue;
 
-    const plantResult = await plantSeeds(seed.seedId, remainingIds, { maxPlantCount: maxCount, stopOnError: true });
+    const plantResult = await plantSeeds(seed.seedId, remainingIds, {
+      maxPlantCount: maxCount, stopOnError: true,
+      bluePlots: seedPriority.includes(Number(seed.seedId)) ? bluePlots : undefined,
+    });
     const occupiedIds = (Array.isArray(plantResult.occupiedLandIds) ? plantResult.occupiedLandIds : [])
       .map(Number).filter(id => id > 0);
     const plantedIds = (Array.isArray(plantResult.plantedLandIds) ? plantResult.plantedLandIds : [])
@@ -1116,7 +1125,7 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = [], option
   if (strategy === 'bag_priority') {
     let bagResult;
     try {
-      bagResult = await plantFromBagSeeds(normalEmptyLands, accountId);
+      bagResult = await plantFromBagSeeds(normalEmptyLands, accountId, lands);
     } catch (err) {
       logWarn('种植', `读取背包种子失败，本轮跳过第二优先策略以避免误购: ${err.message}`, {
         module: 'farm', event: '种植种子', result: 'bag_load_error'

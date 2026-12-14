@@ -74,4 +74,14 @@ function restoreEvents(ctx) {
   try { ctx.save(); } catch { /* The old journal can safely retry the same IDs. */ }
 }
 
-module.exports = { labels, rememberReply, saveResult, restoreEvents };
+// Status only. The journal remains the sole producer of confirmed rewards.
+function logPartyStatus(source, message) {
+  if (source !== 'manual' && source !== 'auto') return;
+  try {
+    require('../utils/utils').log('活动', `宠物同游 · ${source === 'auto' ? '自动' : '手动'} · ${message}`, {
+      module: 'activity', event: 'travel_party_status', logKind: 'status',
+    });
+  } catch { /* Display failures must not change operation outcomes. */ }
+}
+
+module.exports = { labels, logPartyStatus, rememberReply, saveResult, restoreEvents };

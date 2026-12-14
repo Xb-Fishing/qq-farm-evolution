@@ -1600,3 +1600,24 @@ test('manual timeout follows its own receipt, ignores a mismatched reply and nev
   assert.equal(reads, 2);
   assert.equal(f.posts.length, 0);
 });
+
+test('ranch mischief is opt-in and saves only the chosen friend and daily limit for the current account', async () => {
+  const f = fixture();
+  await h.flush();
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  const input = text => h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === text)
+    .flatMap(label => h.findAll(label, node => node.tag === 'input'))[0];
+  assert.equal(input('好友 GID'), undefined);
+  input('自动在指定好友牧场放蚊子').props['onUpdate:modelValue'](true);
+  await h.flush();
+  input('好友 GID').props['onUpdate:modelValue']('73');
+  input('每日上限（次）').props['onUpdate:modelValue'](2);
+  await h.flush();
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const saved = f.posts.find(row => row.url.endsWith('/automation'));
+  assert.equal(saved.config.headers['x-account-id'], 'account-a');
+  assert.equal(saved.body.friendMosquito, true);
+  assert.equal(saved.body.mosquitoTarget, '73');
+  assert.equal(saved.body.mosquitoDailyLimit, 2);
+});

@@ -6,9 +6,11 @@ const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
   claimMallGift: '自动领取牧场每日礼包',
+  placeMosquito: '自动在指定好友牧场放蚊子',
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
 const AUTO_STATUS = {
+  mosquito_limit: '今日放蚊子额度已用完', mosquito_pending: '上次放蚊子结果未确认，暂停捣乱',
   full: '栏舍已满', no_facility: '没有可用设施', facility_inactive: '栏舍尚未启用，已保留补栏设置',
   facility_unconfirmed: '设施或空位未确认',
   no_inventory: '没有可放养的库存幼崽', inventory_covers_vacancy: '现有库存已覆盖空位',
@@ -106,7 +108,7 @@ function logAutomationResult(context, operation, fallback = 'error') {
   if (costs.length) details.push(`消耗 ${format(costs)}`);
   if (rewards.length) details.push(`获得 ${format(rewards)}`);
   if (operation?.reconciliation || operation?.shelfReview) details.push(operation.message);
-  automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
+  automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${action === 'placeMosquito' && outcome === 'unknown' ? '结果未确认，后续正常访问时核对' : operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
     { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards,
       ...(operation?.stealReceipt && { receiptedShelves: operation.stealReceipt.keys.length }) },
     outcome !== 'confirmed' && outcome !== 'reconciled');

@@ -37,7 +37,7 @@ const {
   getFriendBlacklist,
   removeFriendFromCache,
 } = require('../models/store');
-const { sendMsgAsync, getUserState } = require('../utils/network');
+const { sendMsgAsync, getUserState, getWs } = require('../utils/network');
 const { types } = require('../utils/proto');
 const { toLong, toNum, log, logWarn, randomDelay } = require('../utils/utils');
 const { getInteractRecords } = require('./interact');
@@ -51,6 +51,8 @@ const {
 const { QQ_FRIEND_LIST_BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt, extractReplyFriends, readGameFriendsBatch } = require('./friend-roster-pages');
 let farmSummaryScan;
 let farmScanGeneration = 0;
+// Transient hints are rebuilt by a successful social read. Keep the session capsule unchanged.
+let travelFriendRoster;
 function resetFarmSummaryScan() {
   farmSummaryScan = undefined;
   farmScanGeneration++;
@@ -242,6 +244,8 @@ function markKnownFriendGidInvalid(gid, now = Date.now()) {
   const numericGid = toNum(gid);
   if (!numericGid) return;
   invalidKnownFriendGidCooldownUntil.set(numericGid, now + INVALID_KNOWN_FRIEND_GID_COOLDOWN_MS);
+  if (travelFriendRoster && travelFriendRoster.accountId === process.env.FARM_ACCOUNT_ID)
+    travelFriendRoster.gids = travelFriendRoster.gids.filter(id => id !== numericGid);
 }
 
 /** Get the set of currently invalid GIDs (prune first). */
@@ -313,15 +317,35 @@ function syncKnownFriendGidsFromFriends(friends) {
 /**
  * Get known QQ friend GIDs, excluding invalid and blacklisted ones.
  */
+function travelRosterOrigin() {
+  const game = globalThis.__farmSessionBridge?.readFacts()?.game;
+  return { connection: game ? game.connectionEpoch : getWs?.(), login: game?.loginEpoch };
+}
+
 function getEffectiveKnownQqFriendGids() {
-  const gids = normalizeFriendGids(getKnownFriendGids());
-  clearInvalidKnownFriendGidMarks(gids);
   const accountId = process.env.FARM_ACCOUNT_ID || '';
+  const self = toNum(getUserState?.()?.gid);
+  if (travelFriendRoster) {
+    const { connection, login } = travelRosterOrigin();
+    if (connection !== travelFriendRoster.connection || login !== travelFriendRoster.login
+      || travelFriendRoster.accountId !== accountId || travelFriendRoster.self !== self) travelFriendRoster = undefined;
+  }
+  const travelGids = CONFIG.platform === 'qq' ? travelFriendRoster?.gids || [] : [];
   const invalidSet = getInvalidKnownFriendGidSet();
   const blacklist = new Set(getFriendBlacklist(accountId));
-  return normalizeFriendGids(gids).filter(
-    gid => !invalidSet.has(gid) && !blacklist.has(gid)
+  return normalizeFriendGids([...getKnownFriendGids(accountId), ...travelGids]).filter(
+    gid => gid !== self && !invalidSet.has(gid) && !blacklist.has(gid)
   );
+}
+
+function rememberTravelFriendGids(accountId, gids) {
+  const self = toNum(getUserState?.()?.gid);
+  if (CONFIG.platform !== 'qq' || !accountId || accountId !== process.env.FARM_ACCOUNT_ID || !self) return;
+  const blacklist = new Set(getFriendBlacklist(accountId));
+  const invalid = getInvalidKnownFriendGidSet();
+  travelFriendRoster = { ...travelRosterOrigin(), accountId, self,
+    gids: normalizeFriendGids(gids).filter(gid => Number.isSafeInteger(gid)
+      && gid !== self && !blacklist.has(gid) && !invalid.has(gid)) };
 }
 
 /**
@@ -332,10 +356,10 @@ async function syncKnownFriendGidsFromRecentVisitorsOnce(obs = null) {
   if (hasInitializedFromVisitors) return getEffectiveKnownQqFriendGids();
 
   const accountId = process.env.FARM_ACCOUNT_ID || '';
-  const existingGids = normalizeFriendGids(getKnownFriendGids());
+  const existingGids = normalizeFriendGids(getKnownFriendGids(accountId));
 
   // If we already have known GIDs, skip visitor seeding
-  if (existingGids.length > 0) {
+  if (existingGids.length > 0 || getEffectiveKnownQqFriendGids().length > 0) {
     hasInitializedFromVisitors = true;
     return getEffectiveKnownQqFriendGids();
   }
@@ -1200,7 +1224,7 @@ function parseTimeToMinutes(timeStr) {
 }
 
 /** Daily quiet shares the same Beijing clock as automatic dispatch. */
-function inFriendQuietHours(now = new Date()) {
+function inFriendQuietHours(now = new Date(Date.now())) {
   const { getFriendQuietHours } = require('../models/store');
   const { getDailyQuietRemainMs } = require('../utils/pause-until');
   return getDailyQuietRemainMs(getFriendQuietHours(), now.getTime()) > 0;
@@ -1238,6 +1262,7 @@ module.exports = {
   getRosterSnapshot, getNextFarmSummaryPageAt, resetFarmSummaryScan, onFriendRemoved,
   setRanchRosterListener: listener => { ranchRosterListener = listener; },
   recordRosterReply,
+  rememberTravelFriendGids,
   getApplications,
   acceptFriends,
   delFriend,
@@ -1263,5 +1288,6 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       latestSuccessfulSeq = value.latestSuccessfulSeq;
       restoreContainer(precheckFailureSignatures, value.precheckFailureSignatures);
       precheckFailureLogCount = value.precheckFailureLogCount;
+      travelFriendRoster = undefined;
   }, { });
 }

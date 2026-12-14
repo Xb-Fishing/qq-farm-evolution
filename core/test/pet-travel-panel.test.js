@@ -364,3 +364,60 @@ test('local unread hints survive a failed read, reset on account switch and neve
   assert.equal(count(), 3);
   assert.equal(api.calls.post.length, 0);
 });
+
+test('higher gold presets require confirmation and never restrict the separate manual purchase', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data.policy, { smart: true, dailyGold: 60000 });
+  data.spent = 60000;
+  data.travel.canBuy = true;
+  data.travel.foods[0].order = { goods: 30001, price: 10000, remaining: 2 };
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    if (body.action === 'buy') {
+      data.travel.recent = { source: 'manual', message: '已购入游历食物', rewards: [] };
+      return response({ ...structuredClone(data), message: data.travel.recent.message });
+    }
+    return response({ policy: body.policy, revision: 'second', spent: data.spent });
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  assert.match(textOf(root), /今日自动补给剩余\s*0\s*金币/);
+  await press('查看宠物与行囊');
+  assert.match(textOf(root), /当前还可购买\s*2\s*份/);
+  assert.match(textOf(root), /实际时长以游戏行程为准/);
+  await press('补买 1 份 · 10,000 金币');
+  assert.match(textOf(root), /手动购买独立于每日自动补给额度/);
+  await press('确定');
+  assert.deepEqual(api.calls.post[0].body, { stamp: 'first', action: 'buy', foodId: 8010011, count: 1, cost: 10000 });
+  assert.match(textOf(root), /手动\s*·\s*已购入游历食物/);
+  await press('托管设置');
+  await press('200,000');
+  assert.equal(api.calls.post.length, 1);
+  await press('保存游历设置');
+  assert.match(textOf(root), /每天最多花费\s*200,000\s*金币/);
+  await press('取消');
+  assert.equal(api.calls.post.length, 1);
+  await press('保存游历设置');
+  await press('确定');
+  assert.equal(api.calls.post[1].body.policy.dailyGold, 200000);
+  assert.equal(api.calls.post[1].body.acceptGold, true);
+});
+
+test('the party panel shows operation sources and the actual restriction on an incoming invitation', async t => {
+  const api = apiMock();
+  const data = panel();
+  api.setGet(url => response(url.endsWith('/friends') ? {
+    friends: [], incoming: [{ name: '小满', ref: 'party-scope', count: 4, ends: 1797057400,
+      available: false, reason: '同一种食物库存不足', supply: '今日金币补给额度不足' }],
+    result: { message: '同游邀请已发出，等待好友回应', source: 'auto' },
+    joinResult: { message: '农场正在忙，本次未提交', source: 'manual' },
+  } : data));
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('好友同游');
+  assert.match(textOf(root), /自动\s*·\s*同游邀请已发出/);
+  assert.match(textOf(root), /手动\s*·\s*农场正在忙/);
+  assert.match(textOf(root), /同一种食物库存不足\s*·\s*今日金币补给额度不足/);
+  assert.equal(button(root, '接受并出发').props.disabled, true);
+});

@@ -35,28 +35,47 @@ function observeUnknownBagItems(rawBody, reply) {
 
 // Keep a display observation separate from the host's earnings baseline.
 // A new socket, login, player or wallet notification invalidates it.
-let observation;
+const observations = new Map();
 let sequence = 0;
+// Supersede pending reads as well as cached values. A balance can return to its
+// previous value between status frames, so comparing the two numbers is not enough.
+function invalidateWalletNotify(event) {
+  if (!sequence || !event?.type?.includes('ItemNotify')) return;
+  try {
+    const { types } = require('../utils/proto');
+    for (const change of types.ItemNotify.decode(event.body).items || []) {
+      const id = Number(change.item?.id);
+      if (id === 1004 || id === 1005)
+        observations.set(id === 1004 ? 'diamond' : 'goldBean', { serial: ++sequence, amount: '' });
+    }
+  } catch { /* The host owns decoding and applying notifications to the wallet. */ }
+}
 function walletOrigin(network) {
   const game = globalThis.__farmSessionBridge?.readFacts()?.game;
   const state = game?.userState || network.getUserState?.();
   return { connection: game ? game.connectionEpoch : network.getWs?.(), login: game?.loginEpoch,
-    gid: state?.gid, raw: state?.goldBean };
+    gid: state?.gid, goldBean: state?.goldBean, diamond: state?.diamond };
 }
 function sameWallet(a, b) {
   return !!a?.gid && a.connection != null && a.connection === b.connection
-    && a.login === b.login && a.gid === b.gid && a.raw === b.raw;
+    && a.login === b.login && a.gid === b.gid;
 }
-function observedGoldBean() {
-  if (!observation) return '';
-  if (!sameWallet(observation.origin, walletOrigin(require('../utils/network')))) observation = undefined;
-  return observation?.amount ?? '';
+function observedAmount(key) {
+  const entry = observations.get(key);
+  if (!entry) return '';
+  const current = walletOrigin(require('../utils/network'));
+  if (sameWallet(entry.origin, current) && current[key] === entry.origin[key]) return entry.amount;
+  entry.amount = '';
+  return '';
 }
-function beanAmount(reply) {
-  const rows = getBagItems(reply).filter(row => Number(row?.id) === 1005);
+const observedGoldBean = () => observedAmount('goldBean');
+const observedDiamond = () => observedAmount('diamond');
+function walletAmount(reply, id) {
+  const rows = getBagItems(reply).filter(row => Number(row?.id) === id);
   if (rows.length !== 1 || !Object.hasOwn(rows[0], 'count')) return '';
   return require('./item-amounts').decimalOf(rows[0].count);
 }
+const beanAmount = reply => walletAmount(reply, 1005);
 
 async function getBag(timeout) {
   const { types } = require('../utils/proto');
@@ -68,8 +87,13 @@ async function getBag(timeout) {
   const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request, timeout);
   const reply = types.BagReply.decode(body);
   observeUnknownBagItems(body, reply);
-  if ((!observation || serial > observation.serial) && sameWallet(origin, walletOrigin(network))) {
-    observation = { origin, serial, amount: beanAmount(reply) };
+  const current = walletOrigin(network);
+  if (sameWallet(origin, current)) {
+    for (const [key, id] of [['goldBean', 1005], ['diamond', 1004]]) {
+      if (serial <= (observations.get(key)?.serial || 0)) continue;
+      const amount = current[key] === origin[key] ? walletAmount(reply, id) : '';
+      observations.set(key, { origin, serial, amount });
+    }
   }
   return reply;
 }
@@ -78,4 +102,4 @@ async function getBag(timeout) {
 const tracked = globalThis.process?.env?.FARM_SESSION_BUSINESS === '1'
   ? require('./business-state').wrapBusinessFunction('services/warehouse.js:getBag', getBag) : getBag;
 
-module.exports = { getBag: tracked, getBagItems, beanAmount, observedGoldBean, inspectBagItemShows, bagShowStates };
+module.exports = { getBag: tracked, getBagItems, beanAmount, observedGoldBean, observedDiamond, invalidateWalletNotify, inspectBagItemShows, bagShowStates };

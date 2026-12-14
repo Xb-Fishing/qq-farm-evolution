@@ -11,9 +11,9 @@ const flags = Object.keys(defaults).filter(k => k !== 'dailyFragments');
 // null keeps the original unrestricted policy. An empty selection allows nobody.
 const lists = ['inviteList', 'joinList'];
 const contactKey = (ctx, gid) => fingerprint(['party', ctx.owner, gid]);
+const explicitlyIncluded = (ctx, field, gid) => ctx.record.policy[field]?.includes(contactKey(ctx, gid)) === true;
 const included = (ctx, field, gid) => {
-  const selected = ctx.record.policy[field];
-  return selected == null || selected.includes(contactKey(ctx, gid));
+  return ctx.record.policy[field] == null || explicitlyIncluded(ctx, field, gid);
 };
 const validList = list => list == null || (Array.isArray(list) && list.length <= 1000
   && new Set(list).size === list.length && list.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)));
@@ -64,7 +64,12 @@ async function contacts(ctx) {
     else seen.set(id, { id, name: nameOf(row.friend.name), level: Number(row.friend.level) || 0,
       sent: Number(row.sent ?? 0), busy: Number(row.busy), start: Number(row.start || 0), end: Number(row.end || 0) });
   }
-  return { friends: Array.from(seen.values()).filter(Boolean), canInvite: reply.canInvite === true,
+  const friends = Array.from(seen.values()).filter(Boolean);
+  const account = process.env.FARM_ACCOUNT_ID;
+  if (account && require('../config/config').CONFIG.platform === 'qq'
+    && ctx.owner === require('./manual-commerce').commerceAccountKey())
+    require('./friend-api').rememberTravelFriendGids(account, friends.map(row => row.id));
+  return { friends, canInvite: reply.canInvite === true,
     pending: reply.friends.some(row => Number(row?.sent ?? 0) !== 0) };
 }
 
@@ -75,5 +80,5 @@ async function optional(ctx, task, fallback = null) {
   }
 }
 
-module.exports = { lists, contactKey, included, defaults, valid, cardsEnabled, active, authorize, permission, allowed, contacts, ref,
+module.exports = { lists, contactKey, included, explicitlyIncluded, defaults, valid, cardsEnabled, active, authorize, permission, allowed, contacts, ref,
   seconds, day, keyOf, nameOf, optional };

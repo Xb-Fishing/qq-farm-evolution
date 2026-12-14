@@ -76,7 +76,7 @@ function fixture() {
   const mallRequest = () => ({ goodsId: state.goods.goods_id, count: '2', quoteFingerprint: mall.buildMallGoodsPanelEntry(proto.types.MallGoods.decode(proto.types.MallGoods.encode(proto.types.MallGoods.create(state.goods)).finish()), 0).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const shopRequest = () => ({ shopKind: 'seed', goodsId: '7', count: '2', quoteFingerprint: manual.shopPanelFields(state.shopGoods, 'seed', 1).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const saleRequest = () => ({ items: [{ id: 40001, uid: '9007199254740993', count: '3' }], quotes: { 40001: manual.quoteFingerprint(manual.bagItemQuote(40001, state.bag)) }, operationId: 'synthetic_operation_12345', explicitBatch: true });
-  return { reload: loadCommerce, state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
+  return { reader: scoped["./bag-reader"], reload: loadCommerce, state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
 }
 test.before(async () => { await proto.loadProto(); });
 test.after(() => {
@@ -568,4 +568,92 @@ test('unreadable bean balance cannot borrow an old login balance or suppress oth
   f.state.goods = f.state.featured[0];
   await assert.rejects(f.manual.guardedMallPurchase(f.mallRequest()), /synthetic bag failure/);
   assert.equal(f.writes().length, 0);
+});
+
+function walletDisplay(f) {
+  const s = f.state;
+  const source = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
+  const start = source.indexOf('if (connected) {', source.indexOf('const stats = require(\'../services/stats\').getStats'));
+  assert.ok(start > 0);
+  const apply = vm.compileFunction(source.slice(start, source.indexOf('const now = Date.now();', start)), ['connected', 'stats', 'require']);
+  return function display(connected = true) {
+    const stats = { status: { diamond: Number(s.wallet.diamond) } };
+    apply(connected, stats, () => f.reader);
+    return stats.status.diamond;
+  };
+}
+
+test('worker status uses current diamond inventory without granting spending authority', async () => {
+  const f = fixture();
+  const s = f.state;
+  const display = walletDisplay(f);
+  async function read(count) {
+    s.bag = [{ id: '1004', count: String(count) }];
+    await f.reader.getBag();
+  }
+  s.wallet.diamond = 0;
+  await read(28);
+  assert.equal(display(), 28);
+  assert.equal(s.wallet.diamond, 0);
+  assert.equal(display(false), 0);
+  s.wallet.goldBean = 5;
+  assert.equal(display(), 28);
+  s.wallet.diamond = 7;
+  assert.equal(display(), 7);
+  await read(0);
+  assert.equal(display(), 0);
+  for (const bag of [[], [{ id: '1004' }], [{ id: '1004', count: 3 }, { id: '1004', count: 4 }]]) {
+    s.bag = bag;
+    await f.reader.getBag();
+    assert.equal(display(), 7);
+  }
+  await read(32);
+  s.epoch++;
+  assert.equal(display(), 7);
+  await read(16);
+  s.wallet.gid++;
+  assert.equal(display(), 7);
+  let release;
+  s.readGate = new Promise(resolve => { release = resolve; });
+  const old = read(30);
+  s.readGate = null;
+  await read(13);
+  s.bag = [{ id: '1004', count: 30 }];
+  release();
+  await old;
+  assert.equal(display(), 13);
+  assert.equal(f.writes().length, 0);
+});
+
+test('wallet notifications retire only matching snapshots including same-value pushes during a read', async () => {
+  const f = fixture();
+  const { state, reader, writes } = f;
+  const display = walletDisplay(f);
+  state.wallet.diamond = 7;
+  state.bag = [{ id: '1004', count: '29' }, { id: '1005', count: '14' }];
+  const notify = (id, count) => reader.invalidateWalletNotify({
+    type: 'gamepb.itempb.ItemNotify',
+    body: proto.types.ItemNotify.encode({ items: [{ item: { id, count } }] }).finish(),
+  });
+  await reader.getBag();
+  assert.equal(display(), 29);
+  notify(1001, 13);
+  assert.equal(display(), 29);
+  notify(1004, 7);
+  assert.equal(display(), 7);
+  assert.equal(reader.observedGoldBean(), '14');
+  let release;
+  state.readGate = new Promise(resolve => { release = resolve; });
+  const pending = reader.getBag();
+  notify(1004, 9);
+  notify(1004, 7);
+  release();
+  await pending;
+  assert.equal(display(), 7);
+  await reader.getBag();
+  assert.equal(display(), 29);
+  notify(1005, 10);
+  assert.equal(reader.observedGoldBean(), '');
+  assert.equal(display(), 29);
+  assert.equal(writes().length, 0);
 });

@@ -222,3 +222,37 @@ test('未知数据（无阶段/无成熟时刻/未知植物）一律按不可清
   ]);
   assert.deepEqual(unknownPlant, []);
 });
+
+test('explicit bag priority gets free blue plots first even with random order; no reserved plot enters the batch', async () => {
+  const file = require.resolve('../src/services/planting-service');
+  const original = require('node:module').createRequire(file);
+  const mod = { exports: {} };
+  const calls = [];
+  let priority = [20001];
+  const mocks = {
+    '../models/store': { getBagSeedPriority: () => priority, getBagSeedSkip: () => [20003], getShopWhenBagSeedsSkipped: () => false,
+      getPlantOrderRandom: () => true, getPlantDelaySeconds: () => 0 },
+    '../utils/behavior': { shuffleInPlace: ids => ids.reverse(), pauseSeconds: async () => {} },
+    './own-quiet-priority': { wrapSend: fn => fn },
+    '../utils/network': { getUserState: () => ({ gid: 1 }), sendMsgAsync: async (_, method, data) => {
+      assert.equal(method, 'Plant');
+      calls.push([Number(data.seed_id), Number(data.land_ids[0])]);
+      return { body: {} };
+    } },
+    '../utils/proto': { types: { PlantRequest: { create: x => x, encode: x => ({ finish: () => x.items[0] }) },
+      PlantReply: { decode: () => ({}) } } },
+    './warehouse': { getBagSeeds: async () => [20001, 20003, 20002].map(seedId => ({ seedId, count: 1, plantSize: 1 })) },
+    './farm-land-analyzer': { buildLandMap: () => new Map(), getDisplayLandContext: () => ({ occupiedLandIds: [] }) },
+  };
+  require('node:vm').compileFunction(fs.readFileSync(file, 'utf8'), ['require', 'module', 'exports'])(
+    name => mocks[name] || original(name), mod, mod.exports);
+  const lands = [6, 7, 6, 1].map((level, i) => ({ id: i + 1, level, unlocked: true }));
+  const run = () => mod.exports.plantFromBagSeeds([1, 2, 4], 'test', lands);
+  assert.deepEqual((await run()).remainingLandIds, [2]);
+  assert.deepEqual(calls, [[20001, 1], [20002, 4]]);
+  priority = [];
+  calls.length = 0;
+  await run();
+  assert.equal(calls[0][1], 4);
+  assert.ok(calls.every(([seed, land]) => seed !== 20003 && land !== 3));
+});

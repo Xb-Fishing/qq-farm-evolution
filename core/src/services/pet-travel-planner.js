@@ -75,7 +75,7 @@ function chooseDog(dogs, toy, level, lastDog) {
   return dogs.filter(dog => dog.state === 'idle').sort((a, b) => rating(b) - rating(a) || a.id - b.id)[0];
 }
 
-function smartPlan(record, panel, gold) {
+function smartPlan(record, panel, gold, count = 1) {
   const progress = record.progress;
   const wait = reason => ({ reason });
   if (panel.canInitial) return { action: 'initial', reason: '先领取免费的初始行囊' };
@@ -88,19 +88,20 @@ function smartPlan(record, panel, gold) {
   if (!panel.guardKnown) return wait('稍后核对守卫犬，保留当前守卫');
   if (!panel.canStart) return wait('正在核对上一趟行程与行囊');
   if (!panel.dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
-  const options = panel.foods.filter(row => row.unlocked && row.count > 0);
+  const options = panel.foods.filter(row => row.unlocked && row.count >= count);
   if (!options.length) {
-    const cheap = panel.foods.filter(row => row.order && row.unlocked);
-    if (!cheap.length) return wait('行囊已空，等候金币食物上架');
+    const cost = food => (count - food.count) * food.order.price;
+    const cheap = panel.foods.filter(row => row.order && row.unlocked && row.order.remaining >= count - row.count);
+    if (!cheap.length) return wait('食物不足，等待金币商品上架或限购恢复');
     if (!panel.canBuy || record.replenishment) return wait('正在核对自动补给，暂不重复下单');
-    const affordable = cheap.filter(row => row.order.price <= record.policy.dailyGold - record.spent);
+    const affordable = cheap.filter(row => cost(row) <= record.policy.dailyGold - record.spent);
     if (!affordable.length) return wait('今日金币补给额度不足，有库存或明日额度恢复后继续');
     const wallet = gold();
-    const safe = affordable.filter(row => wallet.known && BigInt(wallet.amount) >= BigInt(row.order.price));
+    const safe = affordable.filter(row => wallet.known && BigInt(wallet.amount) >= BigInt(cost(row)));
     if (!safe.length) return wait('金币余额不足或暂时不可读，稍后再检查');
     const { food } = preferredFood(safe, progress);
-    return { action: 'buy', foodId: food.id, count: 1, cost: food.order.price, city: food.destination,
-      reason: `行囊已空，用 ${food.order.price} 金币补充一份${food.name}，优先探索${food.destination}` };
+    return { action: 'buy', foodId: food.id, count: count - food.count, cost: cost(food), city: food.destination,
+      reason: `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
   }
   const { food, route, missing, visits } = preferredFood(options, progress);
   const toy = chooseToy(panel.toys, route, progress);
@@ -110,7 +111,7 @@ function smartPlan(record, panel, gold) {
   const goal = secret ? '用绣花探索秘密地点'
     : progress?.visits && !visits ? `优先探索尚未到访的${city}`
       : progress?.album?.known && missing ? `${city}还缺 ${missing} 张相关明信片` : `用现有食物探索${city}`;
-  return { action: 'start', city, dogId: dog.id, foodId: food.id, toyId: toy?.id || 0, count: 1,
+  return { action: 'start', city, dogId: dog.id, foodId: food.id, toyId: toy?.id || 0, count,
     reason: `${goal}，派${dog.name}带上${food.name}${toy ? `和${toy.name}` : ''}` };
 }
 

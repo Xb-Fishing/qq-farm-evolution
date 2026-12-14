@@ -102,6 +102,7 @@ const routineActions = [
   { key: 'sellProducts', name: '自动出售剩余可售产物' },
   { key: 'friendSteal', name: '自动偷取好友牧场产物' },
   { key: 'friendClean', name: '自动帮好友清理牧场' },
+  { key: 'friendMosquito', name: '自动在指定好友牧场放蚊子' },
 ]
 </script>
 
@@ -218,6 +219,24 @@ const routineActions = [
             <input v-model="draft[action.key]" type="checkbox"><span>{{ action.name }}</span>
           </label>
         </div>
+        <section v-if="draft.friendMosquito" class="space-y-2">
+          <div class="automation-routine-grid">
+            <label class="automation-field">
+              <span>好友 GID</span>
+              <input v-model.trim="draft.mosquitoTarget" inputmode="numeric" required pattern="[1-9][0-9]{0,18}" maxlength="19" placeholder="填写一位好友的 GID">
+            </label>
+            <label class="automation-field">
+              <span>每日上限（次）</span>
+              <input v-model.number="draft.mosquitoDailyLimit" type="number" min="1" max="3" step="1" required>
+            </label>
+          </div>
+          <p class="automation-note">
+            保存并启用后，利用帮助时段每次放一只，遵守黑名单、静默时段和游戏剩余次数。更换目标不会重置当日用量。
+          </p>
+          <p v-if="automation.mosquitoPending" class="automation-note" role="status">
+            上次放蚊子结果未确认，已暂停捣乱。再次访问原好友牧场时会核对新增的蚊子。
+          </p>
+        </section>
         <p v-if="draft.sellProducts" class="automation-note">
           收获后优先出售普通和巨大化产物，按每批未锁定库存的当前报价结算。可放养的幼崽和鸡蛋任务所需的数量会保留。
         </p>

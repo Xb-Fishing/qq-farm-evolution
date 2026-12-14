@@ -54,7 +54,7 @@ interface Travel {
   stops: { name: string }[]
   letters: { key: string, created: number, ready: boolean, dog: string, rewards: Reward[] }[]
   reviews: string[]
-  recent: { message: string, rewards: Reward[] } | null
+  recent: { message: string, rewards: Reward[], source?: 'auto' | 'manual' } | null
   canClaim: boolean
   canStart: boolean
   starter: boolean
@@ -120,6 +120,8 @@ function unseen(key: Tab) {
   return state.value?.unread?.[key] && !viewed.value[key]
 }
 const policy = ref<Policy>({ ...extras, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
+const goldPresets = [0, 60000, 200000, 500000, 1000000]
+const goldRemaining = computed(() => data.value?.policy.smart ? Math.max(0, data.value.policy.dailyGold - data.value.spent) : 0)
 const stale = ref(false)
 const awaitingReceipt = ref(false)
 const manual = ref(false)
@@ -222,7 +224,8 @@ function socialText(value: Policy) {
     .map(row => `${row.label}仅限所选 ${value[row.key]?.length} 位好友。`)
     .join('')
   const cost = value.dailyFragments ? `每天最多使用 ${amount(value.dailyFragments)} 枚碎片解锁缺卡。` : ''
-  return enabled.length ? `将启用${enabled.join('、')}。${limits}${value.autoJoin ? '接受邀请会消耗行囊并直接出发。' : ''}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
+  const join = value.autoJoin ? `接受邀请会消耗行囊并直接出发。${value.smart && value.dailyGold ? '同游缺粮时可在已确认的金币上限内补足同一种食物。' : ''}` : ''
+  return enabled.length ? `将启用${enabled.join('、')}。${limits}${join}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
 }
 function checkBudget(value: Policy) {
   if (Number.isInteger(value.dailyFragments) && value.dailyFragments >= 0 && value.dailyFragments <= 1000000)
@@ -327,6 +330,10 @@ async function showTab(key: Tab) {
     }
   }
 }
+function purchaseLimit(remaining: number) {
+  return remaining === 99 ? '本次最多选择 9 份' : `当前还可购买 ${remaining} 份`
+}
+
 function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
   const trip = state.value
   if (!trip || !food.value || stale.value || busy.value || requestReview.value)
@@ -335,7 +342,7 @@ function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
   if (action === 'start' && startReady.value) {
     requestReview.value = {
       title: partner ? '接受邀请并出发' : '确认出发',
-      text: `${partner ? `接受 ${partner.name} 的邀请。` : ''}派${dog.value?.name}带上${food.value.name} × ${count.value}${toy.value ? `、${toy.value.name} × 1` : ''}出发，目标${toyId.value === 70110000 ? '熊猫基地' : food.value.destination}，预计行程约 ${count.value * 4} 小时。`,
+      text: `${partner ? `接受 ${partner.name} 的邀请。` : ''}派${dog.value?.name}带上${food.value.name} × ${count.value}${toy.value ? `、${toy.value.name} × 1` : ''}出发，目标${toyId.value === 70110000 ? '熊猫基地' : food.value.destination}。按每份食物约 4 小时估算，实际时长以游戏行程为准。`,
       body: { ...base, dogId: dogId.value, toyId: toyId.value, ...(partner && { partner: partner.ref }) },
       path: '/action',
     }
@@ -344,7 +351,7 @@ function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
     const cost = food.value.order.price * count.value
     requestReview.value = {
       title: '购买游历食物',
-      text: `使用 ${amount(cost)} 金币购买 ${food.value.name} × ${count.value}，只放入行囊。`,
+      text: `手动使用 ${amount(cost)} 金币购买 ${food.value.name} × ${count.value} 并放入行囊。${purchaseLimit(food.value.order.remaining)}。手动购买独立于每日自动补给额度。`,
       body: { ...base, cost },
       path: '/action',
     }
@@ -537,8 +544,8 @@ defineExpose({ refresh, busy })
           </p>
           <p class="travel-hint mt-1">
             {{ data.policy.smart ? `今日已用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
-            <template v-if="!data.policy.smart">
-              · {{ data.policy.dailyGold ? `缺粮时每天最多补给 ${amount(data.policy.dailyGold)} 金币` : '仅使用已有行囊' }}
+            <template v-if="data.policy.smart">
+              · {{ data.policy.dailyGold ? `今日自动补给剩余 ${amount(goldRemaining)} 金币` : '仅使用已有行囊' }}
             </template>
             · 不花钻石
           </p>
@@ -703,10 +710,18 @@ defineExpose({ refresh, busy })
               </label>
             </div>
             <p v-if="food" class="travel-hint mt-2">
-              约 {{ count * 4 }} 小时 · {{ toyId === 70110000 ? '携带绣花探索熊猫基地' : `优先探索${food.destination}` }}
+              估计约 {{ count * 4 }} 小时，实际时长以游戏行程为准。{{ toyId === 70110000 ? '携带绣花探索熊猫基地' : `优先探索${food.destination}` }}
             </p>
             <p v-if="food && food.count < count" class="mt-1 text-xs text-amber-700 dark:text-amber-300">
               行囊食物不足，请更换或补充食物。
+            </p>
+            <p v-if="food?.order" class="travel-hint mt-2">
+              {{ purchaseLimit(food.order.remaining) }}。手动购买独立于每日自动补给额度。
+              <span v-if="count > food.order.remaining">所选份数超过限购。</span>
+              <span v-else-if="!state.canBuy">正在核对行囊或上一笔操作。</span>
+            </p>
+            <p v-else-if="food?.unlocked" class="travel-hint mt-2">
+              当前没有可购买的金币报价。
             </p>
             <div class="mt-3 flex flex-wrap items-center gap-2">
               <BaseButton :disabled="busy || !startReady" @click="confirmAction('start')">
@@ -732,7 +747,8 @@ defineExpose({ refresh, busy })
             </div>
           </div>
         </div>
-        <div v-if="state.recent && (message !== state.recent.message || state.recent.rewards?.length)" class="travel-hint border-t border-slate-100 pt-3 dark:border-slate-700">
+        <div v-if="state.recent && (state.recent.source || message !== state.recent.message || state.recent.rewards?.length)" class="travel-hint border-t border-slate-100 pt-3 dark:border-slate-700">
+          <span v-if="state.recent.source">{{ state.recent.source === 'auto' ? '自动' : '手动' }} · </span>
           {{ state.recent.message }} <strong>{{ rewardText(state.recent.rewards) }}</strong>
         </div>
       </div>
@@ -798,13 +814,20 @@ defineExpose({ refresh, busy })
               优先探索新城市，补齐明信片
             </p>
             <p class="travel-hint">
-              结合宠物特长、休息时间和库存安排下一趟。先用已有物品，食物用完再按需补一份。保留守卫犬，自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
+              结合宠物特长、休息时间和库存安排下一趟。行囊空时先补一份，同游按有效邀请补足缺量。保留守卫犬，自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
             </p>
           </div>
-          <label>每日补给上限（金币）
-            <input v-model.number="policy.dailyGold" type="number" inputmode="numeric" min="0" max="1000000" step="1000">
-            <span class="travel-hint">填 0 仅用库存 · 北京时间零点重置</span>
-          </label>
+          <div class="space-y-2">
+            <label>每日补给上限（金币）
+              <input v-model.number="policy.dailyGold" type="number" inputmode="numeric" min="0" max="1000000" step="1">
+              <span class="travel-hint">填 0 仅用库存 · 北京时间零点重置</span>
+            </label>
+            <div class="flex flex-wrap gap-2" aria-label="补给额度快捷选择">
+              <button v-for="cap in goldPresets" :key="cap" type="button" :aria-pressed="policy.dailyGold === cap" class="rounded-lg border border-slate-300 px-2 py-1 text-xs dark:border-slate-600" @click="policy.dailyGold = cap">
+                {{ cap ? amount(cap) : '仅用库存' }}
+              </button>
+            </div>
+          </div>
         </div>
         <div v-else class="flex flex-wrap gap-x-8 gap-y-3">
           <BaseSwitch v-model="policy.autoRewards" label="自动领取图册奖励与已解锁的纪行奖励" />
@@ -850,7 +873,7 @@ defineExpose({ refresh, busy })
             <BaseSwitch v-for="item in controls" :key="item.key" v-model="policy[item.key]" :label="item.label" />
           </div>
           <p class="travel-hint">
-            只在好友免打扰时段外联系，每趟最多自动邀请一位。接受邀请会用现有行囊直接出发。单独开启接受邀请时，没有合适邀请就留在家里。赠卡至少保留一张，求卡只选有多余卡的好友。
+            每趟最多自动邀请一位。指定好友可在新行程再次邀请。单独开启接受邀请时只用库存，没有合适邀请就留在家里。赠卡至少保留一张，求卡只选有多余卡的好友。
           </p>
           <div class="grid gap-2 rounded-xl bg-slate-50 p-3 dark:bg-slate-800">
             <label v-for="row in contactFilters" :key="row.key" class="flex items-center gap-2">

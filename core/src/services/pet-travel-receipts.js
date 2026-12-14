@@ -2,7 +2,7 @@
 
 const { items } = require('./pet-travel-model');
 const progress = require('./pet-travel-progress');
-const { saveResult } = require('./pet-travel-events');
+const { saveResult, logPartyStatus } = require('./pet-travel-events');
 
 const labels = { initial: '初始行囊', letter: '旅途来信', settle: '归家结算', start: '出发', buy: '购买食物',
   album: '图册奖励', pass: '纪行奖励' };
@@ -142,7 +142,7 @@ function reconcile(ctx, state, direct) {
   let changed = false;
   let resolved = false;
   const purchase = record.replenishment;
-  if (purchase && (stock(state, purchase.food) > purchase.before || state.start > purchase.at)) {
+  if (purchase && (stock(state, purchase.food) >= purchase.before + (purchase.count || 1) || state.start > purchase.at)) {
     delete record.replenishment;
     changed = true;
   }
@@ -164,7 +164,11 @@ function reconcile(ctx, state, direct) {
     if (!result) continue;
     delete record.holds[key];
     record.seq++;
-    record.recent = { rewards: result.rewards || [], message: result.message, at: state.now };
+    record.recent = { rewards: result.rewards || [], message: result.message, at: state.now, source: hold.source };
+    if (key === 'start' && hold.partner) {
+      record.joinResult = { message: result.message, source: hold.source };
+      logPartyStatus(hold.source, result.message);
+    }
     if (result.action) {
       const source = key === 'initial' || key === 'start' ? hold : undefined;
       saveResult(ctx, result.action, { source });
@@ -179,7 +183,8 @@ function reconcile(ctx, state, direct) {
     const checks = [
       reconsider(record, state, 'stoppedInitial', 1800, state.starter && state.stage === 'home'
         && initialStock(state) === record.stoppedInitial?.total),
-      reconsider(record, state, 'replenishment', 86400, record.replenishment?.automatic && home && !hasFood),
+      reconsider(record, state, 'replenishment', 86400, record.replenishment?.automatic && home
+        && stock(state, record.replenishment.food) === record.replenishment.before),
       reconsider(record, state, 'stoppedStart', 6 * 3600, home && hasFood),
       reconsider(record, state, 'stoppedTrip', 1800, state.hasSettlement && state.settlementKey === record.stoppedTrip?.key),
     ];

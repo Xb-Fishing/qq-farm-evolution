@@ -432,6 +432,16 @@ watch(status, (snapshot) => {
   updateWatchlist(connected.value && Array.isArray(snapshot?.watchlistRipe) ? snapshot.watchlistRipe : [])
 }, { immediate: true })
 
+function friendActivityLabel(message: string, meta?: { event?: string, friendGid?: unknown }) {
+  if (meta?.event !== 'friend_activity_evidence')
+    return message
+  const id = meta.friendGid
+  if (typeof id === 'number' ? !Number.isSafeInteger(id) || id <= 0 : typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id))
+    return message
+  const label = `GID:${id}`
+  return new RegExp(`${label}(?![0-9])`).test(message) ? message : `${message} · ${label}`
+}
+
 function getLogTagClass(tag: string) {
   if (tag === '错误')
     return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300'
@@ -912,7 +922,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
                 <span class="mr-2 rounded px-1.5 py-0.5 text-xs font-bold" :class="getLogTagClass(log.tag)">{{ log.tag }}</span>
                 <span v-if="log.meta?.event" class="mr-2 rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-500 dark:bg-blue-900/20 dark:text-blue-400">{{ getEventLabel(log.meta.event) }}</span>
                 <span v-if="log.meta?.automationCategory && AUTOMATION_CATEGORY_LABELS[log.meta.automationCategory] !== log.tag" class="mr-2 text-xs text-violet-500">{{ AUTOMATION_CATEGORY_LABELS[log.meta.automationCategory] || '' }}</span>
-                <span :class="getLogMsgClass(log.tag)">{{ log.msg }}</span>
+                <span :class="getLogMsgClass(log.tag)">{{ friendActivityLabel(log.msg, log.meta) }}</span>
               </div>
             </div>
           </div>

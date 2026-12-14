@@ -7,6 +7,8 @@ export interface TravelOffer {
   name: string
   count: number
   available: boolean
+  reason?: string
+  supply?: string
   ends: number
   ref: string
 }
@@ -26,6 +28,11 @@ export interface TravelPartyState {
   pending: boolean
   failed: boolean
   until: number
+  source?: 'auto' | 'manual'
+  retryAt?: number
+  reason?: string
+  result?: { message: string, source?: 'auto' | 'manual' }
+  joinResult?: { message: string, source?: 'auto' | 'manual' }
 }
 const props = defineProps<{
   info: TravelPartyState
@@ -73,6 +80,20 @@ const headline = computed(() => {
         设置自动同游
       </BaseButton>
     </header>
+    <div v-if="info.result || info.joinResult || info.reason || info.source" class="text-xs space-y-1" aria-live="polite">
+      <p v-if="info.result">
+        <span v-if="info.result.source">{{ info.result.source === 'auto' ? '自动' : '手动' }} · </span>{{ info.result.message }}
+      </p>
+      <p v-else-if="info.source">
+        {{ info.source === 'auto' ? '自动邀请' : '手动邀请' }}
+      </p>
+      <p v-if="info.reason && info.reason !== info.result?.message">
+        {{ info.reason }}<span v-if="info.retryAt && info.retryAt < info.until && info.retryAt > now"> · {{ formatDuration(info.retryAt - now) }}后重查</span>
+      </p>
+      <p v-if="info.joinResult">
+        <span v-if="info.joinResult.source">{{ info.joinResult.source === 'auto' ? '自动' : '手动' }} · </span>{{ info.joinResult.message }}
+      </p>
+    </div>
     <template v-if="!info.quiet">
       <section aria-label="收到的邀请">
         <h3 class="mb-2 font-bold">
@@ -93,7 +114,8 @@ const headline = computed(() => {
               食物 × {{ offer.count }} · {{ offer.ends > now + 15 ? `剩余 ${formatDuration(offer.ends - now)}` : '已到截止时间' }}
             </p>
             <p v-if="!offer.available" class="mt-1 text-xs">
-              需要空闲宠物、足量食物并完成上一趟行程。
+              {{ offer.reason || '需要空闲宠物、足量食物并完成上一趟行程。' }}
+              <span v-if="offer.supply"> · {{ offer.supply }}</span>
             </p>
           </div>
           <BaseButton :disabled="busy || !offer.available || offer.ends <= now + 15" @click="emit('join', offer)">

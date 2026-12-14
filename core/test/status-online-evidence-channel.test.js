@@ -120,3 +120,22 @@ test('日志展示开启时原有行为保留：证据既分发也进展示数�
   assert.equal(h.statusStore.logs[0].meta.event, 'friend_activity_evidence');
   off();
 });
+
+test('activity labels distinguish names using only the authorized log metadata', () => {
+  const source = fs.readFileSync(path.join(root, 'web/src/views/Dashboard.vue'), 'utf8');
+  const { descriptor } = require(path.join(root, 'web/node_modules/vue/compiler-sfc')).parse(source);
+  const setup = ts.createSourceFile('dashboard.ts', descriptor.scriptSetup.content, ts.ScriptTarget.ESNext, true);
+  const label = setup.statements.find(node => ts.isFunctionDeclaration(node) && node.name.text === 'friendActivityLabel');
+  const code = ts.transpileModule(label.getText(setup), { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText;
+  const friendActivityLabel = vm.compileFunction(`${code}\nreturn friendActivityLabel;`)();
+  const h = harness();
+  h.statusStore.__handleRealtimeLogForTests(evidencePayload('account-a', 501));
+  const meta = h.statusStore.logs[0].meta;
+  assert.equal(friendActivityLabel('同名', meta), '同名 · GID:501');
+  assert.equal(friendActivityLabel('同名', { ...meta, friendGid: '502' }), '同名 · GID:502');
+  assert.equal(friendActivityLabel('GID:5012', meta), 'GID:5012 · GID:501');
+  assert.equal(friendActivityLabel('GID:501（在家）', meta), 'GID:501（在家）');
+  assert.equal(friendActivityLabel('同名', { ...meta, event: 'other' }), '同名');
+  for (const friendGid of [null, undefined, 0, 'x', 1.2, 1e20])
+    assert.equal(friendActivityLabel('同名', { ...meta, friendGid }), '同名');
+});

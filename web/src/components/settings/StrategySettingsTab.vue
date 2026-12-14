@@ -169,6 +169,9 @@ function clearSeedSkip() {
       </div>
 
       <div v-if="settings.plantingStrategy === 'bag_priority'" class="space-y-3">
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          下方优先列表中的单格种子按顺序先种在空闲蓝晶地，再用其他空地。保留四格区域，缺种时按原策略补种，不固定地块。
+        </p>
         <BaseSelect
           v-model="settings.bagSeedFallbackStrategy"
           label="第二优先策略"

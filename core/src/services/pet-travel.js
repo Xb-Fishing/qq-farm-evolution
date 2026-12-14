@@ -6,7 +6,7 @@ const { strictServerBusinessError } = require('./operation-error-meta');
 const { smartPlan } = require('./pet-travel-planner');
 const { labels, reconcile, initialStock, stock } = require('./pet-travel-receipts');
 const progress = require('./pet-travel-progress');
-const { rememberReply, restoreEvents } = require('./pet-travel-events');
+const { rememberReply, restoreEvents, logPartyStatus } = require('./pet-travel-events');
 const model = require('./pet-travel-model');
 
 const cards = require('./pet-travel-cards');
@@ -31,6 +31,7 @@ const schema = {
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
     day: '', spent: 0, progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] } }),
   validate: r => validPolicy(r.policy) && isInt(r.seq) && r.holds && !Array.isArray(r.holds)
+    && social.validJoinRejections(r.joinRejections)
     && typeof r.day === 'string' && isInt(r.spent) && r.progress?.checked && Array.isArray(r.seenLetters)
     && Array.isArray(r.finished?.album) && Array.isArray(r.finished?.pass) && r.blocked && typeof r.blocked === 'object'
     && (!r.finished.bonus || (Array.isArray(r.finished.bonus) && r.finished.bonus.every(id => isInt(id, 1, 200))))
@@ -70,6 +71,14 @@ function view(ctx, state, gold) {
     result.reviews.push('同游邀请');
     result.checkAt = record.sentInvite.checkAt;
   }
+  if (result.social.retryAt && result.social.retryAt < result.social.until)
+    result.checkAt = Math.min(result.checkAt || Infinity, result.social.retryAt);
+  // The first post-write check can be earlier than the shared departure delay.
+  // Keep its absolute deadline instead of falling back to the idle interval.
+  const departure = record.blocked.start;
+  if (canStart && departure?.joinRejected && departure.until > state.now
+    && (record.policy.autoJoin || record.policy.autoDepart || record.policy.smart))
+    result.checkAt = Math.min(result.checkAt || Infinity, departure.until);
   result.reviews.push(...Object.values(record.cards.holds).map(h => cardLedger.label(h.key)));
   const nextCard = cardLedger.due(ctx);
   if (nextCard && (!result.checkAt || result.checkAt > nextCard)) result.checkAt = nextCard;
@@ -78,6 +87,8 @@ function view(ctx, state, gold) {
     canClaim: result.canClaim && ready('letter'), canSettle: result.canSettle && ready('settle') }, gold);
   const immediate = ['initial', 'letter', 'settle'].includes(next.action);
   result.plan = immediate || state.starter ? next : progress.propose(record, state.now) || next;
+  if (record.policy.smart && record.policy.autoJoin && record.replenishment && result.plan.action === 'start')
+    result.plan = { reason: '正在核对补给到账数量，确认后重新匹配同游邀请' };
   if (result.plan.action && !ready(result.plan.action)) result.plan = { reason: '操作条件暂未满足，稍后自动重查' };
   if (result.plan.action === 'start' && record.stoppedStart?.key === tripTarget(state))
     result.plan = { reason: '上次出发未收到新行程，稍后核实宠物和行囊再安排' };
@@ -127,7 +138,7 @@ function planFor(input, panel, state, gold) {
     return { method: 'ClaimSettle', hold: { ...hold, key: state.settlementKey } };
   if (input.action === 'buy' && panel.canBuy) {
     const food = state.foods.find(row => row.id === input.foodId);
-    if (!food?.order || !isInt(input.count, 1, Math.min(food.order.remaining, 9)) || input.cost !== input.count * food.order.price)
+    if (!food?.unlocked || !food.order || !isInt(input.count, 1, Math.min(food.order.remaining, 9)) || input.cost !== input.count * food.order.price)
       throw new Error('食物数量、价格或解锁条件已变化，请重新核对');
     const balance = gold();
     if (!balance.known || BigInt(balance.amount) < BigInt(input.cost)) throw new Error('金币不足或无法读取余额');
@@ -152,6 +163,7 @@ function configure(ctx, request) {
   policy.autoRewards = input.autoRewards === true;
   if (policy.smart) Object.assign(policy, { autoClaim: true, autoDepart: true });
   delete record.inviteAfter;
+  delete record.inviteRetry;
   delete record.joinAfter;
   record.cards.nextAt = 0;
   ctx.update(request, policy);
@@ -184,6 +196,7 @@ function createPetTravel(deps = {}) {
     ctx.bag = deps.bag;
     const day = dayOf(ctx.now());
     if (record.day > day) throw new Error('服务器时间正在校准，请稍后重试');
+    if (command === 'tick') social.pruneJoinRejections(ctx);
     if (record.day !== day) {
       record.day = day;
       record.spent = 0;
@@ -245,7 +258,7 @@ function createPetTravel(deps = {}) {
       await progress.sync(ctx, state.now, mode, state.starter);
       state.now = Math.floor(ctx.now() / 1000);
     }
-    if (command === 'friends') return social.panel(ctx, state, view(ctx, state, gold).canStart);
+    if (command === 'friends') return social.panel(ctx, state, view(ctx, state, gold), gold);
     const checkedCard = await cardLedger.reconcile(ctx);
     const checkedInvite = await social.reconcile(ctx, state);
     const resolved = reconcile(ctx, state) || checkedInvite || checkedCard || record.seq !== beforeSync;
@@ -267,22 +280,63 @@ function createPetTravel(deps = {}) {
         return state;
       });
       const outcome = await send();
-      if (outcome) return { ...payload(), ...outcome };
+      if (outcome) {
+        if (!auto && !outcome.attempted) logPartyStatus('manual', outcome.message);
+        return { ...payload(), ...outcome };
+      }
     }
     let partner;
+    let joinPurchase = false;
+    let rechecked = false;
     const joining = !auto && input.action === 'start' && input.partner !== undefined;
     const flexible = auto && (record.policy.smart || !record.policy.autoDepart);
+    const joinPlan = offer => {
+      const canBuy = record.policy.smart && panel.canBuy && !(record.blocked.buy?.until > state.now)
+        && dayOf(ctx.now() + 30000) === day;
+      return smartPlan(record, { ...panel, canBuy }, gold, offer.count);
+    };
     const canPack = flexible ? panel.dogs.some(d => d.state === 'idle') && panel.foods.some(f => f.unlocked && f.count > 0)
       : input?.action === 'start';
     if (joining || (auto && !urgent && canPack && record.policy.autoJoin && panel.canStart
+      && !record.replenishment && !(record.blocked.start?.until > state.now)
+      && record.policy.joinList?.length !== 0 && social.canAttemptAutoJoin(ctx)
       && record.stoppedStart?.key !== tripTarget(state) && !(record.joinAfter > state.now))) {
       const selection = flexible ? {} : auto ? record.policy : input;
       if (joining && (typeof input.partner !== 'string' || !input.partner)) throw new Error('请选择当前的同游邀请');
       partner = auto
-        ? await access.optional(ctx, () => social.selectPartner(ctx, state, selection))
-        : await social.selectPartner(ctx, state, selection, input.partner);
+        ? await access.optional(ctx, () => social.selectPartner(ctx, state, selection, {
+          automatic: true, eligible: flexible ? offer => ['start', 'buy'].includes(joinPlan(offer).action) : undefined,
+        }))
+        : await social.selectPartner(ctx, state, selection, { selectedRef: input.partner });
       if (!partner && joining) throw new Error('邀请过期、好友状态或所需食物已变化，请重新选择');
-      if (partner && auto) input = { action: 'start' };
+      if (partner && auto) {
+        const needsSupply = flexible && joinPlan(partner).action === 'buy';
+        if (needsSupply) {
+          // Purchase only for the same invitation after an independent read.
+          const ends = partner.ends;
+          partner = await access.optional(ctx, () => social.selectPartner(ctx, state, selection, {
+            selectedRef: partner.ref, automatic: true, eligible: () => true,
+          }));
+          if (partner) partner.ends = Math.min(ends, partner.ends);
+        }
+        state = await fetchState(ctx, true);
+        panel = view(ctx, state, gold);
+        rechecked = true;
+        const eligible = partner && panel.canStart && social.live(ctx, partner) && social.matchesAutoJoin(ctx, partner)
+          && record.stoppedStart?.key !== tripTarget(state);
+        const choice = eligible ? flexible ? joinPlan(partner) : chooseAuto(record, panel) : null;
+        if (choice?.action === 'buy' && needsSupply) {
+          joinPurchase = true;
+          input = choice;
+        } else if (choice?.action === 'buy') {
+          return { ...payload(), changed: true, message: '行囊库存已变化，下一轮重新核对同游补给' };
+        } else if (choice?.action === 'start' && choice.count === partner.count) {
+          input = choice;
+        } else {
+          partner = null;
+          input = chooseAuto(record, panel);
+        }
+      }
       if (!partner && auto) {
         record.joinAfter = state.now + 120;
         ctx.save();
@@ -299,17 +353,13 @@ function createPetTravel(deps = {}) {
     const seasonal = progress.isReward(key);
     if (seasonal && !auto && Object.keys(input).some(k => !['stamp', 'action'].includes(k)))
       throw new Error('请使用当前页面的免费领奖入口');
-    if (partner || (auto && (key === 'buy' || key === 'start'))) {
+    if (!rechecked && (partner || (auto && (key === 'buy' || key === 'start')))) {
       // The map, album and season may have taken time to load. Recheck the actual
       // bag, offer and guard immediately before spending or dispatching a pet.
       state = await fetchState(ctx, true);
       panel = view(ctx, state, gold);
       if (!auto && input.stamp !== panel.stamp) throw Object.assign(new Error('行程或行囊已变化，请刷新邀请'), { code: 'TRAVEL_STALE' });
-      if (partner && flexible) {
-        const foods = panel.foods.filter(food => food.count >= partner.count);
-        const choice = smartPlan(record, { ...panel, foods, canBuy: false }, gold);
-        input = { ...choice, count: partner.count };
-      } else if (auto) input = chooseAuto(record, panel);
+      if (auto) input = chooseAuto(record, panel);
       if (input?.action !== key) return { ...payload(), changed: true };
     }
     const plan = seasonal && !(key === 'album' && state.starter)
@@ -319,12 +369,16 @@ function createPetTravel(deps = {}) {
       return { ...payload(), changed: true, failed: true, message: '领取条件已变化或暂时无法核实，本次未提交' };
     }
     if (key === 'buy') {
-      if (auto && (!record.policy.smart || input.count !== 1 || input.cost > record.policy.dailyGold - record.spent
+      if (auto && (!record.policy.smart || (!joinPurchase && input.count !== 1)
+        || (joinPurchase && (!social.live(ctx, partner) || !social.matchesAutoJoin(ctx, partner)
+          || plan.hold.before + input.count !== partner.count))
+        || input.cost > record.policy.dailyGold - record.spent
         || dayOf(ctx.now() + 30000) !== day)) return payload();
       if (auto) record.spent += input.cost;
-      record.replenishment = { automatic: auto, food: input.foodId, before: plan.hold.before, at: state.now };
+      record.replenishment = { automatic: auto, food: input.foodId, before: plan.hold.before, count: input.count, at: state.now };
     }
-    if (partner) social.attach(ctx, plan, partner);
+    if (partner && !joinPurchase) social.attach(ctx, plan, partner);
+    if (key === 'start' || key === 'buy') plan.hold.source = auto ? 'auto' : 'manual';
     record.holds[key] = plan.hold;
     record.seq++;
     const { reply, rejected, unsent } = await ctx.write(plan.method, plan.payload);
@@ -334,12 +388,22 @@ function createPetTravel(deps = {}) {
         if (auto) record.spent -= input.cost;
         delete record.replenishment;
       }
-      if (rejected) record.blocked[key] = { until: state.now + 1800 };
+      const joinRejected = rejected && auto && key === 'start' && partner;
+      if (joinRejected) {
+        const now = access.seconds(ctx);
+        social.rejectAutoJoin(ctx, partner, now);
+        record.blocked.start = { until: now + 60, joinRejected: true };
+      } else if (rejected) record.blocked[key] = { until: state.now + 1800 };
       const noSettlement = key === 'settle' && rejected === 1049013;
       if (noSettlement) record.settled = state.settlementKey;
       const message = noSettlement ? '当前行程已无可领结算'
+        : joinRejected ? `自动同游被拒绝（${rejected}），暂停该邀请，稍后按原设置重新安排行程`
         : unsent ? '农场正在忙，本次未提交' : `暂时无法${labels[key]}（${rejected}），稍后重查`;
-      record.recent = { at: state.now, message, rewards: [] };
+      record.recent = { at: state.now, message, rewards: [], source: plan.hold.source };
+      if (plan.hold.partner) {
+        record.joinResult = { message, source: plan.hold.source };
+        logPartyStatus(plan.hold.source, message);
+      }
       ctx.save();
       return { ...payload(), message, attempted: true, failed: !noSettlement };
     }

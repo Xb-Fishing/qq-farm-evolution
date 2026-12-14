@@ -94,12 +94,12 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         assert.equal(request.reason, 2);
         f.friendVisits.push(request.host_gid);
         reply = { basic: { gid: request.host_gid, name: '测试好友' }, is_tourist: f.tourist === true,
-          homestead_cells: { facilities: f.friendFacilityIds.map(instance_id => ({ instance_id })) } };
+          homestead_cells: { facilities: f.friendFacilityIds.map(instance_id => ({ instance_id, ...f.friendFacility })) } };
       } else if (method === 'GetRanchDetail') {
         assert.ok(f.friendHosts.includes(request.host_gid));
         reply = { ranches: f.friendRanches };
       } else if (method === 'GetRanchOpTimes') {
-        reply = { ops: [{ op_id: '11009', times_limit: '2', used_times: '0', remaining_times: '2' }] };
+        reply = { ops: f.opTimes || [{ op_id: '11009', times_limit: '2', used_times: '0', remaining_times: '2' }] };
       } else if (method === 'LeaveHomestead') {
         assert.ok(f.friendHosts.includes(request.host_gid));
         reply = {};
@@ -108,7 +108,12 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         if (f.rejectUnsent) throw Object.assign(new Error('synthetic budget rejection'), { isGovernedRejection: true });
         beforeWrite?.(); writes++;
         if (failure) throw decode(encode(Object.assign(new Error('synthetic timeout'), { code: 'LOCAL_REQUEST_TIMEOUT' })));
-        if (method === 'ClientReportProgress') {
+        if (method === 'PutHazard') {
+          assert.deepEqual(request, { host_gid: '73', ranch_inst_id: '51', count: '1', op_id: '11003' });
+          const hazard = { hazard_id: '37', owner: String(gid), hazard_type: 1 };
+          f.friendRanches[0].hazards.push(hazard);
+          reply = { actual_count: '1', remaining_times: '1', hazards: [hazard], rewards: [] };
+        } else if (method === 'ClientReportProgress') {
           assert.deepEqual(request, { task_id: '300008', progress: '1' });
           f.tasks.find(task => task.id === request.task_id).progress = request.progress;
           reply = { task_info: { growth_tasks: f.tasks } };
@@ -3741,4 +3746,101 @@ test('保存失败清理临时文件且保留可继续使用的原有操作记�
   assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith(`${path.basename(f.file)  }.`)), []);
   assert.equal((await f.service.cancel(quote)).ok, true);
   assert.equal(f.writes, 0);
+});
+
+async function mosquitoFixture(extra = {}) {
+  const f = fixture();
+  f.friendRoster.push({ gid: '72' }, { gid: '73' });
+  f.friendFacility = { facility_id: 6001003, module_type: 6, state: 1 };
+  f.friendRanches.push({ ranch_inst_id: '51', husbandry_type: 1, hazards: [] });
+  f.opTimes = [{ op_id: '11003', times_limit: '3', used_times: '1', remaining_times: '2' }];
+  await setOnlyAutomation(f, { friendMosquito: true, mosquitoTarget: '73', mosquitoDailyLimit: 1, ...extra });
+  return f;
+}
+
+test('ranch mischief requires an explicit target and daily budget and uses the existing help opportunity', async () => {
+  const blank = fixture();
+  assert.equal((await blank.service.getAutomation()).data.policy.friendMosquito, false);
+  for (const bad of [{}, { mosquitoTarget: '73' }, { mosquitoTarget: '73', mosquitoDailyLimit: 4 },
+    { mosquitoTarget: '0', mosquitoDailyLimit: 1 }]) {
+    assert.equal((await blank.service.setAutomation({ enabled: true, friendMosquito: true, ...bad })).ok, false);
+  }
+  const f = await mosquitoFixture();
+  assert.equal(f.service.schedule().help, true);
+  f.friendQuiet = true;
+  await f.service.automate('help');
+  f.friendQuiet = false;
+  f.blockedFriends.push('73');
+  await f.service.automate('help');
+  assert.deepEqual(f.friendVisits, []);
+  f.blockedFriends.length = 0;
+  f.realScene = true;
+  const result = await f.service.automate('help');
+  assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+  assert.deepEqual(f.friendVisits, ['73']);
+  assert.equal(f.calls.filter(x => x === 'GetRanchDetail').length, 2);
+  assert.equal(f.scene.snapshot().scene, 1);
+  await f.make().automate('help');
+  assert.equal(f.writes, 1);
+  f.advance(86400000);
+  f.friendRanches[0].hazards = [];
+  await f.make().automate('help');
+  assert.equal(f.writes, 2);
+});
+
+test('mosquito automation stops on revocation, unavailable quota and unknown receipt without blocking own harvest', async () => {
+  for (const reason of ['quiet', 'quota', 'missing', 'disabled']) {
+    const f = await mosquitoFixture();
+    if (reason === 'missing') f.friendRoster.pop();
+    if (reason === 'quota') f.opTimes[0].remaining_times = '0';
+    if (reason === 'disabled') await setOnlyAutomation(f, { friendMosquito: false });
+    if (reason === 'quiet') f.onRead = method => { if (method === 'GetRanchOpTimes') f.friendQuiet = true; };
+    await f.service.automate('help');
+    assert.equal(f.writes, 0, reason);
+  }
+  const f = await mosquitoFixture({ harvest: true, mosquitoDailyLimit: 2 });
+  f.timeout();
+  assert.equal((await f.service.automate('help')).data?.outcome, 'unknown');
+  f.timeout(false);
+  const restored = f.make();
+  f.advance(600000);
+  await restored.automate('help');
+  assert.equal(f.writes, 1);
+  assert.equal((await restored.automate('farm')).data?.action, 'harvest');
+});
+
+test('mosquito quota is refunded only before send and a later matching observation can release a durable hold', async () => {
+  const f = await mosquitoFixture();
+  f.rejectUnsent = true;
+  assert.equal((await f.service.automate('help')).data?.outcome, 'not_sent');
+  assert.equal((await f.service.getAutomation()).data.mosquitoPending, false);
+  f.rejectUnsent = false;
+  f.timeout();
+  assert.equal((await f.make().automate('help')).data?.outcome, 'unknown');
+  f.timeout(false);
+  const restored = f.make();
+  const hazard = { hazard_id: '37', owner: '43', hazard_type: 1 };
+  f.friendRanches[0].hazards.push(hazard);
+  assert.equal((await restored.getFriend('73')).ok, true);
+  assert.equal((await restored.getAutomation()).data.mosquitoPending, true);
+  hazard.owner = '42';
+  assert.equal((await restored.getFriend('73')).ok, true);
+  const { data } = await restored.getAutomation();
+  assert.equal(data.mosquitoPending, false);
+  assert.equal(data.usage.mosquito, '1');
+  await restored.automate('help');
+  assert.equal(f.writes, 1);
+});
+
+test('mosquito attempts yield the next help opportunity to cleaning even after cooldown', async () => {
+  const f = await mosquitoFixture({ friendClean: true, mosquitoDailyLimit: 2 });
+  f.friendRoster[1] = flaggedFriend('73');
+  await f.service.automate('help');
+  f.advance(601000);
+  f.friendRoster[1] = flaggedFriend('73');
+  f.friendRanches[0].hazards = [{ hazard_id: '41', owner: '43', hazard_type: 1 }];
+  f.opTimes.push({ op_id: '11009', times_limit: '2', used_times: '0', remaining_times: '2' });
+  const next = await f.service.automate('help');
+  assert.equal(next.data?.action, 'cleanFriend', JSON.stringify(next));
+  assert.equal(f.calls.filter(method => method === 'PutHazard').length, 1);
 });
