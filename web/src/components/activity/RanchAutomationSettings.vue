@@ -35,6 +35,17 @@ const cubChoices = computed(() => {
 const selectedCub = computed(() => cubChoices.value.find(row => row.id === draft.value.cubId))
 const rooms = computed(() => (props.state?.facilities || []).filter((row: any) =>
   row.active && row.ranch && (!selectedCub.value || row.ranch.husbandryType === selectedCub.value.type)))
+const upgradeFacilities = computed(() => (props.state?.facilities || []).filter((row: any) =>
+  row.active && [6, 7, 8].includes(row.moduleType) && Number.isInteger(row.maxLevel)))
+const upgradeFacility = computed(() => upgradeFacilities.value.find((row: any) => row.id === draft.value.upgradeFacilityId))
+const upgradeLevels = computed(() => {
+  const facility = upgradeFacility.value
+  if (!facility)
+    return []
+  const first = Math.max(2, Math.min(facility.level + 1, draft.value.upgradeTargetLevel || facility.level + 1))
+  return Array.from({ length: Math.max(0, facility.maxLevel - first + 1) }, (_, offset) => first + offset)
+})
+const upgradePending = computed(() => props.state?.upgradePending ?? props.automation?.upgradePending)
 const catalogue = computed(() => props.shops[draft.value.shopId]?.goods)
 const goods = computed(() => (catalogue.value || []).filter((row: any) => row.available && row.price))
 const selectedGood = computed(() => goods.value.find((row: any) => row.id === draft.value.goodsId))
@@ -335,6 +346,43 @@ const routineActions = [
           </div>
         </details>
       </div>
+
+      <section class="automation-card" aria-label="设施自动升级">
+        <label class="automation-control automation-card-toggle">
+          <input v-model="draft.upgradeEnabled" class="automation-switch" type="checkbox" role="switch">
+          <span>设施自动升级</span>
+        </label>
+        <div v-if="draft.upgradeEnabled" class="automation-config-grid">
+          <label class="automation-field"><span>已建设施</span>
+            <select v-model="draft.upgradeFacilityId" required @change="draft.upgradeTargetLevel = 0">
+              <option value="">选择窝、棚或牧草机</option>
+              <option v-if="draft.upgradeFacilityId && !upgradeFacility" :value="draft.upgradeFacilityId">已保存的设施（当前不可用）</option>
+              <option v-for="facility in upgradeFacilities" :key="facility.id" :value="facility.id">
+                {{ facility.name }} Lv.{{ facility.level }} · #{{ facility.id }}
+              </option>
+            </select>
+          </label>
+          <label class="automation-field"><span>目标等级</span>
+            <select v-model.number="draft.upgradeTargetLevel" required>
+              <option value="">选择目标等级</option>
+              <option v-if="!upgradeFacility && draft.upgradeTargetLevel" :value="draft.upgradeTargetLevel">Lv.{{ draft.upgradeTargetLevel }}</option>
+              <option v-for="level in upgradeLevels" :key="level" :value="level">Lv.{{ level }}</option>
+            </select>
+          </label>
+          <label class="automation-field"><span>每日升级金券上限</span>
+            <input v-model.number="draft.upgradeDailyLimit" type="number" min="1" max="1000000000" required>
+          </label>
+          <label class="automation-field"><span>金券保留量</span>
+            <input v-model.number="draft.upgradeReserve" type="number" min="0" max="1000000000" required>
+          </label>
+        </div>
+        <p v-if="draft.upgradeEnabled" class="automation-note">
+          开启牧场自动化并保存后，按实时金券报价逐级升级，到期自动完成，达到目标即停。升级额度与补栏额度分开计算。
+        </p>
+        <p v-if="upgradePending" class="automation-notice" role="status">
+          有设施升级回执待核对，程序会等待原设施的阶段变化。
+        </p>
+      </section>
 
       <p v-if="policyError" role="alert" class="automation-notice">
         {{ policyError }}

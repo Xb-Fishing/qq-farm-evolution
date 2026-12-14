@@ -7,7 +7,9 @@ const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: t
   buyEnabled: false, shopId: '5', goodsId: '', purchaseCount: 1, currencyId: '1007', currencyDailyLimit: 0, currencyReserve: 0,
   stockCoop: false, stockShed: false, buyMissingCubs: true, stockBudgetMode: 'live', eggSale: false,
   sellProducts: false, friendSteal: false, friendClean: false, mallGift: false,
-  friendMosquito: false, mosquitoTarget: '', mosquitoDailyLimit: 0 });
+  friendMosquito: false, mosquitoTarget: '', mosquitoDailyLimit: 0,
+  upgradeEnabled: false, upgradeFacilityId: '', upgradeTargetLevel: 0, upgradeDailyLimit: 0, upgradeReserve: 0 });
+const upgradeSlot = { action: 'upgrade', key: 'upgradeEnabled', upgrade: true };
 const SLOTS = [
   { action: 'harvest', key: 'harvest' }, { action: 'produce', key: 'produce' },
   { action: 'clean', key: 'clean' }, { action: 'claimTasks', key: 'tasks', view: 'tasks' },
@@ -20,7 +22,10 @@ const SLOTS = [
   { action: 'cleanFriend', key: 'friendClean', friend: true },
   { action: 'claimMallGift', key: 'mallGift', view: 'mallGift' },
   { action: 'placeMosquito', key: 'friendMosquito', friend: true },
+  upgradeSlot,
 ];
+const upgradeActions = new Set(['upgrade', 'completeUpgrade']);
+const maxUpgradeLevel = Math.max(...model.metadata.facilities.map(row => row.level));
 const STOCK_SHOP = '5';
 const STOCK_CURRENCY = '1007';
 const FEED_SHOP = '6';
@@ -53,6 +58,8 @@ function fixedConfigured(policy, action) {
 function slotEnabled(policy, slot) {
   if (!slot || !policy[slot.key]) return false;
   const { action } = slot;
+  if (slot.upgrade) return Boolean(policy.upgradeFacilityId && policy.upgradeDailyLimit
+    && policy.upgradeTargetLevel >= 2 && policy.upgradeTargetLevel <= maxUpgradeLevel);
   if (policy.smartFeed && (action === 'addGrass' || (action === 'buy' && fixedBuysFeed(policy))))
     return false;
   if (action === 'addGrass') return policy.grassDailyLimit > 0;
@@ -66,7 +73,8 @@ function actionSlot(action, index) {
 function isAutomaticActionEnabled(policy, action, index) {
   const slot = actionSlot(action, index);
   return policy.enabled && slotEnabled(policy, slot)
-    && (slot.feed ? ['addGrass', 'buy'].includes(action) : slot.type ? ['place', 'buy'].includes(action) : slot.action === action);
+    && (slot.upgrade ? upgradeActions.has(action)
+      : slot.feed ? ['addGrass', 'buy'].includes(action) : slot.type ? ['place', 'buy'].includes(action) : slot.action === action);
 }
 
 function normalizePolicy(value, { previous, fromStorage = false } = {}) {
@@ -89,6 +97,11 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
   if (result.friendMosquito && (!result.mosquitoTarget || !Number.isInteger(value.mosquitoDailyLimit)
     || result.mosquitoDailyLimit < 1 || result.mosquitoDailyLimit > 3))
     throw new Error('请指定牧场好友，并设置每天放蚊子 1 至 3 次');
+  if (result.upgradeEnabled && (!slotEnabled(result, upgradeSlot)
+    || !['upgradeTargetLevel', 'upgradeDailyLimit', 'upgradeReserve'].every(key => Number.isInteger(value[key])))) {
+    if (!fromStorage) throw new Error('请指定已建设施、目标等级、每日升级金券上限和金券保留量');
+    result.upgradeEnabled = false;
+  }
   if (result.purchaseCount < 1 || result.purchaseCount > 99)
     throw new Error('购买数量应为1至99');
   if (!['5', '6'].includes(result.shopId) || !['1007', '1002', '1005', '1008', '7002'].includes(result.currencyId))
@@ -347,6 +360,17 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
 function allowance(policy, plan, raw, usage, slot, now) {
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
+  if (currentSlot.upgrade) {
+    const candidate = inspectUpgrade(policy, model.normalizeState(raw, now)).selected;
+    if (candidate?.action !== plan.action || plan.upgradeTarget?.instanceId !== candidate.input.facilityId
+      || plan.upgradeTarget.toLevel > policy.upgradeTargetLevel || plan.count !== 1 || !raw.facilityDetail) return false;
+    if (plan.action === 'completeUpgrade') return plan.costItems.length === 0;
+    const [cost] = plan.costItems;
+    if (raw.facilityDetail.upgrade_cost?.length !== 1 || plan.costItems.length !== 1 || cost.id !== STOCK_CURRENCY) return false;
+    const count = BigInt(cost.count);
+    return count + BigInt(usage['upgrade:1007'] || 0) <= BigInt(policy.upgradeDailyLimit)
+      && BigInt(model.balance(raw.bag, STOCK_CURRENCY).available) - count >= BigInt(policy.upgradeReserve);
+  }
   if (currentSlot.key === 'eggSale') return plan.taskSale?.id === model.EGG_SALE_TASK
     && plan.costItems.every(row => row.id === model.EGG_ITEM);
   if (currentSlot.key === 'sellProducts') return plan.productSale === true && plan.costItems.length > 0;
@@ -418,9 +442,28 @@ function chooseAction(policy, state, slot, usage = {}) {
   }
   return null;
 }
+function inspectUpgrade(policy, state) {
+  const matches = state.facilities.filter(row => row.id === policy.upgradeFacilityId);
+  const [facility] = matches;
+  if (matches.length !== 1 || !facility.active) return { reason: 'facility_unconfirmed' };
+  if (!facility.maxLevel || policy.upgradeTargetLevel > facility.maxLevel) return { reason: 'upgrade_unavailable' };
+  const step = facility.upgrade;
+  if (facility.level >= policy.upgradeTargetLevel) return { reason: 'upgrade_target_reached' };
+  if (!step?.nextLevel || step.nextLevel > policy.upgradeTargetLevel) return { reason: 'upgrade_unavailable' };
+  const action = step.canComplete ? 'completeUpgrade' : step.canStart ? 'upgrade' : null;
+  return action ? { selected: { action, input: { facilityId: facility.id } } }
+    : { reason: step.status === 'in_progress' ? 'upgrade_in_progress' : 'upgrade_unavailable' };
+}
+
 function inspectAction(policy, state, slot, usage) {
   const config = SLOTS[slot];
   if (!slotEnabled(policy, config)) return {};
+  if (config.upgrade) {
+    const choice = inspectUpgrade(policy, state);
+    if (choice.selected?.action === 'upgrade' && BigInt(usage?.['upgrade:1007'] || 0) >= BigInt(policy.upgradeDailyLimit))
+      return { reason: 'upgrade_limit' };
+    return choice;
+  }
   if (config.feed) return chooseSmartFeed(policy, state);
   if (config.type) return chooseStock(policy, state, config.type, usage);
   if (config.action === 'buy') return fixedBuy(policy, state, usage);
@@ -451,4 +494,4 @@ function inspectAction(policy, state, slot, usage) {
 }
 
 module.exports = { DEFAULT_POLICY, SLOTS, STOCK_SHOP, FEED_SHOP, FEED_GOODS, targetTypes, normalizePolicy, dayKey, allowance, chooseAction,
-  chooseStock, chooseSmartFeed, inspectAction, slotEnabled, isAutomaticActionEnabled };
+  chooseStock, chooseSmartFeed, inspectAction, slotEnabled, isAutomaticActionEnabled, upgradeActions };

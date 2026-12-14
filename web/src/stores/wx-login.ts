@@ -44,11 +44,21 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   }
 
   let generation = 0
+  let cancellable = false
   const requests = new Set<AbortController>()
 
   // 重置登录状态
   function resetState() {
     generation++
+    if (cancellable && uuid.value && !wxid.value && userStore.token) {
+      // Best effort. The server also expires abandoned sessions independently.
+      void fetch('/api/proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-admin-token': userStore.token },
+        body: JSON.stringify({ action: 'cancelqr', uuid: uuid.value }),
+      }).catch(() => {})
+    }
+    cancellable = false
     farmCodeRetryable.value = false
     for (const controller of requests)
       controller.abort()
@@ -64,6 +74,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   }
 
   function invalidateSession() {
+    cancellable = false
     resetState()
     config.value = { ...defaultConfig }
   }
@@ -135,6 +146,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       const id = data?.Uuid || data?.uuid
       const image = data?.QrBase64 || data?.qrBase64
       if (typeof id === 'string' && id.trim() && typeof image === 'string' && image.trim()) {
+        cancellable = data.CanCancel === true
         uuid.value = id
         qrCode.value = image
         qrCreatedAt.value = Date.now()
@@ -172,6 +184,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     const requestGeneration = generation
     status.value = 'scanning'
     statusMessage.value = '正在检查登录状态...'
+    errorMessage.value = ''
 
     try {
       const result = await requestProxy({ action: 'checkqr', uuid: uuid.value })
@@ -200,6 +213,12 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       }
       else {
         status.value = 'error'
+        statusMessage.value = ''
+        if (result.definitive === true) {
+          qrCode.value = null
+          qrCreatedAt.value = 0
+          cancellable = false
+        }
         errorMessage.value = result.Message || result.msg || '登录检查失败'
         return { success: false }
       }
@@ -208,6 +227,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       if (requestGeneration !== generation)
         return { success: false }
       status.value = 'error'
+      statusMessage.value = ''
       errorMessage.value = `请求失败: ${e.message}`
       return { success: false }
     }

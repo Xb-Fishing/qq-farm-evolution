@@ -2,8 +2,12 @@ const fetch = require("node-fetch");
 const wxLoginAdapter = require("../services/wx-login-adapter");
 const { DEFAULT_WX_CONFIG, getGlobalWxConfig } = require("../models/store");
 
-const ACTIONS = new Set(["getqr", "checkqr", "jslogin"]);
+const ACTIONS = new Set(["getqr", "checkqr", "jslogin", "cancelqr"]);
 const LEGACY_FAILURE_MESSAGE = "兼容微信登录服务未完成操作，请重试";
+const SCAN_SESSION_TTL = 300_000;
+const MAX_SCAN_SESSIONS = 512;
+const scanText = value => typeof value === "string" && value.length <= 512 ? value.trim() : "";
+const invalidScan = () => ({ Success: false, definitive: true, Message: "扫码会话无效或已过期，请重新扫码" });
 
 function projectLegacyReply(data, action) {
   const native = data.Success === true;
@@ -88,6 +92,57 @@ async function requestLegacyProxy(config, action, payload) {
 }
 
 function registerAdminProxyRoutes({ app, logger }) {
+  const legacySessions = new Map();
+  function sameProxy(a, b) {
+    return !!b && a.url === b.url && a.appId === b.appId && a.apiKey === b.apiKey;
+  }
+  async function legacyScan(config, action, owner, sessionId, wxid, privileged) {
+    const stillAllowed = () => {
+      const settings = getGlobalWxConfig();
+      return (privileged || settings.enabled !== false) && sameProxy(config, legacyProxyConfig(settings));
+    };
+    if (action === "getqr") {
+      for (const [id, session] of legacySessions) {
+        if (session.expiresAt <= Date.now()) legacySessions.delete(id);
+      }
+      const startedAt = Date.now();
+      if (legacySessions.size >= MAX_SCAN_SESSIONS) return { Success: false, Message: "扫码会话繁忙，请稍后重试" };
+      const result = await requestLegacyProxy(config, action, {});
+      if (result.Success === false) return result;
+      const id = scanText(result.Data?.Uuid || result.data?.uuid);
+      if (!id || !stillAllowed() || startedAt + SCAN_SESSION_TTL <= Date.now()
+        || legacySessions.has(id) || legacySessions.size >= MAX_SCAN_SESSIONS) return invalidScan();
+      legacySessions.set(id, { owner, config, expiresAt: startedAt + SCAN_SESSION_TTL, identity: "", pending: false });
+      return result;
+    }
+
+    const session = legacySessions.get(sessionId);
+    const current = () => legacySessions.get(sessionId) === session && session.expiresAt > Date.now();
+    if (!session || session.owner !== owner || !current()
+      || !sameProxy(session.config, config)
+      || (action === "jslogin" && (!wxid || session.identity !== wxid))) return invalidScan();
+    if (session.pending) return { Success: false, Message: "扫码请求处理中，请稍后重试" };
+    session.pending = true;
+    try {
+      const result = await requestLegacyProxy(config, action, { uuid: sessionId, wxid });
+      if (!current() || !stillAllowed()) {
+        if (legacySessions.get(sessionId) === session) legacySessions.delete(sessionId);
+        return invalidScan();
+      }
+      if (result.definitive || (action === "jslogin" && result.Success !== false)) legacySessions.delete(sessionId);
+      else if (action === "checkqr") {
+        const identity = scanText(result.Data?.acctSectResp?.userName || result.data?.wxid);
+        if (identity && session.identity && identity !== session.identity) {
+          legacySessions.delete(sessionId);
+          return invalidScan();
+        } else if (identity) session.identity = identity;
+      }
+      return result;
+    } finally {
+      session.pending = false;
+    }
+  }
+
   app.post("/api/proxy", async (req, res) => {
     const owner = req.currentUser?.username;
     if (!owner) return res.status(401).json({ code: -1, msg: "未登录" });
@@ -100,23 +155,32 @@ function registerAdminProxyRoutes({ app, logger }) {
 
     try {
       const settings = getGlobalWxConfig();
-      if (settings.enabled === false && !["admin", "super_admin"].includes(req.currentUser.role)) {
+      const privileged = ["admin", "super_admin"].includes(req.currentUser.role);
+      if (settings.enabled === false && !privileged) {
         return res.status(403).json({ Success: false, Message: "管理员已关闭微信扫码登录" });
       }
+      const sessionId = scanText(action === "jslogin" ? body.sessionId ?? body.uuid : body.uuid);
+      const wxid = scanText(body.wxid ?? body.Wxid);
+      if ((action !== "getqr" && !sessionId) || (action === "jslogin" && !wxid)) return res.json(invalidScan());
+      // Cancel only an unconfirmed local QR owned by this panel user. Never
+      // forward cancellation or reveal whether another user's session exists.
+      if (action === "cancelqr") {
+        const current = wxLoginAdapter.getWxSessionInfo(sessionId, owner);
+        if (current && !current.confirmed) wxLoginAdapter.cancelWxSession(sessionId, owner);
+        return res.json({ Success: true });
+      }
       const config = legacyProxyConfig(settings);
-      if (config) return res.json(await requestLegacyProxy(config, action, body));
+      if (config) return res.json(await legacyScan(config, action, owner, sessionId, wxid, privileged));
 
       let data;
       if (action === "getqr") {
         data = await wxLoginAdapter.getQRCode(owner);
       } else if (action === "checkqr") {
-        data = await wxLoginAdapter.checkQR(body.uuid, owner);
+        data = await wxLoginAdapter.checkQR(sessionId, owner);
       } else {
-        data = await wxLoginAdapter.getFarmCode(body.wxid || body.Wxid, {
-          sessionId: body.sessionId || body.uuid,
-          owner,
-          accountId: body.accountId,
-        });
+        const session = wxLoginAdapter.getWxSessionInfo(sessionId, owner);
+        if (!session?.confirmed || session.openid !== wxid) return res.json(invalidScan());
+        data = await wxLoginAdapter.getFarmCode(wxid, { sessionId, owner, intentKey: "browser-scan" });
       }
       if (data?.Success === false) {
         const message = String(data.Message || "");

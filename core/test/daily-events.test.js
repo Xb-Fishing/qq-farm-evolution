@@ -11,6 +11,8 @@ const {
   buildShareableDailyEventLog,
   buildStealDailyEventLog,
   getTodayEvents,
+  readPersistedTodayEvents,
+  recordAutomationEvent,
   recordEvent,
   resetForTest,
 } = require('../src/services/daily-events');
@@ -203,4 +205,34 @@ test('账号离线时偷菜专用下载仍返回落盘记录并标注被偷数�
   assert.match(body, /离线测试好友/);
   assert.match(body, /账号离线或接口暂不可用/);
   assert.doesNotMatch(body, /offline-steal-fixture|账号未运行/);
+});
+
+test('今日事件合并两类流水，落盘重读与导出保留最近 500 条', t => {
+  resetForTest();
+  const account = 'mixed-window';
+  const base = Date.parse('2026-11-12T04:00:00Z');
+  let at = base;
+  t.mock.method(Date, 'now', () => at);
+  for (let index = 0; index < 800; index++) {
+    at = base + index;
+    if (index % 3 !== 0) recordEvent(account, 'info', 'fixture', `合成事件 ${index}`);
+    else {
+      const receipt = { at, id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}` };
+      assert.equal(recordAutomationEvent(account, 'ranch', `合成事件 ${index}`, 'info', receipt), true);
+      if (index === 798) assert.equal(recordAutomationEvent(account, 'ranch', '重复回执', 'info', receipt), true);
+    }
+  }
+  const events = getTodayEvents(account);
+  assert.equal(events.length, 500);
+  assert.deepEqual(events.map(row => row.message), Array.from({ length: 500 }, (_, index) => `合成事件 ${index + 300}`));
+  assert.deepEqual(readPersistedTodayEvents(account), events);
+  resetForTest();
+  assert.deepEqual(getTodayEvents(account), events);
+  assert.deepEqual(getTodayEvents('other-mixed-window'), []);
+  const exported = buildShareableDailyEventLog(events);
+  assert.match(exported, /合成事件 300\b/);
+  assert.match(exported, /合成事件 799\b/);
+  assert.doesNotMatch(exported, /合成事件 299\b|重复回执/);
+  at += 86400000;
+  assert.deepEqual(getTodayEvents(account), []);
 });

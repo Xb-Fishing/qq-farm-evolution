@@ -644,3 +644,20 @@ test('the account sale controls publish the switch and scope together and retry 
   assert.equal(backend.getShopWhenBagSeedsSkipped(id), true, 'saving automation must preserve a newer planting choice');
   assert.deepEqual(backend.getBagSeedSkip(id), [20533]);
 });
+
+test('gold bean collectible gift switch is independent and persists when reloading the plan', async t => {
+  const page = await mountPage(t, completeConfig());
+  await section(page, '自动控制');
+  const label = '自动打开金豆豆藏品礼包';
+  assert.equal(input(page.root, label).checked, false);
+  await setSwitch(page, label, true);
+  const saved = await save(page);
+  assert.equal(saved.automation.gold_bean_gift, true);
+  assert.equal(saved.automation.fertilizer_gift, false);
+  assert.equal(saved.automation.mystery_shop_auto_buy, false);
+  await page.reload();
+  await section(page, '自动控制');
+  assert.equal(input(page.root, label).checked, true);
+  await setSwitch(page, label, false);
+  assert.equal((await save(page)).automation.gold_bean_gift, false);
+});

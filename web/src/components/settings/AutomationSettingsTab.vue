@@ -27,6 +27,7 @@ interface AutomationSettings {
     friend_help_exp_limit: boolean
     golden_bug_clear: boolean
     fertilizer_gift: boolean
+    gold_bean_gift: boolean
     fertilizer_buy_organic: boolean
     fertilizer_buy_normal: boolean
     mystery_shop_auto_buy: boolean
@@ -177,6 +178,12 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.farm_push" label="推送触发巡田" />
         <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />
         <BaseSwitch v-model="settings.automation.fertilizer_gift" label="自动填充化肥" />
+        <div>
+          <BaseSwitch v-model="settings.automation.gold_bean_gift" label="自动打开金豆豆藏品礼包" />
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            巡田时每次打开背包中的 1 个礼包，不购买，也不打开钻石礼包或种子礼包。
+          </p>
+        </div>
         <BaseSwitch v-model="settings.automation.fertilizer_buy_organic" label="自动购买有机化肥" />
         <BaseSwitch v-model="settings.automation.fertilizer_buy_normal" label="自动购买无机化肥" />
         <div class="max-w-full w-fit inline-flex items-center gap-1.5">

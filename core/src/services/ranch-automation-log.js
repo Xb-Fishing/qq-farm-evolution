@@ -6,6 +6,7 @@ const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
   claimMallGift: '自动领取牧场每日礼包',
+  upgrade: '自动开始设施升级', completeUpgrade: '自动完成设施升级',
   placeMosquito: '自动在指定好友牧场放蚊子',
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
@@ -13,6 +14,9 @@ const AUTO_STATUS = {
   mosquito_limit: '今日放蚊子额度已用完', mosquito_pending: '上次放蚊子结果未确认，暂停捣乱',
   full: '栏舍已满', no_facility: '没有可用设施', facility_inactive: '栏舍尚未启用，已保留补栏设置',
   facility_unconfirmed: '设施或空位未确认',
+  upgrade_limit: '今日升级金券额度已用完',
+  upgrade_target_reached: '设施已达到目标等级', upgrade_unavailable: '当前升级条件未确认或不满足',
+  upgrade_in_progress: '设施正在升级，等待完成时间', upgrade_held: '等待核对该设施的原升级阶段',
   no_inventory: '没有可放养的库存幼崽', inventory_covers_vacancy: '现有库存已覆盖空位',
   inventory_reserve: '购买后仍达不到可放养的库存量', place_daily_limit: '今日放养额度已用完',
   buy_daily_limit: '今日购买额度不足', insufficient_balance: '可用余额不足', shop_limit: '商品达到限购',
@@ -40,7 +44,7 @@ const READ_STAGES = { scene: '场景切换', scene_data: '场景数据', cells: 
 const readStage = failure => Object.hasOwn(READ_STAGES, failure?.ranchStage) ? failure.ranchStage : 'unknown';
 const readKind = failure => ['encode', 'request', 'decode', 'normalize'].includes(failure?.ranchFailureKind) ? failure.ranchFailureKind : 'unknown';
 const AUTOMATION_RESULT_LABELS = { confirmed: '已确认', reconciled: '已自动核验', partial: '部分确认，程序将自动复查',
-  unknown: '回执未确认，程序将自动复查', not_sent: '请求未发出', error: '操作预检失败' };
+  unknown: '回执未确认，程序将自动复查', not_sent: '请求未发出', rejected: '请求已拒绝', error: '操作预检失败' };
 
 // 不传播上游消息。分类只依据明确的本地代码或业务标志，未知错误保留未知。
 const failureLabels = { business: '服务端拒绝', budget: '请求额度不足', paused: '本地暂停',

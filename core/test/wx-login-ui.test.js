@@ -50,6 +50,7 @@ test('native rejection and HTTP failure cannot be mistaken for waiting legacy QR
     for (const [body, ok] of [[{ Success: false, code: -1, Message: 'fixture authorization rejected' }, true], [{ code: -1, msg: 'fixture service failed' }, false]]) {
         const pending = h.store.checkLogin(); h.calls.at(-1).resolve(response(body, ok)); await pending;
         assert.equal(h.store.status, 'error'); assert.match(h.store.errorMessage, /fixture/);
+        assert.equal(h.store.statusMessage, '');
     }
     for (const code of [-1, -2]) {
         const pending = h.store.checkLogin(); h.calls.at(-1).resolve(response({ code })); await pending;
@@ -84,6 +85,7 @@ test('check and code timeouts abort transport and surface bounded failure; reset
         request.signal.addEventListener('abort', () => request.reject(request.signal.reason));
         timer.fn(); await pending;
         assert.equal(h.store.status, 'error'); assert.match(h.store.errorMessage, /超时/); assert.equal(h.store.isLoading, false);
+        if (kind === 'check') assert.equal(h.store.statusMessage, '');
     }
     h.store.resetState(); assert.equal(h.store.status, 'idle'); assert.equal(h.store.isLoading, false);
 });
@@ -962,4 +964,28 @@ test('切换账号后忽略旧房间与全局快照，当前账号的清空通�
     }
     assert.equal(store.logs.length, 0);
     assert.equal(store.accountLogs.length, 0);
+});
+
+test('closing a native QR releases the old flow, and a refused callback retires the unusable image', async () => {
+    const h = storeHarness();
+    async function nativeQr() {
+        const pending = h.store.getQRCode();
+        h.calls.at(-1).resolve(response({ Success: true, Data: { Uuid: 'fixture-session', QrBase64: 'fixture', CanCancel: true } }));
+        assert.equal(await pending, true);
+    }
+    await nativeQr();
+    h.store.resetState();
+    assert.deepEqual(h.calls.at(-1).body, { action: 'cancelqr', uuid: 'fixture-session' });
+    h.calls.at(-1).resolve(response({ Success: true }));
+    await nativeQr();
+    const pending = h.store.checkLogin();
+    h.calls.at(-1).resolve(response({ Success: false, definitive: true, Message: '微信授权兑换失败（HTTP 403）' }));
+    assert.equal((await pending).success, false);
+    assert.equal(h.store.qrCode, null);
+    assert.equal(h.store.statusMessage, '');
+    assert.match(h.store.errorMessage, /403/);
+    await nativeQr();
+    const sent = h.calls.length;
+    h.user.token = panelSession('other');
+    assert.equal(h.calls.length, sent);
 });

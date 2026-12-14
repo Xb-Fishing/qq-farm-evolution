@@ -652,6 +652,15 @@ async function runFarmTick(autoConfig, onPatrol) {
         if (autoConfig.email) await checkAndClaimEmails();
         if (pauseRemainMsNow() > 0) return;
         if (autoConfig.fertilizer_gift) await openFertilizerGiftPacksSilently();
+        if (autoConfig.gold_bean_gift === true) {
+            const current = () => isRunning && loginReady && !friendSyncPaused && pauseRemainMsNow() <= 0
+                && !ownHarvestIsImminent(10000) && getAutomation().gold_bean_gift === true
+                && !(autoConfig.friend !== false && autoConfig.friend_steal && (stealIsDue() || stealIsImminent(1500)));
+            await require('../services/gold-bean-gift').tick(current).catch(error => {
+                if (!['COMMERCE_BUSY', 'COMMERCE_OWNER'].includes(error.code))
+                    log('仓库', '金豆豆藏品礼包检查暂缓，请核对背包和操作记录', { module: 'warehouse', event: 'gold_bean_gift_open', result: 'error' });
+            });
+        }
         if (autoConfig.friend !== false && !ownHarvestIsImminent(10000)) {
             await require('../services/friend-farm-items').tick(() => isRunning && loginReady && !friendSyncPaused
                 && pauseRemainMsNow() <= 0 && getAutomation().friend !== false && !ownHarvestIsImminent(10000));

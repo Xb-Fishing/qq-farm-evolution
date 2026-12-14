@@ -111,6 +111,7 @@ function createAutomationSettings() {
       friend_help_exp_limit: false,
       golden_bug_clear: true,
       fertilizer_gift: false,
+      gold_bean_gift: false,
       fertilizer_buy_organic: false,
       fertilizer_buy_normal: false,
       mystery_shop_auto_buy: false,

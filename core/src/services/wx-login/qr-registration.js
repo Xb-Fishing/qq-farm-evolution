@@ -5,7 +5,8 @@ const WebSocket = require('ws');
 
 const SESSION_REGISTRY = 'wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe';
 
-// The registration belongs to a single QR flow. It never needs account cookies.
+// A registration belongs to one QR flow, from creation through the callback.
+// The first pong acknowledges the request. It is not the end of the session.
 function registerQrSession({ connect = url => new WebSocket(url, {
   perMessageDeflate: false,
   handshakeTimeout: 10000,
@@ -14,35 +15,40 @@ function registerQrSession({ connect = url => new WebSocket(url, {
   const guid = randomBytes(16).toString('hex');
   return new Promise((resolve, reject) => {
     let socket;
-    let settled = false;
     let sent = false;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
+    let ready = false;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
       clearTimeout(timer);
-      if (ok) resolve(guid);
-      else reject(Object.assign(new Error('微信扫码会话注册失败，请检查网络后重新获取二维码'), {
+      if (!ready) reject(Object.assign(new Error('微信扫码会话注册失败，请检查网络后重新获取二维码'), {
         wxStage: 'qr_registration',
       }));
       if (socket && socket.readyState !== WebSocket.CLOSED) socket.terminate();
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(release, timeoutMs);
     try {
       socket = connect(SESSION_REGISTRY);
-      socket.on('error', () => finish(false));
-      socket.once('close', () => finish(false));
+      socket.on('error', release);
+      socket.once('close', release);
       socket.once('open', () => {
-        if (settled) return;
+        if (released) return;
         try {
           sent = true;
           socket.ping(JSON.stringify({ guid, type: 2 }));
         } catch {
-          finish(false);
+          release();
         }
       });
-      socket.once('pong', () => finish(sent));
+      socket.once('pong', () => {
+        if (released || !sent) return release();
+        clearTimeout(timer);
+        ready = true;
+        resolve({ guid, release, active: () => !released && socket.readyState === WebSocket.OPEN });
+      });
     } catch {
-      finish(false);
+      release();
     }
   });
 }

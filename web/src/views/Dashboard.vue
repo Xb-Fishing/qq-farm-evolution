@@ -205,6 +205,7 @@ const events = [
   { label: '催熟', value: '催熟' },
   { label: '购买种子', value: '购买种子' },
   { label: '购买化肥', value: '购买化肥,fertilizer_buy' },
+  { label: '金豆豆藏品礼包', value: 'gold_bean_gift_open' },
   { label: '开启礼盒', value: '开启化肥礼包,fertilizer_gift_open' },
   { label: '升级土地', value: '升级土地' },
   { label: '解锁土地', value: '解锁土地' },
@@ -506,9 +507,16 @@ const dailyEvents = ref<DailyEvent[]>([])
 let dailyEventsRequestId = 0
 const dailyEventCategory = ref('')
 const dailyEventCategories = [{ label: '全部分类', value: '' }, ...Object.entries(AUTOMATION_CATEGORY_LABELS).map(([value, label]) => ({ label, value }))]
-const visibleDailyEvents = computed(() => dailyEvents.value.filter(event => !dailyEventCategory.value || getDailyEventCategory(event) === dailyEventCategory.value).slice().reverse())
+const dailyEventPageSize = 50
+const dailyEventLimit = ref(dailyEventPageSize)
+const filteredDailyEvents = computed(() => dailyEvents.value.filter(event => !dailyEventCategory.value || getDailyEventCategory(event) === dailyEventCategory.value).reverse())
+const visibleDailyEvents = computed(() => filteredDailyEvents.value.slice(0, dailyEventLimit.value))
+watch(dailyEventCategory, () => {
+  dailyEventLimit.value = dailyEventPageSize
+})
 watch(currentAccountId, () => {
   dailyEventCategory.value = ''
+  dailyEventLimit.value = dailyEventPageSize
   dailyEvents.value = []
   dailyEventsRequestId += 1
 })
@@ -1013,7 +1021,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
           <div class="i-carbon-list-checked" />
           <span>今日事件</span>
           <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
-            <span class="text-xs text-gray-400 font-normal">动作与重要事件 · 当天最近 200 条</span>
+            <span class="text-xs text-gray-400 font-normal">动作与重要事件 · 当天最近 500 条</span>
             <BaseSelect v-model="dailyEventCategory" :options="dailyEventCategories" class="w-28" />
             <BaseButton
               variant="secondary"
@@ -1044,21 +1052,30 @@ useIntervalFn(updateRuntimeCounters, 1000)
         </div>
         <div v-else class="max-h-80 overflow-y-auto pr-1 space-y-1.5">
           <div
-            v-for="ev in visibleDailyEvents"
-            :key="ev.id || `${ev.at}-${ev.type}`"
-            class="ui-subtle-panel flex items-start gap-2 rounded-lg px-3 py-1.5"
+            v-for="(ev, index) in visibleDailyEvents"
+            :key="ev.id || `${ev.at}-${ev.type}-${index}`"
+            class="ui-subtle-panel flex flex-wrap items-start gap-2 rounded-lg px-3 py-1.5"
           >
             <span class="shrink-0 text-xs text-gray-400 font-mono">{{ formatEventTime(ev.at) }}</span>
             <span
               v-if="EVENT_TYPE_LABELS[ev.type] || ev.level !== 'info'"
-              class="shrink-0 rounded px-1.5 py-0.5 text-xs"
+              class="max-w-full break-all rounded px-1.5 py-0.5 text-xs"
               :class="ev.level === 'error' ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-300' : ev.level === 'warn' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300' : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'"
             >{{ EVENT_TYPE_LABELS[ev.type] || ev.type }}</span>
-            <span class="min-w-0 flex-1 break-all text-xs" :class="EVENT_LEVEL_STYLE[ev.level] || EVENT_LEVEL_STYLE.info">
+            <span class="min-w-0 grow basis-40 break-words text-xs" :class="EVENT_LEVEL_STYLE[ev.level] || EVENT_LEVEL_STYLE.info">
               {{ ev.message }}<span v-if="ev.count && ev.count > 1" class="ml-1 text-gray-400">×{{ ev.count }}</span>
             </span>
           </div>
         </div>
+        <BaseButton
+          v-if="visibleDailyEvents.length < filteredDailyEvents.length"
+          type="button"
+          variant="secondary"
+          class="mt-2"
+          @click="dailyEventLimit += dailyEventPageSize"
+        >
+          加载更多（{{ visibleDailyEvents.length }}/{{ filteredDailyEvents.length }}）
+        </BaseButton>
       </div>
     </div>
   </div>

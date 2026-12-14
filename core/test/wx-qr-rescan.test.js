@@ -575,7 +575,7 @@ for (const failure of ['fork start IPC', 'fork config IPC', 'fork exit unconfirm
   });
 }
 
-test('每次扫码先注册独立会话，收到响应后关闭，断线、超时与迟到响应都不放行', async () => {
+test('每次扫码先注册独立会话，完成后主动关闭，断线、超时与迟到响应都不放行', async () => {
   const { registerQrSession } = require('../src/services/wx-login/qr-registration');
   const ids = new Set();
   for (const event of ['pong', 'pong', 'close', 'error', 'timeout', 'early']) {
@@ -592,7 +592,11 @@ test('每次扫码先注册独立会话，收到响应后关闭，断线、超�
     socket.emit('open');
     if (event !== 'timeout' && event !== 'early') socket.emit(event);
     if (event === 'pong') {
-      const id = await next;
+      const registration = await next;
+      const id = registration.guid;
+      assert.equal(stops, 0);
+      registration.release();
+      registration.release();
       assert.match(id, /^[a-f0-9]{32}$/);
       assert.deepEqual(sent, { guid: id, type: 2 });
       ids.add(id);
@@ -609,7 +613,7 @@ test('微信扫码从取码到授权回调使用同一注册会话，微信 cook
   const guid = 'b'.repeat(32);
   const phases = [];
   const svc = new (load('services/wx-login/service.js', {
-    './qr-registration': { async registerQrSession() { phases.push('register'); return guid; } },
+    './qr-registration': { async registerQrSession() { phases.push('register'); return { guid, active: () => true, release() {} }; } },
   }, { fetch: async (url, { headers }) => {
     const { pathname, searchParams } = new URL(url);
     phases.push(pathname);
@@ -680,5 +684,69 @@ test('同二维码并发检查只产生一次轮询与兑换，取消后不再�
     assert.equal((await adapter.checkQR(id, 'fixture')).Success, !cancel);
     assert.equal(confirms, cancel ? 0 : 1);
     assert.equal(polls, 1);
+  }
+});
+
+test('a delayed phone confirmation uses the original live registration and retires it at callback completion', async () => {
+  for (const mode of ['ok', 'rejected', 'network', 'closed', 'cancel', 'image', 'expired']) {
+    const socket = new EventEmitter();
+    let ended = 0;
+    let callbacks = 0;
+    let exchanges = 0;
+    let polls = 0;
+    let clock = 1000;
+    const closed = () => { socket.readyState = 3; socket.emit('close'); };
+    socket.terminate = () => { ended++; closed(); };
+    socket.ping = () => queueMicrotask(() => socket.emit('pong'));
+    function connect() {
+      queueMicrotask(() => { socket.readyState = 1; socket.emit('open'); });
+      return socket;
+    }
+    const { registerQrSession } = require('../src/services/wx-login/qr-registration');
+    const wx = load('services/wx-login/service.js', {
+      './qr-registration': { registerQrSession: () => registerQrSession({ connect }) },
+    }, { fetch: async url => {
+      const { pathname } = new URL(url);
+      if (pathname === '/connect/qrconnect') {
+        assert.equal(ended, 0, 'the registration must not be dropped before QR display');
+        return reply('/connect/qrcode/test-image');
+      }
+      if (pathname === '/connect/qrcode/test-image') return reply('image', mode === 'image' ? 503 : 200);
+      if (pathname === '/connect/l/qrconnect') return new Response(++polls === 1
+        ? 'window.wx_errcode=404;' : 'window.wx_errcode=405;window.wx_code="one-use";');
+      if (pathname.endsWith('/pcyyb_oauth')) {
+        callbacks++;
+        assert.equal(ended, 0);
+        if (mode === 'network') throw new Error('connection interrupted');
+        if (mode === 'rejected') return reply({ code: -107 }, 403);
+        return reply({}, 302, ['openid', 'accesstoken'].map(name => name + '=' + require('node:crypto').randomUUID()));
+      }
+      if (pathname.endsWith('_auth')) {
+        exchanges++;
+        assert.equal(ended, 1);
+        return reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['fixture'] } } } });
+      }
+      return reply({});
+    } });
+    const adapter = load('services/wx-login-adapter.js', {
+      './wx-login/service': wx, './logger': { createModuleLogger: () => ({ warn() {} }) }, '../models/store': {},
+    }, { Date: { now: () => clock } });
+    const result = await adapter.getQRCode('user');
+    assert.equal(result.Success, mode !== 'image', result.Message);
+    if (mode === 'image') { assert.equal(ended, 1); continue; }
+    const id = result.Data.Uuid;
+    const check = () => adapter.checkQR(id, 'user');
+    assert.equal((await check()).Data.status, 1);
+    assert.equal(adapter.cancelWxSession(id, 'another'), false);
+    clock += mode === 'expired' ? 301000 : 60000;
+    if (mode === 'closed') closed();
+    if (mode === 'cancel') assert.equal(adapter.cancelWxSession(id, 'user'), true);
+    const pair = await Promise.all([check(), check()]);
+    assert.ok(pair.every(r => r.Success === (mode === 'ok')));
+    if (mode === 'rejected') assert.match(pair[0].Message, /HTTP 403/);
+    await check();
+    assert.equal(callbacks, ['ok', 'rejected', 'network'].includes(mode) ? 1 : 0);
+    assert.equal(exchanges, mode === 'ok' ? 1 : 0);
+    assert.equal(ended, mode === 'closed' ? 0 : 1);
   }
 });

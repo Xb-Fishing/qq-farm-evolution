@@ -107,10 +107,25 @@ function credentialResponseError(stage, data) {
     error.wxCode = code;
     return error;
 }
+function assertRegistration(session) {
+    if (session.registration && !session.registration.active())
+        throw Object.assign(new Error("微信扫码连接已断开，请刷新二维码后重新扫码"), { wxStage: "qr_registration" });
+}
 class WxLoginService {
     async createQrSession() {
         // Register before issuing the QR. Only this short-lived session owns the state.
-        const guid = await registerQrSession();
+        const registration = await registerQrSession();
+        try {
+            const result = await this.requestQrImage(registration.guid);
+            result.session.registration = registration;
+            assertRegistration(result.session);
+            return result;
+        } catch (error) {
+            registration.release();
+            throw error;
+        }
+    }
+    async requestQrImage(guid) {
         const cookies = new Map();
         const params = new URLSearchParams({
             appid: OAUTH_APP_ID,
@@ -135,6 +150,7 @@ class WxLoginService {
     async poll(session) {
         if (session.oauthCode || session.oauthCallbackComplete)
             return "authorized";
+        assertRegistration(session);
         const params = new URLSearchParams({ uuid: String(session.uuid || ""), _: String(Date.now()) });
         const response = await request(`${QR_POLL_URL}?${params}`, session.cookies, {}, 35e3);
         if (response.status < 200 || response.status >= 300)
@@ -169,6 +185,7 @@ class WxLoginService {
                 throw new Error("Waiting for scan authorization");
             // OAuth code is single-use: resume a failed buffer exchange from cookies,
             // never replay an already consumed authorization callback.
+            assertRegistration(session);
             session.oauthCallbackAttempted = true;
             const guid = session.guid;
             const params = new URLSearchParams({ login_type: "WX", code: session.oauthCode, state: guid });
@@ -185,7 +202,7 @@ class WxLoginService {
                 },
             }).catch(() => {
                 throw Object.assign(new Error("微信授权兑换网络异常，请重新获取二维码"), { wxStage: "oauth_callback" });
-            });
+            }).finally(() => session.registration?.release());
             const openid = cookies.get("openid");
             const accessToken = cookies.get("accesstoken");
             if (callback.status < 200 || callback.status >= 400 || !openid || !accessToken) {
@@ -361,6 +378,7 @@ class WxLoginService {
         }
     }
     destroy(session) {
+        session.registration?.release();
         session.cookies.clear();
         session.oauthCode = void 0;
         session.guid = void 0;

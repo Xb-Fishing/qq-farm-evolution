@@ -178,17 +178,29 @@ async function sendSellItems(items, materialIds, invalidateCache = true, automat
   return types.SellReply.decode(body);
 }
 
+// Only the automatic opener may use this one verified pack from a fresh bag.
+// Keep display-only items blocked in manual, batch and sale operations.
+const goldBeanPack = Symbol('goldBeanPack');
+function useGoldBeanGift(uid) {
+  const id = require('./gold-bean-gift').ITEM_ID;
+  const pack = getItemById(id);
+  if (id !== 101619 || pack?.type !== 33 || pack.name !== '金豆豆藏品礼包' || pack.can_use !== 1
+    || pack.target_id != null || pack.interaction_type != null || uid == null)
+    throw new Error('金豆豆藏品礼包信息不匹配');
+  return useItem(id, 1, uid, goldBeanPack);
+}
+
 /**
  * 使用背包物品。官方请求要求携带物品 UID；未显式传入时从背包查找。
  */
-async function useItem(itemId, count = 1, uid = 0) {
+async function useItem(itemId, count = 1, uid = 0, scope) {
   const { decimalOf, assertPositiveInt } = require('./commerce-ledger');
   const idText = assertPositiveInt(itemId, '物品编号');
-  assertBagItemActionable(idText);
+  if (scope !== goldBeanPack) assertBagItemActionable(idText);
   const countText = assertPositiveInt(count, '使用数量');
   let itemUid = decimalOf(uid);
   if (!itemUid) throw new Error('物品 UID 必须为精确的非负64位整数');
-  if (itemUid === '0') {
+  if (itemUid === '0' && scope !== goldBeanPack) {
     const bag = await getBag();
     const bagItem = getBagItems(bag).find((item) =>
       toNum(item && item.id) === toNum(itemId) && toNum(item && item.count) > 0
@@ -874,6 +886,7 @@ module.exports = {
   getBagDetail,
   sellItems,
   useItem,
+  useGoldBeanGift,
   batchUseItems,
   openFertilizerGiftPacksSilently,
   getFertilizerGiftDailyState: () => ({

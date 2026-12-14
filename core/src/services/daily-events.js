@@ -9,7 +9,7 @@ const crypto = require('node:crypto');
 const { getDataFile } = require('../config/runtime-paths');
 const { collectRuntimePrivacyTerms, redactExternalText } = require('./privacy-guard');
 
-const MAX_EVENTS = 200; // 单日上限，够看且防刷爆
+const MAX_EVENTS = 500;
 
 const accounts = new Map(); // accountId -> { date, events: [] }
 const automationCleanupDays = new Map();
@@ -113,7 +113,16 @@ function todayKeyAt(at) {
 }
 
 function mergeAutomationEvents(accountId, events) {
-  return [...events, ...readAutomationEvents(accountId)].sort((a, b) => a.at - b.at).slice(-MAX_EVENTS);
+  const automation = readAutomationEvents(accountId);
+  const seen = new Set(automation.map(event => event.id).filter(Boolean));
+  const ordinary = events.filter(event => {
+    if (!Number.isFinite(event?.at)) return false;
+    if (!event.id) return true;
+    if (seen.has(event.id)) return false;
+    seen.add(event.id);
+    return true;
+  });
+  return [...ordinary, ...automation].sort((a, b) => a.at - b.at).slice(-MAX_EVENTS);
 }
 
 function todayKey() {

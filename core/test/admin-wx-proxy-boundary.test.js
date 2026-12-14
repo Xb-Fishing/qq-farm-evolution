@@ -12,14 +12,29 @@ function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
   const defaultConfig = { proxyApiUrl: base('default-proxy'), appId: 'fixture-default-app' };
   const serverConfig = { ...defaultConfig, ...config };
   const calls = { logs: [], network: [], native: [] };
+  const sessions = new Map();
   const routes = new Map();
   const app = {
     get: (url, ...handlers) => routes.set(url, handlers),
     post: (url, ...handlers) => routes.set(url, handlers),
   };
   const native = {
-    async getQRCode(...args) { calls.native.push(['getqr', ...args]); return { Success: true }; },
-    async checkQR(...args) { calls.native.push(['checkqr', ...args]); return { Success: true }; },
+    async getQRCode(owner) {
+      calls.native.push(['getqr', owner]);
+      sessions.set('fixture-session', { owner, confirmed: false, openid: '' });
+      return { Success: true, Data: { Uuid: 'fixture-session' } };
+    },
+    async checkQR(id, owner) {
+      calls.native.push(['checkqr', id, owner]);
+      const session = native.getWxSessionInfo(id, owner);
+      if (!session) return { Success: false };
+      Object.assign(session, { confirmed: true, openid: 'fixture-wx' });
+      return { Success: true, Data: { acctSectResp: { userName: session.openid } } };
+    },
+    getWxSessionInfo(id, owner) {
+      const session = sessions.get(id);
+      return session?.owner === owner ? session : null;
+    },
     async getFarmCode(...args) { calls.native.push(['jslogin', ...args]); return { Success: true }; },
   };
   const store = { getGlobalWxConfig: () => ({ ...serverConfig }) };
@@ -35,7 +50,8 @@ function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
           checkqr: { wxid: 'fixture-wx' },
           jslogin: { code: 'fixture-code' },
         };
-        return fetchResult || { ok: true, json: async () => ({ code: 0, data: replies[action] }) };
+        return (typeof fetchResult === 'function' ? fetchResult(action) : fetchResult)
+          || { ok: true, json: async () => ({ code: 0, data: replies[action] }) };
       },
       '../services/wx-login-adapter': native,
       '../models/store': { ...store, DEFAULT_WX_CONFIG: defaultConfig },
@@ -66,7 +82,7 @@ function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
     return response;
   }
   const currentUser = { username: 'synthetic-owner', role: 'user' };
-  return { calls, invoke, currentUser, native };
+  return { calls, invoke, currentUser, native, serverConfig };
 }
 
 test('ordinary configuration sends only login capabilities', async () => {
@@ -92,7 +108,7 @@ test('built-in login retains the authenticated owner and does not use old client
   assert.deepEqual(f.calls.native, [
     ['getqr', f.currentUser.username],
     ['checkqr', 'fixture-session', f.currentUser.username],
-    ['jslogin', 'fixture-wx', { sessionId: 'fixture-session', owner: f.currentUser.username, accountId: 'fixture-account' }],
+    ['jslogin', 'fixture-wx', { sessionId: 'fixture-session', owner: f.currentUser.username, intentKey: 'browser-scan' }],
   ]);
 });
 
@@ -109,7 +125,7 @@ test('server-owned environments and saved settings each select their own legacy 
     for (const [input, payload] of [
       [{ action: 'getqr' }, {}],
       [{ action: 'checkqr', uuid: 'fixture-qr' }, { uuid: 'fixture-qr' }],
-      [{ action: 'jslogin', wxid: 'fixture-wx', sessionId: 'fixture-panel-session' }, { wxid: 'fixture-wx', appid: expectedApp }],
+      [{ action: 'jslogin', wxid: 'fixture-wx', sessionId: 'fixture-qr' }, { wxid: 'fixture-wx', appid: expectedApp }],
     ]) {
       const r = await f.invoke('/api/proxy', { currentUser, headers, body: input });
       assert.equal(r.statusCode, 200);
@@ -144,6 +160,64 @@ test('unsupported actions and unauthenticated requests have no network or native
   assert.equal(f.calls.native.length, 0);
 });
 
+test('browser code exchange requires a nonempty scan session before invoking the native adapter', async () => {
+  const f = fixture();
+  const ask = (body, currentUser = f.currentUser) => f.invoke('/api/proxy', { currentUser, body });
+  const code = { action: 'jslogin', wxid: 'fixture-wx', sessionId: '', accountId: 'fixture-account' };
+  const r = await ask(code);
+  assert.equal(r.body.Success, false);
+  assert.equal(f.calls.native.length, 0);
+  const qrReply = await ask({ action: 'getqr' });
+  const sessionId = qrReply.body.Data.Uuid;
+  assert.equal((await ask({ ...code, sessionId })).body.Success, false);
+  assert.equal((await ask({ action: 'checkqr', uuid: sessionId })).body.Success, true);
+  const other = { ...f.currentUser, username: 'fixture-other' };
+  assert.equal((await ask({ ...code, sessionId }, other)).body.Success, false);
+  assert.equal((await ask({ ...code, sessionId, wxid: 'fixture-other-wx' })).body.Success, false);
+  assert.deepEqual(f.calls.native.map(([action]) => action), ['getqr', 'checkqr']);
+});
+
+test('legacy code exchange requires the same owner, live session and confirmed identity', async t => {
+  let at = 1800000000000;
+  t.mock.method(Date, 'now', () => at);
+  const f = fixture({ config: { apiKey: adminConfiguredValue() } });
+  const ask = (body, currentUser = f.currentUser) => f.invoke('/api/proxy', { currentUser, body });
+  const other = { ...f.currentUser, username: 'fixture-other' };
+  const check = { action: 'checkqr', uuid: 'fixture-qr' };
+  const exchange = { action: 'jslogin', sessionId: 'fixture-qr', wxid: 'fixture-wx' };
+  assert.equal((await ask(check)).body.Success, false);
+  assert.equal((await ask({ action: 'getqr' })).body.code, 0);
+  assert.equal((await ask(check, other)).body.Success, false);
+  assert.equal((await ask(exchange)).body.Success, false);
+  assert.equal(f.calls.network.length, 1);
+  assert.equal((await ask(check)).body.code, 0);
+  assert.equal((await ask(exchange, other)).body.Success, false);
+  assert.equal((await ask({ ...exchange, wxid: 'fixture-mismatch' })).body.Success, false);
+  assert.equal((await ask(exchange)).body.code, 0);
+  assert.equal((await ask(exchange)).body.Success, false);
+  await ask({ action: 'getqr' });
+  await ask(check);
+  at += 300001;
+  assert.equal((await ask(exchange)).body.Success, false);
+  assert.equal(f.calls.network.length, 5);
+});
+
+test('compatibility scan discards an exchange when the service is disabled in flight', async () => {
+  const f = fixture({ config: { apiKey: adminConfiguredValue() }, fetchResult(action) {
+    if (action === 'jslogin') f.serverConfig.enabled = false;
+  } });
+  const ask = body => f.invoke('/api/proxy', { currentUser: f.currentUser, body });
+  await ask({ action: 'getqr' });
+  await ask({ action: 'checkqr', uuid: 'fixture-qr' });
+  const input = { action: 'jslogin', sessionId: 'fixture-qr', wxid: 'fixture-wx' };
+  const reply = await ask(input);
+  assert.equal(reply.body.Success, false);
+  assert.equal(reply.body.data, undefined);
+  f.serverConfig.enabled = true;
+  assert.equal((await ask(input)).body.Success, false);
+  assert.equal(f.calls.network.length, 3);
+});
+
 test('legacy transport, redirect and malformed responses do not expose wire diagnostics', async () => {
   const configured = adminConfiguredValue();
   const proxyApiUrl = base('private-proxy');
@@ -176,7 +250,8 @@ test('legacy rejected replies expose only a safe message or a recognized waiting
     [{ Success: false, Message: hidden, data: {}, definitive: 'yes' },
       { Success: false, Message: '兼容微信登录服务未完成操作，请重试', definitive: false }],
   ]) {
-    const f = fixture({ config, fetchResult: { ok: true, async json() { return raw; } } });
+    const f = fixture({ config, fetchResult: action => action === 'checkqr' ? { ok: true, async json() { return raw; } } : undefined });
+    await f.invoke('/api/proxy', { currentUser: f.currentUser, body: { action: 'getqr' } });
     const r = await f.invoke('/api/proxy', { headers: {}, currentUser: f.currentUser,
       body: { action: 'checkqr', uuid: 'fixture-qr' } });
     assert.equal(r.statusCode, 200);
@@ -191,7 +266,7 @@ test('微信登录诊断不会把其他错误编号误标为授权失效', async
   for (const [message, reason] of [['code=401880', 'unknown'], ['code=-40188', 'unknown'],
     ['code=40188', 'authorization_invalid'], ['微信授权兑换失败（HTTP 403）', 'oauth_callback']]) {
     f.native.checkQR = async () => ({ Success: false, Message: message });
-    await f.invoke('/api/proxy', { currentUser: f.currentUser, body: { action: 'checkqr' } });
+    await f.invoke('/api/proxy', { currentUser: f.currentUser, body: { action: 'checkqr', uuid: 'fixture-session' } });
     assert.equal(f.calls.logs.at(-1)[1].reason, reason, message);
   }
 });
@@ -212,4 +287,19 @@ test('关闭普通用户扫码后，内置与兼容入口都在转发前拒绝�
     }
     assert.equal(f.calls.native.length + f.calls.network.length, 2);
   }
+});
+
+test('cancelling a native QR only retires an unconfirmed session owned by the authenticated user', async () => {
+  const f = fixture();
+  let confirmed = false;
+  const cancelled = [];
+  f.native.getWxSessionInfo = (id, owner) => id === 'fixture' && owner === f.currentUser.username ? { confirmed } : null;
+  f.native.cancelWxSession = (...args) => cancelled.push(args);
+  const cancel = currentUser => f.invoke('/api/proxy', { currentUser, body: { action: 'cancelqr', uuid: 'fixture' } });
+  assert.equal((await cancel({ username: 'other' })).body.Success, true);
+  await cancel(f.currentUser);
+  confirmed = true;
+  await cancel(f.currentUser);
+  assert.deepEqual(cancelled, [['fixture', f.currentUser.username]]);
+  assert.equal(f.calls.network.length, 0);
 });

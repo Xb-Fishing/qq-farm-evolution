@@ -4,15 +4,20 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function fixture({ failSave = false, refreshError, refreshResult } = {}) {
+function fixture({ failSave = false, refreshError, refreshResult, scanCode } = {}) {
   let stored = { id: 'fixture-account', wxid: 'fixture-openid', loginBuffer: 'old-buffer',
     platform: 'wx', autoLogin: true, credentialGeneration: 'fixture-original',
     refreshtoken: 'old-refresh', accesstoken: 'aold' };
   const calls = { buffers: [], refresh: 0, saves: [], logs: [] };
   let failNewCode = true;
   class Service {
+    async createQrSession() { return { session: { loginBuffer: 'scan-buffer' }, qr: Buffer.from('fixture-image') }; }
+    async poll() { return 'authorized'; }
+    async confirm() { return { openid: stored.wxid }; }
+    async fetchUserInfo() { return {}; }
     async issueCode({ loginBuffer }) {
       calls.buffers.push(loginBuffer);
+      if (loginBuffer === 'scan-buffer') return scanCode();
       if (loginBuffer === 'old-buffer') throw new Error('ManualAuth rejected');
       if (failNewCode) throw new Error('socket read timeout');
       return 'fixture-code';
@@ -43,15 +48,37 @@ function fixture({ failSave = false, refreshError, refreshResult } = {}) {
   const filename = path.join(__dirname, '../src/services/wx-login-adapter.js');
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), {
-    module, exports: module.exports, Error, Buffer,
+    module, exports: module.exports, Error, Buffer, setTimeout, clearTimeout,
     require: name => { assert.ok(Object.hasOwn(modules, name), name); return modules[name]; },
   }, { filename });
-  return { calls, read: () => stored, recover: () => { failNewCode = false; },
+  return { calls, adapter: module.exports, read: () => stored, recover: () => { failNewCode = false; },
     definitive: module.exports.isDefinitiveWxCredentialError,
     run: () => module.exports.getFarmCode(stored.wxid, { accountId: stored.id }),
     keep: options => module.exports.keepWxCredentialAlive(stored, options),
     patch: fields => { stored = { ...stored, ...fields }; } };
 }
+
+test('scan exchange shares a pending request only for the confirmed owner, session and intent', async () => {
+  const finish = [];
+  const { adapter, calls } = fixture({ scanCode: () => new Promise(resolve => finish.push(resolve)) });
+  const owner = 'fixture-owner';
+  const openid = 'fixture-openid';
+  const qr = await adapter.getQRCode(owner);
+  const sessionId = qr.Data.Uuid;
+  assert.equal((await adapter.getFarmCode(openid, { sessionId, owner })).Success, false);
+  await adapter.checkQR(sessionId, owner);
+  const options = { sessionId, owner, intentKey: 'fixture-first' };
+  const one = adapter.getFarmCode(openid, options);
+  const same = adapter.getFarmCode(openid, options);
+  const next = adapter.getFarmCode(openid, { ...options, intentKey: 'fixture-second' });
+  assert.equal((await adapter.getFarmCode(openid, { ...options, owner: 'fixture-other' })).Success, false);
+  assert.equal(calls.buffers.length, 2);
+  finish[0]('fixture-code-one');
+  finish[1]('fixture-code-two');
+  assert.equal((await one).Data.code, 'fixture-code-one');
+  assert.equal((await same).Data.code, 'fixture-code-one');
+  assert.equal((await next).Data.code, 'fixture-code-two');
+});
 
 test('paused or withdrawn keepalive does not start credential transport', async () => {
   const f = fixture();

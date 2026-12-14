@@ -18,6 +18,8 @@ const cubs = new Map(manual.animals.map(row => [String(row.cub_item_id), row]));
 const goods = new Map(manual.goods.map(row => [String(row.id), row]));
 const facilities = new Map(manual.facilities.map(row => [String(row.facility_id), row]));
 const facilityTypes = new Map([[6, 'MODULE_TYPE_RANCH_COOP'], [7, 'MODULE_TYPE_RANCH_SHED'], [8, 'MODULE_TYPE_FEED_MACHINE']]);
+const maxFacilityLevels = new Map([...facilityTypes.values()].map(type => [type,
+    Math.max(...manual.facilities.filter(row => row.module_type === type).map(row => row.level))]));
 const MAX = (1n << 63n) - 1n;
 const EGG_SALE_TASK = '300006';
 const EGG_ITEM = '1060001';
@@ -262,7 +264,7 @@ function normalizeState(raw, nowMs = Date.now()) {
         const ranch = row.ranch;
         if (ranch && positiveId(ranch.ranch_inst_id) !== id) fail('RANCH_RESPONSE_MISMATCH', '栏舍ID不匹配');
         return { id, facilityId: String(row.facility_id), name: config?.name || `设施${row.facility_id}`, moduleType: row.module_type,
-            level: row.level, capacity: row.capacity, state: row.state, active: row.state === 1,
+            level: row.level, maxLevel: maxFacilityLevels.get(config?.module_type), capacity: row.capacity, state: row.state, active: row.state === 1,
             upgradeState: row.upgrade_state, upgradeEndTime: optionalTime(row.upgrade_end_time, '设施升级时间'),
             upgrade: facilityUpgrade(row, raw.bag, level?.level ?? null, nowMs,
                 String(raw.facilityDetail?.instance_id) === id ? raw.facilityDetail : undefined),
@@ -391,6 +393,7 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
         const { current, next } = upgradeConfigs(facility);
         plan.payload = { inst_id: id };
         plan.upgradeTarget = { instanceId: id, fromId: current.facility_id, fromLevel: current.level, toId: next.facility_id, toLevel: next.level };
+        if (!starting && raw.facilityDetail) plan.upgradeTarget.endTimeMs = upgrade.endTimeMs;
         plan.label = `${labels[action]}：${current.name} Lv.${current.level} → Lv.${next.level}`;
         if (starting) plan.costItems = upgrade.costs;
     } else if (action === 'produce' || action === 'harvest') {
