@@ -32,6 +32,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
   const isLoading = ref(false)
   const qrCode = ref<string | null>(null)
   const qrCreatedAt = ref(0)
+  const waitingForPhone = ref(false)
   const uuid = ref('')
   const wxid = ref('')
   const status = ref<'idle' | 'qr_loading' | 'qr_ready' | 'scanning' | 'confirming' | 'code_loading' | 'success' | 'error'>('idle')
@@ -65,6 +66,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     requests.clear()
     isLoading.value = false
     qrCode.value = null
+    waitingForPhone.value = false
     qrCreatedAt.value = 0
     uuid.value = ''
     wxid.value = ''
@@ -156,6 +158,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       }
       else {
         status.value = 'error'
+        statusMessage.value = ''
         qrCreatedAt.value = 0
         errorMessage.value = result.Message || result.msg || '获取二维码失败，请刷新后重试'
         return false
@@ -165,6 +168,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       if (requestGeneration !== generation)
         return false
       status.value = 'error'
+      statusMessage.value = ''
       qrCreatedAt.value = 0
       errorMessage.value = `请求失败: ${e.message}`
       return false
@@ -183,7 +187,8 @@ export const useWxLoginStore = defineStore('wx-login', () => {
 
     const requestGeneration = generation
     status.value = 'scanning'
-    statusMessage.value = '正在检查登录状态...'
+    if (!waitingForPhone.value)
+      statusMessage.value = '正在检查登录状态...'
     errorMessage.value = ''
 
     try {
@@ -201,12 +206,16 @@ export const useWxLoginStore = defineStore('wx-login', () => {
         : data?.status
 
       if (typeof userName === 'string' && userName.trim()) {
+        // 手机确认后图片不能再用。换码和临时失败重试仍需原会话与创建时间。
+        waitingForPhone.value = false
+        qrCode.value = null
         wxid.value = userName
         status.value = 'success'
-        statusMessage.value = `登录成功！欢迎 ${nickName}`
+        statusMessage.value = '微信已确认'
         return { success: true, wxid: userName, nickname: nickName, avatar }
       }
       else if (qrStatus === 1 || qrStatus === 0) {
+        waitingForPhone.value = qrStatus === 1
         status.value = qrStatus === 1 ? 'confirming' : 'qr_ready'
         statusMessage.value = qrStatus === 1 ? '已扫码，请在手机确认登录' : '等待扫码中'
         return { success: false }
@@ -214,8 +223,9 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       else {
         status.value = 'error'
         statusMessage.value = ''
+        waitingForPhone.value = false
+        qrCode.value = null
         if (result.definitive === true) {
-          qrCode.value = null
           qrCreatedAt.value = 0
           cancellable = false
         }
@@ -228,6 +238,8 @@ export const useWxLoginStore = defineStore('wx-login', () => {
         return { success: false }
       status.value = 'error'
       statusMessage.value = ''
+      waitingForPhone.value = false
+      qrCode.value = null
       errorMessage.value = `请求失败: ${e.message}`
       return { success: false }
     }
@@ -244,7 +256,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     isLoading.value = true
     farmCodeRetryable.value = false
     status.value = 'code_loading'
-    statusMessage.value = '正在获取QQ农场Code...'
+    statusMessage.value = '正在获取农场登录码…'
     errorMessage.value = ''
 
     try {
@@ -255,12 +267,13 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       const code = data?.code || data?.Code
       if (typeof code === 'string' && code.trim()) {
         status.value = 'success'
-        statusMessage.value = '已获取QQ农场Code'
+        statusMessage.value = ''
         return { success: true, code }
       }
       else {
         const errMsg = result.Data?.jsapiBaseresponse?.errmsg || result.Message || result.msg || '获取Code失败'
         status.value = 'error'
+        statusMessage.value = ''
         farmCodeRetryable.value = result.definitive !== true
         errorMessage.value = result.definitive === true ? `${errMsg}，请刷新二维码重新授权` : errMsg
         return { success: false }
@@ -270,6 +283,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       if (requestGeneration !== generation)
         return { success: false }
       status.value = 'error'
+      statusMessage.value = ''
       farmCodeRetryable.value = e.definitive !== true
       errorMessage.value = `请求失败: ${e.message}${e.definitive === true ? '，请刷新二维码重新授权' : ''}`
       return { success: false }
@@ -285,6 +299,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     isLoading,
     qrCode,
     qrCreatedAt,
+    waitingForPhone,
     uuid,
     wxid,
     status,

@@ -2,6 +2,8 @@
 import { storeToRefs } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { useAccountDialogHost } from '@/components/AccountDialog'
+import AccountModal from '@/components/AccountModal.vue'
 import MysteryMerchantBanner from '@/components/shop/MysteryMerchantBanner.vue'
 import Sidebar from '@/components/Sidebar.vue'
 import TopAccountMenu from '@/components/TopAccountMenu.vue'
@@ -9,6 +11,7 @@ import { menuRoutes } from '@/router/menu'
 import { useAppStore } from '@/stores/app'
 
 const appStore = useAppStore()
+const { dialog, close: closeDialog, setPending } = useAccountDialogHost()
 const { sidebarOpen } = storeToRefs(appStore)
 const route = useRoute()
 const viewport = ref<HTMLElement | null>(null)
@@ -71,6 +74,12 @@ watch(() => route.path, () => {
         </button>
       </nav>
     </main>
+    <Teleport v-if="dialog" to="body">
+      <AccountModal
+        :show="true" :edit-data="dialog.editData" :initial-tab="dialog.initialTab"
+        @wx-pending="setPending" @close="closeDialog" @saved="dialog.saved"
+      />
+    </Teleport>
   </div>
 </template>
 

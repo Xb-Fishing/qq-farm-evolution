@@ -39,7 +39,7 @@ test('account settings binds and unbinds a small account and reloads the selecte
     if (spec === 'axios') return { isAxiosError: () => false };
     if (spec === '@/api') return { __esModule: true, default: api };
     if (spec === '@/stores/account') return { getPlatformClass: () => '', getPlatformLabel: () => '' };
-    if (spec === '@/components/AccountModal.vue' || spec === '@/components/ConfirmModal.vue') return hiddenModal;
+    if (spec === '@/components/AccountDialog' || spec === '@/components/ConfirmModal.vue') return hiddenModal;
     return undefined;
   });
   const root = makeNode('root');

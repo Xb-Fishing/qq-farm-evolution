@@ -36,6 +36,10 @@ function layoutComponent() {
         '@/components/shop/MysteryMerchantBanner.vue': stub,
         '@/components/Sidebar.vue': stub,
         '@/components/TopAccountMenu.vue': stub,
+        '@/components/AccountModal.vue': stub,
+        '@/components/AccountDialog': evaluate(fs.readFileSync(path.join(root, 'web/src/components/AccountDialog.ts'), 'utf8'), {
+            vue, '@/stores/account': { useAccountStore: () => ({}) }, '@/stores/toast': { useToastStore: () => ({}) },
+        }),
     }).default;
 }
 function node(tag, text = '') { return { tag, text, children: [], parent: null }; }

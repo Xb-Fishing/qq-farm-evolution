@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { Account } from '@/stores/account'
 import { nextTick, ref } from 'vue'
-import AccountModal from '@/components/AccountModal.vue'
+import AccountDialog from '@/components/AccountDialog'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import HarvestLinkSettings from '@/components/settings/HarvestLinkSettings.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -248,7 +248,7 @@ function accountAvatar(acc: any) {
       </div>
     </div>
 
-    <AccountModal
+    <AccountDialog
       :show="showModal"
       :edit-data="editingAccount"
       @close="emit('closeModal')"

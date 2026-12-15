@@ -4,6 +4,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import { useAccountStore } from '@/stores/account'
 
 interface HelpPendingSession {
   sessionId: string
@@ -55,6 +56,7 @@ interface HelpStatus {
 
 const route = useRoute()
 const router = useRouter()
+const accountStore = useAccountStore()
 
 const accountId = computed(() => String(route.query.accountId || '').trim())
 const loading = ref(true)
@@ -93,7 +95,7 @@ const stateLabel = computed(() => {
 const qrImageSrc = computed(() => {
   const pending = status.value?.pending
   const qr = pending?.qrBase64
-  if (!qr)
+  if (!qr || pending?.state !== 'pending')
     return ''
   if (qr.startsWith('data:'))
     return qr
@@ -107,9 +109,18 @@ const countAnchor = ref<{ remainingMs: number, atMonotonic: number } | null>(nul
 const elapsedNow = ref(0)
 
 function acceptStatus(data: HelpStatus) {
+  const previous = status.value
+  const pending = data.pending
   status.value = data
-  const pending = data?.pending
-  if (pending && pending.state !== 'saved' && Number(data?.serverNow) > 0 && pending.expiresAt > 0) {
+  // 仅在本页观察到当前账号的同一会话完成时返回。历史回执、换号和失败都留在原页。
+  if (pending?.state === 'saved' && pending.sessionId && !pending.detail && !data.scanCheckpoint
+    && !data.incident?.needsRescan && previous?.pending?.sessionId === pending.sessionId
+    && (['pending', 'scanned', 'saving', 'code_pending'].includes(previous.pending.state) || previous.scanCheckpoint)
+    && previous.account.id === data.account.id && String(data.account.id) === accountStore.currentAccountId) {
+    void accountStore.fetchAccounts()
+    void router.replace({ name: 'dashboard' })
+  }
+  if (pending && ['pending', 'scanned'].includes(pending.state) && Number(data.serverNow) > 0 && pending.expiresAt > 0) {
     countAnchor.value = {
       remainingMs: pending.expiresAt - Number(data.serverNow),
       atMonotonic: performance.now(),
@@ -140,10 +151,12 @@ const remainingLabel = computed(() => {
   return `扫码窗口剩余 ${minutes}:${String(seconds).padStart(2, '0')}（微信侧二维码可能提前失效）`
 })
 
-const canSend = computed(() => !sending.value && !forbidden.value && !!accountId.value)
+const canSend = computed(() => !sending.value && !retrying.value && !forbidden.value && !!accountId.value
+  && status.value?.pending?.state !== 'saving')
 // 重试入口：扫码会话还在 code_pending，或持久检查点仍在（二维码已过期/
 // 进程重启后仍可用，重试从已保存凭据出发，不重发二维码、不重扫）。
 const canRetryLogin = computed(() => !retrying.value && !sending.value && !forbidden.value
+  && status.value?.pending?.state !== 'saving'
   && (status.value?.pending?.state === 'code_pending' || !!status.value?.scanCheckpoint))
 
 // 持久检查点文案：区分「授权已保存 / 码待换 / 启动已提交」与「农场实际
@@ -319,6 +332,7 @@ async function sendQr() {
   stopStatusPolling()
   sending.value = true
   pushInfo.value = ''
+  retryInfo.value = ''
   if (status.value)
     status.value.pending = null
   countAnchor.value = null
@@ -327,12 +341,15 @@ async function sendQr() {
     if (epoch !== viewEpoch)
       return
     if (data?.ok) {
+      // 快速确认可能早于首次轮询。仅关联本次发送返回的会话。
+      if (status.value && data.data.session?.sessionId)
+        status.value.pending = data.data.session
       pushInfo.value = data.data.pushed
         ? '新二维码已推送到你的 Bark（通知只有二维码图片；点开通知可回到本页，过期后点「刷新二维码」）'
         : `二维码仅在页面显示，未推送：${data.data.pushError || '未知原因'}`
       await loadStatus(true, epoch)
-      if (!['saved', 'expired', 'error'].includes(status.value?.pending?.state || ''))
-        startStatusPolling()
+      if (epoch === viewEpoch)
+        resumeIfNeeded()
     }
     else {
       pushInfo.value = data?.error || '发送失败'
@@ -358,11 +375,17 @@ function backToDashboard() {
   router.push({ name: 'dashboard' })
 }
 
-// 终态（已保存/已过期/保存失败）且无持久检查点才停轮询：saved+检查点仍有
-// 自动恢复可观测变化（恢复连接会清检查点并翻转状态），须轮询到 marker
-// 消失；code_pending 同理保留轮询（会话到期时按钮要随服务端状态失效）。
-watch(() => [status.value?.pending?.state, status.value?.scanCheckpoint ? 1 : 0] as const, ([state, hasCheckpoint]) => {
-  if ((state === 'saved' || state === 'expired' || state === 'error') && !hasCheckpoint)
+// 终态仍有检查点时继续观察自动恢复。初次加载和重发也遵循同一规则。
+const finished = computed(() => !status.value?.scanCheckpoint
+  && ['saved', 'expired', 'error'].includes(status.value?.pending?.state || ''))
+
+function resumeIfNeeded() {
+  if (!forbidden.value && !finished.value)
+    startStatusPolling()
+}
+
+watch(finished, (done) => {
+  if (done)
     stopStatusPolling()
 })
 
@@ -392,8 +415,7 @@ watch(accountId, async (next, prev) => {
   if (epoch !== viewEpoch)
     return
   loading.value = false
-  if (!forbidden.value)
-    startStatusPolling()
+  resumeIfNeeded()
 })
 
 onMounted(async () => {
@@ -402,10 +424,12 @@ onMounted(async () => {
     loading.value = false
     return
   }
-  await loadStatus()
+  const epoch = viewEpoch
+  await loadStatus(false, epoch)
+  if (epoch !== viewEpoch)
+    return
   loading.value = false
-  if (!forbidden.value)
-    startStatusPolling()
+  resumeIfNeeded()
 })
 
 onUnmounted(() => {
@@ -485,14 +509,14 @@ onUnmounted(() => {
       </div>
 
       <div class="ui-card rounded-lg p-4">
-        <div v-if="qrImageSrc" class="flex flex-col items-center gap-3 py-2">
-          <div class="border border-gray-200 rounded bg-white p-2 dark:border-gray-700">
+        <div v-if="status?.pending && status.pending.state !== 'saved'" class="flex flex-col items-center gap-3 py-2">
+          <div v-if="qrImageSrc" class="border border-gray-200 rounded bg-white p-2 dark:border-gray-700">
             <img :src="qrImageSrc" class="h-56 w-56" alt="微信登录二维码">
           </div>
-          <p class="text-center text-sm text-gray-700 dark:text-gray-300">
+          <p role="status" class="text-center text-sm text-gray-700 dark:text-gray-300">
             {{ stateLabel }}
           </p>
-          <p class="text-center text-xs text-gray-500">
+          <p v-if="remainingLabel" class="text-center text-xs text-gray-500">
             {{ remainingLabel }}
           </p>
           <p v-if="status?.pending?.state === 'error'" class="text-center text-sm text-red-600">
@@ -502,22 +526,22 @@ onUnmounted(() => {
             {{ status.pending.detail || '网络波动导致换码失败' }}。新授权已保存，可直接重试，无需重复扫码；若提示授权失效，再刷新二维码重新扫码。
           </p>
         </div>
-        <div v-else class="py-8 text-center text-sm text-gray-500">
+        <div v-else-if="!status?.pending && !status?.scanCheckpoint && !sending" class="py-8 text-center text-sm text-gray-500">
           暂无待扫码二维码。点击下方按钮生成一张并推送到你的 Bark。
         </div>
 
-        <div class="mt-2 flex justify-center gap-2">
+        <div v-if="status?.pending?.state !== 'saving'" class="mt-2 flex flex-wrap justify-center gap-2">
           <BaseButton
-            variant="primary"
+            :variant="canRetryLogin || status?.pending?.state === 'saved' ? 'secondary' : 'primary'"
             :loading="sending"
             :disabled="!canSend"
             @click="sendQr"
           >
-            {{ qrImageSrc ? '刷新二维码' : '现在发送二维码' }}
+            {{ status?.pending?.state === 'saved' ? '重新扫码' : status?.pending ? '刷新二维码' : '现在发送二维码' }}
           </BaseButton>
           <BaseButton
             v-if="canRetryLogin"
-            variant="secondary"
+            variant="primary"
             :loading="retrying"
             @click="retryCompleteLogin"
           >
@@ -525,24 +549,18 @@ onUnmounted(() => {
           </BaseButton>
         </div>
 
-        <p v-if="pushInfo" class="mt-3 text-center text-xs text-gray-500">
+        <p v-if="pushInfo && (!status?.pending || qrImageSrc)" class="mt-3 text-center text-xs text-gray-500">
           {{ pushInfo }}
         </p>
-        <p v-if="retryInfo" class="mt-1 text-center text-xs text-gray-500">
+        <p v-if="retryInfo && !(finished && status?.pending?.state === 'saved' && !status.pending.detail)" class="mt-1 text-center text-xs text-gray-500">
           {{ retryInfo }}
         </p>
 
         <div
-          v-if="status?.pending?.state === 'saved'"
+          v-if="status?.pending?.state === 'saved' && !status.scanCheckpoint && !status.incident?.needsRescan"
           class="mt-3 border border-emerald-300 rounded bg-emerald-50 p-3 text-center text-sm text-emerald-700 dark:border-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300"
         >
-          <!-- 启动失败（detail 非空）时不得笼统宣称「恢复运行」：只说事实。 -->
-          <template v-if="status?.pending?.detail">
-            新授权已保存，农场是否在线请查看概览。
-          </template>
-          <template v-else>
-            新授权已保存。账号按既有流程恢复运行，可在概览页确认在线状态。
-          </template>
+          <p>新授权已保存。可在概览页查看当前连接状态。</p>
           <div v-if="status?.pending?.detail" class="mt-1 text-xs text-amber-600 dark:text-amber-400">
             {{ status.pending.detail }}
           </div>
@@ -553,7 +571,7 @@ onUnmounted(() => {
 
         <!-- 持久检查点（二维码过期/进程重启后仍在）：只读展示，重试走上面按钮。 -->
         <div
-          v-if="status?.scanCheckpoint"
+          v-if="status?.scanCheckpoint && status.pending?.state !== 'saving'"
           class="mt-3 border border-amber-300 rounded bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
         >
           {{ checkpointLabel }}

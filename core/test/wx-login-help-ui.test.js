@@ -213,11 +213,12 @@ function helpStatusFixture(accountId, overrides = {}) {
 function helpHarness(initialAccountId = '301', responder = null) {
   const route = vue.reactive({ query: initialAccountId ? { accountId: initialAccountId } : {} });
 
+  const accountStore = { currentAccountId: initialAccountId, refreshes: 0, async fetchAccounts() { this.refreshes++; } }
   const navigations = [];
   const intervals = [];
   const gets = []; // { url, params, ...deferred }
   const posts = []; // { url, body, ...deferred }
-  const router = { push: to => navigations.push(to) };
+  const router = { push: to => navigations.push(to), replace: to => navigations.push({ replace: true, ...to }) };
   const getResponder = { fn: null };
   const apiStub = {
     get: (url, config) => {
@@ -250,6 +251,7 @@ function helpHarness(initialAccountId = '301', responder = null) {
       },
     },
     '@/api': { __esModule: true, default: apiStub },
+    '@/stores/account': { useAccountStore: () => accountStore },
     '@/components/ui/BaseButton.vue': stub,
   }).default;
   Help.render = () => null;
@@ -259,7 +261,7 @@ function helpHarness(initialAccountId = '301', responder = null) {
   getResponder.fn = responder; // 挂载即发起首次 GET：响应器必须先就位
   app.mount({});
   return {
-    app, route, gets, posts, intervals, navigations, getResponder,
+    app, route, gets, posts, intervals, navigations, getResponder, accountStore,
     instance: () => instance,
     get interval() { return intervals[0]; },
     async resolveStatus(data) {
@@ -616,4 +618,87 @@ test('旧面板会话迟到的 401 不清理当前有效用户或重定向', asy
     assert.equal(h.windowStub.location.href, '');
     assert.deepEqual(h.warnings, []);
   }
+});
+
+test('同次自助重扫确认后隐藏旧码和倒计时，登录恢复完成才返回概览', async () => {
+  const h = helpHarness('301');
+  const row = helpStatusFixture('301', { incident: { needsRescan: false } });
+  const update = async (state, checkpoint = null) => {
+    h.getResponder.fn = () => ({ data: { ok: true, data: {
+      ...row, pending: { ...row.pending, state }, scanCheckpoint: checkpoint,
+    } } });
+    await h.interval.callback();
+    await settle();
+  };
+  try {
+    await h.resolveStatus(row);
+    await settle();
+    assert.ok(h.instance().qrImageSrc);
+    await update('scanned');
+    assert.equal(h.instance().qrImageSrc, '');
+    assert.ok(h.instance().remainingLabel);
+    await update('saving');
+    assert.equal(h.instance().remainingLabel, '');
+    assert.equal(h.instance().canSend, false);
+    await h.instance().sendQr();
+    assert.equal(h.posts.length, 0);
+    await update('saved', { stage: 'start_pending', savedAt: 4_950_000, generation: 3 });
+    assert.deepEqual(h.navigations, []);
+    assert.equal(h.interval.active, true);
+    assert.equal(h.instance().canRetryLogin, true);
+    await update('saved');
+    assert.equal(h.instance().qrImageSrc, '');
+    assert.equal(h.interval.active, false);
+    assert.deepEqual(h.navigations, [{ replace: true, name: 'dashboard' }]);
+    await update('saved');
+    assert.equal(h.navigations.length, 1);
+    assert.equal(h.accountStore.refreshes, 1);
+    assert.equal(h.posts.length, 0);
+  } finally { h.app.unmount(); }
+});
+
+test('首次打开历史回执、其他会话完成、保存失败和新失效都不能跳走或展示旧码', async () => {
+  for (const kind of ['initial', 'different', 'otherAccount', 'error', 'detail', 'invalid', 'code_pending', 'expired']) {
+    const row = helpStatusFixture('301', { incident: { needsRescan: kind === 'invalid' } });
+    const final = { ...row, pending: {
+      ...row.pending, state: ['code_pending', 'error', 'expired'].includes(kind) ? kind : 'saved',
+      sessionId: kind === 'different' ? 'new-session' : row.pending.sessionId,
+      detail: kind === 'detail' ? 'startup failed' : '',
+    } };
+    const h = helpHarness('301');
+    try {
+      await h.resolveStatus(kind === 'initial' ? final : row);
+      await settle();
+      if (kind === 'otherAccount') h.accountStore.currentAccountId = '302';
+      if (kind !== 'initial') {
+        h.getResponder.fn = () => ({ data: { ok: true, data: final } });
+        await h.interval.callback();
+      }
+      assert.equal(h.instance().qrImageSrc, '', kind);
+      assert.deepEqual(h.navigations, [], kind);
+      assert.equal(h.accountStore.refreshes, 0, kind);
+      assert.equal(h.interval.active, kind === 'code_pending', kind);
+      assert.equal(h.posts.length, 0);
+    } finally { h.app.unmount(); }
+  }
+});
+
+test('主动发送后首次轮询就已完成，只返回这一次发送对应的账号概览', async () => {
+  const h = helpHarness('301');
+  const row = helpStatusFixture('301', { incident: { needsRescan: false } });
+  try {
+    await h.resolveStatus({ ...row, pending: null });
+    await settle();
+    const sending = h.instance().sendQr();
+    h.getResponder.fn = () => ({ data: { ok: true, data: {
+      ...row, pending: { ...row.pending, state: 'saved', qrBase64: '' },
+    } } });
+    h.posts[0].resolve({ data: { ok: true, data: { pushed: true, session: row.pending } } });
+    await sending;
+    await settle();
+    assert.deepEqual(h.navigations, [{ replace: true, name: 'dashboard' }]);
+    assert.equal(h.accountStore.refreshes, 1);
+    assert.equal(h.interval.active, false);
+    assert.equal(h.posts.length, 1);
+  } finally { h.app.unmount(); }
 });

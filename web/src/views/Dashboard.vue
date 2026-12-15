@@ -3,7 +3,7 @@ import { useIntervalFn } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
-import AccountModal from '@/components/AccountModal.vue'
+import AccountDialog from '@/components/AccountDialog'
 import CheckCountdowns from '@/components/CheckCountdowns.vue'
 import DailyEarnings from '@/components/DailyEarnings.vue'
 import FarmHeader from '@/components/overview/FarmHeader.vue'
@@ -832,13 +832,13 @@ useIntervalFn(updateRuntimeCounters, 1000)
           当前连接仍在线，请更新下次登录所需的授权。
         </p>
         <template v-if="currentAccount?.platform === 'wx'" #actions>
-          <button type="button" class="farm-action" :disabled="reloginBusy" title="优先恢复现有连接，确认离线后再尝试登录" @click="reloginFromHome">
+          <button type="button" class="farm-action" :disabled="reloginBusy || showReloginModal" title="优先恢复现有连接，确认离线后再尝试登录" @click="reloginFromHome">
             <span class="i-carbon-renew" />{{ reloginBusy ? '登录中…' : '重新登录' }}
           </button>
-          <button type="button" class="farm-action" :class="{ primary: currentAccountNeedsRescan }" title="直接用微信扫码为当前账号更换授权" @click="rescanFromHome">
+          <button type="button" class="farm-action" :class="{ primary: currentAccountNeedsRescan }" :disabled="showReloginModal" title="直接用微信扫码为当前账号更换授权" @click="rescanFromHome">
             <span class="i-carbon-qr-code" />重新扫码授权
           </button>
-          <button v-if="currentAccountNeedsRescan" type="button" class="farm-action" title="打开自助页面，可把新二维码推送到手机" @click="openWxLoginHelp">
+          <button v-if="currentAccountNeedsRescan" type="button" class="farm-action" :disabled="showReloginModal" title="打开自助页面，可把新二维码推送到手机" @click="openWxLoginHelp">
             需重新扫码·发到手机
           </button>
         </template>
@@ -1080,7 +1080,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
     </div>
   </div>
 
-  <AccountModal
+  <AccountDialog
     :show="showReloginModal"
     :edit-data="currentAccount"
     initial-tab="wx"

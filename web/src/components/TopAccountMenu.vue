@@ -4,7 +4,7 @@ import { storeToRefs } from 'pinia'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
 import api from '@/api'
 import AccountCareerModal from '@/components/AccountCareerModal.vue'
-import AccountModal from '@/components/AccountModal.vue'
+import AccountDialog from '@/components/AccountDialog'
 import RemarkModal from '@/components/RemarkModal.vue'
 import { getPlatformClass, getPlatformLabel, useAccountStore } from '@/stores/account'
 import { useStatusStore } from '@/stores/status'
@@ -357,7 +357,7 @@ async function handleAccountSaved() {
     </Teleport>
 
     <Teleport to="body">
-      <AccountModal
+      <AccountDialog
         :show="showAccountModal"
         :edit-data="accountToEdit"
         @close="showAccountModal = false; accountToEdit = null"

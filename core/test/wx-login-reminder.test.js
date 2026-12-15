@@ -663,3 +663,40 @@ test('守望二维码过期 → expired 终态；轮询有界不越过本地会�
 });
 
 test.after(() => { /* tmpdirs 由操作系统清理策略处理，无需显式删除 */ });
+
+test('自助重扫只在等扫码时回传图片，凭据已消费且登录仍在处理时保持 saving', async () => {
+  const next = deferred();
+  const resumed = deferred();
+  const phone = deferred();
+  let consumed = false;
+  const h = harness({ completeRescan: async ({ accountId, sessionId, reminder }) => {
+    reminder.noteSessionConsumed(sessionId, accountId);
+    consumed = true;
+    await resumed.promise;
+    return { ok: true, started: true };
+  } });
+  await enableBark(h);
+  const account = h.accountList[0];
+  const view = () => h.service.getHelpStatus(account).pending;
+  let step = 0;
+  h.adapter.checkQR = async () => {
+    if (step++ === 0) await next.promise;
+    if (step === 1) return { Success: true, Data: { status: 1 } };
+    await phone.promise;
+    return { Success: true, Data: { acctSectResp: { userName: account.wxid } } };
+  };
+  try {
+    await h.service.requestQrPush({ account });
+    assert.equal(view().qrBase64, PNG_B64);
+    next.resolve();
+    assert.ok(await waitFor(() => view().state === 'scanned'));
+    assert.equal(view().qrBase64, '');
+    phone.resolve();
+    assert.ok(await waitFor(() => consumed));
+    assert.equal(view().state, 'saving');
+    assert.equal(view().qrBase64, '');
+    resumed.resolve();
+    assert.ok(await waitFor(() => view().state === 'saved'));
+    assert.equal(view().qrBase64, '');
+  } finally { next.resolve(); phone.resolve(); resumed.resolve(); }
+});

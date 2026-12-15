@@ -35,7 +35,7 @@ test('owner account toggle renders Carbon icons and ignores a legacy expiration 
   const stub = { __esModule: true, default: { render: () => null } };
   const AccountSettingsTab = compileSfcModule(accountTabPath, (spec) => {
     if (spec === 'vue') return vue;
-    if (spec === '@/components/AccountModal.vue' || spec === '@/components/ConfirmModal.vue'
+    if (spec === '@/components/AccountDialog' || spec === '@/components/ConfirmModal.vue'
       || spec === '@/components/settings/HarvestLinkSettings.vue') return stub;
     if (spec === '@/stores/account') return { getPlatformClass: () => '', getPlatformLabel: () => '' };
     return undefined;

@@ -118,7 +118,7 @@ function fixture(t, records) {
     '@vueuse/core': { useStorage: (_key, value) => vue.ref(value), useIntervalFn() {} },
     '@/api': { default: api, __esModule: true },
     '@/stores/user': { useUserStore: () => ({ isAdmin: true }) },
-    '@/components/AccountModal.vue': { default: blank, __esModule: true },
+    '@/components/AccountDialog': { default: blank, __esModule: true },
     '@/components/ConfirmModal.vue': { default: modal, __esModule: true },
     '@/components/settings/HarvestLinkSettings.vue': { default: blank, __esModule: true },
   };
