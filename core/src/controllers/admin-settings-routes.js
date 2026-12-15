@@ -138,6 +138,9 @@ function buildSettingsPayload(store, accountId, currentUser) {
       accountId && typeof store.getAutoAcceptFriendMinLevel === "function"
         ? store.getAutoAcceptFriendMinLevel(accountId)
         : 0,
+    bagSeedLandRule: accountId && typeof store.getBagSeedLandRule === "function"
+      ? store.getBagSeedLandRule(accountId)
+      : { enabled: false, landTypes: ["blue"], fillEmpty: false },
     bagSeedPriority:
       accountId && typeof store.getBagSeedPriority === "function"
         ? store.getBagSeedPriority(accountId)

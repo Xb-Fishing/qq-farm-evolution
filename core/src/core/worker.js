@@ -929,6 +929,12 @@ async function runOwnHarvestStrike() {
     sessionBridge?.setOwnHarvestActive?.(true);
     try {
         const outcome = await harvestOwnAtMaturity();
+        if (outcome?.requestFarmPatrol && unifiedSchedulerRunning) {
+            // Use ordinary scheduling for ranch stock reads, respecting quiet and friend deadlines.
+            const patrolAt = Date.now() + 1000;
+            nextFarmRunAt = Math.min(nextFarmRunAt || patrolAt, patrolAt);
+            if (!unifiedTickActive) scheduleUnifiedNextTick();
+        }
         if (Number(outcome && outcome.harvestedCount) > 0) {
             ownHarvestRetryAttempt = 0;
             armOwnHarvestGuard();

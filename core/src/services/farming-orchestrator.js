@@ -347,6 +347,10 @@ async function performOwnHarvest(landIds, options = {}) {
     recordOperation('harvest', ids.length);
     recordEvent(process.env.FARM_ACCOUNT_ID || '', 'info', 'harvest',
       `${options.priority ? '到点保护' : '收获'} ${ids.length} 块土地`);
+    if (require('./ranch-forage').harvested(reply, sentCrops, ids)) {
+      try { require('./ranch-service').onGrassHarvest(); }
+      catch { /* A missed wake-up is covered by the regular ranch patrol. */ }
+    }
     networkEvents.emit('farmHarvested', {
       count: ids.length,
       landIds: [...ids],
@@ -463,6 +467,11 @@ async function harvestOwnAtMaturity() {
         rememberOwnLands(after.lands); replaceOwnMaturitySchedule(after.lands, fresh);
         const remaining = new Set([...fresh.empty, ...fresh.dead]);
         const confirmed = new Set(after.lands.map(land => toNum(land.id)));
+        // Explicitly held plots and forage handoffs only leave the retry queue
+        // after a fresh snapshot confirms they are empty. Unknown/dead plots retry.
+        const released = new Set([...(result?.heldLandIds || []), ...(result?.patrolLandIds || [])]);
+        for (const id of fresh.empty) if (released.has(id)) remaining.delete(id);
+        if (result?.patrolLandIds?.some(id => targets.has(id) && fresh.empty.includes(id))) outcome.requestFarmPatrol = true;
         ownQuietState.pending = [...targets].filter(id => !confirmed.has(id) || remaining.has(id));
       }
     });
@@ -675,7 +684,7 @@ async function runFarmOperation(opType, options = {}) {
     const shouldRefresh2x2 = shouldRefresh2x2Plan && getPrioritize2x2Crops();
     if (deadLands.length > 0 || emptyLands.length > 0 || shouldRefresh2x2) {
       try {
-        const plantResult = await autoPlantEmptyLands(deadLands, emptyLands, lands);
+        const plantResult = await autoPlantEmptyLands(deadLands, emptyLands, lands, { automatic: opType === 'all' });
         const removedCount = Number(plantResult && plantResult.removedCount) || 0;
         const plantedCount = Number(plantResult && (plantResult.occupiedCount || plantResult.plantedCount)) || 0;
         if (removedCount > 0) {

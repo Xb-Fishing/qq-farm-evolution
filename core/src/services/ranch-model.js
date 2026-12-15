@@ -1,4 +1,5 @@
 'use strict';
+const market = require('./ranch-market');
 
 const manual = require('../gameConfig/RanchManual.json');
 function freezeFacts(value) {
@@ -15,6 +16,11 @@ const catalogProducts = require('../gameConfig/ItemInfo.json').filter(isRanchPro
 const items = new Map([...catalogProducts, ...manual.items].map(row => [String(row.id), row]));
 const animals = new Map(manual.animals.map(row => [String(row.id), row]));
 const cubs = new Map(manual.animals.map(row => [String(row.cub_item_id), row]));
+// Giant cubs are selectable inventory, never a substitute SKU for a normal purchase.
+const giantCubs = new Map(manual.animals.filter(row => row.giant_cub_item_id)
+    .map(row => [String(row.giant_cub_item_id), row]));
+const cubAnimal = id => cubs.get(String(id)) || giantCubs.get(String(id));
+const giantCub = id => giantCubs.has(String(id));
 const goods = new Map(manual.goods.map(row => [String(row.id), row]));
 const facilities = new Map(manual.facilities.map(row => [String(row.facility_id), row]));
 const facilityTypes = new Map([[6, 'MODULE_TYPE_RANCH_COOP'], [7, 'MODULE_TYPE_RANCH_SHED'], [8, 'MODULE_TYPE_FEED_MACHINE']]);
@@ -291,8 +297,10 @@ function normalizeState(raw, nowMs = Date.now()) {
     });
     const physicalItems = new Set(raw.bag.physical_items);
     const inventory = entries.map(item => ({ ...itemDto(item), uid: signedMetadata(item.uid ?? 0, '物品实例标识'), locked: item.is_locked === true || item.locked === true,
-        type: items.get(String(item.id))?.type || 0, animalId: cubs.has(String(item.id)) ? String(cubs.get(String(item.id)).id) : null,
-        husbandryType: cubs.has(String(item.id)) ? (cubs.get(String(item.id)).husbandry_type === '窝' ? 1 : 2) : null,
+        type: giantCub(item.id) ? 105 : items.get(String(item.id))?.type || 0,
+        animalId: cubAnimal(item.id) ? String(cubAnimal(item.id).id) : null,
+        ...(giantCub(item.id) && { giantCub: true }),
+        husbandryType: cubAnimal(item.id) ? (cubAnimal(item.id).husbandry_type === '窝' ? 1 : 2) : null,
         sellPrices: (item.show?.sells || []).map(itemDto), canSell: physicalItems.has(item) && salePrices(item).length > 0,
         product: item.item_detail?.ranch_product || null }));
     return { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState: level ? 'known' : 'unavailable',
@@ -301,6 +309,7 @@ function normalizeState(raw, nowMs = Date.now()) {
         facilities: ownFacilities, animals: ownFacilities.flatMap(row => row.ranch?.animals || []), inventory, bag: inventory,
         cubs: inventory.filter(item => item.animalId), grass: balance(raw.bag, '7001').available,
         currencies: ['1007', '1002', '1005', '1008', '7002'].map(id => ({ ...itemDto({ id, count: balance(raw.bag, id).total }), ...balance(raw.bag, id) })),
+        ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
         shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
 }
@@ -345,11 +354,13 @@ function selectedFacility(rows, instanceId) {
 
 function planAction(action, input = {}, raw, nowMs = Date.now()) {
     const state = normalizeState(raw, nowMs);
-    const labels = { buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
+    const labels = { exchange: '兑换牧场集市商品', buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
         claimTasks: '领取牧场任务', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
     if (!labels[action]) fail('INVALID_ARGUMENT', '不支持的牧场操作');
     const plan = { action, label: labels[action], route: action, payload: {}, costItems: [], expectedRewards: [], marker: null, count: 1 };
-    if (action === 'claimMallGift') {
+    if (action === 'exchange') {
+        Object.assign(plan, market.planExchange(state, input, itemDto, fail));
+    } else if (action === 'claimMallGift') {
         if (Object.keys(input).length) fail('INVALID_ARGUMENT', '每日礼包无需指定商品或数量');
         if (state.mallGift?.status !== 'ready') fail('RANCH_STATE_CHANGED', '当前没有可领取的牧场每日礼包');
         const offer = mallGiftOffer(raw.mallGift, raw.mallGiftDay);
@@ -369,10 +380,12 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
         plan.marker = shopId; plan.count = count;
     } else if (action === 'place') {
         const id = positiveId(input.ranchId); const itemId = positiveId(input.itemId); const count = positiveCount(input.count);
-        const config = cubs.get(itemId); const ranch = state.facilities.find(row => row.id === id)?.ranch;
+        const config = cubAnimal(itemId); const ranch = state.facilities.find(row => row.id === id)?.ranch;
         if (!config || !ranch || ranch.husbandryType !== (config.husbandry_type === '窝' ? 1 : 2)) fail('RANCH_ANIMAL_MISMATCH', '幼崽与栏舍不匹配');
         if (!Number.isInteger(ranch.capacity) || !Number.isInteger(ranch.count) || ranch.count < 0 || count > ranch.capacity - ranch.count) fail('RANCH_FULL', '栏舍容量不足');
-        plan.payload = { items: Array.from({ length: count }, () => ({ ranch_inst_id: id, animal_id: String(config.id) })) };
+        if (giantCub(itemId)) plan.label = '放养巨大幼崽';
+        plan.payload = { items: Array.from({ length: count }, () => ({ ranch_inst_id: id, animal_id: String(config.id),
+            ...(giantCub(itemId) && { giant_cub_item_id: itemId }) })) };
         plan.costItems = [itemDto({ id: itemId, count })]; plan.count = count;
         plan.marker = { ranchId: id, animalId: String(config.id), capacity: ranch.capacity, occupied: ranch.count };
     } else if (action === 'addGrass') {
@@ -497,5 +510,5 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
     return plan;
 }
 
-module.exports = { decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
+module.exports = { cubAnimal, giantCub, decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
     eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, nextRanchDay, mallGiftOffer, dailyMallLimit, mallGiftReward };

@@ -108,8 +108,8 @@ function fixture(options = {}) {
     next.refreshSession = async () => { await next.ready; return { facts: next.sessionFacts }; };
     return next;
   };
-  const registry = { ...native('./session-registry'), ...(options.lookupState || options.closedHost ? { lockIsHeld: () => options.lockHeld === true, processIsLive: () => false } : {}),
-    ...(options.closedHost ? { descriptorFor: () => ({ state: options.closedHost, paths: { lock: '/synthetic/account.lock' } }) } : {}),
+  const registry = { ...native('./session-registry'), ...(!options.realRegistry && (options.lookupState || options.closedHost) ? { lockIsHeld: () => options.lockHeld === true, processIsLive: () => false } : {}),
+    ...(!options.realRegistry && options.closedHost ? { descriptorFor: () => ({ state: options.closedHost, paths: { lock: '/synthetic/account.lock' } }) } : {}),
     connectSession: async (_dataDir, _account, connectOption) => {
     lookups++;
     connectOptions.push(connectOption);
@@ -189,6 +189,42 @@ test('explicit restart submits the fresh scan code after its stale proxy loses t
   assert.equal(await f.manager.restartWorker(f.account), true);
   assert.equal(f.created(), 2);
   await f.manager.detachAll();
+});
+
+test('online rescan waits for the revoked host to exit and release its lifetime lock before submitting once', { skip: process.platform !== 'linux' }, async () => {
+  const { spawn } = require('node:child_process');
+  const { once } = require('node:events');
+  const registry = require('../src/runtime/session-registry');
+  for (const mode of ['normal', 'cancelled', 'lost-reply']) {
+    const cancelled = mode === 'cancelled';
+    const f = fixture({ closedHost: 'absent', realRegistry: true });
+    await f.manager.startWorker(f.account);
+    const paths = registry.pathsFor(temporary, f.account.id);
+    registry.secureDirectory(paths.directory);
+    // Revoke RPC already returned and the descriptor has gone. The old process
+    // still owns the physical lock until it finishes draining its sockets.
+    const child = spawn('/usr/bin/flock', ['-n', '-F', paths.lock, process.execPath, '-e',
+      'process.stdin.resume(); process.stdout.write("ready")']);
+    try {
+      await once(child.stdout, 'data');
+      f.proc.descriptor = { pid: child.pid, starttime: registry.processStarttime(child.pid), accountId: f.account.id };
+      if (mode === 'lost-reply') f.proc.kill = async () => { throw new Error('control channel closed'); };
+      assert.equal(registry.descriptorFor(temporary, f.account).state, 'unknown');
+      f.account.code = 'fresh-scan-code';
+      let current = true;
+      const pending = f.manager.restartWorker(f.account, { isCurrent: () => current });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(f.created(), 1, 'must not register a replacement before lock release');
+      current = !cancelled;
+      child.stdin.end();
+      assert.equal(await pending, !cancelled);
+      assert.equal(f.created(), cancelled ? 1 : 2);
+      assert.equal(registry.lockIsHeld(paths.lock), false);
+    } finally {
+      if (child.exitCode === null) { child.stdin.end(); await once(child, 'exit'); }
+      await f.manager.detachAll();
+    }
+  }
 });
 
 test('explicit restart does not start a new host if closure is unknown or the old lock is held', async () => {

@@ -8,7 +8,6 @@ const sourceRoot = path.resolve(__dirname, '../..');
 const publish = require('../src/services/evolution-publish');
 const validation = require('../src/services/evolution-validation');
 const registry = require('../src/runtime/session-registry');
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 function write(relative, body) {
   const file = path.resolve(fixture, relative);
   assert.ok(file.startsWith(fixture + path.sep));
@@ -112,10 +111,20 @@ exports.createSessionGameAdapter=async()=>{
     } finally { fs.writeFileSync(watched, original); fs.chmodSync(watched, mode); }
     assert.equal(registry.descriptorFor(dataDir, account).state, 'present');
     await adopted.client.call('revoke');
-    for (let i = 0; i < 100 && registry.processIsLive(host.pid, host.starttime); i++) await delay(20);
+    await registry.waitForSessionRelease(dataDir, account.id, host);
     assert.equal(registry.processIsLive(host.pid, host.starttime), false);
     assert.equal(fs.existsSync(registry.pathsFor(dataDir, account.id).descriptor), false);
     assert.equal(registry.lockIsHeld(registry.pathsFor(dataDir, account.id).lock), false);
+    const fresh = { ...account, sessionGeneration: 'after-rescan', credentialGeneration: 'fresh-authorization' };
+    write('core/data/accounts.json', JSON.stringify({ accounts: [fresh] }));
+    const replacement = await registry.ensureSession({ dataDir, account: fresh, sourceRoot: runtimeRoot, logDir });
+    clients.push(replacement.client);
+    const oldHostId = host.hostId; host = replacement.descriptor;
+    assert.notEqual(host.hostId, oldHostId);
+    assert.equal(registry.descriptorFor(dataDir, fresh).state, 'present');
+    assert.equal(registry.descriptorFor(dataDir, account).state, 'stale');
+    await replacement.client.call('revoke');
+    await registry.waitForSessionRelease(dataDir, fresh.id, host);
   } catch (error) {
     try { error.message += `\n${  fs.readFileSync(path.join(logDir, fs.readdirSync(logDir)[0]), 'utf8').slice(-2000)}`; } catch {}
     throw error;

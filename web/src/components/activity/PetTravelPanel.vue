@@ -74,7 +74,7 @@ const controls = [
   { key: 'autoDecline', label: '谢绝没有多余卡的请求' },
   { key: 'autoMark', label: '新卡自动标为已读' },
 ] as const
-const extras = { autoInvite: false, autoJoin: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
+const extras = { autoInvite: false, autoJoin: false, buyJoinFood: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
 type ExtraPolicy = typeof extras
 interface Policy extends ExtraPolicy {
   inviteList?: string[] | null
@@ -218,23 +218,41 @@ function useFood(id: number) {
   tab.value = 'trip'
   message.value = '已选好食物，可在行囊中调整宠物、玩具和份数。'
 }
+function joinBudget(value: Policy) {
+  return !value.smart && !value.autoDepart && value.autoJoin && value.buyJoinFood
+}
+function setSocialControl(key: typeof controls[number]['key'], enabled = false) {
+  const draft = policy.value
+  draft[key] = enabled
+  if (key === 'autoJoin')
+    draft.buyJoinFood = enabled && !draft.smart && !draft.autoDepart
+}
 function socialText(value: Policy) {
   const enabled = controls.filter(row => value[row.key]).map(row => row.label)
   const limits = contactFilters.filter(row => value[row.flag] && value[row.key] != null)
     .map(row => `${row.label}仅限所选 ${value[row.key]?.length} 位好友。`)
     .join('')
   const cost = value.dailyFragments ? `每天最多使用 ${amount(value.dailyFragments)} 枚碎片解锁缺卡。` : ''
-  const join = value.autoJoin ? `接受邀请会消耗行囊并直接出发。${value.smart && value.dailyGold ? '同游缺粮时可在已确认的金币上限内补足同一种食物。' : ''}` : ''
+  const supply = joinBudget(value) && value.dailyGold
+    ? `只为有效邀请补足同一种食物，每天最多花费 ${amount(value.dailyGold)} 金币。没有合适邀请就留在家里。`
+    : value.smart && value.dailyGold ? '同游缺粮时可在已确认的金币上限内补足同一种食物。' : '同游只使用库存。'
+  const join = value.autoJoin ? `接受邀请会消耗行囊并直接出发。${supply}` : ''
   return enabled.length ? `将启用${enabled.join('、')}。${limits}${join}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
 }
 function checkBudget(value: Policy) {
+  if (joinBudget(value) && (!Number.isInteger(value.dailyGold) || value.dailyGold < 0 || value.dailyGold > 1000000)) {
+    error.value = '每日金币补给上限应为 0 至 100 万之间的整数。'
+    return false
+  }
   if (Number.isInteger(value.dailyFragments) && value.dailyFragments >= 0 && value.dailyFragments <= 1000000)
     return true
   error.value = '每日碎片上限应为 0 至 100 万之间的整数。'
   return false
 }
 function oneTouch() {
-  Object.assign(policy.value, { autoInvite: true, autoJoin: true, autoReceive: true, autoGive: true, autoAsk: true })
+  if (!policy.value.autoJoin)
+    setSocialControl('autoJoin', true)
+  Object.assign(policy.value, { autoInvite: true, autoReceive: true, autoGive: true, autoAsk: true })
 }
 
 function dogStatus(row: Dog) {
@@ -379,7 +397,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
       return
     requestReview.value = {
       title: '开启智能托管',
-      text: `将使用已有食物和玩具自动出发、收信、结算并领取免费奖励。保留守卫犬。${cap ? `食物不足时，每天最多花费 ${amount(cap)} 金币补给。` : '仅用现有库存，不补购。'}${socialText(selected)}`,
+      text: `将使用已有食物和玩具自动出发、收信、结算并领取免费奖励。保留守卫犬。${cap ? `食物不足时，每天最多花费 ${amount(cap)} 金币补给。` : '仅用现有库存，不补购。'}${socialText({ ...selected, smart: true, dailyGold: cap })}`,
       path: '/policy',
       body,
     }
@@ -403,7 +421,13 @@ function reviewPolicy() {
     return
   }
   const extra = socialText(policy.value)
-  const body = { policy: { ...policy.value }, revision: data.value.revision, acceptSocial: !!extra, acceptFragments: policy.value.dailyFragments > 0 }
+  const body = {
+    policy: { ...policy.value },
+    revision: data.value.revision,
+    acceptSocial: !!extra,
+    acceptFragments: policy.value.dailyFragments > 0,
+    acceptGold: joinBudget(policy.value) && policy.value.dailyGold > 0,
+  }
   if (extra && !policy.value.autoDepart) {
     requestReview.value = { path: '/policy', title: '确认游历托管设置', body, text: extra }
     return
@@ -870,10 +894,20 @@ defineExpose({ refresh, busy })
             </BaseButton>
           </div>
           <div class="grid gap-3 md:grid-cols-2">
-            <BaseSwitch v-for="item in controls" :key="item.key" v-model="policy[item.key]" :label="item.label" />
+            <BaseSwitch v-for="item in controls" :key="item.key" :model-value="policy[item.key]" :label="item.label" @update:model-value="setSocialControl(item.key, $event)" />
+          </div>
+          <div v-if="policy.autoJoin && !policy.smart && !policy.autoDepart" class="grid gap-2 rounded-xl bg-white p-3 dark:bg-slate-800">
+            <BaseSwitch v-model="policy.buyJoinFood" label="同游缺粮时补足本次行囊" />
+            <label v-if="policy.buyJoinFood">每日补给上限（金币）
+              <input v-model.number="policy.dailyGold" type="number" min="0" max="1000000" step="1" inputmode="numeric">
+              <span class="travel-hint">填 0 仅用库存 · 与智能托管共用当日额度，今日已用 {{ amount(data.spent) }} 金币</span>
+            </label>
+            <p class="travel-hint">
+              先匹配库存够用的邀请。{{ policy.buyJoinFood && policy.dailyGold ? '库存不足时，从已解锁的食物中选一种，只买本次缺少的份数。' : '库存不足时不购买。' }}没有合适邀请就留在家里。
+            </p>
           </div>
           <p class="travel-hint">
-            每趟最多自动邀请一位。指定好友可在新行程再次邀请。单独开启接受邀请时只用库存，没有合适邀请就留在家里。赠卡至少保留一张，求卡只选有多余卡的好友。
+            每趟最多自动邀请一位。指定好友可在新行程再次邀请。赠卡至少保留一张，求卡只选有多余卡的好友。
           </p>
           <div class="grid gap-2 rounded-xl bg-slate-50 p-3 dark:bg-slate-800">
             <label v-for="row in contactFilters" :key="row.key" class="flex items-center gap-2">

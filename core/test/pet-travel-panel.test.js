@@ -235,6 +235,27 @@ test('a user choice of no toy survives refresh and is respected by departure con
   assert.equal(api.calls.post.length, 0);
 });
 
+test('join-only confirmation names the shared daily gold cap and does not enable solo departure', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.policy.dailyGold = 18000;
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, request) => response({ policy: request.policy, revision: 'updated', spent: 0 }));
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  await press('选中同游与互助');
+  assert.match(textOf(root), /同游缺粮时补足本次行囊/);
+  assert.match(textOf(root), /没有合适邀请就留在家里/);
+  await press('保存游历设置');
+  assert.match(textOf(root), /每天最多花费 18,000 金币/);
+  assert.equal(api.calls.post.length, 0);
+  await press('确定');
+  const { policy, acceptGold } = api.calls.post[0].body;
+  assert.ok(policy.autoJoin && policy.buyJoinFood && acceptGold);
+  assert.ok(!policy.smart && !policy.autoDepart);
+});
+
 test('selecting automatic cooperation is a draft until the owner confirms, and pausing disables outgoing actions', async t => {
   const api = apiMock();
   const data = panel();

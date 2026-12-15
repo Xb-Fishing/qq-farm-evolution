@@ -24,6 +24,7 @@ interface StrategySettings {
   plantingStrategy: string
   preferredSeedId: number
   prioritize2x2Crops: boolean
+  bagSeedLandRule: { enabled: boolean, landTypes: string[], fillEmpty: boolean }
   bagSeedPriority: number[]
   bagSeedSkip: number[]
   shopWhenBagSeedsSkipped: boolean
@@ -86,6 +87,19 @@ const emit = defineEmits<{
 }>()
 
 const settings = defineModel<StrategySettings>('settings', { required: true })
+
+function setLandRule(enabled = false) {
+  settings.value.bagSeedLandRule = { ...(settings.value.bagSeedLandRule || { landTypes: ['blue'], fillEmpty: false }), enabled }
+}
+
+const landOptions = [
+  { key: 'blue', label: '蓝晶' },
+  { key: 'purple', label: '紫晶' },
+  { key: 'gold', label: '金' },
+  { key: 'black', label: '黑' },
+  { key: 'red', label: '红' },
+  { key: 'normal', label: '普通' },
+]
 
 function isSeedSkipped(seedId: number) {
   return (settings.value.bagSeedSkip || []).includes(Number(seedId))
@@ -168,17 +182,48 @@ function clearSeedSkip() {
         </p>
       </div>
 
-      <div v-if="settings.plantingStrategy === 'bag_priority'" class="space-y-3">
-        <p class="text-sm text-gray-600 dark:text-gray-300">
+      <section class="border border-sky-200 rounded-lg bg-sky-50/60 p-3 space-y-3 dark:border-sky-800/60 dark:bg-sky-900/15">
+        <BaseSwitch :model-value="settings.bagSeedLandRule?.enabled" label="优先列表中的单格种子仅种在所选土地" @update:model-value="setLandRule" />
+        <template v-if="settings.bagSeedLandRule?.enabled">
+          <fieldset class="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+            <legend class="mb-2 text-xs text-gray-600 dark:text-gray-300">
+              可多选，优先使用等级高的空地
+            </legend>
+            <label v-for="item in landOptions" :key="item.key" class="inline-flex cursor-pointer items-center gap-2">
+              <input v-model="settings.bagSeedLandRule.landTypes" type="checkbox" :value="item.key">
+              {{ item.label }}
+            </label>
+          </fieldset>
+          <BaseSwitch v-model="settings.bagSeedLandRule.fillEmpty" label="列表种子用完后，按当前策略补种所选土地" />
+          <p class="text-xs text-sky-800 leading-5 dark:text-sky-200">
+            开启 2×2 优先时先安排四格作物。再按列表顺序播种，剩余种子保留在背包，其他种植策略会跳过这些种子。
+            {{ settings.bagSeedLandRule.fillEmpty ? '所选土地还有空位时，使用列表外的种子补种。' : '所选土地缺种时留空，等下一批种子。' }}
+          </p>
+          <p v-if="!settings.bagSeedLandRule.landTypes.length" class="text-sm text-amber-700 dark:text-amber-300">
+            未选土地，列表中的单格种子将暂停播种。
+          </p>
+          <p v-else-if="!settings.bagSeedPriority.length && !settings.bagSeedLandRule.fillEmpty" class="text-sm text-amber-700 dark:text-amber-300">
+            列表为空，所选土地将保持空闲。
+          </p>
+          <button v-if="settings.bagSeedPriority.length" type="button" class="text-sm text-sky-700 underline dark:text-sky-200" @click="settings.bagSeedPriority = []">
+            清空优先列表（{{ settings.bagSeedPriority.length }}）
+          </button>
+        </template>
+      </section>
+
+      <div v-if="settings.plantingStrategy === 'bag_priority' || settings.bagSeedLandRule?.enabled" class="space-y-3">
+        <p v-if="!settings.bagSeedLandRule?.enabled" class="text-sm text-gray-600 dark:text-gray-300">
           下方优先列表中的单格种子按顺序先种在空闲蓝晶地，再用其他空地。保留四格区域，缺种时按原策略补种，不固定地块。
         </p>
         <BaseSelect
+          v-if="settings.plantingStrategy === 'bag_priority'"
           v-model="settings.bagSeedFallbackStrategy"
           label="第二优先策略"
           :options="bagFallbackStrategyOptions"
         />
-        <BaseSwitch v-model="settings.shopWhenBagSeedsSkipped" label="只剩跳过的种子时，到商店补种" />
+        <BaseSwitch v-if="settings.plantingStrategy === 'bag_priority'" v-model="settings.shopWhenBagSeedsSkipped" label="只剩跳过的种子时，到商店补种" />
         <BagSeedPriorityPanel
+          :restricted="settings.bagSeedLandRule?.enabled"
           :seeds="bagSeeds"
           :sorted-seeds="sortedBagSeeds"
           :unplanned-seeds="unplannedBagSeeds"

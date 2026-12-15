@@ -59,6 +59,7 @@ function createStrategySettings() {
     plantingStrategy: 'max_exp',
     preferredSeedId: 0,
     prioritize2x2Crops: false,
+    bagSeedLandRule: { enabled: false, landTypes: ['blue'], fillEmpty: false },
     bagSeedPriority: [] as number[],
     bagSeedSkip: [] as number[],
     shopWhenBagSeedsSkipped: true,
@@ -148,6 +149,7 @@ function applyPlan(data: any) {
     requestPolicy: { ...createStrategySettings().requestPolicy, ...(config.requestPolicy || {}) },
     intervals: { ...createStrategySettings().intervals, ...(config.intervals || {}) },
     friendQuietHours: { ...createStrategySettings().friendQuietHours, ...(config.friendQuietHours || {}) },
+    bagSeedLandRule: { ...createStrategySettings().bagSeedLandRule, ...(config.bagSeedLandRule || {}) },
     bagSeedPriority: Array.isArray(config.bagSeedPriority) ? [...config.bagSeedPriority] : [],
     bagSeedSkip: Array.isArray(config.bagSeedSkip) ? [...config.bagSeedSkip] : [],
   }
@@ -172,7 +174,9 @@ function applyPlan(data: any) {
 const sortedBagSeeds = computed(() => {
   const byId = new Map(props.bagSeeds.map(seed => [seed.seedId, seed]))
   return strategySettings.value.bagSeedPriority
-    .map(id => byId.get(id))
+    .map(id => byId.get(id) ?? (strategySettings.value.bagSeedLandRule.enabled
+      ? { seedId: id, name: `种子 #${id}`, count: 0, requiredLevel: 0, plantSize: 0 }
+      : undefined))
     .filter((seed): seed is BagSeedItem => !!seed)
 })
 

@@ -1063,26 +1063,32 @@ function createWorkerManager(deps) {
                 findAccount(accountId)?.sessionGeneration);
         }
         try {
+            const registry = require('./session-registry');
+            // The control channel can close just before delivering the revoke
+            // reply. Even then a verified exit plus a free lock resolves closure.
+            const closeHost = async (revoke, descriptor) => {
+                let failed;
+                try { await revoke(); } catch (error) { failed = error; }
+                const previous = descriptor();
+                if (previous) await registry.waitForSessionRelease(dataDir, accountId, previous);
+                if (!failed) return;
+                if (!account) throw failed;
+                const found = registry.descriptorFor(dataDir, account);
+                const hostGone = found.state === 'absent' || (found.state === 'stale'
+                    && !registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime));
+                if (!hostGone || registry.lockIsHeld(found.paths.lock)) throw failed;
+            };
             if (wrk?.process?.persistentSession) {
-                try {
-                    await wrk.process.kill();
-                } catch (error) {
-                    if (!account) throw error;
-                    // A terminal host may have exited before its proxy observed the exit.
-                    // Allow a restart only after the registry and lock confirm it is gone.
-                    const registry = require('./session-registry');
-                    const found = registry.descriptorFor(dataDir, account);
-                    const hostGone = found.state === 'absent' || (found.state === 'stale'
-                        && !registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime));
-                    if (!hostGone || registry.lockIsHeld(found.paths.lock)) throw error;
-                }
+                await closeHost(() => wrk.process.kill(), () => wrk.process.descriptor);
             }
             else if (account) {
-                const found = await require('./session-registry').connectSession(dataDir, account);
+                const found = await registry.connectSession(dataDir, account);
                 if (found.state === 'present') {
-                    try { await found.client.call('revoke'); } finally { found.client.close(); }
+                    await closeHost(async () => {
+                        try { await found.client.call('revoke'); } finally { found.client.close(); }
+                    }, () => found.descriptor);
                 } else if (found.state === 'unknown' || (found.state === 'stale'
-                    && require('./session-registry').processIsLive(found.descriptor?.pid, found.descriptor?.starttime)))
+                    && registry.processIsLive(found.descriptor?.pid, found.descriptor?.starttime)))
                     throw new Error('Existing account session could not be verified for stop');
             }
         } finally {

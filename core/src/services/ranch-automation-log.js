@@ -4,7 +4,7 @@ const policyTools = require('./ranch-policy');
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
 const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
-  addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
+  exchange: '自动兑换集市商品', addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
   claimMallGift: '自动领取牧场每日礼包',
   upgrade: '自动开始设施升级', completeUpgrade: '自动完成设施升级',
   placeMosquito: '自动在指定好友牧场放蚊子',
@@ -14,6 +14,7 @@ const AUTO_STATUS = {
   mosquito_limit: '今日放蚊子额度已用完', mosquito_pending: '上次放蚊子结果未确认，暂停捣乱',
   full: '栏舍已满', no_facility: '没有可用设施', facility_inactive: '栏舍尚未启用，已保留补栏设置',
   facility_unconfirmed: '设施或空位未确认',
+  market_closed: '集市未开放或轮次变化', market_no_offer: '本轮没有符合物品、折扣、限购和预算的商品',
   upgrade_limit: '今日升级金券额度已用完',
   upgrade_target_reached: '设施已达到目标等级', upgrade_unavailable: '当前升级条件未确认或不满足',
   upgrade_in_progress: '设施正在升级，等待完成时间', upgrade_held: '等待核对该设施的原升级阶段',
@@ -22,7 +23,7 @@ const AUTO_STATUS = {
   buy_daily_limit: '今日购买额度不足', insufficient_balance: '可用余额不足', shop_limit: '商品达到限购',
   no_product: '没有适配且可购买的商品', shop_unconfirmed: '商店货架未确认', pack_exceeds_vacancy: '商品整组数量超过可补空位',
   no_grass: '可用牧草不足', grass_daily_limit: '今日补草额度已用完',
-  no_animals: '暂未放养动物', grass_sufficient: '牧草机还有余草，用完后再补',
+  no_animals: '暂未放养动物', grass_sufficient: '牧草机已满或余量高于补草阈值',
   grass_pack_exceeds_deficit: '商品整包数量超过牧草缺口',
   farm_priority: '等待到点收获或抢收结束', request_budget: '本轮请求预算不足', scene_recovery: '等待农场场景恢复',
   shop_unavailable: '牧场未提供所需商店', read_failed: '本轮状态查询失败',
@@ -39,7 +40,7 @@ const AUTO_STATUS = {
   mall_gift_unconfirmed: '商城未返回完整的免费领取条件，稍后自动复查',
 };
 const READ_STAGES = { scene: '场景切换', scene_data: '场景数据', cells: '地块', facilityDetail: '设施详情', bag: '背包',
-  shopProfiles: '商店目录', shop: '商店', mallGift: '牧场每日礼包', tasks: '任务', reportTaskProgress: '任务进度上报', state: '状态整理', friendRoster: '好友名单',
+  ranchMarket: '牧场集市', shopProfiles: '商店目录', shop: '商店', mallGift: '牧场每日礼包', tasks: '任务', reportTaskProgress: '任务进度上报', state: '状态整理', friendRoster: '好友名单',
   enterFriend: '进入好友牧场', friendDetail: '好友牧场详情', leaveFriend: '离开好友牧场' };
 const readStage = failure => Object.hasOwn(READ_STAGES, failure?.ranchStage) ? failure.ranchStage : 'unknown';
 const readKind = failure => ['encode', 'request', 'decode', 'normalize'].includes(failure?.ranchFailureKind) ? failure.ranchFailureKind : 'unknown';
@@ -88,7 +89,7 @@ function automationItemName(item) {
 function automationTarget({ input }, snapshot) {
   const room = snapshot.facilities.find(row => row.id === (input.ranchId || input.facilityId));
   const cub = snapshot.cubs.find(row => row.id === input.itemId);
-  const product = snapshot.shop?.goods.find(row => row.id === input.goodsId)?.reward;
+  const product = (snapshot.market || snapshot.shop)?.goods.find(row => row.id === input.goodsId)?.reward;
   return [room?.name, cub && automationItemName(cub), product && automationItemName(product)]
     .filter(Boolean).map(name => String(name).slice(0, 42)).join(' · ');
 }

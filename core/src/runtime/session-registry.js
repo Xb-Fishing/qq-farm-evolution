@@ -7,6 +7,23 @@ const { socketIdentity, descriptorFor, connectSession } = require('./session-con
 const { processStarttime, processIsLive, lockIsHeld, bindingIdentity, secureDirectory, pathsFor,
   privateJson, atomicJson, sourceCommit } = require('./session-records');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+// A revoke reply confirms business shutdown, not process exit. The old host
+// removes its descriptor *before* releasing its lifetime flock. Do not turn
+// that short interval into a failed admission or unlink a still-owned lock.
+async function waitForSessionRelease(dataDir, accountId, descriptor, timeoutMs = 5000) {
+  if (!descriptor?.pid || !descriptor.starttime || descriptor.accountId !== String(accountId)
+    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000)
+    throw Object.assign(new Error('Cannot verify session closure'), { code: 'SESSION_RELEASE_UNVERIFIED' });
+  const { lock } = pathsFor(dataDir, accountId);
+  const deadline = performance.now() + timeoutMs;
+  while (processIsLive(descriptor.pid, descriptor.starttime) || lockIsHeld(lock)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0)
+      throw Object.assign(new Error('Previous account session is still closing'), { code: 'SESSION_RELEASE_TIMEOUT' });
+    await delay(Math.min(25, remaining));
+  }
+}
+
 async function ensureSession({ dataDir, account, sourceRoot, logDir,
   startupTimeoutMs = require('./session-timeouts').SESSION_HOST_START_TIMEOUT_MS }) {
   if (!Number.isSafeInteger(startupTimeoutMs) || startupTimeoutMs < 1 || startupTimeoutMs > 180000) throw new Error('Invalid host startup deadline');
@@ -16,8 +33,10 @@ async function ensureSession({ dataDir, account, sourceRoot, logDir,
   let found = await connectSession(dataDir, account);
   if (found.state === 'present') return found;
   if (found.state === 'stale' && processIsLive(found.descriptor?.pid, found.descriptor?.starttime))
-    throw new Error('Previous account session must be closed before reauthorization');
-  if (found.state === 'unknown') throw new Error('Existing account session could not be verified');
+    throw Object.assign(new Error('Previous account session must be closed before reauthorization'), { code: 'SESSION_PREVIOUS_HOST_LIVE' });
+  if (found.state === 'unknown') throw Object.assign(new Error('Existing account session could not be verified'), {
+    code: lockIsHeld(paths.lock) ? 'SESSION_HOST_LOCKED' : 'SESSION_HOST_UNVERIFIED',
+  });
   require('./session-handoff-barrier').assertSessionCreationAllowed(dataDir);
   const admitted = require('./session-contract').resolveBusinessTarget({ runtimeRoot: sourceRoot, dataDir });
   // A kernel lock stays held by the host throughout its lifetime. Never unlink
@@ -62,4 +81,4 @@ async function ensureSession({ dataDir, account, sourceRoot, logDir,
   }
 }
 module.exports = { processStarttime, processIsLive, lockIsHeld, bindingIdentity, secureDirectory, pathsFor, privateJson,
-  atomicJson, sourceCommit, socketIdentity, descriptorFor, connectSession, ensureSession };
+  atomicJson, sourceCommit, socketIdentity, descriptorFor, connectSession, ensureSession, waitForSessionRelease };

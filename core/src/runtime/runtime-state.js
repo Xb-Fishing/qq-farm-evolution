@@ -98,6 +98,7 @@ function createRuntimeState(deps) {
                 : [],
             plantBlacklist: store.getPlantBlacklist(accountId),
             knownFriendGids: store.getKnownFriendGids(accountId),
+            bagSeedLandRule: store.getBagSeedLandRule(accountId),
             bagSeedPriority: store.getBagSeedPriority(accountId),
             bagSeedFallbackStrategy: store.getBagSeedFallbackStrategy(accountId),
             autoAcceptFriendMinLevel: store.getAutoAcceptFriendMinLevel(accountId),

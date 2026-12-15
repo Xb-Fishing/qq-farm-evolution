@@ -16,6 +16,7 @@ test.after(() => {
 test('default plans keep only strategy and automation fields', () => {
   const plan = store.setUserDefaultAccountPlan('alice', {
     plantingStrategy: 'max_profit',
+    bagSeedLandRule: { enabled: true, landTypes: ['blue', 'purple'], fillEmpty: false },
     automation: { farm: true, friend: true },
     intervals: { farmMin: 7, farmMax: 9 },
     friendBlacklist: [10001],
@@ -28,6 +29,7 @@ test('default plans keep only strategy and automation fields', () => {
   assert.equal(plan.exists, true);
   assert.equal(plan.enabled, true);
   assert.equal(plan.config.plantingStrategy, 'max_profit');
+  assert.deepEqual(plan.config.bagSeedLandRule, { enabled: true, landTypes: ['blue', 'purple'], fillEmpty: false });
   assert.equal(plan.config.automation.farm, true);
   assert.equal(plan.config.intervals.farmMin, 7);
   assert.equal(plan.config.goldenBugKeepCount, 5);
@@ -49,6 +51,7 @@ test('new accounts inherit an enabled user default plan', () => {
   assert.equal(config.plantingStrategy, 'max_profit');
   assert.equal(config.automation.farm, true);
   assert.equal(config.intervals.farmMin, 7);
+  assert.deepEqual(config.bagSeedLandRule, { enabled: true, landTypes: ['blue', 'purple'], fillEmpty: false });
   assert.equal(config.goldenBugKeepCount, 5);
   assert.equal(config.goldenBugRoundLimit, 12);
 });

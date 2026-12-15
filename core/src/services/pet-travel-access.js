@@ -4,7 +4,7 @@ const { fingerprint, isInt } = require('./feature-journal');
 const { quantity } = require('./pet-travel-season');
 
 const defaults = {
-  autoInvite: false, autoJoin: false, autoReceive: false, autoGive: false, autoAsk: false,
+  autoInvite: false, autoJoin: false, buyJoinFood: false, autoReceive: false, autoGive: false, autoAsk: false,
   autoDecline: false, autoMark: false, dailyFragments: 0,
 };
 const flags = Object.keys(defaults).filter(k => k !== 'dailyFragments');
@@ -20,6 +20,8 @@ const validList = list => list == null || (Array.isArray(list) && list.length <=
 const valid = p => lists.every(k => validList(p[k])) && flags.every(k => p[k] === undefined || typeof p[k] === 'boolean')
   && (p.dailyFragments === undefined || isInt(p.dailyFragments, 0, 1_000_000));
 const cardsEnabled = p => p.autoReceive || p.autoGive || p.autoAsk || p.autoDecline || p.autoMark || p.dailyFragments > 0;
+// Legacy join-only settings never granted permission to spend their dormant smart budget.
+const canFundJoin = p => p.autoJoin && (p.smart || (!p.autoDepart && p.buyJoinFood)) && p.dailyGold > 0;
 const active = p => cardsEnabled(p) || p.autoInvite || p.autoJoin;
 const seconds = ctx => Math.floor(ctx.now() / 1000);
 const day = ms => new Date(ms + 28800000).toISOString().slice(0, 10);
@@ -80,5 +82,5 @@ async function optional(ctx, task, fallback = null) {
   }
 }
 
-module.exports = { lists, contactKey, included, explicitlyIncluded, defaults, valid, cardsEnabled, active, authorize, permission, allowed, contacts, ref,
+module.exports = { canFundJoin, lists, contactKey, included, explicitlyIncluded, defaults, valid, cardsEnabled, active, authorize, permission, allowed, contacts, ref,
   seconds, day, keyOf, nameOf, optional };

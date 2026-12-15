@@ -553,10 +553,15 @@ const { shops, catalog: mallCatalog } = require('./commerce-panels');
 const invalidateRegularShopPanels = shops.clear;
 async function getRegularShopForPanel(shopId) {
   const id = Number(shopId);
-  if (![1, 2, 3].includes(id)) throw new Error('未核实的商店入口');
+  const forage = require('./ranch-forage');
+  if (![1, 2, 3, forage.SEED_SHOP].includes(id)) throw new Error('未核实的商店入口');
   const owner = require('./commerce-ledger').ownership();
   return shops.read(String(id), owner, MALL_PANEL_CACHE_MS, async () => {
     const raw = await require('./farm-api').getShopInfo(id);
+    if (id === forage.SEED_SHOP) {
+      const item = forage.seedOffer(raw?.goods_list);
+      return { goods_list: item ? [item] : [] };
+    }
     return types.ShopInfoReply.toObject(raw, { longs: String, defaults: true });
   });
 }

@@ -143,10 +143,17 @@ test('legacy accounts default to shop fallback and a saved opt-out and fallback 
   const store = require(modulePath);
   assert.equal(store.getDefaultAccountConfig().shopWhenBagSeedsSkipped, true);
   assert.equal(store.getShopWhenBagSeedsSkipped(id), true);
-  store.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false }, { accountId: id });
+  assert.deepEqual(store.getBagSeedLandRule(id), { enabled: false, landTypes: ['blue'], fillEmpty: false });
+  store.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false, bagSeedLandRule: {
+    enabled: true, landTypes: ['purple', 'gold', 'red', 'black', 'normal', 'purple', 'bad'], fillEmpty: false,
+  } }, { accountId: id });
+  store.applyConfigSnapshot({ bagSeedLandRule: { fillEmpty: true } }, { accountId: id });
+  store.getBagSeedLandRule(id).landTypes.push('blue');
+  assert.deepEqual(store.getBagSeedLandRule('separate-account'), { enabled: false, landTypes: ['blue'], fillEmpty: false });
   store.applyConfigSnapshot({ preferredSeedId: 20002 }, { accountId: id });
   delete require.cache[modulePath];
   const snap = require(modulePath).getConfigSnapshot(id);
+  assert.deepEqual(snap.bagSeedLandRule, { enabled: true, landTypes: ['purple', 'gold', 'red', 'black', 'normal'], fillEmpty: true });
   assert.equal(snap.shopWhenBagSeedsSkipped, false);
   assert.deepEqual(snap.bagSeedSkip, [20533]);
   assert.deepEqual(snap.bagSeedPriority, [20002]);

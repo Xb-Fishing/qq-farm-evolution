@@ -152,8 +152,11 @@ function configure(ctx, request) {
   const { record } = ctx;
   const input = request?.policy;
   if (!validPolicy(input)) throw new Error('请检查自动游历的出发、行囊和补给上限');
-  if (input.smart && input.dailyGold && (!record.policy.smart || input.dailyGold > record.policy.dailyGold)
-    && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
+  const newBudget = input.dailyGold > record.policy.dailyGold;
+  const enableSmart = input.smart && input.dailyGold && (!record.policy.smart || newBudget);
+  const enableJoin = !input.smart && access.canFundJoin(input)
+    && (record.policy.smart || !access.canFundJoin(record.policy) || newBudget);
+  if ((enableSmart || enableJoin) && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
   for (const key of access.lists) {
@@ -291,11 +294,14 @@ function createPetTravel(deps = {}) {
     const joining = !auto && input.action === 'start' && input.partner !== undefined;
     const flexible = auto && (record.policy.smart || !record.policy.autoDepart);
     const joinPlan = offer => {
-      const canBuy = record.policy.smart && panel.canBuy && !(record.blocked.buy?.until > state.now)
+      const canBuy = access.canFundJoin(record.policy) && panel.canBuy && !(record.blocked.buy?.until > state.now)
         && dayOf(ctx.now() + 30000) === day;
-      return smartPlan(record, { ...panel, canBuy }, gold, offer.count);
+      return smartPlan(record, { ...panel, canBuy, canClaim: false }, gold, offer.count, true);
     };
-    const canPack = flexible ? panel.dogs.some(d => d.state === 'idle') && panel.foods.some(f => f.unlocked && f.count > 0)
+    const joinOnlySupply = !record.policy.smart && access.canFundJoin(record.policy)
+      && panel.canBuy && record.spent < record.policy.dailyGold;
+    const canPack = flexible ? panel.dogs.some(d => d.state === 'idle')
+      && panel.foods.some(f => f.unlocked && (f.count > 0 || (joinOnlySupply && f.order)))
       : input?.action === 'start';
     if (joining || (auto && !urgent && canPack && record.policy.autoJoin && panel.canStart
       && !record.replenishment && !(record.blocked.start?.until > state.now)
@@ -369,7 +375,8 @@ function createPetTravel(deps = {}) {
       return { ...payload(), changed: true, failed: true, message: '领取条件已变化或暂时无法核实，本次未提交' };
     }
     if (key === 'buy') {
-      if (auto && (!record.policy.smart || (!joinPurchase && input.count !== 1)
+      if (auto && ((!joinPurchase && (!record.policy.smart || input.count !== 1))
+        || (joinPurchase && !access.canFundJoin(record.policy))
         || (joinPurchase && (!social.live(ctx, partner) || !social.matchesAutoJoin(ctx, partner)
           || plan.hold.before + input.count !== partner.count))
         || input.cost > record.policy.dailyGold - record.spent

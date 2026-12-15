@@ -12,6 +12,27 @@ const HUGE = '9007199254740993';
 const NOW = 1700000000000;
 const dto = (type, value) => codec.decode(type, codec.encode(type, value));
 
+test('独立编码核对巨大幼崽字段、轮换集市的货架、数量与期次，保留 64 位商品号', () => {
+    const wire = protobuf.Writer.create;
+    const exchange = wire().uint32(8).int64(HUGE).uint32(16).int32(2).uint32(24).int64('20261215').uint32(32).int32(3).finish();
+    assert.deepEqual(codec.encode('ExchangeRequest', { goods_id: HUGE, count: 2, period_day: '20261215', round_index: 3 }), exchange);
+    const cub = wire().uint32(8).int64(HUGE).uint32(16).int64('60002').uint32(24).int64('65002').finish();
+    assert.deepEqual(codec.encode('PlaceAnimalItem', { ranch_inst_id: HUGE, animal_id: '60002', giant_cub_item_id: '65002' }), cub);
+    const card = wire().uint32(8).int32(1).uint32(16).int32(2).uint32(24).int64(7001).uint32(32).int64(3)
+        .uint32(40).int64(7002).uint32(48).int64(10).uint32(56).int64(8).uint32(64).int64(1700000000)
+        .uint32(72).int64(1700003600).uint32(80).int64(4).uint32(88).int64(1).uint32(104).int64(HUGE).finish();
+    const shelf = wire().uint32(8).int32(1).uint32(18).string('集市').finish();
+    const response = wire().uint32(8).bool(true).uint32(16).bool(true).uint32(24).int64('20261215')
+        .uint32(32).int32(3).uint32(42).bytes(shelf).uint32(50).bytes(card).finish();
+    const reply = codec.decode('MarketReply', response);
+    assert.equal(reply.period_day, '20261215');
+    assert.equal(reply.round_index, 3);
+    assert.deepEqual(reply.shelves, [{ shelf_id: 1, shelf_name: '集市' }]);
+    assert.deepEqual(reply.goods[0], { shelf_id: 1, slot: 2, item_id: '7001', item_count: '3', cost_item_id: '7002',
+        cost_count: '10', discount_price: '8', discount_start_time: '1700000000', discount_end_time: '1700003600',
+        limit_count: '4', limit_used: '1', buy_conds: [], goods_id: HUGE });
+});
+
 function fixture() {
     return {
         cells: dto('AllCellsReply', { facilities: [
@@ -259,6 +280,28 @@ test('buy cross-checks current shop, discounts, max count and exact BigInt affor
     assert.throws(() => model.planAction('buy', { shopId: 6, goodsId: '10002', count: 1 }, raw, NOW), /未确认/);
     raw.shopId = '5'; raw.shop.goods_list[0].item_id = '7001';
     assert.throws(() => model.planAction('buy', { shopId: 5, goodsId: '10002', count: 1 }, raw, NOW), /未确认/);
+});
+
+test('giant cub mappings require a verified species, husbandry type and the exact locked or available item', () => {
+    const raw = fixture();
+    const supported = model.metadata.animals.filter(row => row.giant_cub_item_id);
+    assert.equal(supported.length, 27);
+    assert.equal(new Set(supported.map(row => row.giant_cub_item_id)).size, supported.length);
+    for (const animal of supported) {
+        const itemId = String(animal.giant_cub_item_id);
+        raw.bag.physical_items = [{ id: itemId, count: '2' }];
+        raw.cells.facilities[0].ranch.husbandry_type = animal.husbandry_type === '窝' ? 1 : 2;
+        const input = { ranchId: HUGE, count: 1, itemId };
+        const plan = model.planAction('place', input, raw, NOW);
+        assert.deepEqual(plan.payload.items, [{ ranch_inst_id: HUGE, animal_id: String(animal.id), giant_cub_item_id: itemId }]);
+        assert.equal(plan.costItems[0].id, itemId);
+        assert.equal(plan.costItems[0].name, `巨大${animal.name}幼崽`);
+        raw.bag.physical_items[0].is_locked = true;
+        assert.throws(() => model.planAction('place', input, raw, NOW), /不足/);
+    }
+    raw.cells.facilities[0].ranch.husbandry_type = 1;
+    raw.bag.physical_items = [{ id: '65001', count: '1' }];
+    assert.throws(() => model.planAction('place', { ranchId: HUGE, count: 1, itemId: '65001' }, raw, NOW), /匹配/);
 });
 
 test('place verifies stock, kind and capacity; grass verifies exact machine stock and cap', () => {

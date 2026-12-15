@@ -1,6 +1,6 @@
 const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-activity-route-helpers');
 const { ranchDay } = require('../services/ranch-model');
-const RANCH_VIEWS = ['animals', 'overview', 'shop', 'tasks', 'mallGift'];
+const RANCH_VIEWS = ['animals', 'overview', 'shop', 'market', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
 // 这些失败发生在发送前的本地闸门（农场收获优先、请求预算、场景占用/恢复中），
 // 没有上游读。面板按 5s 重试时若复用 60s 片段缓存，会一直返回同一条错误，

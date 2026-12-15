@@ -87,6 +87,31 @@ test('wrapRescanRecoveryReason：阶段码包装为分类器已识别的 refresh
   }
 });
 
+test('已换码但本地启动被拒时先合并一次短复查，失败后恢复普通间隔，换授权即取消', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const stage of ['start_refused', 'restart_refused', 'start_failed']) {
+    const id = `scan-${stage}`;
+    const { svc, counters, account } = schedulerFixture(t, {
+      id, codeResult: () => new Error('connect ETIMEDOUT upstream'),
+    });
+    const reason = wrapRescanRecoveryReason(stage);
+    assert.equal(svc.scheduleRelogin(id, reason), true);
+    assert.equal(svc.scheduleRelogin(id, reason), true);
+    t.mock.timers.tick(4999); await flush();
+    assert.equal(counters.codeCalls, 0);
+    t.mock.timers.tick(1); await flush();
+    assert.equal(counters.codeCalls, 1);
+    t.mock.timers.tick(59999); await flush();
+    assert.equal(counters.codeCalls, 1);
+    t.mock.timers.tick(1); await flush();
+    assert.equal(counters.codeCalls, 2);
+    account.credentialGeneration = 'newer-scan';
+    t.mock.timers.tick(60000); await flush();
+    assert.equal(counters.codeCalls, 2);
+    svc.stopAccount(id);
+  }
+});
+
 test('真实调度器：临时失败按原间隔重试，连续 3 次熔断后不再排程（不永远循环）', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const id = 'sched-3';

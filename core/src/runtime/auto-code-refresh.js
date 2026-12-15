@@ -686,6 +686,7 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function formatBackoff(ms) {
+    if (ms < 60000) return `${Math.ceil(ms / 1000)} 秒`;
     const min = Math.round(ms / 60000);
     return min >= 60 ? `${Math.round((min / 60) * 10) / 10} 小时` : `${min} 分钟`;
   }
@@ -730,7 +731,10 @@ function createAutoCodeRefreshService(deps) {
     // existing wait reuse its original start, even across slow store reads.
     if (task.state !== 'waiting') task.waitSince = now;
     task.timing = timing;
-    const delay = task.immediate ? 0 : kickout
+    // A scan already exchanged successfully. Recheck a refused local handoff
+    // once after shutdown settles. Later failures use the configured interval
+    // and the same host checks and login budget as an ordinary recovery.
+    const delay = task.immediate ? 0 : task.firstHandoffCheck ? 5000 : kickout
       ? resolveKickoutDelayMs(kickCfg, recovery.attempts, now)
       : interval * 60000;
     const nextAt = Math.max(now, task.waitSince + delay);
@@ -742,6 +746,7 @@ function createAutoCodeRefreshService(deps) {
       task.state = 'retrying';
       task.nextAt = null;
       task.immediate = false;
+      task.firstHandoffCheck = false;
       let ok;
       const daily = getRecoveryState(task.key);
       const attemptsBefore = daily.attempts;
@@ -789,6 +794,7 @@ function createAutoCodeRefreshService(deps) {
     const current = offlineRecoveries.get(key);
     if (current && isRecoveryCurrent(current)) return true;
     const task = { key, kind, reason, sessionMs, binding: refreshBinding(account), immediate, isOnline,
+      firstHandoffCheck: kind === 'disconnect' && /^refresh_failed:rescan:(?:start_refused|restart_refused|start_failed)$/.test(reason),
       singleAttempt, sessionGeneration: account.sessionGeneration };
     offlineRecoveries.set(key, task);
     ensureCredentialKeepalive(key, 'offline');

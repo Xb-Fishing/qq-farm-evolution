@@ -17,6 +17,14 @@ test('persistent binding follows owner and authorization nonce without tying it 
   assert.notEqual(bindingIdentity({ ...account, username: 'another-owner' }), binding);
 });
 
+test('session release times out without touching a live process and refuses an unrelated identity', { skip: process.platform !== 'linux' }, async () => {
+  const { waitForSessionRelease } = require('../src/runtime/session-registry');
+  const current = { accountId: 'own', pid: process.pid, starttime: processStarttime(process.pid) };
+  await assert.rejects(waitForSessionRelease(temporary, 'own', current, 5), { code: 'SESSION_RELEASE_TIMEOUT' });
+  await assert.rejects(waitForSessionRelease(temporary, 'other', current, 5), { code: 'SESSION_RELEASE_UNVERIFIED' });
+  assert.equal(processStarttime(process.pid), current.starttime);
+});
+
 test('private directories reject symlink ancestors before creating any child', () => {
   const outside = target('outside'); fs.mkdirSync(outside, { mode: 0o700 });
   const link = target('link'); fs.symlinkSync(outside, link);

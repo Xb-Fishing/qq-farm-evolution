@@ -50,6 +50,7 @@ export function useStrategySettings({
     plantingStrategy: 'max_exp',
     preferredSeedId: 0,
     prioritize2x2Crops: false,
+    bagSeedLandRule: { enabled: false, landTypes: ['blue'], fillEmpty: false },
     bagSeedPriority: [] as number[],
     bagSeedKnownIds: [] as number[],
     bagSeedSkip: [] as number[],
@@ -97,7 +98,7 @@ export function useStrategySettings({
   // 账号未运行（含账号缺失/无选择）时暂停背包种子首取与轮询：后端固定返回「账号未运行」，
   // 离线轮询只会产生 304 噪声；运行态恢复后立即读取一次，再由既有 15 秒周期接管。
   const bagSeedFetchEligible = computed(() =>
-    localStrategySettings.value.plantingStrategy === 'bag_priority'
+    (localStrategySettings.value.plantingStrategy === 'bag_priority' || localStrategySettings.value.bagSeedLandRule.enabled)
     && !!currentAccountId.value
     && currentAccountRunning.value === true)
 
@@ -120,10 +121,16 @@ export function useStrategySettings({
       if (!seedId || seen.has(seedId))
         continue
       const seed = seedMap.get(seedId)
-      if (!seed)
+      if (!seed && !localStrategySettings.value.bagSeedLandRule.enabled)
         continue
       seen.add(seedId)
-      orderedSeeds.push(seed)
+      orderedSeeds.push(seed || {
+        seedId,
+        name: seeds.value?.find(row => row.seedId === seedId)?.name || `种子 #${seedId}`,
+        count: 0,
+        requiredLevel: 0,
+        plantSize: 0,
+      })
     }
 
     return orderedSeeds
@@ -193,7 +200,11 @@ export function useStrategySettings({
         const priority = localStrategySettings.value.bagSeedPriority || []
         const knownIds = localStrategySettings.value.bagSeedKnownIds || []
 
-        if (knownIds.length === 0) {
+        if (localStrategySettings.value.bagSeedLandRule.enabled) {
+          // A strict list must never expand just because stock changed.
+          localStrategySettings.value.bagSeedKnownIds = [...new Set([...knownIds, ...currentIds])]
+        }
+        else if (knownIds.length === 0) {
           // 迁移：从未记录过已知种子时，无法区分「用户故意移除」和「新获得」，
           // 把背包里有而优先列表没有的种子（含活动种子）追加到列表末尾
           const missing = currentIds.filter(seedId => !priority.includes(seedId))
@@ -311,13 +322,18 @@ export function useStrategySettings({
     invalidateBagSeedRequests()
   })
 
+  function excludedByLandRule(seedId: number) {
+    const draft = localStrategySettings.value
+    return draft.bagSeedLandRule.enabled && (draft.bagSeedPriority.includes(seedId) || draft.bagSeedSkip.includes(seedId))
+  }
+
   const preferredSeedOptions = computed(() => {
     const options: { label: string, value: number, disabled?: boolean }[] = [{ label: '自动选择', value: 0, disabled: false }]
     if (seeds.value) {
       options.push(...seeds.value.map(seed => ({
         label: `${seed.requiredLevel}级 ${seed.name} (${seed.price}金)`,
         value: seed.seedId,
-        disabled: seed.locked || seed.soldOut,
+        disabled: seed.locked || seed.soldOut || excludedByLandRule(seed.seedId),
       })))
     }
     return options
@@ -350,7 +366,7 @@ export function useStrategySettings({
       strategyPreviewLabel.value = null
       return
     }
-    const available = seeds.value.filter(s => !s.locked && !s.soldOut)
+    const available = seeds.value.filter(s => !s.locked && !s.soldOut && !excludedByLandRule(s.seedId))
     if (available.length === 0) {
       strategyPreviewLabel.value = '暂无可用种子'
       return
@@ -398,6 +414,7 @@ export function useStrategySettings({
         plantingStrategy: settings.value.plantingStrategy,
         preferredSeedId: settings.value.preferredSeedId,
         prioritize2x2Crops: settings.value.prioritize2x2Crops === true,
+        bagSeedLandRule: settings.value.bagSeedLandRule ?? { enabled: false, landTypes: ['blue'], fillEmpty: false },
         bagSeedPriority: settings.value.bagSeedPriority ?? [],
         bagSeedKnownIds: settings.value.bagSeedKnownIds ?? [],
         bagSeedSkip: settings.value.bagSeedSkip ?? [],

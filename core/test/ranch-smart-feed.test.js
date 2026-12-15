@@ -49,6 +49,36 @@ test('smart feed is opt-in and parks the old selected grass rules without affect
   assert.equal(slotEnabled(DEFAULT_POLICY, feedSlot), false);
 });
 
+test('补草阈值只用于智能供草，旧设置等用空，逐台计算空余容量和购草差额', () => {
+  assert.equal(normalizePolicy({ smartFeed: true }, { fromStorage: true }).smartFeedThreshold, 0);
+  for (const invalid of [null, '', '20', true, [], 1.2, -1, 1000000001])
+    assert.throws(() => normalizePolicy({ ...policy, smartFeedThreshold: invalid }));
+  const configured = normalizePolicy({ ...policy, smartFeedThreshold: 20 });
+  const partial = (n, grass = '15', gold = '1000000') => state({ facilities: [room(), machine('22', n)], grass, gold });
+  assert.equal(chooseSmartFeed(configured, partial(21)).reason, 'grass_sufficient');
+  assert.deepEqual(chooseSmartFeed(configured, partial(20)).selected, buy(65));
+  assert.deepEqual(chooseSmartFeed(configured, partial(19, '100')).selected, add('22', 81));
+  assert.deepEqual(chooseSmartFeed(configured, partial(20, '15', '0')).selected, add('22', 15));
+  assert.deepEqual(chooseSmartFeed({ ...configured, growGrass: true }, partial(45)).selected, add('22', 15));
+  assert.equal(chooseSmartFeed({ ...configured, smartFeedThreshold: 1000 }, partial(100)).reason, 'grass_sufficient');
+  const facilities = [room(), machine('22', 20), machine('23', 21), machine('24', 5, 20)];
+  assert.deepEqual(chooseSmartFeed(configured, state({ facilities, grass: '14' })).selected, buy(81));
+  assert.deepEqual(chooseSmartFeed(configured, state({ facilities, grass: '15' })).selected, add('24', 15));
+  assert.deepEqual(chooseSmartFeed(configured, state({ facilities, grass: '100' })).selected, add('24', 15));
+  assert.equal(chooseSmartFeed(configured, state({ facilities: [room('11', 0), machine('22', 8)] })).reason, 'no_animals');
+});
+
+test('补草阈值按机器余量预估巡查时间，实际库存有变化则不提前购买', () => {
+  const { ownDeadline } = require('../src/services/ranch-patrol');
+  const now = 1800000000000;
+  const snapshot = { animals: [], facilities: [room(), machine('22', 80, 100, 800)] };
+  assert.equal(ownDeadline(snapshot, policy, now).at, now + 800000);
+  const early = { ...policy, smartFeedThreshold: 20 };
+  assert.deepEqual(ownDeadline(snapshot, early, now), { key: 'smartFeed', at: now + 600000 });
+  assert.equal(ownDeadline(snapshot, { ...early, growGrass: true }, now).at, now + 800000);
+  assert.equal(chooseSmartFeed(early, state({ facilities: snapshot.facilities })).reason, 'grass_sufficient');
+});
+
 test('waits for confirmed empty machines and fills capacity regardless of occupancy', () => {
   const machine100 = machine();
   for (const remaining of [1, 10, 99]) {
@@ -191,6 +221,25 @@ function fixture({ grass: initialGrass = 0, initialFeed = 10, machineCapacity = 
       count = feedCount; produce = produces; uncertain = loseReply; allow = enabled;
     } };
 }
+
+test('智能供草保存阈值后重启仍有效，先买当前缺口，余量提高后停止购草和投喂', async () => {
+  const f = fixture({ initialFeed: 20, grass: 15 });
+  const revised = { ...policy, smartFeedThreshold: 20 };
+  assert.equal((await f.service.setAutomation(revised)).ok, true);
+  const restored = f.make();
+  assert.equal((await restored.getAutomation()).data.policy.smartFeedThreshold, 20);
+  f.advance(30000);
+  assert.equal((await restored.automate()).data.outcome, 'confirmed');
+  assert.deepEqual(f.writes, [['BuyGoods', '65']]);
+  f.options({ feedCount: 21 });
+  f.advance(30000);
+  await restored.automate();
+  assert.deepEqual(f.writes, [['BuyGoods', '65']]);
+  f.options({ feedCount: 20 });
+  f.advance(60000);
+  assert.equal((await restored.automate()).data.outcome, 'confirmed');
+  assert.deepEqual(f.writes, [['BuyGoods', '65'], ['AddFeed', 80]]);
+});
 
 test('scheduler buys only the deficit and uses a later fresh inventory snapshot to add it', async () => {
   const f = fixture({ initialFeed: 0, grass: 15 });

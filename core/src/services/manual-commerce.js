@@ -155,7 +155,13 @@ async function guardedShopPurchase(request) {
     const farm = require('./farm-api');
     let goods;
     let illustrated;
-    if (request.illustrated) {
+    const forage = require('./ranch-forage');
+    if (kind === 'seed' && goodsId === forage.SEED_GOODS) {
+      if (request.illustrated) throw fail('请从种子商店购买牧草种子', 'COMMERCE_STALE');
+      const reply = await farm.getShopInfo(forage.SEED_SHOP);
+      if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
+      goods = forage.seedOffer(reply?.goods_list);
+    } else if (request.illustrated) {
       illustrated = getIllustratedPurchaseGoods(request, goodsId, count);
       goods = illustrated.goods;
     } else if (kind === 'decoration') {
@@ -168,6 +174,8 @@ async function guardedShopPurchase(request) {
       goods = reply?.goods_list?.find(row => decimalOf(row.id) === goodsId);
     }
     if (!goods || goods.unlocked !== true) throw fail('商品未解锁或已下架', 'COMMERCE_STALE');
+    if (Number(goods.item_id) === forage.SEED && (kind !== 'seed' || goodsId !== forage.SEED_GOODS))
+      throw fail('牧草种子商品已变化，请刷新', 'COMMERCE_STALE');
     const info = require('../config/gameConfig').getItemById(Number(goods.item_id));
     if (kind === 'seed' && Number(info?.type) !== 5 || kind === 'pet' && ![90011, 90002, 90003].includes(Number(goods.item_id))) throw fail('商品类型与当前商店不匹配', 'COMMERCE_STALE');
     const level = shopRequiredLevel(goods);
@@ -184,6 +192,7 @@ async function guardedShopPurchase(request) {
     return guardedWrite(owner, [`shop:${kind}:${goodsId}`], payload, request.operationId,
       () => farm.buyGoods(goodsId, count, fields.priceDec), reply => {
         if (!Array.isArray(reply?.get_items) || illustrated && !owner.valid()) return false;
+        if (kind === 'seed' && goodsId === forage.SEED_GOODS) return owner.valid() && forage.seedReceipt(reply, count);
         const matches = reply.get_items.filter(row => decimalOf(row.id) === decimalOf(goods.item_id));
         return (!illustrated || reply.get_items.length === 1) && matches.some(row => decimalOf(row.count) === String(expected));
       }, () => {

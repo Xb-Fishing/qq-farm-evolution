@@ -317,6 +317,8 @@ async function getShopInfo(shopId) {
     shop_id: toLong(shopId)
   })).finish();
   const { body } = await sendMsgAsync('gamepb.shoppb.ShopService', 'ShopInfo', payload);
+  // 道具商店还需要核验限时、折扣、展示条件和持有状态。沿用已支持这些字段的商店解码器。
+  if (Number(shopId) === require('./ranch-forage').SEED_SHOP) return require('./ranch-codec').decode('ShopInfoReply', body);
   return types.ShopInfoReply.decode(body);
 }
 
@@ -326,13 +328,14 @@ async function getShopInfo(shopId) {
  * @param {number|string} num - 购买数量（同上）
  * @param {number|string} price - 单价（同上）
  */
-async function buyGoods(goodsId, num, price) {
+async function buyGoods(goodsId, num, price, beforeDispatch) {
   await waitForProtoReady();
   const payload = types.BuyGoodsRequest.encode(types.BuyGoodsRequest.create({
     goods_id: exactLong(goodsId),
     num: exactLong(num),
     price: exactLong(price)
   })).finish();
+  beforeDispatch?.();
   const { body } = await sendMsgAsync('gamepb.shoppb.ShopService', 'BuyGoods', payload);
   require('./commerce-panels').shops.clear();
   return types.BuyGoodsReply.decode(body);

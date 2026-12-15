@@ -39,8 +39,7 @@ function wrapRescanRecoveryReason(reason) {
  * 继续上报 connected=true。必须同时满足才收口：
  *  - 新农场 Code 已落盘（account.code 非空）；
  *  - 当前连接来自检查点写入之后才启动的 Worker（startedAt 严格晚于
- *    checkpoint.savedAt——自动恢复排程至少 1 分钟后才触发，新 Worker 必然
- *    更晚，严格 > 不影响正常收口），且该 Worker 不在停止中；
+ *    checkpoint.savedAt，避免沿用旧连接的状态），且该 Worker 不在停止中；
  *  - 传给 noteScanCodeResolved 的是捕获时的代次/属主/wxid + 临界区守卫
  *    （守卫复验提交瞬间仍是同一条 Worker）：注册表排队期间出现更新扫码
  *    时由代次/绑定在临界区内拒收，绝不用执行时的最新检查点替换旧期望。

@@ -38,13 +38,18 @@ function fixture() {
         const goods = query.slot_type === 5 ? state.featured || [] : state.list || [state.goods];
         return encode(types.GetMallListBySlotTypeResponse, { goods_list: goods.map(item => types.MallGoods.encode(types.MallGoods.create(item)).finish()) });
       }
-      if (method === 'ShopInfo') return encode(types.ShopInfoReply, { goods_list: [state.shopGoods] });
+      if (method === 'ShopInfo') {
+        const id = Number(types.ShopInfoRequest.decode(body).shop_id);
+        if (id === 4 && state.propsError) throw state.propsError;
+        return encode(types.ShopInfoReply, { goods_list: id === 4 ? state.propsGoods || [] : [state.shopGoods] });
+      }
       if (method === 'Bag' && state.bagFailure) throw state.bagFailure;
       if (method === 'Bag') return encode(types.BagReply, { item_bag: { items: state.bag } });
       if (state.writeGate) await state.writeGate;
       if (state.error) throw state.error;
       if (state.badReply) return { body: Buffer.alloc(0) };
       if (method === 'Purchase') { const request = types.PurchaseRequest.decode(body); return encode(types.PurchaseResponse, state.reply?.(request) || { goods_id: request.goods_id, count: request.count }); }
+      if (method === 'BuyGoods' && state.propsReply) return encode(types.BuyGoodsReply, state.propsReply);
       if (method === 'BuyGoods') { const request = types.BuyGoodsRequest.decode(body); return encode(types.BuyGoodsReply, { get_items: [{ id: state.shopGoods.item_id, count: String(BigInt(request.num.toString()) * BigInt(state.shopGoods.item_count)) }] }); }
       if (method === 'Sell') { const request = types.SellRequest.decode(body); if (state.saleReply) return encode(types.SellReply, state.saleReply(request)); return encode(types.SellReply, { sell_items: request.items, get_items: [{ id: '1001', count: '30' }] }); }
       throw new Error('Unexpected synthetic method');
@@ -656,4 +661,48 @@ test('wallet notifications retire only matching snapshots including same-value p
   assert.equal(reader.observedGoldBean(), '');
   assert.equal(display(), 29);
   assert.equal(writes().length, 0);
+});
+
+
+test('手动种子面板合并道具店的牧草并在同一分区复价，保留普通种子，拒绝错币种回执', async () => {
+  const { registerAdminSeedShopRoutes } = require('../src/controllers/admin-seed-shop-routes');
+  for (const mode of ['confirmed', 'missing', 'unavailable', 'price', 'limit', 'other', 'wrong-cost', 'wrong-item']) {
+    const f = fixture();
+    const item = { id: 2129, item_id: 20040, item_count: 1, price: 20, unlocked: true, conds: [{ type: 1, param: 1 }] };
+    f.state.propsGoods = [{ id: 2130, item_id: 2130, price: 980, unlocked: true }, ...(mode === 'missing' ? [] : [item])];
+    if (mode === 'unavailable') f.state.propsError = new Error('temporary');
+    const routes = new Map();
+    registerAdminSeedShopRoutes({
+      app: { get: (key, fn) => routes.set(key, fn) }, provider: {
+        getStatus: () => ({ status: { level: 10 } }),
+        getShopInfo: (_account, id) => f.mall.getRegularShopForPanel(id),
+      }, getAccountIdFromRequest: () => 'synthetic-commerce', canAccessAccount: () => true,
+      adminLogger: { error: () => {}, info: () => {} }, sendProviderError: (_res, err) => { throw err; },
+    });
+    let res;
+    await routes.get('/api/shop/seed')({}, { json: value => { res = value; } });
+    assert.equal(res.ok, true);
+    assert.ok(res.data.some(row => row.itemId === 20001));
+    const grass = res.data.filter(row => row.itemId === 20040);
+    assert.equal(res.data.length, grass.length + 1);
+    if (['missing', 'unavailable'].includes(mode)) {
+      assert.equal(grass.length, 0);
+      continue;
+    }
+    assert.equal(grass.length, 1);
+    const [offer] = grass;
+    assert.deepEqual([offer.id, offer.price, offer.currencyId, offer.quoteKnown], [2129, 20, 1001, true]);
+    const request = { ...f.shopRequest(), goodsId: String(offer.id), quoteFingerprint: offer.quoteFingerprint };
+    if (mode === 'price') item.price++;
+    if (mode === 'limit') item.limit_count = 1;
+    if (mode === 'other') item.item_id = 20001;
+    f.state.propsReply = { get_items: [{ id: mode === 'wrong-item' ? 20003 : 20040, count: 2 }],
+      cost_items: [{ id: mode === 'wrong-cost' ? 1005 : 1001, count: 40 }] };
+    if (mode === 'confirmed') await f.manual.guardedShopPurchase(request);
+    else if (mode.startsWith('wrong')) await assert.rejects(f.manual.guardedShopPurchase(request), { code: 'COMMERCE_UNKNOWN' });
+    else await assert.rejects(f.manual.guardedShopPurchase(request), { code: mode === 'limit' ? 'COMMERCE_QUOTE_CHANGED' : 'COMMERCE_STALE' });
+    const reads = f.state.sends.filter(row => row.method === 'ShopInfo').map(row => Number(proto.types.ShopInfoRequest.decode(row.body).shop_id));
+    assert.deepEqual(reads, [2, 4, 4]);
+    assert.equal(f.writes().length, mode === 'confirmed' || mode.startsWith('wrong') ? 1 : 0);
+  }
 });

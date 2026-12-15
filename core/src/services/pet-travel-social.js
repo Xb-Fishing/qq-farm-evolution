@@ -2,7 +2,7 @@
 
 const { fingerprint, isInt } = require('./feature-journal');
 const { uint } = require('./pet-travel-season');
-const { contactKey, included, explicitlyIncluded, allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
+const { canFundJoin, contactKey, included, explicitlyIncluded, allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
 const { withInvitation } = require('./shop-travel-rpc');
 const { rememberReply, saveResult, logPartyStatus } = require('./pet-travel-events');
 const { smartPlan } = require('./pet-travel-planner');
@@ -88,8 +88,8 @@ async function panel(ctx, state, travel, gold) {
     const reason = !travel.canStart ? '正在游历或核对行程与行囊'
       : !ready ? '暂无空闲宠物' : !fits(state, count) ? '同一种食物库存不足' : '';
     let supply;
-    if (reason && ready && ctx.record.policy.smart && ctx.record.policy.autoJoin && included(ctx, 'joinList', gid)) {
-      const plan = smartPlan(ctx.record, travel, gold, count);
+    if (reason && ready && canFundJoin(ctx.record.policy) && included(ctx, 'joinList', gid)) {
+      const plan = smartPlan(ctx.record, travel, gold, count, true);
       supply = plan.action === 'buy' || !plan.action ? plan.reason : '';
     }
     return { ref, name, count, ends, available: !reason, reason, supply };
@@ -136,8 +136,10 @@ async function selectPartner(ctx, state, selection, {
   const roster = await contacts(ctx);
   if (!roster.friends.length) return null;
   const offers = await inbox(ctx, roster);
-  return offers.find(offer => (!selectedRef || selectedRef === offer.ref) && (!automatic || matchesAutoJoin(ctx, offer))
-    && (!selection.count || selection.count === offer.count) && live(ctx, offer) && eligible(offer)) || null;
+  const candidates = offers.filter(offer => (!selectedRef || selectedRef === offer.ref) && (!automatic || matchesAutoJoin(ctx, offer))
+    && (!selection.count || selection.count === offer.count) && live(ctx, offer) && eligible(offer));
+  // Within each group the earliest expiring invitation still wins.
+  return candidates.find(offer => fits(state, offer.count, selection.foodId)) || candidates[0] || null;
 }
 
 const live = (ctx, offer) => offer.ends > seconds(ctx) + guardSeconds && allowed(ctx, offer.gid);

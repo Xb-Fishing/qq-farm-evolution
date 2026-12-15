@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const model = require('./ranch-model');
+const market = require('./ranch-market');
 const social = require('./ranch-social');
 const friends = require('./ranch-friend');
 const cans = require('./ranch-task-cans');
@@ -11,6 +12,7 @@ const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)
 const planIdentity = plan => digest({ action: plan.action, route: plan.route, payload: plan.payload,
   costs: plan.costItems, rewards: plan.expectedRewards, targets: plan.resultKeys || null,
   ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
+  ...(plan.marketTerms && { marketTerms: plan.marketTerms }),
   ...(plan.taskSale && { taskSale: plan.taskSale }),
   ...(plan.mallGiftDay && { mallGiftDay: plan.mallGiftDay, mallGiftTerms: plan.mallGiftTerms }) });
 function sumItems(items = []) {
@@ -29,7 +31,11 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
   if (Object.hasOwn(cans.ROUTES, plan.action)) return cans.verifyStep(plan, before, reply, after);
   const unknown = message => { throw Object.assign(new Error(message), { code: 'RANCH_RESULT_UNKNOWN' }); };
   let rewards = []; let costs = plan.costItems; let completed = plan.count; let stealReceipt;
-  if (plan.action === 'claimMallGift') {
+  if (plan.action === 'exchange') {
+    if (!market.verifyCard(plan, reply.card) || !sameItems(reply.awards, plan.expectedRewards))
+      unknown('集市回执与本轮商品、数量或限购不符，本轮不再兑换该物品');
+    rewards = reply.awards;
+  } else if (plan.action === 'claimMallGift') {
     if (reply.success !== true || reply.goods_id !== plan.payload.goods_id
       || !model.dailyMallLimit(reply.purchase_limit, '1') || !model.mallGiftReward(reply.reward_items, plan.expectedRewards[0]))
       unknown('礼包回执未完全匹配，请刷新商城核对领取状态');
@@ -76,6 +82,13 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
     if (plan.action === 'place') {
       const target = plan.payload.items[0];
       const prior = before.cells.facilities.find(row => String(row.instance_id) === target.ranch_inst_id)?.ranch;
+      if (target.giant_cub_item_id) {
+        const debits = reply.op_results.flatMap(row => row.costs || []);
+        const ordinary = String(model.cubAnimal(target.giant_cub_item_id).cub_item_id);
+        if (!after || (debits.length && !sameItems(debits, plan.costItems))
+          || model.balance(before.bag, ordinary).total !== model.balance(after.bag, ordinary).total)
+          unknown('巨大幼崽扣除未确认，请核对普通与巨大幼崽库存');
+      }
       const current = after?.cells.facilities.find(row => String(row.instance_id) === target.ranch_inst_id)?.ranch;
       for (const row of reply.op_results) {
         const animal = current?.animals.find(value => String(value.animal_inst_id) === String(row.target_id));
@@ -105,7 +118,7 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
       catch { /* Missing cost evidence must not undo a confirmed game result. */ }
     }
   }
-  if (['place', 'addGrass', 'upgrade'].includes(plan.action)) {
+  if (['place', 'addGrass', 'upgrade', 'exchange'].includes(plan.action)) {
     if (!after) unknown('写入已回复，但新库存未能读取，请刷新核对');
     for (const cost of plan.costItems) if (BigInt(model.balance(before.bag, cost.id).total) - BigInt(model.balance(after.bag, cost.id).total) !== BigInt(cost.count))
       unknown('库存变化与本次费用未匹配，请核对结果');

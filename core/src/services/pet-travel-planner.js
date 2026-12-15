@@ -75,7 +75,7 @@ function chooseDog(dogs, toy, level, lastDog) {
   return dogs.filter(dog => dog.state === 'idle').sort((a, b) => rating(b) - rating(a) || a.id - b.id)[0];
 }
 
-function smartPlan(record, panel, gold, count = 1) {
+function smartPlan(record, panel, gold, count = 1, forJoin = false) {
   const progress = record.progress;
   const wait = reason => ({ reason });
   if (panel.canInitial) return { action: 'initial', reason: '先领取免费的初始行囊' };
@@ -99,9 +99,18 @@ function smartPlan(record, panel, gold, count = 1) {
     const wallet = gold();
     const safe = affordable.filter(row => wallet.known && BigInt(wallet.amount) >= BigInt(cost(row)));
     if (!safe.length) return wait('金币余额不足或暂时不可读，稍后再检查');
-    const { food } = preferredFood(safe, progress);
+    // Invitations fix the duration. Use as much of a single existing food as
+    // possible, then minimize the price before considering destination goals.
+    let candidates = safe;
+    if (forJoin) {
+      const stock = Math.max(...safe.map(row => row.count));
+      const cheapest = Math.min(...safe.filter(row => row.count === stock).map(cost));
+      candidates = safe.filter(row => row.count === stock && cost(row) === cheapest);
+    }
+    const { food } = preferredFood(candidates, progress);
     return { action: 'buy', foodId: food.id, count: count - food.count, cost: cost(food), city: food.destination,
-      reason: `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
+      reason: forJoin ? `本次同游需 ${count} 份${food.name}，用 ${cost(food)} 金币补足 ${count - food.count} 份`
+        : `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
   }
   const { food, route, missing, visits } = preferredFood(options, progress);
   const toy = chooseToy(panel.toys, route, progress);

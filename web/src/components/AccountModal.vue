@@ -436,6 +436,8 @@ async function addAccount(
     const sessionKey = qqContext?.session ?? wxContext?.panelSession
     const config = qqContext || wxContext
       ? {
+          // An online rescan drains the previous host and verifies the new runtime before replying.
+          ...(wxContext ? { timeout: 120_000 } : {}),
           errorFeedback: 'consumer' as const,
           validateStatus: (status: number) => (status >= 200 && status < 300) || status === 401 || status === 403,
           transformRequest: [(body: any, headers: any) => {

@@ -619,6 +619,26 @@ test('composable：卸载清除定时器并失效在途请求，卸载后推进�
   });
 });
 
+test('限定土地也读取普通策略的库存，保留零库存顺序并禁止自动扩充名单', async () => {
+  await withStrategyTest({ running: true, accountId: '1' }, async harness => {
+    apiState.bagSeedsResponder = () => ({ ok: true, data: [
+      { seedId: 22, name: '在库', count: 1, requiredLevel: 2, plantSize: 1 },
+      { seedId: 33, name: '新增', count: 5, requiredLevel: 2, plantSize: 1 },
+    ] });
+    const draft = harness.controls.localStrategySettings.value;
+    draft.plantingStrategy = 'preferred';
+    draft.bagSeedPriority = [11, 22];
+    draft.bagSeedLandRule = { enabled: true, landTypes: ['purple'], fillEmpty: false };
+    await settle();
+    assert.equal(bagSeedsCalls().length, 1);
+    assert.deepEqual(draft.bagSeedPriority, [11, 22]);
+    assert.deepEqual(harness.controls.sortedBagSeeds.value.map(row => row.count), [0, 1]);
+    assert.deepEqual(harness.controls.unplannedBagSeeds.value.map(row => row.seedId), [33]);
+    harness.controls.moveBagSeed(22, -1);
+    assert.deepEqual(draft.bagSeedPriority, [22, 11]);
+  });
+});
+
 test('composable：识别语义回归——迁移追加含四格种子、列表外展示、移除/加回/移动保留原语义', async () => {
   await withStrategyTest({ running: true, accountId: '1' }, async (harness) => {
     apiState.bagSeedsResponder = () => ({

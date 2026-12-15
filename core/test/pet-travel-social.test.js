@@ -268,6 +268,89 @@ test('auto join alone never orders supplies or travels solo, matches duration an
   assert.equal(f.writes.length, 1);
 });
 
+test('join-only replenishment requires a fresh budget confirmation, including later increases', async t => {
+  const f = setup(t);
+  await f.configure({ autoJoin: true, dailyGold: 30000 });
+  const { policy, revision } = await f.api.panel();
+  await assert.rejects(f.api.configure({ revision, policy: { ...policy, buyJoinFood: true }, acceptSocial: true }), /金币补给上限/);
+  await f.configure({ buyJoinFood: true });
+  const current = await f.api.panel();
+  await assert.rejects(f.api.configure({ revision: current.revision, policy: { ...current.policy, dailyGold: 31000 } }), /金币补给上限/);
+  assert.equal((await f.api.panel()).policy.dailyGold, 30000);
+  assert.equal(f.writes.length, 0);
+});
+
+test('join-only prefers an invitation covered by stock even if a longer trip expires sooner', async t => {
+  const f = setup(t);
+  f.data.inventory[0].count = 1;
+  f.data.supplies = [{ food: 8010011, price: 5000, unlocked: true, goods: 30001 }];
+  f.ListReceivedInvites.invites.push({ ...invite, gid: company, minutes: 720, elapsed: 3000 });
+  await f.configure({ autoJoin: true, buyJoinFood: true });
+  await f.tick();
+  assert.deepEqual(f.writes.map(w => [w.method, w.input.host]), [['PlaceItem', friend]]);
+  assert.equal(f.record().spent, 0);
+});
+
+test('join-only buys only the missing portions of one unlocked food, verifies delivery and never launches solo', async t => {
+  for (const stock of [0, 2]) {
+    const f = setup(t);
+    f.data.inventory = [{ id: 8010021, count: stock }, { id: 8010031, count: 8 }];
+    f.data.supplies = [
+      { food: 8010011, price: stock ? 5000 : 9000, unlocked: true, goods: 30001 },
+      { food: 8010021, price: 6000, unlocked: true, goods: 30005, limit: 3 },
+      { food: 8010031, price: 1000, unlocked: false, goods: 30009 },
+    ];
+    f.ListReceivedInvites.invites[0].minutes = 720;
+    await f.configure({ autoJoin: true, buyJoinFood: true, dailyGold: 20000 });
+    f.onWrite = (method, input) => {
+      assert.equal(method, 'BuyGoods');
+      assert.deepEqual(input, { goods: 30005, quantity: 3 - stock });
+      f.data.inventory[0].count += input.quantity;
+      return { received: [{ id: 8010021, count: input.quantity }], paid: [{ id: 1001, count: 6000 * input.quantity }] };
+    };
+    await f.tick();
+    assert.equal(f.calls.filter(m => m === 'ListReceivedInvites').length, 2);
+    assert.equal(f.record().spent, (3 - stock) * 6000);
+    f.onWrite = null;
+    if (!stock) f.ListReceivedInvites.invites = [];
+    f.now += 5;
+    await f.make().tick(() => true);
+    if (stock) {
+      assert.equal(f.writes[1].input.host, friend);
+      assert.deepEqual(f.writes[1].input.food, { id: 8010021, count: 3 });
+    } else assert.equal(f.writes.length, 1, 'withdrawn after delivery');
+  }
+});
+
+test('join-only stays home on a vanished invitation, changed permissions, insufficient cap or unconfirmed purchase', async t => {
+  for (const mode of ['none', 'withdrawn', 'changed', 'blocked', 'budget', 'zero', 'limit', 'unconfirmed']) {
+    const f = setup(t);
+    f.data.inventory = [];
+    f.data.supplies = [{ food: 8010011, price: 6000, unlocked: true, goods: 30001, limit: mode === 'limit' ? 1 : 2 }];
+    f.ListReceivedInvites.invites[0].minutes = 480;
+    if (mode === 'none') f.ListReceivedInvites.invites = [];
+    await f.configure({ autoJoin: true, buyJoinFood: true, dailyGold: mode === 'zero' ? 0 : mode === 'budget' ? 11999 : 12000 });
+    let reads = 0;
+    f.onRead = method => {
+      if (method !== 'ListReceivedInvites' || ++reads < 2) return;
+      if (mode === 'withdrawn') f.ListReceivedInvites.invites = [];
+      if (mode === 'changed') f.ListReceivedInvites.invites[0].minutes = 240;
+      if (mode === 'blocked') f.blocked.add(friend);
+    };
+    f.onWrite = () => { throw new Error('reply lost'); };
+    await f.tick();
+    if (mode === 'unconfirmed') {
+      f.data.inventory = [{ id: 8010011, count: 1 }];
+      for (const delta of [40, 90, 180]) { f.now += delta; await f.make().tick(() => true); }
+      assert.deepEqual(f.writes.map(row => row.method), ['BuyGoods']);
+      assert.equal(f.record().spent, 12000);
+    } else {
+      assert.equal(f.writes.length, 0, mode);
+      assert.equal(f.record().spent, 0, mode);
+    }
+  }
+});
+
 test('joining by hand rechecks the offer, guard, luggage, session and friend permissions', async t => {
   const changes = [
     f => { f.ListReceivedInvites.invites = []; },

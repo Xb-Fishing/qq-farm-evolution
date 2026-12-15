@@ -88,14 +88,24 @@ function registerAdminSeedShopRoutes({
         });
       }
 
+      // 只在手动种子面板合并道具店的牧草。普通巡田、图鉴和商店种植策略仍只读原商店。
+      const forage = require('../services/ranch-forage');
+      const goods = shopReply.goods_list.filter(row => String(row.id) !== forage.SEED_GOODS && Number(row.item_id) !== forage.SEED);
+      try {
+        const props = await provider.getShopInfo(accountId, forage.SEED_SHOP);
+        const item = forage.seedOffer(props?.goods_list);
+        if (item) goods.push(item);
+      } catch {
+        // 独立货架暂不可读时仍可查看普通种子，不使用本地报价补齐。
+      }
       const debug = {
-        goodsCount: shopReply.goods_list.length,
+        goodsCount: goods.length,
         sampleItems: [],
         filteredItems: [],
       };
       const seeds = [];
 
-      for (const unlocked of shopReply.goods_list) {
+      for (const unlocked of goods) {
         const itemId = toNum(unlocked.item_id) || 0;
         if (debug.sampleItems.length < 3) {
           debug.sampleItems.push({

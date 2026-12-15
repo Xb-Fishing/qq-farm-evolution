@@ -16,7 +16,7 @@ const growing = (id, at) => ({ id, unlocked: true, plant: { id: 1001, season: 1,
   phases: at <= base ? [{ phase: 6, begin_time: at }] : [{ phase: 2, begin_time: base - 100 }, { phase: 6, begin_time: at }] } });
 const empty = id => ({ id, unlocked: true });
 const dead = id => ({ id, unlocked: true, plant: { id: 1001, phases: [{ phase: 7, begin_time: base - 1 }] } });
-function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, care = false } = {}) {
+function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, care = false, release } = {}) {
   let now = base; let lands = initial; let quiet = 600_000; let blockPlant; let failPlant = false; let failHarvest = false; let incomplete = false; let onPurchaseAttempt; let failBeforePurchase = false; let afterScope;
   const timers = new Map();
   const flags = { farm: true, harvest: true, plant: true, farm_push: false }; const calls = []; const events = new EventEmitter();
@@ -33,6 +33,8 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, 
     }) },
     './linked-harvest': { linkedHarvest: { retryAt: () => 0 } },
     './linked-planting-reminder': { observeLinkedEmptyPlots() {} },
+    './ranch-forage': require('../src/services/ranch-forage'),
+    './ranch-service': { onGrassHarvest: () => calls.push(['QueueGrass']) },
     './farm-api': { getAllLands: async () => { calls.push(['AllLands']); return { lands: incomplete ? [] : lands }; },
       harvest: async ids => { calls.push(['Harvest', [...ids]]);
         if (failHarvest) throw failHarvest === true ? new Error('uncertain Harvest') : failHarvest;
@@ -46,6 +48,10 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, 
       assert.equal(options.ownQuietPriority, true); const ids = require('../src/services/planting-service').expandRemoved2x2Lands(emptyIds, deadIds, _lands); calls.push(['Plant', ids, options.bagOnly]);
       if (blockPlant) await blockPlant;
       if (failBeforePurchase) throw new Error('ShopInfo unavailable before purchase');
+      if (release) {
+        lands = lands.map(land => ids.includes(land.id) ? empty(land.id) : land);
+        return { [release]: ids };
+      }
       if (!options.bagOnly) onPurchaseAttempt();
       if (failPlant) throw new Error('uncertain Plant');
       lands = lands.map(land => ids.includes(land.id) ? growing(land.id, now + 60) : land);
@@ -73,6 +79,23 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, 
     afterScope(value) { afterScope = value; },
     strike() { utils.syncServerTime(now * 1000); return farm.harvestOwnAtMaturity(); } };
 }
+
+test('留空地和转交普通巡田的空地不触发到点补种失败重试，四格预留仍等待', async () => {
+  for (const release of ['heldLandIds', 'patrolLandIds', 'reservedLandIds']) {
+    const h = harness({ release });
+    const result = await h.strike();
+    assert.equal(result.requestFarmPatrol === true, release === 'patrolLandIds');
+    assert.equal(h.farm.getNextMatureDueAtMs(), release === 'reservedLandIds' ? (base + 30) * 1000 : 0);
+  }
+});
+
+test('自种牧草成熟只唤醒牧场巡查，静默窗口没有新增牧场读写', async () => {
+  const land = growing(1, base);
+  land.plant.id = 1020040;
+  const h = harness({ initial: [land] });
+  await h.strike();
+  assert.deepEqual(h.calls.map(row => row[0]), ['AllLands', 'Harvest', 'QueueGrass', 'AllLands', 'Plant', 'AllLands']);
+});
 
 test('own harvest/replant preserves quiet, schedules another crop, and defers sale/fertilizer', async () => {
   const h = harness(); await h.strike();

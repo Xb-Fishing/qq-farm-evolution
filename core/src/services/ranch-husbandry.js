@@ -67,7 +67,12 @@ function createHusbandryQueue() {
     availableAt = now + FOLLOW_UP_MS;
   }
 
-  return { reset, observe, next, attempted };
+  function grassHarvested(now) {
+    const index = slots.find(i => SLOTS[i].feed);
+    // Only wake a normal scene read. The harvest reply cannot authorize AddFeed.
+    jobs.set(index, { signal: 'harvest', priority: 0, at: now + 3000 });
+  }
+  return { reset, observe, next, attempted, grassHarvested };
 }
 
 module.exports = { createHusbandryQueue };

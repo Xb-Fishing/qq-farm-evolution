@@ -193,7 +193,7 @@ async function startSavedWxScanAccount({ accountId, provider, reminder, isCurren
   const wasRunning = runtimeProvider.isAccountRunning(key);
   try {
     if (wasRunning) {
-      const restarted = await runtimeProvider.restartAccount(key);
+      const restarted = await runtimeProvider.restartAccount(key, { isCurrent: guard });
       if (!guard()) return { ok: false, superseded: true };
       // literal false = 运行时明确拒绝重启，如实上报并保留检查点（可重试）；
       // undefined = 重启已排队（已提交重连，等旧进程退出后拉起）——提交被

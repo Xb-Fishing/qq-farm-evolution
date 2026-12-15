@@ -255,6 +255,19 @@ test('real quiet controls retain the complete edited group after save and reload
   assert.deepEqual((await save(page)).friendQuietHours, expected, 'all fields survive a fresh GET');
 });
 
+test('default plan retains selected grades and shortage behavior across reload', async t => {
+  const page = await mountPage(t, completeConfig());
+  await setSwitch(page, '优先列表中的单格种子仅种在所选土地', true);
+  const purple = input(page.root, '紫晶');
+  purple.props['onUpdate:modelValue'](['blue', 'purple']);
+  await flush();
+  await setSwitch(page, '列表种子用完后，按当前策略补种所选土地', true);
+  const rule = { enabled: true, landTypes: ['blue', 'purple'], fillEmpty: true };
+  assert.deepEqual((await save(page)).bagSeedLandRule, rule);
+  await page.reload();
+  assert.deepEqual((await save(page)).bagSeedLandRule, rule);
+});
+
 test('both real sections save their current fields while retaining compatibility config', async (t) => {
   const initial = completeConfig();
   const page = await mountPage(t, initial);

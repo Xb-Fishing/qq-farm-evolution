@@ -439,6 +439,7 @@ const DEFAULT_ACCOUNT_CONFIG = {
     fertilizerBuyNormalCount: 1,
     fertilizerBuyNormalThresholdHours: 10,
     fertilizerBuyCheckIntervalMinutes: 60,
+    bagSeedLandRule: { enabled: false, landTypes: ['blue'], fillEmpty: false },
     bagSeedPriority: [],
     bagSeedKnownIds: [],
     bagSeedSkip: [],
@@ -493,6 +494,15 @@ function normalizeFertilizerLandTypes(rawTypes, fallback = DEFAULT_FERTILIZER_LA
         result.push(key);
     }
     return result;
+}
+
+function normalizeBagSeedLandRule(input, fallback = DEFAULT_ACCOUNT_CONFIG.bagSeedLandRule) {
+    const value = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    return {
+        enabled: typeof value.enabled === 'boolean' ? value.enabled : fallback.enabled,
+        landTypes: normalizeFertilizerLandTypes(value.landTypes, fallback.landTypes),
+        fillEmpty: typeof value.fillEmpty === 'boolean' ? value.fillEmpty : fallback.fillEmpty,
+    };
 }
 
 function normalizeOfflineReminder(raw) {
@@ -720,6 +730,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         autoAcceptFriendMinLevel: Math.max(0, Math.min(200, Number(config.autoAcceptFriendMinLevel) || 0)),
         goldenBugKeepCount: Math.max(0, Math.min(9999, Number(config.goldenBugKeepCount) || 0)),
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(config.goldenBugRoundLimit) || 24)),
+        bagSeedLandRule: normalizeBagSeedLandRule(config.bagSeedLandRule),
         bagSeedPriority: normalizeBagSeedPriority(config.bagSeedPriority),
         bagSeedKnownIds: normalizeBagSeedPriority(config.bagSeedKnownIds),
         bagSeedSkip: normalizeBagSeedPriority(config.bagSeedSkip),
@@ -931,6 +942,9 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     }
 
     // 背包种子优先级
+    if (input.bagSeedLandRule != null) {
+        cfg.bagSeedLandRule = normalizeBagSeedLandRule(input.bagSeedLandRule, cfg.bagSeedLandRule);
+    }
     if (input.bagSeedPriority !== undefined && input.bagSeedPriority !== null) {
         cfg.bagSeedPriority = normalizeBagSeedPriority(input.bagSeedPriority);
     }
@@ -980,6 +994,7 @@ function pickDefaultPlanConfig(raw) {
         goldenBugKeepCount: cfg.goldenBugKeepCount,
         goldenBugRoundLimit: cfg.goldenBugRoundLimit,
         autoAcceptFriendMinLevel: cfg.autoAcceptFriendMinLevel,
+        bagSeedLandRule: normalizeBagSeedLandRule(cfg.bagSeedLandRule),
         bagSeedPriority: [...cfg.bagSeedPriority],
         bagSeedSkip: [...cfg.bagSeedSkip],
         shopWhenBagSeedsSkipped: cfg.shopWhenBagSeedsSkipped === true,
@@ -1364,6 +1379,7 @@ function getConfigSnapshot(accountId) {
         fertilizerBuyCheckIntervalMinutes: Math.max(1, Math.min(1440, Number(cfg.fertilizerBuyCheckIntervalMinutes) || 60)),
         goldenBugKeepCount: Math.max(0, Math.min(9999, Number(cfg.goldenBugKeepCount) || 0)),
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(cfg.goldenBugRoundLimit) || 24)),
+        bagSeedLandRule: normalizeBagSeedLandRule(cfg.bagSeedLandRule),
         bagSeedPriority: [...cfg.bagSeedPriority],
         bagSeedFallbackStrategy: cfg.bagSeedFallbackStrategy,
         bagSeedKnownIds: [...cfg.bagSeedKnownIds || []],
@@ -1486,6 +1502,9 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     }
     if (patch.goldenBugRoundLimit !== undefined && patch.goldenBugRoundLimit !== null) {
         cfg.goldenBugRoundLimit = Math.max(1, Math.min(100, Number(patch.goldenBugRoundLimit) || 24));
+    }
+    if (patch.bagSeedLandRule != null) {
+        cfg.bagSeedLandRule = normalizeBagSeedLandRule(patch.bagSeedLandRule, cfg.bagSeedLandRule);
     }
     if (patch.bagSeedPriority !== undefined && patch.bagSeedPriority !== null) {
         cfg.bagSeedPriority = normalizeBagSeedPriority(patch.bagSeedPriority);
@@ -1613,6 +1632,10 @@ function readFriendBadRetryDate(accountId) {
 
 function getFriendBadRetryDate(accountId) {
     return readFriendBadRetryDate(accountId) ?? String(getAccountConfigSnapshot(accountId).friendBadRetryDate || '');
+}
+
+function getBagSeedLandRule(accountId) {
+    return normalizeBagSeedLandRule(getAccountConfigSnapshot(accountId).bagSeedLandRule);
 }
 
 function getBagSeedPriority(accountId) {
@@ -2548,6 +2571,7 @@ module.exports = {
     getPrioritize2x2Crops,
     getFriendBadRetryDate,
     saveFriendBadRetryDate,
+    getBagSeedLandRule,
     getBagSeedPriority,
     getBagSeedSkip,
     getShopWhenBagSeedsSkipped,

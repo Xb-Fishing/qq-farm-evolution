@@ -50,11 +50,28 @@ function ownDeadline(snapshot, policy, now) {
         consider(key, firstFuture([animal.infantReadyAtMs, animal.growReadyAtMs], now));
     }
   }
-  if (policy.smartFeed || policy.grassEnabled) {
-    const key = policy.smartFeed ? 'smartFeed' : 'grassEnabled';
+  if (policy.upgradeEnabled) {
+    for (const { facilityId, targetLevel } of require('./ranch-policy').upgradeTargets(policy)) {
+      const row = snapshot.facilities.find(item => item.id === facilityId);
+      if (row?.upgrade?.status === 'in_progress' && row.level < targetLevel)
+        consider('upgradeEnabled', row.upgrade.endTimeMs);
+    }
+  }
+  if (policy.growGrass || policy.smartFeed || policy.grassEnabled) {
+    const key = policy.growGrass || policy.smartFeed ? 'smartFeed' : 'grassEnabled';
     for (const room of snapshot.facilities) {
       consider(key, room.ranch?.grass?.emptyAtMs);
-      if (Number(room.feed?.remainingSec) > 0) consider(key, now + Number(room.feed.remainingSec) * 1000);
+      const seconds = Number(room.feed?.remainingSec);
+      if (seconds > 0) {
+        const count = room.feed.count;
+        const threshold = policy.smartFeed && !policy.growGrass && room.active
+          ? Math.min(policy.smartFeedThreshold || 0, room.capacity - 1) : 0;
+        // This estimate only wakes a fresh read. The current quantity and capacity
+        // are checked again before buying or adding any grass.
+        const untilCheck = threshold > 0 && count > threshold
+          ? Math.min(seconds, Math.max(15, Math.ceil(seconds * (count - threshold) / count))) : seconds;
+        consider(key, now + untilCheck * 1000);
+      }
     }
   }
   return next;

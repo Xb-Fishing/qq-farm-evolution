@@ -803,6 +803,7 @@ function getBagSeedsFromItems(items) {
       mappingStatus: plant ? 'mapped' : info && info.evidence ? 'item_only' : 'unknown',
     };
     existing.count += count;
+    if (item.locked === true || item.is_locked === true) existing.lockedCount = (existing.lockedCount || 0) + count;
     seedMap.set(id, existing);
   }
 

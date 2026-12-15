@@ -82,7 +82,13 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         reply = { info: { instance_id: facility.instance_id, facility_id: facility.facility_id, module_type: facility.module_type,
           level: facility.level, upgrade_cost: f.upgradeCosts ?? [{ id: '1007', count: String(f.upgradeCost) }] } };
       }
-      else if (method === 'ShopProfiles') reply = { shop_profiles: [5, 6].map(shop_id => ({ shop_id, global_scene_ids: [2] })) };
+      else if (method === 'ShopProfiles') {
+        assert.equal(request.global_scene_id, 2);
+        reply = { shop_profiles: [5, 6].map(shop_id => ({ shop_id, global_scene_ids: [2] })) };
+        if (f.period) reply.shop_profiles.push({ shop_id: '7', is_rotation_shop: true, global_scene_ids: [2],
+          rotation_state: codec.encode('MarketPeriod', f.period) });
+      }
+      else if (method === 'RotationShopInfo') { assert.equal(request.shop_id, '7'); reply = f.market; }
       else if (method === 'ShopInfo') reply = { goods_list: f.goods() };
       else if (method === 'GetMallListBySlotType') {
         assert.equal(request.slot_type, 6);
@@ -140,6 +146,14 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
             if (facility.ranch) facility.ranch.capacity = target.capacity;
             reply = { facility, item: { inst_id: request.inst_id, facility_id: target.facility_id, level: target.level } };
           }
+        } else if (method === 'RotationBuyGoods') {
+          f.exchange = request;
+          const good = f.market.goods.find(row => row.goods_id === request.goods_id);
+          const amount = Number(f.exchangePrice ?? good.discount_price ?? good.cost_count) * request.count;
+          if (good.cost_item_id === '1007') gold -= amount;
+          else f.cubs.set(good.cost_item_id, f.cubs.get(good.cost_item_id) - amount);
+          good.limit_used = String(Number(good.limit_used || 0) + request.count);
+          reply = { card: good, awards: [{ id: good.item_id, count: String(request.count * Number(good.item_count)) }] };
         } else if (method === 'BuyGoods') {
           const good = f.goods().find(row => row.id === request.goods_id);
           const count = Number(request.num);
@@ -181,13 +195,17 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         } else if (method === 'CleanAllRanch' && f.friendHosts.includes(request.host_gid)) {
           assert.deepEqual(request.ranch_inst_ids, f.cleanFacilityIds);
           reply = { op_results: [{ facility_inst_id: '51', kind: 3, target_id: '2' }] };
-        } else if (method === 'AddFeed') { grass -= request.add_count; reply = { consumed: [{ id: '7001', count: String(request.add_count) }] }; }
+        } else if (method === 'AddFeed') {
+          grass -= request.add_count;
+          if (f.fillMachine) facilities[1].feed_machine.feed_count += request.add_count;
+          reply = { consumed: [{ id: '7001', count: String(request.add_count) }] }; }
         else if (method === 'PlaceAnimal') {
-          reply = { op_results: request.items.map(({ ranch_inst_id, animal_id }) => {
+          reply = { op_results: request.items.map(({ ranch_inst_id, animal_id, giant_cub_item_id }) => {
             const room = facilities.find(row => row.instance_id === ranch_inst_id).ranch;
             const animal_inst_id = nextAnimal++;
-            cubs.set(animal_id, cubs.get(animal_id) - 1);
-            room.animals.push({ ranch_inst_id, animal_id, animal_inst_id });
+            const item = Number(giant_cub_item_id) > 0 ? giant_cub_item_id : animal_id;
+            if (!f.skipCubDebit) cubs.set(item, cubs.get(item) - 1);
+            room.animals.push({ ranch_inst_id, animal_id, animal_inst_id, ...(item !== animal_id && { mutation: { mutation_type: 1 } }) });
             room.animal_count++;
             return { facility_inst_id: ranch_inst_id, kind: 1, target_id: String(animal_inst_id) };
           }) };
@@ -216,7 +234,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
     mallGoods: [], mallOpens: [],
     friendHosts: ['73'], friendVisits: [], friendRoster: [], blockedFriends: [], friendFacilityIds: ['51'], cleanFacilityIds: ['51'],
     goods: () => [{ id: '10002', item_id: '60001', item_count: '1', price: String(price), unlocked: true }], get writes() { return writes; }, advance: ms => { now += ms; }, correctGameClock: ms => { gameOffset = ms; },
-    price: n => { price = n; }, gold: n => { gold = n; }, timeout: (value = true) => { failure = value; }, malformed: () => { malformed = true; },
+    grass: n => { grass = n; }, price: n => { price = n; }, gold: n => { gold = n; }, timeout: (value = true) => { failure = value; }, malformed: () => { malformed = true; },
     allow: value => { allowed = value; }, beforeWrite: fn => { beforeWrite = fn; },
     reconnect: (player = gid) => { ws = {}; gid = player; epoch++; } };
   return f;
@@ -235,6 +253,252 @@ async function setOnlyAutomation(f, flags) {
 
 const MALL_GIFT_CUTOVER = Date.parse('2026-12-05T00:00:00+08:00');
 const OLD_GIFT_DAY = Date.parse('2026-12-04T12:00:00+08:00');
+
+const grassRule = { growGrass: true, grassLow: 100, grassTarget: 200, grassSeedDailyGold: 50, grassMaxPlots: 4 };
+
+test('牧草联动按实物启停，达到低水位不会提前停，重启后重读高水位', async () => {
+  const f = fixture();
+  assert.equal(await f.service.getForagePlan(), null);
+  assert.equal(f.calls.length, 0);
+  await setOnlyAutomation(f, grassRule);
+  f.grass(90);
+  assert.equal((await f.service.getForagePlan()).missing, 0);
+  f.grass(89);
+  f.advance(61000);
+  const plan = await f.service.getForagePlan();
+  assert.equal(plan.missing, 101);
+  f.grass(120);
+  f.advance(61000);
+  const replacement = f.make();
+  assert.equal((await replacement.getForagePlan()).missing, 70);
+  f.grass(190);
+  f.advance(61000);
+  assert.equal((await replacement.getForagePlan()).missing, 0);
+  f.grass(100);
+  f.advance(61000);
+  assert.equal((await replacement.getForagePlan()).missing, 0);
+  assert.equal(f.writes, 0);
+});
+
+test('收获保护不读取牧场，库存未知或补草中交还巡田，真实静默和已足量时不触发', async () => {
+  const f = fixture();
+  await setOnlyAutomation(f, grassRule);
+  const guard = () => f.service.getForagePlan({ allowRead: false });
+  assert.equal((await guard()).deferToPatrol, true);
+  assert.equal(f.calls.length, 0);
+  f.allow(false);
+  assert.equal((await guard()).deferToPatrol, undefined);
+  f.allow(true);
+  assert.ok((await f.service.getForagePlan()).missing > 0);
+  const calls = f.calls.length;
+  assert.equal((await guard()).deferToPatrol, true);
+  assert.equal(f.calls.length, calls);
+  f.grass(200);
+  f.service.grassHarvested();
+  assert.equal((await f.service.getForagePlan()).missing, 0);
+  assert.equal((await guard()).deferToPatrol, undefined);
+  f.advance(61000);
+  assert.equal((await guard()).deferToPatrol, true);
+});
+
+test('牧草预算写前落盘，未知回执跨重启停购，确认未发才退回，切号和暂停不能复用旧计划', async () => {
+  const f = fixture();
+  await setOnlyAutomation(f, grassRule);
+  const plan = await f.service.getForagePlan();
+  assert.equal(plan.budget, 50);
+  assert.throws(() => plan.reserve(51));
+  plan.reserve(40);
+  assert.equal((await f.make().getForagePlan()).budget, 0);
+  assert.equal((await f.service.getAutomation()).data.forageOrderPending, true);
+  plan.settled(false);
+  const second = await f.service.getForagePlan();
+  assert.equal(second.budget, 50);
+  second.reserve(20);
+  second.settled(true);
+  assert.equal((await f.make().getForagePlan()).budget, 30);
+  const third = await f.service.getForagePlan();
+  f.allow(false);
+  assert.equal(third.check(), false);
+  f.allow(true);
+  f.reconnect(79);
+  assert.throws(() => third.reserve(20));
+  assert.equal((await f.service.getForagePlan()).missing, 0);
+  f.reconnect(42); f.advance(86400000);
+  assert.equal((await f.service.getForagePlan()).budget, 50);
+});
+
+test('自种优先于成品牧草购买，收获唤醒已有巡查，半满机器按容量实扣', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.fillMachine = true;
+  f.grass(0);
+  await setOnlyAutomation(f, { ...grassRule, smartFeed: true });
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.calls.includes('ShopInfo'), false);
+  f.grass(120);
+  f.service.grassHarvested();
+  assert.equal(f.service.schedule().farmAt, f.time() + 3000);
+  f.advance(3100);
+  const op = await f.service.automate();
+  assert.equal(op.data?.outcome, 'confirmed', JSON.stringify(op));
+  assert.equal(op.data.costs[0].count, '90');
+  assert.equal(f.facilities[1].feed_machine.feed_count, 100);
+  assert.equal((await f.service.getForagePlan()).missing, 70);
+  assert.equal(f.writes, 1);
+});
+
+test('牧草联动拒绝无效水位，未确认机器、无动物、静默补种均不发起购种', async () => {
+  const f = fixture();
+  for (const value of [{ grassLow: 0 }, { grassTarget: 100 }, { grassMaxPlots: 0 }])
+    assert.equal((await f.service.setAutomation({ ...grassRule, ...value })).ok, false);
+  await setOnlyAutomation(f, grassRule);
+  assert.equal((await f.service.getForagePlan({ allowRead: false })).missing, 0);
+  assert.equal(f.calls.length, 0);
+  f.facilities[1].feed_machine.feed_count = 0;
+  assert.equal((await f.service.getForagePlan()).missing, 0);
+  f.facilities[1].feed_machine.status = 1;
+  f.facilities[0].ranch.animals = [];
+  f.facilities[0].ranch.animal_count = 0;
+  assert.equal((await f.service.getForagePlan()).missing, 0);
+  assert.equal(f.writes, 0);
+});
+
+const marketRule = { marketEnabled: true, marketItemIds: ['80011'], marketDiscount: 80, marketPerItem: 5, marketDungLimit: 19 };
+
+function marketFixture() {
+  const f = fixture(true);
+  const sec = f.time() / 1000;
+  f.cubs.set('7002', 30);
+  f.period = { shop_id: '7', present: true, period_day: '20261215', round_index: 2, shop_start_time: sec - 100, shop_end_time: sec + 3600 };
+  f.market = { opened: true, present: true, period_day: f.period.period_day, round_index: 2, shelves: [{ shelf_id: 1, shelf_name: '便便特惠' }],
+    goods: [{ goods_id: '9007199254740993', item_id: '80011', item_count: '2', shelf_id: 1, slot: 0,
+      cost_item_id: '7002', cost_count: '10', discount_price: '8', discount_start_time: sec, discount_end_time: sec + 900,
+      limit_count: '4', limit_used: '1', buy_conds: [{ type: '最低等级', params: '2' }] }] };
+  return f;
+}
+
+test('损坏的集市防重记录禁止新兑换，不重置为可用额度', async () => {
+  for (const marketOrders of [null, [], { bad: {} }, 'bad']) {
+    const f = marketFixture();
+    await setOnlyAutomation(f, marketRule);
+    const stored = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+    fs.writeFileSync(f.file, JSON.stringify({ ...stored, marketOrders }));
+    await f.make().automate();
+    assert.equal(f.writes, 0);
+    assert.equal(f.calls.includes('RotationBuyGoods'), false);
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.file, 'utf8')).marketOrders, marketOrders);
+  }
+});
+
+test('集市实时价含折扣边界，按额度和限购截断，原轮次跨重启保留兑换记录', async () => {
+  const f = marketFixture();
+  f.realScene = true;
+  await setOnlyAutomation(f, marketRule);
+  assert.equal(f.calls.length, 0);
+  const op = await f.service.automate();
+  assert.equal(op.data?.outcome, 'confirmed', JSON.stringify(op));
+  assert.deepEqual(f.exchange, { goods_id: '9007199254740993', period_day: '20261215', round_index: 2, count: 2 });
+  assert.equal(f.cubs.get('7002'), 14);
+  assert.equal(op.data.rewards[0].count, '4');
+  assert.equal((await f.service.getAutomation()).data.usage['exchange:7002'], '16');
+  assert.equal(f.calls.includes('BuyGoods'), false);
+  const replacement = f.make();
+  f.advance(31000);
+  assert.equal((await replacement.getState('market')).data.market.goods[0].held, 'confirmed');
+  await replacement.automate();
+  f.market.round_index++; f.period.round_index++;
+  f.advance(31000);
+  await replacement.automate();
+  assert.equal(f.writes, 1, '下一轮仍受当日额度约束');
+});
+
+test('集市商品、币种、时间、条件、原价、库存与轮次均复验，未选货币不会代扣', async () => {
+  for (const patch of [{ item_id: '80012' }, { cost_item_id: '1007' }, { cost_item_id: '1008' },
+    { discount_price: '9' }, { discount_price: '0' }, { limit_used: '4' }, { discount_end_time: 1800000007 },
+    { buy_conds: [{ type: '最低等级', params: '999' }] }, { buy_conds: [{ type: '其它条件', params: '1' }] }, { shelf_id: 99 }]) {
+    const f = marketFixture();
+    Object.assign(f.market.goods[0], patch);
+    await setOnlyAutomation(f, marketRule);
+    assert.equal((await f.service.automate()).data?.skipped, true, JSON.stringify(patch));
+    assert.equal(f.writes, 0);
+  }
+  const f = marketFixture();
+  f.period.present = false;
+  await setOnlyAutomation(f, marketRule);
+  await f.service.automate();
+  assert.equal(f.calls.includes('RotationShopInfo'), false);
+  f.period.present = true;
+  f.market.round_index++;
+  f.advance(31000);
+  await f.service.automate();
+  assert.equal(f.writes, 0);
+});
+
+test('集市读到两张同物品卡按更低折扣选择，金券与松果各有独立授权', async () => {
+  for (const id of ['1007', '1008']) {
+    const f = marketFixture();
+    f.cubs.set('1008', 17);
+    f.market.goods.push({ ...f.market.goods[0], goods_id: '202', slot: 1, cost_item_id: id, limit_used: 3, discount_price: '5' });
+    await setOnlyAutomation(f, { ...marketRule, marketTicketLimit: 10, marketPineLimit: 12 });
+    assert.equal((await f.service.automate()).data.outcome, 'confirmed');
+    assert.equal(f.exchange.goods_id, '202');
+    assert.equal(f.exchange.count, 1);
+    assert.equal((await f.service.getAutomation()).data.usage[`exchange:${id}`], '5');
+    f.advance(31000);
+    await f.service.automate();
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('集市下单前最后一读发生改价或换轮，旧授权失效', async () => {
+  for (const change of ['price', 'round', 'limit']) {
+    const f = marketFixture();
+    await setOnlyAutomation(f, marketRule);
+    f.onRead = method => {
+      if (method !== 'RotationShopInfo' || f.calls.filter(x => x === method).length !== 3) return;
+      if (change === 'price') f.market.goods[0].discount_price = '7';
+      if (change === 'limit') f.market.goods[0].limit_used = '2';
+      if (change === 'round') { f.market.round_index++; f.period.round_index++; }
+    };
+    await f.service.automate();
+    assert.equal(f.writes, 0, change);
+    assert.equal((await f.service.getAutomation()).data.usage['exchange:7002'], undefined);
+  }
+});
+
+test('集市超时、扣费不符或限购及奖励不符时保留本轮额度，不重发也不阻断牧场', async () => {
+  for (const failure of ['timeout', 'wallet', 'receipt', 'limit']) {
+    const f = marketFixture();
+    await setOnlyAutomation(f, { ...marketRule, marketDungLimit: 99 });
+    if (failure === 'timeout') f.timeout();
+    if (failure === 'wallet') f.exchangePrice = 7;
+    if (failure === 'receipt') f.mutateReply = reply => ({ ...reply, awards: [] });
+    if (failure === 'limit') f.mutateReply = reply => ({ ...reply, card: { ...reply.card, limit_used: 1 } });
+    assert.equal((await f.service.automate()).data?.outcome, 'unknown', failure);
+    f.advance(31000);
+    const replacement = f.make();
+    const state = await replacement.getState('market');
+    assert.equal(state.data.market.goods[0].held, 'unknown');
+    assert.equal(state.data.lastOperation, null);
+    assert.equal((await replacement.automate()).data.skipped, true);
+    assert.equal(f.writes, 1);
+    assert.equal((await replacement.getAutomation()).data.usage['exchange:7002'], '24');
+  }
+});
+
+test('集市本地明确未发送时释放预算，禁止手工绕过每日授权与空清单', async () => {
+  const f = marketFixture();
+  assert.equal((await f.service.prepare('exchange', {})).ok, false);
+  for (const bad of [{ marketItemIds: [] }, { marketDungLimit: 0 }, { marketPerItem: 100 }, { marketDiscount: 0 }])
+    assert.equal((await f.service.setAutomation({ ...marketRule, ...bad })).ok, false);
+  await setOnlyAutomation(f, marketRule);
+  f.queueFull = true;
+  assert.equal((await f.service.automate()).data?.outcome, 'not_sent');
+  assert.equal((await f.service.getAutomation()).data.usage['exchange:7002'], '0');
+  f.queueFull = false;
+  f.advance(31000);
+  assert.equal((await f.service.automate()).data?.outcome, 'confirmed');
+});
 
 function dailyMallGift(overrides = {}) {
   return { goods_id: '2001', is_free: true, is_available: true, price: { count: '0' },
@@ -1956,6 +2220,39 @@ async function stockRound(f) {
   f.advance(120000);
   return result.data;
 }
+
+test('giant cub stock is opt-in, respects locks, uses the ordinary species and debits the selected cub only', async () => {
+  for (const enabled of [false, true]) {
+    const f = fixture();
+    f.cubs.set('65002', 2);
+    f.cubs.set('60002', 3);
+    f.cubs.set('75001', 2);
+    f.lockedCubs.push({ id: '65003', is_locked: true, count: '6' });
+    await startStock(f, { useGiantCubs: enabled, buyMissingCubs: false });
+    const result = await stockRound(f);
+    assert.equal(result.action, 'place');
+    assert.equal(result.completed, enabled ? 2 : 3);
+    assert.equal(f.cubs.get('65002'), enabled ? 0 : 2);
+    assert.equal(f.cubs.get('60002'), enabled ? 3 : 0);
+    assert.equal(f.cubs.get('75001'), 2);
+    assert.equal(f.facilities[0].ranch.animals[1].animal_id, '60002');
+    assert.equal(f.facilities[0].ranch.animals[1].mutation?.mutation_type, enabled ? 1 : undefined);
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('giant stock cannot be confirmed by a new animal without an exact debit and never falls back to buying', async () => {
+  const f = fixture();
+  f.cubs.set('65002', 3);
+  f.skipCubDebit = true;
+  await startStock(f, { useGiantCubs: true });
+  const result = await f.service.automate();
+  assert.equal(result.data.outcome, 'unknown');
+  f.advance(120000);
+  await f.make().automate();
+  assert.equal(f.writes, 1);
+  assert.equal(f.calls.includes('BuyGoods'), false);
+});
 
 test('stock scheduler places matching unlocked inventory, then buys the highest live tier and stops at capacity', async () => {
   const f = fixture();
@@ -3861,6 +4158,57 @@ test('mosquito attempts yield the next help opportunity to cleaning even after c
 
 const automaticUpgrade = { upgradeEnabled: true, upgradeFacilityId: '11', upgradeTargetLevel: 2,
   upgradeDailyLimit: 14000, upgradeReserve: 36000 };
+
+test('窝、棚、草料机轮流升级并优先处理到期项目，所有设施共享当日预算', async () => {
+  const f = fixture(true);
+  f.upgradeExp = 272000;
+  f.wallNow = f.time;
+  const machine = f.facilities[1];
+  const shed = { ...f.facilities[0], instance_id: '33', facility_id: 6002001, module_type: 7,
+    ranch: { ranch_inst_id: '33', capacity: 3, husbandry_type: 2, animal_count: 0, animals: [] } };
+  f.facilities.push(shed);
+  await setOnlyAutomation(f, { ...automaticUpgrade, upgradeDailyLimit: 34000, upgradeReserve: 16000,
+    upgradeAdditional: [{ facilityId: '22', targetLevel: 2 }, { facilityId: '33', targetLevel: 2 }] });
+  assert.equal((await f.service.automate()).data?.action, 'upgrade');
+  assert.equal(f.facilities[0].upgrade_state, 1);
+  assert.equal(f.service.schedule().farmAt, f.time() + 10000);
+  f.upgradeCost = 6000;
+  assert.equal((await f.service.automate()).data?.action, 'upgrade');
+  assert.equal(machine.upgrade_state, 1);
+  f.advance(11000);
+  f.upgradeCost = 14000;
+  for (let i = 0; i < 2; i++) assert.equal((await f.service.automate()).data?.action, 'completeUpgrade');
+  assert.equal(machine.level, 2);
+  assert.equal(f.facilities[0].level, 2);
+  assert.equal((await f.service.automate()).data?.action, 'upgrade');
+  assert.equal(shed.upgrade_state, 1);
+  f.advance(11000);
+  assert.equal((await f.service.automate()).data?.action, 'completeUpgrade');
+  assert.equal(shed.level, 2);
+  assert.equal((await f.service.getAutomation()).data.usage['upgrade:1007'], '34000');
+  assert.equal((await f.service.automate()).data?.skipped, true);
+  assert.equal(f.writes, 6);
+});
+
+test('多设施不重复授权，某一目标报价超限或回执不明不阻塞下一座', async () => {
+  for (const timeout of [false, true]) {
+    const f = fixture(true);
+    f.upgradeExp = 272000;
+    for (const row of [{ facilityId: '11', targetLevel: 2 }, { facilityId: '22', targetLevel: 999 }])
+      assert.equal((await f.service.setAutomation({ ...automaticUpgrade, upgradeAdditional: [row] })).ok, false);
+    await setOnlyAutomation(f, { ...automaticUpgrade, upgradeDailyLimit: timeout ? 20000 : 6000,
+      upgradeReserve: 1000, upgradeAdditional: [{ facilityId: '22', targetLevel: 2 }] });
+    f.timeout(timeout);
+    await f.service.automate();
+    assert.equal(f.writes, Number(timeout));
+    f.timeout(false);
+    f.upgradeCost = 6000;
+    const result = await f.make().automate();
+    assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+    assert.equal(f.facilities[1].upgrade_state, 1);
+    assert.equal(f.writes, Number(timeout) + 1);
+  }
+});
 
 test('automatic facility upgrade is opt-in, respects manual review and budget, and completes once', async t => {
   const records = ranchLogs(t);

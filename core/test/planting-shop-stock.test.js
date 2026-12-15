@@ -74,6 +74,7 @@ const fertilizerPath = require.resolve('../src/services/farm-fertilizer');
 const analyticsPath = require.resolve('../src/services/analytics');
 const storePath = require.resolve('../src/models/store');
 const servicePath = require.resolve('../src/services/planting-service');
+const ranchPath = require.resolve('../src/services/ranch-service');
 
 const logs = [];
 const warnings = [];
@@ -97,7 +98,10 @@ require.cache[networkPath] = mockModule(networkPath, {
     if (serviceName === 'gamepb.shoppb.ShopService' && methodName === 'ShopInfo') {
       state.shopReads++;
       if (state.shopInfoError) throw state.shopInfoError;
-      types.ShopInfoRequest.decode(payload);
+      const shop = Number(types.ShopInfoRequest.decode(payload).shop_id);
+      state.shopIds.push(shop);
+      if (shop === 4) return { body: require('../src/services/ranch-codec').encode('ShopInfoReply', { goods_list: state.propsGoods }) };
+      assert.equal(shop, 2);
       return {
         body: types.ShopInfoReply.encode(types.ShopInfoReply.create({
           goods_list: state.shopGoods.map(goods => ({ ...goods })),
@@ -113,7 +117,7 @@ require.cache[networkPath] = mockModule(networkPath, {
       state.buyCalls.push({ goodsId, num, price });
       if (options?.ownFarmQuietPriority) state.purchaseMarkers.push(options.ownFarmQuietPriority);
       if (state.buyError) throw state.buyError;
-      const goods = state.shopGoods.find(entry => Number(entry.id) === goodsId);
+      const goods = [...state.shopGoods, ...state.propsGoods].find(entry => Number(entry.id) === goodsId);
       const itemSeedId = state.buySeedId ?? (Number(goods && goods.item_id) || SEED_ID);
       const delivered = state.delivered ?? num;
       state.onPurchase?.();
@@ -141,6 +145,12 @@ require.cache[networkPath] = mockModule(networkPath, {
           throw new Error(`土地#${landId} 种植失败: fixture plant rejection`);
         }
       }
+      if (state.fourPlot && seedId === TWO_BY_TWO_SEED_ID && landIds.length === 4) {
+        state.bag.delete(seedId);
+        return { body: types.PlantReply.encode({ land: landIds.map((id, i) => i
+          ? { id, master_land_id: landIds[0] }
+          : { id, land_size: 2, slave_land_ids: landIds.slice(1) }) }).finish() };
+      }
       if ((state.bag.get(seedId) || 0) < landIds.length) throw new Error('fixture stock exhausted');
       for (let index = 0; index < landIds.length; index++) {
         const left = (state.bag.get(seedId) || 0) - 1;
@@ -149,7 +159,7 @@ require.cache[networkPath] = mockModule(networkPath, {
       }
       return {
         body: types.PlantReply.encode(types.PlantReply.create({
-          land: landIds.map(id => ({ id })),
+          land: landIds.map(id => ({ id, ...(seedId === 20040 && !state.noCropReceipt && { plant: { id: 1020040 } }) })),
         })).finish(),
       };
     }
@@ -160,13 +170,17 @@ require.cache[networkPath] = mockModule(networkPath, {
   correctSessionWallet: (kind, payload) => state.walletCorrections.push({ kind, payload }),
 });
 
+require.cache[ranchPath] = mockModule(ranchPath, {
+  getForagePlan: async ({ allowRead, farmReady }) => state.forage && (allowRead && farmReady() ? state.forage
+    : { managed: true, deferToPatrol: !allowRead && farmReady() }),
+});
 require.cache[warehousePath] = mockModule(warehousePath, {
   getBagSeeds: async () => {
     state.bagReads += 1;
     if (state.bagError) throw state.bagError;
     if (state.bagSeedsOverride !== undefined) return state.bagSeedsOverride;
     return [...state.bag.entries()].map(([seedId, count]) => ({
-      seedId, name: '白萝卜种子', count, requiredLevel: 1, plantSize: 1,
+      seedId, name: '白萝卜种子', count, requiredLevel: 1, plantSize: state.fourPlot && seedId === TWO_BY_TWO_SEED_ID ? 2 : 1,
     }));
   },
 });
@@ -180,10 +194,11 @@ require.cache[analyticsPath] = mockModule(analyticsPath, {
 });
 require.cache[storePath] = mockModule(storePath, {
   getPlantingStrategy: () => state.strategy || 'level',
-  getPreferredSeed: () => 0,
-  getBagSeedSkip: () => state.skip || [], getShopWhenBagSeedsSkipped: () => state.fallback === true, getBagSeedPriority: () => [],
+  getPreferredSeed: () => state.preferred || 0,
+  getBagSeedLandRule: () => state.rule,
+  getBagSeedSkip: () => state.skip || [], getShopWhenBagSeedsSkipped: () => state.fallback === true, getBagSeedPriority: () => state.priority || [],
   getBagSeedFallbackStrategy: () => 'level',
-  getPrioritize2x2Crops: () => false,
+  getPrioritize2x2Crops: () => state.fourPlot === true,
   getPlantOrderRandom: () => false,
   getPlantDelaySeconds: () => 0,
   isAutomationOn: () => true,
@@ -198,6 +213,8 @@ function resetShop({ limitCount = 0, boughtNum = 0, price = PRICE } = {}) {
 
 function resetAll(opts = {}) {
   state.account = 'fixture-account-a';
+  state.forage = null; state.noCropReceipt = false;
+  state.rule = undefined; state.priority = []; state.preferred = 0; state.fourPlot = false;
   state.skip = []; state.strategy = 'level'; state.gold = 0; state.fallback = false;
   state.level = 200;
   state.bag = new Map();
@@ -206,6 +223,7 @@ function resetAll(opts = {}) {
   state.removeError = null;
   state.removeReply = [];
   state.shopReads = 0;
+  state.shopIds = []; state.propsGoods = [];
   state.buyError = null;
   state.buySeedId = undefined;
   state.delivered = undefined;
@@ -238,6 +256,239 @@ async function callShop(landIds, gold) {
   const result = await service.plantFromShop(landIds, userState, undefined, state.account);
   return { result, userState };
 }
+
+function limited(levels = ['blue'], fillEmpty = false) {
+  resetAll();
+  state.rule = { enabled: true, landTypes: levels, fillEmpty };
+  state.priority = [20001, 20003];
+  state.strategy = 'bag_priority';
+  state.gold = 1000;
+}
+const fields = levels => levels.map((level, i) => ({ id: i + 1, level, unlocked: true }));
+const planted = () => state.plantCalls.map(call => [call.seedId, ...call.landIds]);
+
+function grassSetup(options = {}) {
+  resetAll();
+  const reserved = [];
+  state.gold = 500;
+  state.propsGoods.push({ id: 2129, price: 20, item_id: 20040, item_count: 1, unlocked: true, conds: [{ type: 1, param: 1 }] });
+  state.forage = { managed: true, missing: 55, maxPlots: 5, budget: 100, check: () => true,
+    reserve: cost => reserved.push(cost), settled: sent => reserved.push(sent), ...options };
+  return reserved;
+}
+
+test('牧草联动按未收获的田、库存和金币缺口补购，剩余空地恢复原种植策略', async () => {
+  const service = await loadService();
+  const reserved = grassSetup();
+  state.bag.set(20040, 1);
+  const lands = fields([1, 1, 1, 1, 1]);
+  lands[4].plant = { id: 1020040 };
+  const result = await service.autoPlantEmptyLands([], [1, 2, 3, 4], lands, { automatic: true });
+  assert.deepEqual(state.shopIds, [4, 2], '牧草只读道具商店，普通补种只读种子商店');
+  assert.deepEqual(state.buyCalls, [{ goodsId: 2129, num: 1, price: 20 }, { goodsId: GOODS_ID, num: 2, price: PRICE }]);
+  assert.deepEqual(planted(), [[20040, 1], [20040, 2], [SEED_ID, 3], [SEED_ID, 4]]);
+  assert.deepEqual(reserved, [20, true]);
+  assert.equal(result.plantedCount, 4);
+});
+
+test('到点收获保留空地交给普通巡田核实牧草，保护事务内不购买也不由默认种子占地', async () => {
+  const service = await loadService();
+  const reserved = grassSetup();
+  const lands = fields([1, 2]);
+  const protectedResult = await service.autoPlantEmptyLands([], [1, 2], lands, { ownQuietPriority: true });
+  assert.deepEqual(protectedResult.patrolLandIds, [1, 2]);
+  assert.deepEqual(state.buyCalls, []);
+  assert.deepEqual(planted(), []);
+  await service.autoPlantEmptyLands([], [2], lands, { automatic: true });
+  assert.deepEqual(reserved, [20, true]);
+  assert.deepEqual(planted(), [[20040, 2]]);
+});
+
+test('库存记录不完整或数量格式错误时不把未知库存当缺口购买', async () => {
+  const service = await loadService();
+  for (const value of [null, false, '', ' ', -1, '1.1', '1e3', [], {}]) {
+    for (const key of ['count', 'lockedCount']) {
+      const reserved = grassSetup();
+      state.bagSeedsOverride = [{ seedId: 20040, count: 2, lockedCount: 0, plantSize: 1, [key]: value }];
+      await service.autoPlantEmptyLands([], [1, 2, 3], fields([1, 1, 2]), { automatic: true });
+      assert.deepEqual(reserved, []);
+      assert.deepEqual(state.buyCalls, []);
+    }
+  }
+});
+
+test('牧草遵守限定土地、列表顺序与留空，未列入时只能用剩余地块', async () => {
+  const service = await loadService();
+  for (const listed of [false, true]) {
+    grassSetup();
+    state.rule = { enabled: true, landTypes: ['blue'], fillEmpty: false };
+    state.priority = listed ? [20001, 20040, 20003] : [20001];
+    state.bag.set(20001, 1); state.bag.set(20040, 6); state.bag.set(20003, 2);
+    const result = await service.autoPlantEmptyLands([], [1, 2, 3], fields([6, 6, 2]), { automatic: true });
+    assert.deepEqual(planted(), listed ? [[20001, 1], [20040, 2], [SEED_ID, 3]] : [[20001, 1], [20040, 3]]);
+    assert.deepEqual(result.reservedLandIds, listed ? [] : [2]);
+  }
+});
+
+test('达到储备、在田上限或配置跳过时，普通策略和优先列表均不再消耗牧草种子', async () => {
+  const service = await loadService();
+  for (const reason of ['target', 'plots', 'skip']) {
+    grassSetup({ missing: reason === 'target' ? 0 : 150, maxPlots: 1 });
+    state.strategy = 'bag_priority';
+    state.priority = [20040];
+    if (reason === 'skip') state.skip = [20040];
+    state.bag.set(20040, 10);
+    const lands = fields([1, 2, 2]);
+    if (reason === 'plots') lands[2].plant = { id: 1020040 };
+    await service.autoPlantEmptyLands([], [1, 2], lands, { automatic: true });
+    assert.equal(state.buyCalls.some(row => row.goodsId === 2129), false);
+    assert.equal(state.bag.get(20040), 10);
+  }
+});
+
+test('牧草购种只认道具商店核实的一份金币商品，不按种子商店的同名商品兜底', async () => {
+  const service = await loadService();
+  for (const drift of [null, { id: 999 }, { item_id: 20003 }, { item_count: 2 }, { price: 19 }, { owned: true },
+    { end_time: 100 }, { discount_start_time: 1, discount_end_time: 100 }, { show_conds: [{ type: '未知条件' }] }]) {
+    const reserved = grassSetup();
+    const [item] = state.propsGoods;
+    state.shopGoods.push({ ...item });
+    state.propsGoods = drift ? [{ ...item, ...drift }] : [];
+    state.bag.set(20040, 1);
+    await service.autoPlantEmptyLands([], [1, 2], fields([1, 1]), { automatic: true });
+    assert.equal(state.shopIds[0], 4);
+    assert.equal(state.buyCalls.some(row => row.goodsId === 2129), false);
+    assert.deepEqual(reserved, []);
+    assert.deepEqual(planted().filter(([id]) => id === 20040), [[20040, 1]]);
+  }
+});
+
+test('牧草种子限购、库存锁定、未解锁与每日预算为零时不会越权购买', async () => {
+  const service = await loadService();
+  for (const reason of ['budget', 'locked', 'limit', 'duplicate', 'unknown']) {
+    const reserved = grassSetup({ budget: reason === 'budget' ? 0 : 100 });
+    const item = state.propsGoods[0];
+    if (reason === 'locked') item.unlocked = false;
+    if (reason === 'limit') Object.assign(item, { limit_count: 4, bought_num: 3 });
+    if (reason === 'duplicate') state.propsGoods.push({ ...item, id: 2222 });
+    if (reason === 'unknown') item.conds[0].type = 99;
+    state.bag.set(20040, 3);
+    state.bagSeedsOverride = [{ seedId: 20040, count: 3, lockedCount: 2, plantSize: 1 }];
+    await service.autoPlantEmptyLands([], [1, 2, 3], fields([1, 1, 1]), { automatic: true });
+    assert.equal(state.plantCalls.filter(row => row.seedId === 20040).length, reason === 'limit' ? 2 : 1, reason);
+    assert.deepEqual(reserved, reason === 'limit' ? [20, true] : []);
+  }
+});
+
+test('购买结果未确认、播种失败、切号或暂停后不重复下单也不对该批次执行兜底', async () => {
+  const service = await loadService();
+  for (const reason of ['timeout', 'wrong', 'cost', 'change', 'plant']) {
+    const reserved = grassSetup();
+    if (reason === 'timeout') state.buyError = new Error('timeout');
+    if (reason === 'cost') state.costItems = [{ id: 1007, count: 2 }];
+    if (reason === 'wrong') state.buySeedId = 20001;
+    if (reason === 'plant') state.noCropReceipt = true;
+    if (reason === 'change') state.onPurchase = () => { state.forage = undefined; };
+    if (reason === 'change') state.forage.check = () => !!state.forage;
+    const result = await service.autoPlantEmptyLands([], [1, 2], fields([1, 1]), { automatic: true });
+    assert.equal(state.buyCalls.length, 1, reason);
+    assert.equal(result.plantedCount, 0);
+    assert.equal(state.plantCalls.length, reason === 'plant' ? 1 : 0);
+    assert.deepEqual(reserved, ['plant', 'change'].includes(reason) ? [40, true] : [40]);
+  }
+});
+
+test('限定列表仅余跳过种子时仍遵守关闭商店补种', async () => {
+  const service = await loadService();
+  limited(['blue'], true);
+  state.bag.set(20001, 2);
+  state.skip = [20001];
+  await service.autoPlantEmptyLands([], [1, 2], fields([6, 1]));
+  assert.deepEqual(state.buyCalls, []);
+});
+
+test('limited seeds never spill onto ordinary ground when blue plots are full or only partly free', async () => {
+  const service = await loadService();
+  for (const free of [[3, 4], [1, 2, 3, 4]]) {
+    limited();
+    state.bag.set(20001, 4);
+    const result = await service.autoPlantEmptyLands([], free, fields([6, 6, 1, 5]));
+    assert.deepEqual(planted(), [...(free.length === 4 ? [[20001, 1], [20001, 2]] : []), [SEED_ID, 3], [SEED_ID, 4]]);
+    assert.equal(state.bag.get(20001), free.length === 4 ? 2 : 4);
+    assert.equal(result.plantedCount, free.length);
+    assert.deepEqual(state.buyCalls, [{ goodsId: GOODS_ID, price: PRICE, num: 2 }]);
+  }
+});
+
+test('selected grades consume the priority list in order, highest first, then hold or fill unused selected ground', async () => {
+  const service = await loadService();
+  for (const fill of [false, true]) {
+    limited(['black', 'gold', 'purple'], fill);
+    state.bag.set(20003, 1);
+    state.bag.set(20001, 1);
+    state.bag.set(SEED_ID, 5);
+    const result = await service.autoPlantEmptyLands([], [1, 2, 3, 4, 5], fields([1, 3, 5, 4, 6]));
+    assert.deepEqual(planted(), [[20001, 3], [20003, 4], [SEED_ID, 1], ...(fill ? [[SEED_ID, 2]] : []), [SEED_ID, 5]]);
+    assert.deepEqual(result.reservedLandIds, fill ? [] : [2]);
+    assert.equal(state.buyCalls.length, 0);
+  }
+});
+
+test('a completely empty list or depleted stock respects fill policy on every grade', async () => {
+  const service = await loadService();
+  for (const [index, grade] of ['normal', 'red', 'black', 'gold', 'purple', 'blue'].entries()) {
+    for (const fill of [false, true]) {
+      limited([grade], fill);
+      if (index % 2) state.priority = [];
+      const result = await service.autoPlantEmptyLands([], [1, 2], fields([index + 1, index ? 1 : 5]));
+      assert.deepEqual(result.reservedLandIds, fill ? [] : [1]);
+      assert.deepEqual(result.heldLandIds || [], fill ? [] : [1]);
+      assert.deepEqual(planted(), fill ? [[SEED_ID, 1], [SEED_ID, 2]] : [[SEED_ID, 2]]);
+    }
+  }
+});
+
+test('fixed strategy and local shop fallback both skip leftover and out-of-stock listed seeds', async () => {
+  const service = await loadService();
+  for (const local of [false, true]) {
+    for (const count of [0, 4]) {
+      limited(['blue'], true);
+      state.strategy = 'preferred';
+      state.preferred = SEED_ID;
+      state.priority = [SEED_ID];
+      if (count) state.bag.set(SEED_ID, count);
+      if (local) state.shopInfoError = new Error('shop unavailable');
+      await service.autoPlantEmptyLands([], [1, 2], fields([6, 1]));
+      assert.deepEqual(planted(), count ? [[SEED_ID, 1]] : []);
+      assert.deepEqual(state.buyCalls, []);
+    }
+  }
+});
+
+test('a complete 2x2 block is planted before the grade rule, even when all four plots match', async () => {
+  limited();
+  const service = await loadService();
+  state.fourPlot = true;
+  state.bag.set(TWO_BY_TWO_SEED_ID, 1);
+  state.bag.set(20001, 5);
+  const lands = fields([6, 6, 6, 1, 6, 6]);
+  const result = await service.autoPlantEmptyLands([], [1, 2, 3, 4, 5, 6], lands);
+  assert.deepEqual(planted(), [[TWO_BY_TWO_SEED_ID, 5, 6, 1, 2], [20001, 3], [SEED_ID, 4]]);
+  assert.equal(result.occupiedCount, 6);
+});
+
+test('failed listed plant or unknown bag never authorizes a replacement purchase', async () => {
+  const service = await loadService();
+  for (const mode of ['reject', 'read']) {
+    limited(['blue'], true);
+    state.bag.set(20001, 3);
+    if (mode === 'reject') state.plantFailLands.add(1);
+    else state.bagError = new Error('bag unavailable');
+    await service.autoPlantEmptyLands([], [1, 2, 3], fields([6, 6, 1]));
+    assert.equal(state.buyCalls.length, 0);
+    assert.deepEqual(planted(), mode === 'reject' ? [[20001, 1]] : []);
+  }
+});
 
 test('只有占地未知的合成商品时，首次与模块重载后均不购买、不种植', async () => {
   resetAll();

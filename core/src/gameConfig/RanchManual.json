@@ -19,6 +19,7 @@
       "id": 60002,
       "name": "鸭",
       "cub_item_id": 60002,
+      "giant_cub_item_id": 65002,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060002,
@@ -34,6 +35,7 @@
       "id": 60003,
       "name": "鹅",
       "cub_item_id": 60003,
+      "giant_cub_item_id": 65003,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060003,
@@ -49,6 +51,7 @@
       "id": 60004,
       "name": "兔子",
       "cub_item_id": 60004,
+      "giant_cub_item_id": 65004,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060004,
@@ -64,6 +67,7 @@
       "id": 60005,
       "name": "火鸡",
       "cub_item_id": 60005,
+      "giant_cub_item_id": 65005,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060005,
@@ -79,6 +83,7 @@
       "id": 60006,
       "name": "天竺鼠",
       "cub_item_id": 60006,
+      "giant_cub_item_id": 65006,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060006,
@@ -94,6 +99,7 @@
       "id": 60007,
       "name": "乌龟",
       "cub_item_id": 60007,
+      "giant_cub_item_id": 65007,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060007,
@@ -109,6 +115,7 @@
       "id": 60008,
       "name": "松鼠",
       "cub_item_id": 60008,
+      "giant_cub_item_id": 65008,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060008,
@@ -124,6 +131,7 @@
       "id": 60009,
       "name": "刺猬",
       "cub_item_id": 60009,
+      "giant_cub_item_id": 65009,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060009,
@@ -139,6 +147,7 @@
       "id": 60010,
       "name": "鼹鼠",
       "cub_item_id": 60010,
+      "giant_cub_item_id": 65010,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060010,
@@ -154,6 +163,7 @@
       "id": 60011,
       "name": "考拉",
       "cub_item_id": 60011,
+      "giant_cub_item_id": 65011,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060011,
@@ -169,6 +179,7 @@
       "id": 60012,
       "name": "狐狸",
       "cub_item_id": 60012,
+      "giant_cub_item_id": 65012,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060012,
@@ -184,6 +195,7 @@
       "id": 70001,
       "name": "羊",
       "cub_item_id": 70001,
+      "giant_cub_item_id": 75001,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070001,
@@ -199,6 +211,7 @@
       "id": 70002,
       "name": "牛",
       "cub_item_id": 70002,
+      "giant_cub_item_id": 75002,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070002,
@@ -214,6 +227,7 @@
       "id": 70003,
       "name": "驴",
       "cub_item_id": 70003,
+      "giant_cub_item_id": 75003,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070003,
@@ -229,6 +243,7 @@
       "id": 70004,
       "name": "迷你猪",
       "cub_item_id": 70004,
+      "giant_cub_item_id": 75004,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070004,
@@ -244,6 +259,7 @@
       "id": 70005,
       "name": "马",
       "cub_item_id": 70005,
+      "giant_cub_item_id": 75005,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070005,
@@ -259,6 +275,7 @@
       "id": 70006,
       "name": "水牛",
       "cub_item_id": 70006,
+      "giant_cub_item_id": 75006,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070006,
@@ -274,6 +291,7 @@
       "id": 70007,
       "name": "骆驼",
       "cub_item_id": 70007,
+      "giant_cub_item_id": 75007,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070007,
@@ -289,6 +307,7 @@
       "id": 70008,
       "name": "牦牛",
       "cub_item_id": 70008,
+      "giant_cub_item_id": 75008,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070008,
@@ -304,6 +323,7 @@
       "id": 70009,
       "name": "鸵鸟",
       "cub_item_id": 70009,
+      "giant_cub_item_id": 75009,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070009,
@@ -319,6 +339,7 @@
       "id": 70010,
       "name": "梅花鹿",
       "cub_item_id": 70010,
+      "giant_cub_item_id": 75010,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070010,
@@ -334,6 +355,7 @@
       "id": 70011,
       "name": "浣熊",
       "cub_item_id": 70011,
+      "giant_cub_item_id": 75011,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070011,
@@ -349,6 +371,7 @@
       "id": 70012,
       "name": "羊驼",
       "cub_item_id": 70012,
+      "giant_cub_item_id": 75012,
       "husbandry_type": "棚",
       "product_item": {
         "id": 2070012,
@@ -364,6 +387,7 @@
       "id": 60013,
       "name": "豪猪",
       "cub_item_id": 60013,
+      "giant_cub_item_id": 65013,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060013,
@@ -379,6 +403,7 @@
       "id": 60014,
       "name": "龙猫",
       "cub_item_id": 60014,
+      "giant_cub_item_id": 65014,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060014,
@@ -394,6 +419,7 @@
       "id": 60015,
       "name": "孔雀",
       "cub_item_id": 60015,
+      "giant_cub_item_id": 65015,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060015,
@@ -409,6 +435,7 @@
       "id": 60016,
       "name": "貂",
       "cub_item_id": 60016,
+      "giant_cub_item_id": 65016,
       "husbandry_type": "窝",
       "product_item": {
         "id": 2060016,

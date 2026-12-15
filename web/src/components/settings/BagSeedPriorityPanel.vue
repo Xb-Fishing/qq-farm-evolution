@@ -9,6 +9,7 @@ interface BagSeedItem {
 }
 
 defineProps<{
+  restricted?: boolean
   seeds: BagSeedItem[]
   sortedSeeds: BagSeedItem[]
   unplannedSeeds: BagSeedItem[]
@@ -35,7 +36,10 @@ const emit = defineEmits<{
         <div class="text-sm text-amber-900 font-semibold dark:text-amber-200">
           背包种子优先顺序
         </div>
-        <p class="mt-1 text-xs text-amber-700/90 dark:text-amber-300/90">
+        <p v-if="restricted" class="mt-1 text-xs text-amber-700/90 dark:text-amber-300/90">
+          只有手动加入列表的单格种子受土地限制。库存用完后保留顺序，新获得的种子不会自动加入。
+        </p>
+        <p v-else class="mt-1 text-xs text-amber-700/90 dark:text-amber-300/90">
           先按下方顺序消耗背包种子；开启 2×2 优先时，四格种子会先用于预留区域，其余空地再按第二优先策略补种。
         </p>
       </div>
@@ -60,7 +64,7 @@ const emit = defineEmits<{
     <div v-else-if="error" class="py-4 text-center text-sm text-red-600 dark:text-red-400">
       {{ error }}
     </div>
-    <div v-else-if="seeds.length === 0" class="py-4 text-center text-sm text-amber-700 dark:text-amber-300">
+    <div v-else-if="seeds.length === 0 && !sortedSeeds.length" class="py-4 text-center text-sm text-amber-700 dark:text-amber-300">
       背包中暂无种子
     </div>
     <div v-else-if="sortedSeeds.length === 0" class="py-4 text-center text-sm text-amber-700 dark:text-amber-300">
@@ -119,7 +123,7 @@ const emit = defineEmits<{
 
     <div v-if="unplannedSeeds.length > 0" class="space-y-2">
       <div class="text-xs text-amber-700/90 dark:text-amber-300/90">
-        背包中还有 {{ unplannedSeeds.length }} 种未加入优先列表的种子（后台种植仍会按兜底顺序消耗，可加入后调整顺序）：
+        背包中还有 {{ unplannedSeeds.length }} 种未加入优先列表的种子{{ restricted ? '，可选择要限定土地的种子。' : '（后台种植仍会按兜底顺序消耗，可加入后调整顺序）' }}
       </div>
       <div class="grid gap-2 lg:grid-cols-3 sm:grid-cols-2">
         <div

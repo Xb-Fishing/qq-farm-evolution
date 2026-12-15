@@ -17,7 +17,7 @@ const primaryProduct = new Map(metadata.animals.map(animal => [String(animal.id)
 function planStock(snapshot, max, reserve, album) {
   const present = new Set(snapshot.animals.map(animal => animal.animalId));
   for (const cub of snapshot.cubs) {
-    if (cub.locked || (album && (present.has(cub.animalId) || album.get(primaryProduct.get(cub.animalId)) !== false))) continue;
+    if (cub.giantCub || cub.locked || (album && (present.has(cub.animalId) || album.get(primaryProduct.get(cub.animalId)) !== false))) continue;
     const room = snapshot.facilities.find(row => row.active && row.ranch?.husbandryType === cub.husbandryType
       && row.ranch.capacity > row.ranch.count && row.ranch.animals.length === row.ranch.count);
     if (!room) continue;
