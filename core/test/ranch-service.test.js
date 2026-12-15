@@ -2241,6 +2241,47 @@ test('giant cub stock is opt-in, respects locks, uses the ordinary species and d
   }
 });
 
+test('every configured giant cub goes to its own room and consumes only its giant stack', async () => {
+  const species = require('../src/gameConfig/RanchManual.json').animals.filter(row => row.giant_cub_item_id);
+  assert.equal(species.length, 27);
+  for (const row of species) {
+    const f = fixture();
+    const coop = row.husbandry_type === '窝';
+    f.facilities[0] = stockRoom('11', coop ? 1 : 2, 1);
+    f.cubs.set(String(row.giant_cub_item_id), 2);
+    f.cubs.set(String(row.cub_item_id), 2);
+    await startStock(f, { stockCoop: coop, stockShed: !coop, useGiantCubs: true, buyMissingCubs: false });
+    const result = await stockRound(f);
+    assert.equal(result.action, 'place', row.name);
+    assert.equal(result.completed, 1);
+    assert.equal(f.cubs.get(String(row.giant_cub_item_id)), 1);
+    assert.equal(f.cubs.get(String(row.cub_item_id)), 2);
+    const [placed] = f.facilities[0].ranch.animals;
+    assert.equal(placed.animal_id, String(row.id));
+    assert.equal(placed.mutation?.mutation_type, 1);
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('a giant debit with a missing or different mutation is uncertain and cannot trigger a second placement', async () => {
+  for (const mutation of [undefined, { mutation_type: 0 }, { mutation_type: 2 }]) {
+    const f = fixture();
+    f.cubs.set('65002', 1);
+    f.mutateReply = reply => {
+      f.facilities[0].ranch.animals.at(-1).mutation = mutation;
+      return reply;
+    };
+    await startStock(f, { useGiantCubs: true });
+    const result = await f.service.automate();
+    assert.equal(f.cubs.get('65002'), 0);
+    assert.equal(result.data.outcome, 'unknown');
+    f.advance(120000);
+    await f.make().automate();
+    assert.equal(f.writes, 1);
+    assert.equal(f.calls.includes('BuyGoods'), false);
+  }
+});
+
 test('giant stock cannot be confirmed by a new animal without an exact debit and never falls back to buying', async () => {
   const f = fixture();
   f.cubs.set('65002', 3);

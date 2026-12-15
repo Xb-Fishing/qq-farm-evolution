@@ -65,6 +65,18 @@ const extraFacilities = computed<{ facilityId: string, targetLevel: number }[]>(
 const moreUpgrades = computed(() => draft.value.upgradeAdditional?.length < 15
   && upgradeFacilities.value.some((row: any) => row.level < row.maxLevel && row.id !== draft.value.upgradeFacilityId && !chosenUpgrade(row.id)))
 const upgradePending = computed(() => props.state?.upgradePending ?? props.automation?.upgradePending)
+const giantStock = computed(() => {
+  const counts = { coop: 0n, shed: 0n }
+  for (const cub of props.state?.cubs || []) {
+    if (!cub.giantCub || cub.locked)
+      continue
+    if (cub.husbandryType === 1)
+      counts.coop += BigInt(cub.count)
+    else if (cub.husbandryType === 2)
+      counts.shed += BigInt(cub.count)
+  }
+  return counts
+})
 const market = computed(() => props.shops['7'])
 const marketChoices = computed(() => {
   const items = new Map([['80011', '有机化肥(1小时)'], ['80012', '有机化肥(4小时)'], ['80013', '有机化肥(8小时)']])
@@ -85,6 +97,12 @@ const marketLimits = [
   { key: 'marketTicketLimit', name: '金券', id: '1007' },
   { key: 'marketPineLimit', name: '松果', id: '1008' },
 ]
+const marketConfigured = computed(() => draft.value.marketItemIds?.length
+  && marketLimits.some(item => draft.value[item.key] > 0))
+function previewMarket(checked: boolean) {
+  if (checked)
+    emit('load', '7', true)
+}
 const catalogue = computed(() => props.shops[draft.value.shopId]?.goods)
 const goods = computed(() => (catalogue.value || []).filter((row: any) => row.available && row.price))
 const selectedGood = computed(() => goods.value.find((row: any) => row.id === draft.value.goodsId))
@@ -198,10 +216,20 @@ const routineActions = [
             </label>
           </div>
           <p class="automation-card-copy">
-            {{ draft.useGiantCubs ? '巨大幼崽优先，同类优先最高等级。' : '先放养背包里匹配的幼崽，优先最高等级。' }}{{ draft.buyMissingCubs ? '库存不足时按空位、余额和限购补购。' : '当前只用库存。' }}
+            {{ draft.useGiantCubs ? '巨大幼崽优先，同类优先最高等级。' : '先放养背包里匹配的普通幼崽，优先最高等级。' }}{{ draft.buyMissingCubs ? '库存不足时按空位、余额和限购补购。' : '当前只用库存。' }}
           </p>
           <p v-if="!draft.enabled && !stocking" class="automation-note">
             开启补栏时会同时启用牧场自动化。
+          </p>
+          <label class="automation-control">
+            <input v-model="draft.useGiantCubs" type="checkbox" :disabled="!stocking">
+            <span>优先放养仓库中的巨大幼崽</span>
+          </label>
+          <p v-if="giantStock.coop || giantStock.shed" class="automation-note">
+            未锁定的巨大幼崽 · 窝 {{ giantStock.coop }} 只 · 棚 {{ giantStock.shed }} 只
+          </p>
+          <p v-if="stocking && draft.useGiantCubs" class="automation-note">
+            只放养与栏舍匹配的巨大幼崽。普通幼崽随后补位，补购只买普通幼崽。
           </p>
           <p v-if="stocking && (!draft.stockCoop || !draft.stockShed)" class="automation-note">
             当前仅管理{{ draft.stockCoop ? '窝' : '棚' }}。
@@ -223,10 +251,6 @@ const routineActions = [
                 <label class="automation-control"><input v-model="draft.stockCoop" type="checkbox"><span>补齐窝</span></label>
                 <label class="automation-control"><input v-model="draft.stockShed" type="checkbox"><span>补齐棚</span></label>
               </div>
-              <label class="automation-control"><input v-model="draft.useGiantCubs" type="checkbox" :disabled="!stocking"><span>优先放养仓库中的巨大幼崽</span></label>
-              <p v-if="draft.useGiantCubs" class="automation-note">
-                只使用未锁定、已确认品种且与栏舍匹配的巨大幼崽。普通幼崽随后补位，补购只买普通幼崽。
-              </p>
               <label class="automation-control"><input v-model="draft.buyMissingCubs" type="checkbox" :disabled="!stocking"><span>库存不足时补购幼崽</span></label>
               <label v-if="stocking" class="automation-control">
                 <input :checked="manualStockBudget" type="checkbox" @change="changeStockBudget(($event.target as HTMLInputElement).checked)">
@@ -440,7 +464,10 @@ const routineActions = [
       <section class="automation-card" aria-label="牧场集市">
         <div class="automation-card-heading automation-market-heading">
           <label class="automation-control automation-card-toggle">
-            <input v-model="draft.marketEnabled" class="automation-switch" type="checkbox" role="switch">
+            <input
+              v-model="draft.marketEnabled" class="automation-switch" type="checkbox" role="switch"
+              @change="previewMarket(($event.target as HTMLInputElement).checked)"
+            >
             <span>集市自动兑换</span>
           </label>
           <BaseButton type="button" variant="secondary" :loading="loading" @click="emit('load', '7', true)">
@@ -465,6 +492,12 @@ const routineActions = [
           </p>
         </div>
         <template v-if="draft.marketEnabled">
+          <p v-if="!marketConfigured" class="automation-note">
+            请勾选物品，并为对应币种设置大于 0 的每日上限。
+          </p>
+          <p v-if="!draft.enabled" class="automation-note">
+            保存后需启用牧场自动化才会兑换。
+          </p>
           <div class="automation-grid">
             <label v-for="item in marketChoices" :key="item.id" class="automation-control">
               <input v-model="draft.marketItemIds" type="checkbox" :value="item.id">

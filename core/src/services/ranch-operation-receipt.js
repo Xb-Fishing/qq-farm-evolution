@@ -96,6 +96,8 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
           || !animal || String(animal.animal_id) !== target.animal_id
           || prior?.animals.some(value => String(value.animal_inst_id) === String(row.target_id)))
           unknown('放养回执与新增动物或目标栏舍不匹配，请核对结果');
+        if (target.giant_cub_item_id && animal.mutation?.mutation_type !== 1)
+          unknown('新增动物的巨大化状态未确认，请核对栏舍与幼崽库存');
       }
     }
     if (plan.resultKeys) {

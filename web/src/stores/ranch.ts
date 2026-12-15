@@ -348,11 +348,16 @@ export const useRanchStore = defineStore('ranch', () => {
       for (const shop of new Set(selectedShop === '7' ? ['7'] : [selectedShop, '5'])) {
         if (!current())
           return
-        if (!force && Date.now() - (optionShops.value[shop]?.fetchedAt ?? 0) < 60000)
-          continue
         const market = shop === '7'
+        const cached = optionShops.value[shop]
+        const now = Date.now()
+        if (!force && cached && now - cached.fetchedAt < 60000 && (!market || !cached.endsAt || now < cached.endsAt))
+          continue
+        // A new market round can change both prices and limits. Keep policy selections separate.
+        if (market)
+          delete optionShops.value[shop]
         const state = market ? await readSnapshot(id, token, 'market', '5') : await readSnapshot(id, token, 'shop', shop)
-        if (state.sceneRecoveryRequired || (market ? !state.market : String(state.shop?.shopId) !== shop))
+        if (state.sceneRecoveryRequired || (market ? !Array.isArray(state.market?.goods) : String(state.shop?.shopId) !== shop))
           throw new Error('商店暂时不可用，请刷新选项')
       }
     }

@@ -690,6 +690,69 @@ test('automation opens the correct shop itself, joins inventory stacks and keeps
   assert.deepEqual({ cubId, ranchId, shopId, goodsId, currencyId, buyEnabled }, { cubId: '60002', ranchId: '11', shopId: '6', goodsId: '81', currencyId: '1005', buyEnabled: false });
 });
 
+test('failed market refresh drops old prices but preserves selections, other shops and spending limits', async () => {
+  const f = fixture({ marketItemIds: ['82110'], marketDungLimit: 8 });
+  await h.flush();
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const toggle = h.findAll(form, n => n.tag === 'label' && h.textOf(n).trim() === '集市自动兑换')[0];
+  const input = h.findAll(toggle, n => n.tag === 'input')[0];
+  const market = { status: 'open', goods: [
+    { id: '201', shelf: '特惠', price: { name: '便便', count: '7' }, reward: { id: '82110', name: '限时物品', count: '2' },
+      terms: { remaining: '4', base: '10', price: '7', permitted: true } },
+  ] };
+  f.read(async () => ({ data: { ok: true, data: { ...state(), shop: { shopId: '5', goods: [] } } } }));
+  await f.store.loadOptions('5');
+  input.props['onUpdate:modelValue'](true);
+  const fetch = () => f.read(async () => ({ data: { ok: true, data: { ...state(), market } } }));
+  for (const failure of [async () => { throw new Error('读取失败'); }, async () => ({ data: { ok: true, data: state() } })]) {
+    fetch();
+    await f.store.loadOptions('7', true);
+    assert.match(h.textOf(form), /限时物品.*7 便便/);
+    f.read(failure);
+    await f.store.loadOptions('7', true);
+    assert.equal(f.store.optionShops['7'], undefined);
+    assert.equal(f.store.optionShops['5'].shopId, '5');
+    assert.doesNotMatch(h.textOf(form), /7 便便/);
+    assert.match(h.textOf(form), /已保存物品 #82110/);
+    assert.ok(f.store.optionError);
+  }
+  assert.equal(f.posts.length, 0);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const policy = f.posts.at(-1).body;
+  assert.deepEqual([...policy.marketItemIds], ['82110']);
+  assert.equal(policy.marketDungLimit, 8);
+  assert.equal(policy.enabled, false);
+});
+
+test('enabling exchange previews the shelf without enabling automation or spending, and counts unlocked giant cubs', async () => {
+  const f = fixture({ stockCoop: true });
+  await h.flush();
+  const calls = [];
+  const giant = { id: '65002', giantCub: true, name: '巨大鸭幼崽', husbandryType: 1, count: '3' };
+  f.read(async (_url, { params }) => {
+    calls.push(params.view);
+    return { data: { ok: true, data: { ...state(), market: { status: 'closed', goods: [] },
+      cubs: [giant, { ...giant, locked: true }, { ...giant, id: '75001', husbandryType: 2, count: '4' },
+        { ...giant, id: '60002', giantCub: undefined }] } } };
+  });
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const toggle = h.findAll(form, n => n.tag === 'label' && h.textOf(n).trim() === '集市自动兑换')[0];
+  const input = h.findAll(toggle, n => n.tag === 'input')[0];
+  input.props['onUpdate:modelValue'](true);
+  input.props.onChange({ target: { checked: true } });
+  await h.flush();
+  assert.deepEqual(calls, ['market']);
+  assert.match(h.textOf(form), /集市未开放/);
+  assert.match(h.textOf(form), /未锁定的巨大幼崽.*窝 3.*棚 4/);
+  assert.match(h.textOf(form), /勾选物品.*每日上限/);
+  assert.equal(f.posts.length, 0);
+  input.props['onUpdate:modelValue'](false);
+  input.props.onChange({ target: { checked: false } });
+  await h.flush();
+  assert.deepEqual(calls, ['market']);
+});
+
 test('catalogue failures are retryable and a previous account cannot populate current choices', async () => {
   const f = fixture(); await h.flush();
   const pending = h.deferred();
@@ -1019,7 +1082,7 @@ test('stocking settings save either type without a budget and keep manual limits
     const element = h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === label)[0];
     return element && h.findAll(element, node => node.tag === 'input')[0];
   };
-  assert.match(h.textOf(form), /先放养背包里匹配的幼崽/);
+  assert.match(h.textOf(form), /先放养背包里匹配的普通幼崽/);
   assert.match(h.textOf(form), /栏舍已满、未解锁或状态不明时暂停补齐/);
   function set(label, value) {
     field(label).props['onUpdate:modelValue'](value);
