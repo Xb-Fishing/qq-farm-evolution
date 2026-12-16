@@ -5,7 +5,7 @@ const { uint } = require('./pet-travel-season');
 const { canFundJoin, contactKey, included, explicitlyIncluded, allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
 const { withInvitation } = require('./shop-travel-rpc');
 const { rememberReply, saveResult, logPartyStatus } = require('./pet-travel-events');
-const { smartPlan } = require('./pet-travel-planner');
+const { smartPlan, manualSupply } = require('./pet-travel-planner');
 
 const windowSeconds = 3600;
 const guardSeconds = 15;
@@ -67,9 +67,9 @@ function offersOf(ctx, data, roster, at) {
   return [...groups.values()].filter(Boolean).sort((a, b) => a.ends - b.ends);
 }
 
-async function inbox(ctx, roster) {
+async function inbox(ctx, roster, observedAt = seconds(ctx)) {
   if (!allowed(ctx) || roster.quiet) return [];
-  const at = seconds(ctx);
+  const at = Math.min(observedAt, seconds(ctx));
   const received = await ctx.read('ListReceivedInvites');
   return offersOf(ctx, received, roster, at);
 }
@@ -84,15 +84,30 @@ async function panel(ctx, state, travel, gold) {
   const ready = travel.canStart && state.dogs.some(d => d.state === 'idle');
   const now = seconds(ctx);
   const quiet = list.quiet || !allowed(ctx);
-  const incoming = quiet ? [] : (offers || []).map(({ gid, ref, name, count, ends }) => {
+  const incoming = quiet ? [] : (offers || []).filter(offer => live(ctx, offer)).map(offer => {
+    const { gid, ref, name, count, ends } = offer;
     const reason = !travel.canStart ? '正在游历或核对行程与行囊'
       : !ready ? '暂无空闲宠物' : !fits(state, count) ? '同一种食物库存不足' : '';
     let supply;
-    if (reason && ready && canFundJoin(ctx.record.policy) && included(ctx, 'joinList', gid)) {
-      const plan = smartPlan(ctx.record, travel, gold, count, true);
-      supply = plan.action === 'buy' || !plan.action ? plan.reason : '';
+    let topUp;
+    if (reason && ready) {
+      const quote = manualSupply(ctx.record, travel, gold, count);
+      if (quote.action === 'buy') {
+        const food = travel.foods.find(row => row.id === quote.foodId);
+        topUp = { stamp: travel.stamp, name: food.name, foodId: food.id, stock: food.count,
+          count: quote.count, cost: quote.cost, price: food.order.price, remaining: food.order.remaining };
+      }
+      if (!topUp) supply = quote.reason;
+      else if (!canFundJoin(ctx.record.policy)) supply = '未开启自动补给或今日上限为零';
+      else if (!included(ctx, 'joinList', gid)) supply = '不在自动接受名单';
+      else if (!matchesAutoJoin(ctx, offer) || !canAttemptAutoJoin(ctx) || ctx.record.blocked.buy?.until > now)
+        supply = '上次操作被拒绝，自动补给暂缓';
+      else {
+        const plan = smartPlan(ctx.record, { ...travel, canClaim: false }, gold, count, true);
+        supply = plan.action === 'buy' ? '自动补给计划：' + plan.reason : plan.reason;
+      }
     }
-    return { ref, name, count, ends, available: !reason, reason, supply };
+    return { ref, name, count, ends, available: !reason, reason, supply, topUp };
   });
   const friends = quiet ? [] : inviteTargets(ctx, state, list).map(({ id, name, ref, level, stateName, available }) =>
     ({ key: contactKey(ctx, id), name, ref, level, stateName, available }));
@@ -129,13 +144,14 @@ function rejectAutoJoin(ctx, offer, now) {
 }
 
 async function selectPartner(ctx, state, selection, {
-  selectedRef, automatic = false, eligible = offer => fits(state, offer.count, selection.foodId),
+  selectedRef, automatic = false, currentRoster, eligible = offer => fits(state, offer.count, selection.foodId),
 } = {}) {
   if (!automatic && !selectedRef) return null;
   if (!allowed(ctx)) return null;
-  const roster = await contacts(ctx);
+  const roster = currentRoster ?? await contacts(ctx);
   if (!roster.friends.length) return null;
-  const offers = await inbox(ctx, roster);
+  // 补给核价过程中经过的时间不能加回邀请的有效期。
+  const offers = await inbox(ctx, roster, currentRoster ? state.now : undefined);
   const candidates = offers.filter(offer => (!selectedRef || selectedRef === offer.ref) && (!automatic || matchesAutoJoin(ctx, offer))
     && (!selection.count || selection.count === offer.count) && live(ctx, offer) && eligible(offer));
   // Within each group the earliest expiring invitation still wins.

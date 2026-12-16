@@ -14,7 +14,7 @@ test('new panels, settings and actions require a connected, owned and still-curr
   let moved = false;
   const calls = [];
   const provider = { getStatus: () => ({ connection: { connected } }), getGamePanelReadScope: () => scope };
-  for (const method of ['getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction']) {
+  for (const method of ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction']) {
     provider[method] = async (id, body) => {
       calls.push({ method, id, body });
       if (moved) scope = 'two';
@@ -31,8 +31,8 @@ test('new panels, settings and actions require a connected, owned and still-curr
     await handler({ id, body: { owner: 'different' } }, res);
     return res;
   };
-  const protectedRoutes = [...routes].filter(([url]) => /\/(?:shop\/rare|activity\/pet-travel)/.test(url));
-  assert.equal(protectedRoutes.length, 8);
+  const protectedRoutes = [...routes].filter(([url]) => /\/(?:friend-items|shop\/rare|activity\/pet-travel)/.test(url));
+  assert.equal(protectedRoutes.length, 11);
   for (const [, handler] of protectedRoutes) {
     scope = 'one';
     const count = calls.length;
@@ -46,6 +46,7 @@ test('new panels, settings and actions require a connected, owned and still-curr
     connected = true;
     assert.deepEqual((await request(handler)).data, { ok: true, data: { label: 'owned' } });
     assert.equal(calls.at(-1).id, 'a');
+    scope = 'fresh-connection';
     moved = true;
     const result = await request(handler);
     assert.equal(result.code, 409);
@@ -142,7 +143,10 @@ function travelReader() {
       if (h.load) return h.load();
       return { call, travel: { now: 1000, progress: { passReady: 1, pass: { status: 'available', ends: h.ends || 1040 } } } };
     },
-    diaries: async () => { h.calls.push('diary'); return { entries: [] }; },
+    diaries: async ({ cursor }) => {
+      h.calls.push('diary');
+      return h.diaryLoad ? h.diaryLoad(cursor) : { entries: [] };
+    },
     configure: () => h.save?.(),
     action: () => h.save?.(),
     tick: () => h.tick?.(),
@@ -152,6 +156,37 @@ function travelReader() {
   h.diaries = () => h.loop.invoke('getPetDiaries');
   return h;
 }
+
+test('historical diary pages coalesce by cursor without reviving replaced pages or sessions', async () => {
+  const h = travelReader();
+  const page = cursor => h.loop.invoke('getPetDiaries', { cursor });
+  h.diaryLoad = cursor => ({ entries: [{ cursor }] });
+  const [a, b] = await Promise.all([page('3'), page(3)]);
+  assert.deepEqual(a, b);
+  assert.equal(a.entries[0].cursor, '3');
+  assert.equal(h.calls.length, 1);
+  await h.diaries();
+  await page('3');
+  assert.equal(h.calls.length, 2, 'first page and one historical page can coexist');
+  let resume;
+  h.diaryLoad = () => new Promise(resolve => { resume = resolve; });
+  const late = page('2');
+  await new Promise(resolve => setImmediate(resolve));
+  h.diaryLoad = cursor => ({ entries: [{ cursor }] });
+  await page('3');
+  await page('2');
+  resume({ entries: [{ cursor: 'old' }] });
+  await assert.rejects(late, /变化/);
+  assert.equal((await page('2')).entries[0].cursor, '2');
+  assert.equal(h.calls.length, 5);
+  await h.loop.invoke('runPetTravelAction');
+  await page('2');
+  h.socket = {};
+  await page('2');
+  assert.equal(h.calls.length, 7);
+  await assert.rejects(page('1.2'), /无效/);
+  assert.equal(h.calls.length, 7);
+});
 
 test('travel and diary reads coalesce by operation, expire promptly and bypass a new session', async () => {
   const h = travelReader();
@@ -231,4 +266,102 @@ test('settings, failed actions and automation invalidate the panel and diary inc
     assert.equal((await h.panel()).call, 4);
     assert.deepEqual(h.calls, ['diary', 'panel', 'diary', 'panel']);
   }
+});
+
+test('互动道具和普通稀有货架按账号、入口与连接复用读取，写后晚到结果、失败和撤权不串号', async t => {
+  let now = 100000;
+  t.mock.method(Date, 'now', () => now);
+  const routes = new Map();
+  const add = (url, handler) => routes.set(url, handler);
+  const calls = [];
+  let loader = async () => ({ view: 'first' });
+  let connected = true;
+  let permitted = true;
+  let scope = 'current';
+  const provider = { getStatus: () => ({ connection: { connected } }), getGamePanelReadScope: () => scope,
+    getFriendItems: id => { calls.push(['friend', id]); return loader(); },
+    getRareSeedShop: id => { calls.push(['rare', id]); return loader(); },
+    setFriendItemPolicy: async () => ({}), useFriendItem: async () => ({}), setRareSeedPolicy: async () => ({}) };
+  registerAdminGameUpdateRoutes({ app: { get: add, post: add }, provider, canAccessAccount: () => permitted,
+    getAccountIdFromRequest: req => req.id, sendProviderError: res => res.status(503).json({ ok: false }) });
+  const request = async (path, id = 'a') => {
+    const res = { code: 200, status(code) { this.code = code; return this; }, json(data) { this.data = data; } };
+    await routes.get('/api/' + path)({ id, body: {} }, res);
+    return res;
+  };
+  const start = async (path, id = 'a') => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    loader = () => gate;
+    const first = request(path, id);
+    await new Promise(resolve => setImmediate(resolve));
+    return { release, first };
+  };
+  const friend = 'friend-items';
+  const rare = 'shop/rare';
+  const concurrent = await start(friend);
+  const another = request(friend);
+  concurrent.release({ view: 'shared' });
+  for (const res of await Promise.all([concurrent.first, another, request(friend)])) assert.equal(res.data.data.view, 'shared');
+  assert.equal(calls.length, 1);
+  loader = async () => ({ view: 'other' });
+  await request(friend, 'b');
+  await request(rare);
+  await request(rare);
+  assert.deepEqual(calls, [['friend', 'a'], ['friend', 'b'], ['rare', 'a']]);
+  scope = 'next';
+  for (const write of [friend + '/use', friend + '/policy', rare + '/policy']) {
+    const path = write.startsWith(friend) ? friend : rare;
+    scope += 'x';
+    const old = await start(path);
+    await request(write);
+    loader = async () => ({ view: 'new' });
+    assert.equal((await request(path)).data.data.view, 'new');
+    old.release(write.endsWith('/use') ? { view: 'old' } : Promise.reject(new Error('old failure')));
+    const result = await old.first;
+    assert.equal(result.code, 409);
+    assert.equal(result.data.data, undefined);
+    const reads = calls.length;
+    assert.equal((await request(path)).data.data.view, 'new');
+    assert.equal(calls.length, reads);
+  }
+  scope = 'failure';
+  loader = () => { throw new Error('synthetic'); };
+  const before = calls.length;
+  assert.equal((await request(friend)).code, 503);
+  assert.equal((await request(friend)).code, 503);
+  assert.equal(calls.length, before + 1);
+  scope = 'revoked';
+  const old = await start(friend);
+  permitted = false;
+  old.release({ view: 'stale' });
+  assert.equal((await old.first).code, 403);
+  permitted = true;
+  connected = false;
+  assert.equal((await request(friend)).data.ok, false);
+  connected = true;
+  scope = 'replaced';
+  loader = async () => ({ view: 'latest' });
+  assert.equal((await request(friend)).data.data.view, 'latest');
+  now += 59999;
+  loader = async () => ({ view: 'expired' });
+  assert.equal((await request(friend)).data.data.view, 'latest');
+  now++;
+  assert.equal((await request(friend)).data.data.view, 'expired');
+  let releaseWrite;
+  provider.useFriendItem = () => new Promise(resolve => { releaseWrite = resolve; });
+  const writing = request(friend + '/use');
+  const during = await start(friend);
+  releaseWrite({});
+  await writing;
+  during.release({ view: 'during' });
+  assert.equal((await during.first).code, 409);
+  loader = async () => ({ view: 'saved' });
+  assert.equal((await request(friend)).data.data.view, 'saved');
+  scope = 'precheck';
+  const revoked = request(friend);
+  permitted = false;
+  assert.equal((await revoked).code, 403);
+  permitted = true;
+  assert.equal((await request(friend)).data.data?.view, 'saved', 'local revocation must not poison the shared read');
 });

@@ -60,7 +60,9 @@ function diaryRewards(entry) {
 }
 
 function diaries(reply) {
-  return (reply?.entries || []).slice(0, 50).map(entry => ({
+  if (!Array.isArray(reply?.entries) || reply.entries.some(row => !row || typeof row !== 'object' || Array.isArray(row)))
+    throw new Error('游历日记内容不完整，请稍后再读');
+  return reply.entries.slice(0, 50).map(entry => ({
     title: text(entry.title), body: text(entry.content, 3000).replace(/<\/?(?:b|color|size|i)(?:=[^<>]*)?>/gi, ''),
     place: text(entry.city) || cities[entry.cityId] || text(entry.place),
     weather: text(entry.weather), date: text(entry.date), created: time(entry.created),
@@ -73,12 +75,44 @@ function diaries(reply) {
 function countInventory(rows, id, now) {
   let count = 0;
   for (const row of rows || []) {
-    if (Number(row.id) !== id || row.is_locked || (time(row.expire_time) && time(row.expire_time) <= now + 30)) continue;
-    const n = Number(row.count);
+    if (uint(row.id) !== id || row.is_locked || row.locked || String(row.expire_time) === '-1') continue;
+    const expiry = uint(row.expire_time ?? 0);
+    if (expiry === null) throw new Error('游历行囊有效期异常');
+    if (expiry && time(expiry) <= now + 30) continue;
+    const n = uint(row.count);
     if (!isInt(n) || !isInt(count + n)) throw new Error('游历行囊数量异常');
     count += n;
   }
   return count;
+}
+
+// 只以已有的食物和金币商品配对报价。同种食物有其他货品时不能遮住已核货品，
+// 同一商品重复、指向不同食物或费用不明时仍禁止购买。
+function supplyFor(rows, id, goods, now) {
+  const sameFood = rows.filter(row => uint(row?.food) === id);
+  const matching = goods ? rows.filter(row => uint(row?.goods) === goods) : [];
+  const offer = matching.length === 1 && uint(matching[0].food) === id ? matching[0] : null;
+  const isOpen = row => row.unlocked === true || uint(row.unlocked) === 1;
+  const unlocked = offer ? isOpen(offer) : sameFood.every(isOpen);
+  const unavailable = { unlocked, order: null };
+  if (!offer || !unlocked || uint(offer.amount ?? 1) !== 1) return unavailable;
+  const limit = uint(offer.limit ?? 0);
+  const bought = uint(offer.bought ?? 0);
+  const ends = uint(offer.ends ?? 0);
+  const from = uint(offer.discountStarts ?? 0);
+  const until = uint(offer.discountEnds ?? 0);
+  if ([limit, bought, ends, from, until].includes(null)) return unavailable;
+  const remaining = limit ? limit - bought : 99;
+  const discountStart = time(from);
+  const discountEnd = time(until);
+  if (!isInt(remaining, 1) || (ends && time(ends) <= now + 60)
+    || (discountStart && discountStart >= discountEnd)
+    || (discountStart > now && discountStart <= now + 60)
+    || (discountEnd > now && discountEnd <= now + 60)) return unavailable;
+  const discounted = discountEnd > now && discountStart <= now;
+  const price = uint(discounted ? offer.discount : offer.price);
+  if (!isInt(price, 1, 10000)) return unavailable;
+  return { unlocked, order: { goods, price, remaining } };
 }
 
 function guardId(reply) {
@@ -96,6 +130,7 @@ function snapshot(data, now, guard) {
   const end = time(trip.end);
   const traveling = trip.roster.find(d => Number(d.state) === 2);
   const travelingId = Number(traveling?.dog || preparing?.dog) || 0;
+  const tripDog = travelingId || uint(data.luggage?.dog);
   const arrival = [...(data.pending?.cities || []), ...(data.pending?.hidden || [])];
   const stops = (arrival.length ? arrival.map(city => ({ city, end })) : data.settlement?.stops || []).map(row => ({
     id: Number(row.city), name: cities[row.city] || '旅途驿站', end: time(row.end),
@@ -116,24 +151,9 @@ function snapshot(data, now, guard) {
   });
   if (new Set(dogs.map(d => d.id)).size !== dogs.length) throw new Error('游历宠物名单异常');
   const stock = id => countInventory(data.inventory, id, now);
-  const provisions = foods.map(([id, name, city, goods]) => {
-    const offers = data.supplies?.filter(entry => Number(entry.food) === id) || [];
-    const offer = offers[0];
-    const limit = Number(offer?.limit || 0);
-    const bought = Number(offer?.bought || 0);
-    const amount = Number(offer?.amount ?? 1);
-    const remaining = limit ? limit - bought : 99;
-    const expires = time(offer?.ends);
-    const discounted = time(offer?.discountEnds) > now && time(offer?.discountStarts) <= now;
-    const price = Number(discounted ? offer.discount : offer?.price);
-    const uniqueOffer = offers.length === 1 && data.supplies.filter(entry => Number(entry.goods) === goods).length === 1;
-    const order = goods && uniqueOffer && Number(offer?.unlocked) === 1 && Number(offer.goods) === goods && amount === 1
-      && isInt(limit) && isInt(bought) && isInt(remaining, 1) && isInt(price, 1, 10000)
-      && (!expires || expires > now + 60) && (!discounted || time(offer.discountEnds) > now + 60)
-      ? { goods, price, remaining } : null;
-    return { id, name, count: stock(id), city, destination: cities[city], order,
-      unlocked: !offer || Number(offer.unlocked) === 1 };
-  });
+  const provisions = foods.map(([id, name, city, goods]) => ({
+    id, name, count: stock(id), city, destination: cities[city], ...supplyFor(data.supplies ?? [], id, goods, now),
+  }));
   const letters = (data.letters || []).map(row => ({
     key: fingerprint([String(row.uid), String(row.id), time(row.created), Number(row.dog), time(row.start)]),
     ref: String(row.uid ?? 0),
@@ -165,6 +185,8 @@ function snapshot(data, now, guard) {
   // Identity fields are for receipts and stale-panel protection, never for DTOs.
   Object.defineProperty(state, 'tripProof', { value: {
     serial: quantity(data.serial), partners, key: fingerprint([serial, start]),
+    currentLetters: letters.filter((_, i) => start > 0 && time(uint(data.letters[i].start)) === start
+      && tripDog && uint(data.letters[i].dog) === tripDog).map(row => row.key),
     token: data.inviteToken ? fingerprint(data.inviteToken) : '',
   } });
   return state;

@@ -13,7 +13,7 @@ interface Panel {
   policy: Policy
   revision: string
   friends: { key: string, name: string }[]
-  items: { id: number, name: string, count: number }[]
+  items: { id: number, name: string, count: number | string, intervalHours: number, placement: boolean }[]
   spent: number
   pending: boolean
   quiet: boolean
@@ -28,46 +28,74 @@ const filtered = computed(() => data.value?.friends.filter(f => f.key === form.v
 const friend = computed(() => data.value?.friends.find(f => f.key === form.value?.peer))
 const item = computed(() => data.value?.items.find(i => i.id === form.value?.itemId))
 const changed = computed(() => JSON.stringify(form.value) !== JSON.stringify(data.value?.policy))
+const validPolicy = computed(() => {
+  const p = form.value
+  return Boolean(p && item.value && Number.isInteger(p.limit) && p.limit >= 1 && p.limit <= 20
+    && Number.isInteger(p.reserve) && p.reserve >= 0 && p.reserve <= 999999)
+})
+const canUse = computed(() => {
+  const panel = data.value
+  const selected = item.value
+  if (!panel || !selected || !friend.value || panel.quiet || panel.pending || !Number.isSafeInteger(panel.policy.reserve)
+    || panel.policy.reserve < 0 || form.value?.reserve !== panel.policy.reserve) {
+    return false
+  }
+  const count = selected.count
+  return (typeof count === 'string' ? /^[1-9]\d*$/.test(count) : Number.isSafeInteger(count))
+    && BigInt(count) > BigInt(panel.policy.reserve)
+})
 
 async function refresh(feedback = '') {
   const result = await request()
-  if (result) {
-    data.value = result
-    form.value = { ...result.policy }
-    search.value = ''
-  }
+  data.value = result
+  form.value = result ? { ...result.policy } : undefined
+  search.value = ''
   message.value = feedback
 }
 function toggle() {
   expanded.value = !expanded.value
-  if (expanded.value)
+  if (expanded.value && !busy.value)
     refresh()
 }
 async function submit(manual: boolean) {
   const p = form.value
-  if (!p || !data.value || busy.value)
+  const panel = data.value
+  const selected = item.value
+  if (!p || !panel || !selected || busy.value || (manual ? !canUse.value : !validPolicy.value || !changed.value))
     return
   const target = friend.value?.name
-  if ((manual || p.enabled) && (!target || !window.confirm(manual
-    ? `在「${target}」的农场使用 1 个${item.value?.name}？`
-    : `允许自动在「${target}」的农场使用${item.value?.name}，每日最多 ${p.limit} 个，保留 ${p.reserve} 个？`))) {
-    return
+  if (manual || p.enabled) {
+    if (!target)
+      return
+    const action = selected.placement ? '放置' : '使用'
+    const note = selected.placement ? '\n仅放置烟花，点燃由玩家自行操作。实际结算以游戏为准。' : ''
+    const confirmation = manual
+      ? `在「${target}」的农场${action} 1 个「${selected.name}」，保留 ${panel.policy.reserve} 个？`
+      : `允许自动在「${target}」的农场${action}「${selected.name}」？\n每次 1 个，间隔至少 ${selected.intervalHours} 小时，每日最多 ${p.limit} 个，保留 ${p.reserve} 个。`
+    if (!window.confirm(confirmation + note))
+      return
   }
   const args = manual ? { itemId: p.itemId, peer: p.peer } : { policy: { ...p } }
   const result = await request<{ message: string }>(manual ? '/use' : '/policy', {
-    revision: data.value.revision,
+    revision: panel.revision,
     confirm: true,
     ...args,
   })
-  if (result)
+  if (result) {
     await refresh(result.message)
+  }
+  else {
+    data.value = null
+    form.value = undefined
+    message.value = '请刷新库存与好友，核对上次提交的结果。'
+  }
 }
 </script>
 
 <template>
   <section class="rounded-lg bg-white p-4 text-sm shadow dark:bg-gray-800">
     <button type="button" class="w-full flex items-center justify-between gap-2 text-left font-medium" :aria-expanded="expanded" @click="toggle">
-      <span>好友农场互动道具 <span class="text-xs text-gray-500 dark:text-gray-400">小兔子 · 发疯大葱</span></span>
+      <span>好友农场互动道具</span>
       <span class="text-emerald-600 dark:text-emerald-400">{{ expanded ? '收起' : '展开' }}</span>
     </button>
     <div v-if="expanded" class="mt-3 space-y-3">
@@ -80,7 +108,7 @@ async function submit(manual: boolean) {
       <p v-if="error" role="alert" class="text-red-500">
         {{ error }}
       </p>
-      <p v-if="message" role="status" class="text-emerald-600 dark:text-emerald-400">
+      <p v-if="message" role="status" class="text-gray-700 dark:text-gray-300">
         {{ message }}
       </p>
       <fieldset v-if="data && form" :disabled="busy" class="min-w-0 space-y-3">
@@ -101,23 +129,27 @@ async function submit(manual: boolean) {
           </label>
           <label>互动道具
             <select v-model="form.itemId">
-              <option v-for="i in data.items" :key="i.id" :value="i.id">{{ i.name }} · 库存 {{ i.count }}</option>
+              <option v-for="i in data.items" :key="i.id" :value="i.id">{{ i.name }} · 可用 {{ i.count }}</option>
             </select>
           </label>
         </div>
         <div class="grid items-end gap-3 sm:grid-cols-3">
           <label>保留数量<input v-model.number="form.reserve" type="number" min="0" max="999999"></label>
           <label>每日自动上限（1–20）<input v-model.number="form.limit" type="number" min="1" max="20"></label>
-          <label class="flex items-center gap-2 py-2"><input v-model="form.enabled" type="checkbox">自动对指定好友使用</label>
+          <label class="flex items-center gap-2 py-2"><input v-model="form.enabled" type="checkbox">自动对指定好友{{ item?.placement ? '放置' : '使用' }}</label>
         </div>
         <p class="text-xs text-gray-500 dark:text-gray-400">
-          自动互动跟随好友总开关，每次 1 个。小兔子间隔至少 1 小时，发疯大葱至少 4 小时。每日按北京时间重置。手动使用也会保留库存。
+          自动互动跟随好友总开关，每次 1 个。<span v-if="item">所选道具的自动间隔至少 {{ item.intervalHours }} 小时。</span>
+          每日额度按北京时间重置。手动互动也会保留库存。
+        </p>
+        <p v-if="item?.placement" class="text-xs text-gray-500 dark:text-gray-400">
+          仅在目标好友的农场放置烟花，优先使用最早到期的可用批次。点燃由玩家自行操作，亲密度以游戏结算为准。
         </p>
         <div class="flex flex-wrap items-center gap-3">
-          <button class="rounded-md bg-emerald-600 px-4 py-2 text-white disabled:opacity-50" :disabled="!friend || data.quiet || data.pending || !item || item.count <= data.policy.reserve || form.reserve !== data.policy.reserve" @click="submit(true)">
-            手动使用 1 个
+          <button type="button" class="rounded-md bg-emerald-600 px-4 py-2 text-white disabled:opacity-50" :disabled="!canUse" @click="submit(true)">
+            手动{{ item?.placement ? '放置' : '使用' }} 1 个
           </button>
-          <button class="border border-gray-300 rounded-md px-4 py-2 disabled:opacity-50" :disabled="!changed || (form.enabled && !friend)" @click="submit(false)">
+          <button type="button" class="border border-gray-300 rounded-md px-4 py-2 disabled:opacity-50" :disabled="!validPolicy || !changed || (form.enabled && !friend)" @click="submit(false)">
             保存设置
           </button>
           <span v-if="form.reserve !== data.policy.reserve">请先保存保留数量</span>

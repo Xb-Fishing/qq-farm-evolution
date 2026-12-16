@@ -654,6 +654,31 @@ test('集市货架按需读取，独立设置折扣、物品与目标币种，�
   assert.equal(f.store.optionShops['7'], undefined);
 });
 
+test('集市可以勾选本轮全部商品并填写三种货币的保留量', async () => {
+  const f = fixture({ marketEnabled: true, marketDungLimit: 100 });
+  await h.flush();
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const input = name => h.findAll(form, n => n.tag === 'input' && n.props.name === name)[0];
+  assert.equal(input('marketDungReserve'), undefined);
+  input('marketAllGoods').props['onUpdate:modelValue'](true);
+  await h.flush();
+  input('marketDungReserve').props['onUpdate:modelValue'](25);
+  input('marketTicketReserve').props['onUpdate:modelValue'](5);
+  input('marketPineReserve').props['onUpdate:modelValue'](7);
+  h.click(h.buttonsOf(form).find(node => h.textOf(node).trim() === '含原价，每件最多 99 份'));
+  await h.flush();
+  assert.equal(f.posts.length, 0);
+  assert.match(h.textOf(form), /10 包含原价/);
+  assert.doesNotMatch(h.textOf(form), /有机化肥\(1小时\)/);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const policy = f.posts.at(-1).body;
+  assert.equal(policy.marketAllGoods, true);
+  assert.deepEqual([policy.marketDiscount, policy.marketPerItem, policy.marketDungLimit], [100, 99, 100]);
+  assert.deepEqual([...policy.marketItemIds], []);
+  assert.deepEqual([policy.marketDungReserve, policy.marketTicketReserve, policy.marketPineReserve], [25, 5, 7]);
+});
+
 test('automation opens the correct shop itself, joins inventory stacks and keeps future placement separate from buying', async () => {
   const f = fixture(); await h.flush();
   const calls = [];
@@ -713,7 +738,8 @@ test('failed market refresh drops old prices but preserves selections, other sho
     assert.equal(f.store.optionShops['7'], undefined);
     assert.equal(f.store.optionShops['5'].shopId, '5');
     assert.doesNotMatch(h.textOf(form), /7 便便/);
-    assert.match(h.textOf(form), /已保存物品 #82110/);
+    assert.match(h.textOf(form), /已选物品（本轮未上架）/);
+    assert.doesNotMatch(h.textOf(form), /82110/);
     assert.ok(f.store.optionError);
   }
   assert.equal(f.posts.length, 0);
@@ -1760,4 +1786,57 @@ test('ranch mischief is opt-in and saves only the chosen friend and daily limit 
   assert.equal(saved.body.friendMosquito, true);
   assert.equal(saved.body.mosquitoTarget, '73');
   assert.equal(saved.body.mosquitoDailyLimit, 2);
+});
+
+test('罐头加速和补罐分别选择，关闭策略时清除补罐授权，切号不带入未保存的设置', async () => {
+  const f = fixture();
+  await h.flush();
+  const control = name => h.findAll(f.root, node => node.props.name === name)[0];
+  const set = async (name, value) => {
+    control(name).props['onUpdate:modelValue'](value);
+    await h.flush();
+  };
+  const save = async () => {
+    h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+    await h.flush();
+    return f.posts.at(-1);
+  };
+  assert.equal(control('canRanchId'), undefined);
+  await set('canEnabled', true);
+  assert.equal(control('canOrganicRefillReserve'), undefined);
+  assert.match(h.textOf(f.root), /需启用牧场自动化/);
+  const rule = { canRanchId: '11', canBucketIds: ['7003', '7004'], canStage: 2, canDailyMinutes: 120,
+    canOrdinaryReserveMinutes: 10, canOrganicReserveMinutes: 20, canRefill: true, canRefillDailyLimit: 2,
+    canOrdinaryRefillReserve: 0, canOrganicRefillReserve: 1 };
+  for (const [key, value] of Object.entries(rule)) await set(key, value);
+  assert.equal(f.posts.length, 0);
+  assert.match(h.textOf(f.root), /不购买/);
+  const saved = await save();
+  assert.equal(saved.config.headers['x-account-id'], 'account-a');
+  assert.equal(saved.body.enabled, false);
+  for (const [key, value] of Object.entries(rule)) assert.deepEqual(f.store.automation.policy[key], value);
+  await set('canOrganicRefillReserve', '');
+  await set('canEnabled', false);
+  const disabled = (await save()).body;
+  assert.equal(disabled.canEnabled, false);
+  assert.equal(disabled.canRefill, false);
+  assert.equal(disabled.canOrganicRefillReserve, 1);
+  await set('canEnabled', true);
+  f.mount('account-b');
+  await h.flush();
+  assert.equal(control('canStage'), undefined);
+  assert.equal(f.posts.length, 2);
+});
+
+test('旧罐头设置在面板中只选择原桶并保留原有时长和库存下限', async () => {
+  const f = fixture({ canEnabled: true, canBucketId: '7004', canRanchId: '11', canStage: 2,
+    canDailyMinutes: 10, canReserveMinutes: 17, canRefill: true, canRefillDailyLimit: 1, canRefillReserve: 3 });
+  await h.flush();
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  assert.equal(h.findAll(form, node => node.props.name === 'canOrdinaryReserveMinutes').length, 0);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const rule = f.posts.at(-1).body;
+  assert.deepEqual([...rule.canBucketIds], ['7004']);
+  assert.deepEqual([rule.canOrganicReserveMinutes, rule.canOrganicRefillReserve], [17, 3]);
 });

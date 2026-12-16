@@ -11,9 +11,8 @@ const assert = require('node:assert/strict');
 const activityService = require('../src/services/activity');
 const {
   WISH_ACTIVITY_ID, WISH_SIGN_ACTIVITY_ID, HAPPY_SHARE_ACTIVITY_ID, HAPPY_SHARE_PLAY_ACTIVITY_ID,
-  normalizeWishActivity, normalizeHappyShareActivity, getWishActivity, getHappyShareActivity,
-} = activityService;
-const { registerAdminSeasonActivityRoutes } = require('../src/controllers/admin-season-activity-routes');
+  normalizeWishActivity, normalizeHappyShareActivity,
+} = require('./fixtures/retired-season-wish-activities');
 
 const WISH_SNAPSHOT = {
   id: 2026092400, title: '秋祈良愿', startTime: 1790179200, endTime: 1791388799,
@@ -142,25 +141,17 @@ test('两组活动没有说明时不按 type、UID 或字段形状编造玩法',
   assert.equal(share.writeOperationsSupported, true);
 });
 
-test("读取仅信 List 下发的根节点：缺根不发详情请求，快照不匹配立即停止（轮换退役：入口零网络）", async () => {
- let calls=0; const read=async()=>{calls++; throw new Error('unexpected read');};
- const mod=require('../src/services/activity');
- await assert.rejects(mod.getBearActivity({ getActivityDiscoveryList: read, getActivityGroupSnapshot: read, getBagItemCounts: read }), /下架/);
- assert.equal(calls,0);
-});
-
-test("正常读取使用空活动组 UID 并产出玩法指南，不引入背包或子节点请求（轮换退役：入口零网络）", async () => {
- let calls=0; const read=async()=>{calls++; throw new Error('unexpected read');};
- const mod=require('../src/services/activity');
- await assert.rejects(mod.getBearActivity({ getActivityDiscoveryList: read, getActivityGroupSnapshot: read, getBagItemCounts: read }), /下架/);
- assert.equal(calls,0);
-});
-
-test("管理只读路由按账号走缓存读取，两个活动共用注册器且不产生写路由（轮换退役：入口零网络）", async () => {
- let calls=0; const read=async()=>{calls++; throw new Error('unexpected read');};
- const mod=require('../src/services/activity');
- await assert.rejects(mod.getBearActivity({ getActivityDiscoveryList: read, getActivityGroupSnapshot: read, getBagItemCounts: read }), /下架/);
- assert.equal(calls,0);
+test('退役的祈愿和快乐不独享不加载专属解析，不访问活动、背包或奖励接口', async () => {
+  let calls = 0;
+  const read = async () => { calls++; throw new Error('unexpected read'); };
+  for (const name of ['getBearActivity', 'getWishActivity', 'getHappyShareActivity']) {
+    await assert.rejects(activityService[name]({
+      getActivityDiscoveryList: read, getActivityGroupSnapshot: read, getBagItemCounts: read,
+    }), /下架退役/);
+  }
+  assert.equal(calls, 0);
+  assert.equal(activityService.normalizeWishActivity, undefined);
+  assert.equal(activityService.normalizeHappyShareActivity, undefined);
 });
 
 test('活动常量已导出注册，known 集合收集后不再作为未知候选', () => {

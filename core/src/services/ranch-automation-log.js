@@ -6,15 +6,20 @@ const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   exchange: '自动兑换集市商品', addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
   claimMallGift: '自动领取牧场每日礼包',
+  feedCan: '自动加速动物', fillCan: '自动补充罐头桶',
   upgrade: '自动开始设施升级', completeUpgrade: '自动完成设施升级',
   placeMosquito: '自动在指定好友牧场放蚊子',
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
-const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
+const automaticLabel = slot => slot?.cans ? '罐头加速' : slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
 const AUTO_STATUS = {
+  can_no_target: '指定栏舍和阶段暂无可用此类罐头的动物', can_unavailable: '罐头库存或动物阶段未确认',
+  can_limit: '剩余加速额度不足', can_balance: '扣除保留时长后罐头余额不足',
+  can_fill_limit: '今日补罐次数已用完', can_inventory: '保留后没有能一次补足缺口的库存罐头',
+  can_pending: '等待核对上次罐头操作，其他任务继续',
   mosquito_limit: '今日放蚊子额度已用完', mosquito_pending: '上次放蚊子结果未确认，暂停捣乱',
   full: '栏舍已满', no_facility: '没有可用设施', facility_inactive: '栏舍尚未启用，已保留补栏设置',
   facility_unconfirmed: '设施或空位未确认',
-  market_closed: '集市未开放或轮次变化', market_no_offer: '本轮没有符合物品、折扣、限购和预算的商品',
+  market_closed: '集市未开放或轮次变化', market_no_offer: '本轮没有符合兑换条件、折扣、限购及余额设置的未兑换商品',
   upgrade_limit: '今日升级金券额度已用完',
   upgrade_target_reached: '设施已达到目标等级', upgrade_unavailable: '当前升级条件未确认或不满足',
   upgrade_in_progress: '设施正在升级，等待完成时间', upgrade_held: '等待核对该设施的原升级阶段',
@@ -83,6 +88,7 @@ function automationLog(message, meta, warn = false) {
 
 function automationItemName(item) {
   const name = String(item.name).slice(0, 40);
+  if (name === `物品${item.id}`) return '未命名物品';
   return policyTools.targetTypes.cubs[item.id] && !name.endsWith('幼崽') ? `${name}幼崽` : name;
 }
 
@@ -113,7 +119,10 @@ function logAutomationResult(context, operation, fallback = 'error') {
   if (costs.length) details.push(`消耗 ${format(costs)}`);
   if (rewards.length) details.push(`获得 ${format(rewards)}`);
   if (operation?.reconciliation || operation?.shelfReview) details.push(operation.message);
-  automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${action === 'placeMosquito' && outcome === 'unknown' ? '结果未确认，后续正常访问时核对' : operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
+  const outcomeLabel = action === 'exchange' && outcome === 'unknown' ? '回执待核对，本轮保留额度与兑换记录'
+    : action === 'placeMosquito' && outcome === 'unknown' ? '结果未确认，后续正常访问时核对'
+      : operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome];
+  automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${outcomeLabel}${details.length ? ` · ${details.join(' · ')}` : ''}`,
     { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards,
       ...(operation?.stealReceipt && { receiptedShelves: operation.stealReceipt.keys.length }) },
     outcome !== 'confirmed' && outcome !== 'reconciled');
@@ -153,7 +162,7 @@ function createAutomationStatus({ read, save, wallNow }) {
     const subject = friendName ? `${target}（${friendName}）` : target;
     const disposition = emptyPatrol ? '' : '暂缓';
     automationLog(`${subject}${disposition} · ${AUTO_STATUS[reason]}${step}`,
-      { event: 'ranch_automation_status', logKind: emptyPatrol ? 'query' : 'status', action: slot.feed ? 'smartFeed' : slot.action || 'stock', result, reason, target,
+      { event: 'ranch_automation_status', logKind: emptyPatrol ? 'query' : 'status', action: slot.cans ? 'feedCan' : slot.feed ? 'smartFeed' : slot.action || 'stock', result, reason, target,
         ...detail }, result === 'paused');
   }
 

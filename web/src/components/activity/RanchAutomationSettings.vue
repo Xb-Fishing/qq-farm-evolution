@@ -12,9 +12,30 @@ watch(() => props.automation?.revision, () => {
         ...value.policy,
         upgradeAdditional: (value.policy.upgradeAdditional || []).map((row: any) => ({ ...row })),
         marketItemIds: [...(value.policy.marketItemIds || [])],
+        marketAllGoods: value.policy.marketAllGoods === true,
+        marketDungReserve: value.policy.marketDungReserve ?? 0,
+        marketTicketReserve: value.policy.marketTicketReserve ?? 0,
+        marketPineReserve: value.policy.marketPineReserve ?? 0,
         smartFeed: value.policy.smartFeed === true,
         smartFeedThreshold: value.policy.smartFeedThreshold ?? 0,
         mallGift: value.policy.mallGift === true,
+        canStage: value.policy.canStage || '',
+        canBucketIds: [...(value.policy.canBucketIds ?? (value.policy.canBucketId ? [value.policy.canBucketId] : []))],
+        canRanchId: value.policy.canRanchId || '',
+        canDailyMinutes: value.policy.canDailyMinutes ?? 0,
+        canRefillDailyLimit: value.policy.canRefillDailyLimit ?? 0,
+        canOrdinaryReserveMinutes: value.policy.canBucketIds == null && value.policy.canBucketId === '7003'
+          ? value.policy.canReserveMinutes ?? 0
+          : value.policy.canOrdinaryReserveMinutes ?? 0,
+        canOrganicReserveMinutes: value.policy.canBucketIds == null && value.policy.canBucketId === '7004'
+          ? value.policy.canReserveMinutes ?? 0
+          : value.policy.canOrganicReserveMinutes ?? 0,
+        canOrdinaryRefillReserve: value.policy.canBucketIds == null && value.policy.canBucketId === '7003'
+          ? value.policy.canRefillReserve ?? 0
+          : value.policy.canOrdinaryRefillReserve ?? 0,
+        canOrganicRefillReserve: value.policy.canBucketIds == null && value.policy.canBucketId === '7004'
+          ? value.policy.canRefillReserve ?? 0
+          : value.policy.canOrganicRefillReserve ?? 0,
       }
     : {}
 }, { immediate: true })
@@ -44,6 +65,25 @@ const cubChoices = computed(() => {
 const selectedCub = computed(() => cubChoices.value.find(row => row.id === draft.value.cubId))
 const rooms = computed(() => (props.state?.facilities || []).filter((row: any) =>
   row.active && row.ranch && (!selectedCub.value || row.ranch.husbandryType === selectedCub.value.type)))
+const canRooms = computed<{ id: string, name: string, level: number }[]>(() =>
+  (props.state?.facilities || []).filter((row: any) => row.active && row.ranch && [6, 7].includes(row.moduleType)))
+const savedCanRoom = computed(() => canRooms.value.find(row => row.id === draft.value.canRanchId))
+const canBuckets = [
+  { id: '7003', name: '普通罐头（无机）', minutes: 'canOrdinaryReserveMinutes', items: 'canOrdinaryRefillReserve' },
+  { id: '7004', name: '有机罐头', minutes: 'canOrganicReserveMinutes', items: 'canOrganicRefillReserve' },
+]
+const chosenCanBuckets = computed(() => canBuckets.filter(bucket => draft.value.canBucketIds?.includes(bucket.id)))
+const canUsage = computed(() => {
+  let seconds = 0n
+  let refills = 0n
+  for (const [key, value] of Object.entries(props.automation?.usage || {})) {
+    if (key.startsWith('feedCan:'))
+      seconds += BigInt(String(value))
+    if (key.startsWith('fillCan:'))
+      refills += BigInt(String(value))
+  }
+  return `今日已占用 ${seconds / 60n} 分 ${seconds % 60n} 秒，补罐 ${refills} 件`
+})
 const upgradeFacilities = computed(() => (props.state?.facilities || []).filter((row: any) =>
   row.active && [6, 7, 8].includes(row.moduleType) && Number.isInteger(row.maxLevel)))
 const upgradeFacility = computed(() => upgradeFacilities.value.find((row: any) => row.id === draft.value.upgradeFacilityId))
@@ -78,13 +118,16 @@ const giantStock = computed(() => {
   return counts
 })
 const market = computed(() => props.shops['7'])
+function marketRewardName(reward: { id: string, name: string }) {
+  return reward.name === `物品${reward.id}` ? '未命名商品' : reward.name
+}
 const marketChoices = computed(() => {
   const items = new Map([['80011', '有机化肥(1小时)'], ['80012', '有机化肥(4小时)'], ['80013', '有机化肥(8小时)']])
   for (const card of market.value?.goods || [])
-    items.set(card.reward.id, card.reward.name)
+    items.set(card.reward.id, marketRewardName(card.reward))
   for (const id of draft.value.marketItemIds || []) {
     if (!items.has(id))
-      items.set(id, `已保存物品 #${id}`)
+      items.set(id, '已选物品（本轮未上架）')
   }
   return [...items].map(([id, name]) => ({ id, name }))
 })
@@ -93,15 +136,19 @@ const marketRate = computed({
   set: (v: number) => { draft.value.marketDiscount = Math.round(v * 10) },
 })
 const marketLimits = [
-  { key: 'marketDungLimit', name: '便便', id: '7002' },
-  { key: 'marketTicketLimit', name: '金券', id: '1007' },
-  { key: 'marketPineLimit', name: '松果', id: '1008' },
+  { key: 'marketDungLimit', reserve: 'marketDungReserve', name: '便便', id: '7002' },
+  { key: 'marketTicketLimit', reserve: 'marketTicketReserve', name: '金券', id: '1007' },
+  { key: 'marketPineLimit', reserve: 'marketPineReserve', name: '松果', id: '1008' },
 ]
-const marketConfigured = computed(() => draft.value.marketItemIds?.length
+const marketConfigured = computed(() => (draft.value.marketAllGoods || draft.value.marketItemIds?.length)
   && marketLimits.some(item => draft.value[item.key] > 0))
 function previewMarket(checked: boolean) {
   if (checked)
     emit('load', '7', true)
+}
+function includeFullPrice() {
+  draft.value.marketDiscount = 100
+  draft.value.marketPerItem = 99
 }
 const catalogue = computed(() => props.shops[draft.value.shopId]?.goods)
 const goods = computed(() => (catalogue.value || []).filter((row: any) => row.available && row.price))
@@ -152,6 +199,25 @@ function changeGood(id: string) {
 }
 function save() {
   const policy = { ...draft.value }
+  if (!policy.canEnabled)
+    policy.canRefill = false
+  const hiddenFields = []
+  if (!policy.canEnabled)
+    hiddenFields.push('canStage', 'canDailyMinutes')
+  if (!policy.canRefill)
+    hiddenFields.push('canRefillDailyLimit')
+  for (const bucket of canBuckets) {
+    if (!policy.canEnabled || !policy.canBucketIds.includes(bucket.id))
+      hiddenFields.push(bucket.minutes, bucket.items)
+    else if (!policy.canRefill)
+      hiddenFields.push(bucket.items)
+  }
+  if (!policy.marketEnabled || !policy.marketAllGoods)
+    hiddenFields.push(...marketLimits.map(item => item.reserve))
+  for (const key of hiddenFields) {
+    if (!Number.isInteger(policy[key]) || policy[key] < 0 || policy[key] > 1000000000)
+      policy[key] = props.automation?.policy[key] ?? 0
+  }
   if ((!policy.smartFeed || policy.growGrass) && (!Number.isInteger(policy.smartFeedThreshold)
     || policy.smartFeedThreshold < 0 || policy.smartFeedThreshold > 1000000000)) {
     policy.smartFeedThreshold = props.automation?.policy.smartFeedThreshold ?? 0
@@ -337,6 +403,78 @@ const routineActions = [
         </section>
       </div>
 
+      <section class="automation-card" aria-label="罐头加速">
+        <label class="automation-control automation-card-toggle">
+          <input v-model="draft.canEnabled" name="canEnabled" class="automation-switch" type="checkbox" role="switch">
+          <span>自动用罐头加速</span>
+        </label>
+        <p class="automation-note">
+          只为指定栏舍和阶段的动物加速，每轮最多操作一次。
+        </p>
+        <p v-if="state?.canPending ?? automation.canPending" class="automation-notice" role="status">
+          等待核对上次罐头操作，暂不重复使用。其他任务照常进行。
+        </p>
+        <template v-if="draft.canEnabled">
+          <div class="automation-config-grid">
+            <label class="automation-field"><span>加速栏舍</span>
+              <select v-model="draft.canRanchId" name="canRanchId" required>
+                <option value="">选择已建的窝或棚</option>
+                <option v-if="draft.canRanchId && !savedCanRoom" :value="draft.canRanchId">已保存的栏舍（当前不可用）</option>
+                <option v-for="(room, index) in canRooms" :key="room.id" :value="room.id">{{ room.name }} Lv.{{ room.level }} · 栏舍 {{ index + 1 }}</option>
+              </select>
+            </label>
+            <label class="automation-field"><span>加速阶段</span>
+              <select v-model.number="draft.canStage" name="canStage" required>
+                <option value="">选择阶段</option>
+                <option v-for="(stage, i) in ['幼崽期', '成长期', '生产期', '成熟期']" :key="stage" :value="i + 1">{{ stage }}</option>
+              </select>
+            </label>
+            <label class="automation-field"><span>每日加速上限（分钟）</span>
+              <input v-model.number="draft.canDailyMinutes" name="canDailyMinutes" type="number" min="1" max="1000000000" required>
+            </label>
+          </div>
+          <fieldset class="automation-routine">
+            <legend>允许使用的罐头</legend>
+            <div class="automation-routine-grid">
+              <label v-for="bucket in canBuckets" :key="bucket.id" class="automation-control">
+                <input v-model="draft.canBucketIds" name="canBucketIds" type="checkbox" :value="bucket.id" :required="!chosenCanBuckets.length">
+                <span>{{ bucket.name }}</span>
+              </label>
+            </div>
+          </fieldset>
+          <div class="automation-config-grid">
+            <label v-for="bucket in chosenCanBuckets" :key="bucket.id" class="automation-field">
+              <span>{{ bucket.name }}桶内保留（分钟）</span>
+              <input v-model.number="draft[bucket.minutes]" :name="bucket.minutes" type="number" min="0" max="1000000000" required>
+            </label>
+          </div>
+          <p v-if="draft.canBucketIds.includes('7003')" class="automation-note">
+            已用过普通罐头的动物仅可使用有机罐头，需勾选有机罐头才会使用。
+          </p>
+          <label class="automation-control">
+            <input v-model="draft.canRefill" name="canRefill" type="checkbox"><span>时长不足时用库存补罐</span>
+          </label>
+          <div v-if="draft.canRefill" class="automation-config-grid">
+            <label class="automation-field"><span>每日补罐上限（件）</span>
+              <input v-model.number="draft.canRefillDailyLimit" name="canRefillDailyLimit" type="number" min="1" max="1000000000" required>
+            </label>
+            <label v-for="bucket in chosenCanBuckets" :key="bucket.id" class="automation-field">
+              <span>{{ bucket.name }}库存保留（件）</span>
+              <input v-model.number="draft[bucket.items]" :name="bucket.items" type="number" min="0" max="1000000000" required>
+            </label>
+          </div>
+          <p v-if="draft.canRefill" class="automation-note">
+            只用能补足本次缺口的最小一件库存，不购买。补罐后下一轮重新检查动物。
+          </p>
+          <p class="automation-note">
+            {{ canUsage }}。两种罐头共用每日上限，结果未知时保留额度。
+          </p>
+          <p v-if="!draft.enabled" class="automation-notice">
+            保存后需启用牧场自动化才会加速。
+          </p>
+        </template>
+      </section>
+
       <fieldset class="automation-routine">
         <legend>日常管理</legend>
         <div class="automation-routine-grid">
@@ -475,7 +613,7 @@ const routineActions = [
           </BaseButton>
         </div>
         <p class="automation-note">
-          神秘商店开放时，只兑换选中的物品。每种每轮最多一单，按实时售价、剩余限购和可用余额缩量。
+          神秘商店开放时，每次只处理一单，按实时售价、剩余限购和可用余额缩量。
         </p>
         <div v-if="market" class="automation-note" role="status">
           <p v-if="market.status !== 'open'">
@@ -485,20 +623,34 @@ const routineActions = [
             本轮没有可核实的商品。
           </p>
           <p v-for="card in market.goods" :key="card.id">
-            {{ card.shelf }} · {{ card.reward.name }} × {{ card.reward.count }} · {{ card.price.count }} {{ card.price.name }}
+            {{ card.shelf }} · {{ marketRewardName(card.reward) }} × {{ card.reward.count }} · {{ card.price.count }} {{ card.price.name }}
             {{ card.terms.price !== card.terms.base ? `（原价 ${card.terms.base}）` : '' }}
             {{ card.terms.remaining !== null ? `剩余 ${card.terms.remaining} 份` : '' }}
-            {{ card.held === 'confirmed' ? ' · 本轮已兑换' : card.held ? ' · 结果待核对，本轮不重试' : !card.terms.permitted ? ' · 条件未满足' : '' }}
+            {{ card.held === 'confirmed' ? ' · 本轮已兑换' : card.held ? ' · 结果待核对，本轮不重试'
+              : !draft.marketAllGoods && card.rewardHeld ? ' · 同奖励本轮已提交' : !card.terms.permitted ? ' · 条件未满足' : '' }}
           </p>
         </div>
         <template v-if="draft.marketEnabled">
+          <label class="automation-control">
+            <input v-model="draft.marketAllGoods" name="marketAllGoods" type="checkbox">
+            <span>每轮兑换全部商品</span>
+          </label>
+          <p class="automation-note">
+            {{ draft.marketAllGoods ? '同一奖励出现在多个货架时，会按商品分别兑换，每轮各一单。' : '按所选物品兑换，同一奖励每轮最多一单。' }}
+          </p>
+          <div v-if="draft.marketAllGoods" class="automation-note">
+            <BaseButton type="button" variant="outline" @click="includeFullPrice">
+              含原价，每件最多 99 份
+            </BaseButton>
+            <p>此按钮只填入 10 折和 99 份。保存后按货架顺序逐笔兑换，受剩余限购、当日额度和余额保留量约束。不限购商品也最多兑换 99 份。</p>
+          </div>
           <p v-if="!marketConfigured" class="automation-note">
-            请勾选物品，并为对应币种设置大于 0 的每日上限。
+            {{ draft.marketAllGoods ? '请为至少一种货币设置大于 0 的每日上限。' : '请勾选物品，并为对应币种设置大于 0 的每日上限。' }}
           </p>
           <p v-if="!draft.enabled" class="automation-note">
             保存后需启用牧场自动化才会兑换。
           </p>
-          <div class="automation-grid">
+          <div v-if="!draft.marketAllGoods" class="automation-grid">
             <label v-for="item in marketChoices" :key="item.id" class="automation-control">
               <input v-model="draft.marketItemIds" type="checkbox" :value="item.id">
               <span>{{ item.name }}</span>
@@ -508,17 +660,26 @@ const routineActions = [
             <label class="automation-field"><span>最高折扣（折）</span>
               <input v-model.number="marketRate" type="number" min="0.1" max="10" step="0.1" required>
             </label>
-            <label class="automation-field"><span>每种每轮最多（份）</span>
+            <label class="automation-field"><span>{{ draft.marketAllGoods ? '每件商品每轮最多（份）' : '每种每轮最多（份）' }}</span>
               <input v-model.number="draft.marketPerItem" type="number" min="1" max="99" required>
             </label>
-            <label v-for="item in marketLimits" :key="item.id" class="automation-field">
-              <span>{{ item.name }}每日上限</span>
-              <input v-model.number="draft[item.key]" type="number" min="0" max="1000000000" required>
-              <small v-if="automation.usage?.[`exchange:${item.id}`]">今日已占用 {{ automation.usage[`exchange:${item.id}`] }}</small>
-            </label>
+            <template v-for="item in marketLimits" :key="item.id">
+              <label class="automation-field">
+                <span>{{ item.name }}每日上限</span>
+                <input v-model.number="draft[item.key]" :name="item.key" type="number" min="0" max="1000000000" required>
+                <small v-if="automation.usage?.[`exchange:${item.id}`]">今日已占用 {{ automation.usage[`exchange:${item.id}`] }}</small>
+              </label>
+              <label v-if="draft.marketAllGoods" class="automation-field">
+                <span>{{ item.name }}余额至少保留</span>
+                <input v-model.number="draft[item.reserve]" :name="item.reserve" type="number" min="0" max="1000000000" required>
+              </label>
+            </template>
           </div>
           <p class="automation-note">
             填 8 表示八折及以下，10 包含原价。各币种仅按实际货架使用，上限为 0 时禁用。结果不明会占用当日额度。
+          </p>
+          <p v-if="draft.marketAllGoods" class="automation-note">
+            余额保留量填 0 时，可在当日额度内用完该币种的可用余额。
           </p>
         </template>
       </section>

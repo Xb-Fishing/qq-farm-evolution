@@ -1,5 +1,6 @@
 // Observations never schedule work or authorize an operation.
 const { redactExternalText } = require('./privacy-guard');
+const friendItems = require('./friend-item-catalog.json');
 const CATEGORIES = {
   task: { label: '任务', module: 'task' }, rewards: { label: '日常奖励', module: 'task' },
   warehouse: { label: '出售', module: 'warehouse' }, fertilizer: { label: '化肥', module: 'farm' },
@@ -18,7 +19,7 @@ const ACTIONS = {
   '解锁土地': 'land', '升级土地': 'land',
   sell_success: 'warehouse', sell_done: 'warehouse',
   '神秘商人自动购买': 'shop', '帮助好友': 'friend', '照顾好友': 'friend', '在线自动捣乱': 'friend',
-  '放置黄金虫': 'friend', '自动同意好友': 'friend', milk_tea_operate: 'activity', activity_confirmed: 'activity',
+  '放置黄金虫': 'friend', '自动同意好友': 'friend', friend_item_used: 'friend', milk_tea_operate: 'activity', activity_confirmed: 'activity',
   muge_reward_claimed: 'activity', muge_task_advanced: 'activity',
 };
 const MILK_ACTIONS = { createShop: '创建店铺', renameShop: '修改店名', hire: '雇佣',
@@ -80,12 +81,25 @@ function actionFromLog(message, meta = {}) {
     : ['task', 'rewards'].includes(category) ? 'task'
       : category === 'fertilizer' ? (['购买化肥', '开启化肥礼包'].includes(event) ? 'warehouse' : 'farm') : category;
   if (meta.module !== expectedModule) return null;
+  if (event === 'friend_item_used') {
+    if (meta.result !== 'ok' || meta.count !== 1 || meta.replayed || !['manual', 'automatic'].includes(meta.source)
+      || !Number.isSafeInteger(meta.itemId) || !Object.hasOwn(friendItems, meta.itemId)) return null;
+    const item = friendItems[meta.itemId];
+    const verb = item.placement ? '放置' : '使用';
+    return { category, message: `${meta.source === 'manual' ? '手动' : '自动'}${verb}${item.name} × 1`, level: 'info' };
+  }
   if (event === 'ranch_automation_action') {
     const verifiedSteal = meta.action === 'stealFriend' && ['partial', 'reconciled'].includes(meta.result)
       && meta.receiptedShelves === meta.completed;
     if ((!verifiedSteal && meta.result !== 'confirmed') || meta.replayed === true || !Number.isSafeInteger(meta.completed) || meta.completed <= 0) return null;
     if (Object.hasOwn(RANCH_FRIEND_ACTIONS, meta.action))
       return { category, message: `${RANCH_FRIEND_ACTIONS[meta.action]}已确认 · ${meta.completed} 项`, level: 'info' };
+    if (meta.action === 'feedCan' || meta.action === 'fillCan') {
+      const count = meta.costs?.[0]?.count;
+      if (meta.requested !== 1 || meta.completed !== 1 || !Array.isArray(meta.costs) || meta.costs.length !== 1
+        || typeof count !== 'string' || !/^[1-9]\d{0,18}$/.test(count) || (meta.action === 'fillCan' && count !== '1')) return null;
+      return { category, message: meta.action === 'feedCan' ? `自动使用罐头加速，消耗 ${count} 秒` : '自动补罐，消耗库存 1 件', level: 'info' };
+    }
     if (!['harvest', 'produce', 'clean', 'claimTasks', 'addGrass', 'buy', 'place', 'upgrade', 'completeUpgrade'].includes(meta.action)) return null;
     return { category, message: redactExternalText(String(message || '')).slice(0, 280), level: 'info' };
   }

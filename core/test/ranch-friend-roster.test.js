@@ -288,6 +288,36 @@ test('500 人中只补查缺少牧场摘要的好友，保留分页进度和大�
   assert.deepEqual(reports[1], { checked: 500, total: 500, canSteal: 2, canHelp: 0, complete: true });
 });
 
+test('补查分页完成但只返回部分牧场摘要时，名单覆盖率只计实际摘要', async () => {
+  const { types } = proto;
+  const reports = [];
+  const pages = [];
+  let leases = 0;
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'session',
+    knownFriends: () => [{ gid: '72', big_farm_status: { can_steal: true } }],
+    onRead: row => reports.push(row),
+    network: { getUserState: () => ({ gid: '7' }),
+      withRanchScene(fn) { leases++; return fn({ assertCurrent() {} }); },
+      async sendMsgAsync(_, method, body) {
+        const page = method === 'GetGameFriends';
+        if (page) pages.push(types.GetGameFriendsRequest.decode(body).gids.map(String));
+        const rows = page ? [{ gid: '71', big_farm_status: {} }] : [{ gid: '71' }, { gid: '72' }];
+        const reply = types.GetAllFriendsReply;
+        return { body: reply.encode(reply.fromObject({ game_friends: rows })).finish() };
+      } },
+  });
+  const roster = await get();
+  assert.equal(reports[0].checked, 1);
+  assert.deepEqual(reports, [{ checked: 1, total: 2, canSteal: 0, canHelp: 0, complete: false, pagesComplete: true }]);
+  assert.deepEqual(pages, [['72', '71']]);
+  assert.equal(roster.partial, undefined);
+  assert.equal(roster.friends.find(row => row.gid === '71').ranchSummary.canSteal, false);
+  assert.equal(roster.friends.find(row => row.gid === '72').ranchSummary, undefined);
+  assert.equal(get.nextPageAt(), 0);
+  assert.equal(await get(), roster);
+  assert.equal(leases, 1);
+});
+
 test('500 人没有初始摘要时沿用真实场景和每分钟额度，保留第 491 人断点', async t => {
   const governor = require('../src/services/request-governor');
   const { createGameSceneCoordinator } = require('../src/runtime/game-scene-coordinator');

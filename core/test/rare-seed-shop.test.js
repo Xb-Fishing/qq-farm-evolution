@@ -159,6 +159,30 @@ test('diamonds require opt-in, local budget refusal releases funds, server rejec
   assert.equal(f.writes.length, 2);
 });
 
+test('only a proven pre-send refusal releases the ordinary rotating order across the session bridge', async t => {
+  const { encode, decode } = require('../src/runtime/session-codec');
+  for (const flags of [
+    { isLocalRequestRejection: true },
+    { code: 'LOCAL_REQUEST_TIMEOUT' },
+    { isLocalRequestRejection: 'true' },
+    { isLocalRequestRejection: true, code: 'LOCAL_REQUEST_TIMEOUT' },
+    { isLocalRequestRejection: true, isServerBusinessError: true, serverErrorCode: 2 },
+  ]) {
+    const f = setup(t);
+    await f.enable();
+    f.fail = decode(encode(Object.assign(new Error('synthetic refusal'), flags)));
+    const released = flags.isLocalRequestRejection === true && Object.keys(flags).length === 1;
+    await f.api.tick(() => true);
+    const panel = await f.make().panel();
+    assert.equal(panel.spent[1001], released ? 0 : 80000);
+    assert.equal(panel.shop.slots[0].outcome, released ? '' : 'reserved');
+    f.fail = null;
+    await f.make().tick(() => true);
+    assert.equal(f.writes.length, released ? 2 : 1);
+    assert.ok(f.writes.every(order => order.source === 1 && order.quantity === 2));
+  }
+});
+
 test('smart shopping picks a missing discounted variety, preserves 90% of gold and ignores diamonds', async t => {
   const f = setup(t);
   f.policy.smart = true;

@@ -1,4 +1,5 @@
-const { toNum } = require('../utils/utils');
+// 已退役活动的历史展示夹具，仅用于验证当时的数据解析。
+const { toNum } = require('../../src/utils/utils');
 
 // 秋祈良愿（2026-09-24 ~ 2026-10-07）与快乐不独享（2026-09-24 ~ 2026-10-12）：
 // 两组活动在 2026-09-23 由 ActivityService.List 首次下发，enabled=false 尚未开放。

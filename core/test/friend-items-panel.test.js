@@ -1,0 +1,109 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const h = require('./activity-availability.test');
+const { vue, WEB, render, flush, makeNode, compileSfcModule, findAll, textOf, click, buttonsOf, apiMock, deferred } = h;
+
+function mount(t) {
+  const api = apiMock();
+  const root = makeNode('root');
+  const content = {
+    revision: 'first', policy: { enabled: false, itemId: 6011, peer: '', limit: 1, reserve: 0 },
+    status: '', spent: 0, pending: false, quiet: false,
+    items: [{ id: 6011, name: '小兔子', count: 4, intervalHours: 1 },
+      { id: 6001, name: '烟花·玉兔望月', placement: true, count: '9007199254740994', intervalHours: 1 }],
+    friends: [{ key: 'chosen', name: '演示目标' }],
+  };
+  const response = data => ({ data: { ok: true, data } });
+  api.setGet(async () => response(structuredClone(content)));
+  const panel = compileSfcModule(path.join(WEB, 'src/components/friends/FriendItems.vue'),
+    spec => spec === 'vue' ? vue : spec === '@/api' ? { __esModule: true, default: api.instance } : undefined);
+  const show = id => render(vue.h(panel, { key: id, accountId: id }), root);
+  show('first');
+  const button = label => buttonsOf(root).find(node => textOf(node).includes(label));
+  const press = async label => { click(button(label)); await flush(); };
+  const update = async (label, value) => {
+    const field = findAll(root, n => n.tag === 'label' && textOf(n).includes(label))[0];
+    const control = findAll(field, n => ['select', 'input'].includes(n.tag))[0];
+    control.props['onUpdate:modelValue'](value);
+    await flush();
+  };
+  const original = globalThis.window.confirm;
+  const prompts = [];
+  let yes = false;
+  globalThis.window.confirm = text => { prompts.push(text); return yes; };
+  t.after(() => { render(null, root); globalThis.window.confirm = original; });
+  return { api, content, root, show, button, update, press, prompts, response, accept: () => { yes = true; } };
+}
+
+test('选择烟花后分别确认手动放置与自动额度，取消无请求，保存后读回，保留量挡住手动操作', async t => {
+  const f = mount(t);
+  assert.equal(f.api.calls.get.length, 0);
+  await f.press('展开');
+  await f.update('互动道具', 6001);
+  assert.match(textOf(f.root), /仅在目标好友的农场放置烟花/);
+  assert.match(textOf(f.root), /最早到期的可用批次.*亲密度以游戏结算为准/);
+  assert.equal(f.button('手动放置').props.disabled, true);
+  await f.update('目标好友', 'chosen');
+  await f.press('手动放置');
+  assert.match(f.prompts[0], /演示目标.*放置 1 个.*玉兔望月.*保留 0/);
+  assert.equal(f.api.calls.post.length, 0);
+  await f.update('保留数量', 1);
+  await f.update('每日自动上限', 2);
+  await f.update('自动对指定好友', true);
+  assert.equal(f.button('手动放置').props.disabled, true);
+  await f.press('保存设置');
+  assert.match(f.prompts[1], /每日最多 2 个，保留 1 个/);
+  assert.equal(f.api.calls.post.length, 0);
+  f.accept();
+  f.api.setPost(async (url, body) => {
+    if (url.endsWith('/policy')) {
+      f.content.policy = body.policy;
+      f.content.revision = 'second';
+    }
+    return f.response({ message: '已确认' });
+  });
+  await f.press('保存设置');
+  assert.match(textOf(f.root), /自动互动已开启/);
+  assert.equal(f.api.calls.post[0].body.confirm, true);
+  assert.equal(f.api.calls.post[0].body.policy.itemId, 6001);
+  assert.equal(f.api.calls.post[0].accountId, 'first');
+  f.content.items[1].count = 1;
+  await f.press('手动放置');
+  assert.deepEqual(f.api.calls.post[1].body, { itemId: 6001, peer: 'chosen', revision: 'second', confirm: true });
+  assert.equal(f.button('手动放置').props.disabled, true);
+  assert.equal(f.api.calls.get.length, 3);
+});
+
+test('互动提交和刷新失败时撤下旧库存，切号卸载不接收上一账号响应，重进默认收起', async t => {
+  const f = mount(t);
+  f.content.policy = { ...f.content.policy, itemId: 6001, peer: 'chosen' };
+  f.accept();
+  await f.press('展开');
+  f.api.setPost(async () => { throw new Error('提交未核对'); });
+  await f.press('手动放置');
+  assert.match(textOf(f.root), /提交未核对/);
+  assert.ok(!f.button('手动放置'));
+  await f.press('刷新库存');
+  f.api.setPost(async () => f.response({ message: '回执待核对' }));
+  f.api.setGet(async () => { throw new Error('读取失败'); });
+  await f.press('手动放置');
+  assert.match(textOf(f.root), /读取失败/);
+  assert.match(textOf(f.root), /回执待核对/);
+  assert.ok(!f.button('手动放置'));
+  const load = deferred();
+  f.api.setGet(() => load.promise);
+  await f.press('刷新库存');
+  assert.match(textOf(f.root), /读取或提交中/);
+  f.show('second');
+  load.resolve(f.response(f.content));
+  await flush();
+  assert.doesNotMatch(textOf(f.root), /演示目标|读取失败/);
+  f.api.setGet(async () => f.response({ ...f.content, friends: [], quiet: true }));
+  await f.press('展开');
+  assert.equal(f.api.calls.get.at(-1).accountId, 'second');
+  assert.equal(f.button('手动放置').props.disabled, true);
+  assert.match(textOf(f.root), /静默时段/);
+});

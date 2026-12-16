@@ -113,13 +113,15 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         reply = {};
       } else {
         if (f.queueFull) throw decode(encode(Object.assign(new Error('synthetic request queue full'), { isLocalRequestRejection: true })));
-        if (f.rejectUnsent) throw Object.assign(new Error('synthetic budget rejection'), { isGovernedRejection: true });
+        if (f.rejectUnsent) throw Object.assign(new Error('synthetic budget rejection'), { isGovernedRejection: true, governedReason: 'budget_total' });
         beforeWrite?.(); writes++;
         if (f.rejectUpgrade && method === 'UpgradeBuilding')
           throw Object.assign(new Error('synthetic decline'), { isServerBusinessError: true });
         if (failure) throw decode(encode(Object.assign(new Error('synthetic write failure'),
           { code: typeof failure === 'string' ? failure : 'LOCAL_REQUEST_TIMEOUT' })));
-        if (method === 'PutHazard') {
+        if (f.onCan && ['FeedAnimal', 'Use'].includes(method)) {
+          reply = await f.onCan(method, request);
+        } else if (method === 'PutHazard') {
           assert.deepEqual(request, { host_gid: '73', ranch_inst_id: '51', count: '1', op_id: '11003' });
           const hazard = { hazard_id: '37', owner: String(gid), hazard_type: 1 };
           f.friendRanches[0].hazards.push(hazard);
@@ -149,11 +151,15 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         } else if (method === 'RotationBuyGoods') {
           f.exchange = request;
           const good = f.market.goods.find(row => row.goods_id === request.goods_id);
-          const amount = Number(f.exchangePrice ?? good.discount_price ?? good.cost_count) * request.count;
+          const discounted = Number(good.discount_price) > 0 && Number(good.discount_start_time) * 1000 <= now
+            && now < Number(good.discount_end_time) * 1000;
+          const amount = Number(f.exchangePrice ?? (discounted ? good.discount_price : good.cost_count)) * request.count;
           if (good.cost_item_id === '1007') gold -= amount;
           else f.cubs.set(good.cost_item_id, f.cubs.get(good.cost_item_id) - amount);
           good.limit_used = String(Number(good.limit_used || 0) + request.count);
-          reply = { card: good, awards: [{ id: good.item_id, count: String(request.count * Number(good.item_count)) }] };
+          const reward = request.count * Number(good.item_count);
+          if (!f.skipMarketCredit) f.cubs.set(good.item_id, (f.cubs.get(good.item_id) || 0) + reward);
+          reply = { card: good, awards: [{ id: good.item_id, count: String(reward) }] };
         } else if (method === 'BuyGoods') {
           const good = f.goods().find(row => row.id === request.goods_id);
           const count = Number(request.num);
@@ -255,6 +261,135 @@ const MALL_GIFT_CUTOVER = Date.parse('2026-12-05T00:00:00+08:00');
 const OLD_GIFT_DAY = Date.parse('2026-12-04T12:00:00+08:00');
 
 const grassRule = { growGrass: true, grassLow: 100, grassTarget: 200, grassSeedDailyGold: 50, grassMaxPlots: 4 };
+
+const canRule = { canEnabled: true, canBucketId: '7003', canRanchId: '11', canStage: 2,
+  canDailyMinutes: 5, canReserveMinutes: 1 };
+
+function stockCans(f, seconds = 360) {
+  const animal = f.facilities[0].ranch.animals[0];
+  Object.assign(animal, { stage: 2, can_feed: true, limited_can_used: false, grow_ready_at_ms: String(f.time() + 300000) });
+  const bucket = { id: '7003', count: String(seconds) };
+  const stack = { id: '80021', count: '2', uid: '9007199254740997' };
+  f.products.push(bucket, stack);
+  f.onCan = (method, request) => {
+    if (method === 'Use') {
+      assert.deepEqual([request.item.id, request.item.uid, request.item.count], [stack.id, stack.uid, '1']);
+      stack.count = String(Number(stack.count) - 1);
+      bucket.count = String(Number(bucket.count) + 3600);
+      return { item: { id: stack.id, uid: stack.uid, count: '1' }, get_items: [{ id: bucket.id, count: '3600' }] };
+    }
+    assert.deepEqual(request, { targets: [{ ranch_inst_id: '11', animal_inst_id: 7 }], bucket_type: 2 });
+    bucket.count = String(Number(bucket.count) - 298);
+    animal.can_feed = false;
+    return { op_results: [{ facility_inst_id: '11', kind: 1, target_id: '7', costs: [{ id: bucket.id, count: '298' }] }],
+      deduct_secs: '298', bucket_remain_secs: bucket.count };
+  };
+  return { animal, bucket, stack };
+}
+
+test('牧场罐头按指定阶段和栏舍加速，实扣秒数入账，旧配置默认关闭且不能从面板直接写', async () => {
+  const f = fixture();
+  const settings = (await f.service.getAutomation()).data;
+  assert.equal(settings.policy.canEnabled, false);
+  assert.equal(settings.policy.canRefill, false);
+  assert.equal((await f.service.prepare('feedCan', {})).ok, false);
+  assert.equal((await f.service.prepare('fillCan', {})).ok, false);
+  for (const change of [{ canStage: 0 }, { canStage: 5 }, { canBucketId: '7001' }, { canRanchId: '' },
+    { canDailyMinutes: 0 }, { canReserveMinutes: null }, { canReserveMinutes: undefined },
+    { canRefill: true, canRefillDailyLimit: 1 }, { canRefill: true, canRefillDailyLimit: 0, canRefillReserve: 0 }]) {
+    assert.equal((await f.service.setAutomation({ ...canRule, ...change })).ok, false);
+  }
+  assert.equal(f.calls.length, 0);
+  await setOnlyAutomation(f, canRule);
+  const { animal } = stockCans(f);
+  const service = f.make();
+  assert.equal((await service.getAutomation()).data.policy.canStage, 2);
+  const response = await service.automate();
+  assert.equal(response.data?.outcome, 'confirmed', JSON.stringify(response));
+  assert.equal(response.data.costs[0].count, '298');
+  assert.equal((await service.getAutomation()).data.usage['feedCan:7003'], '298');
+  assert.equal(f.calls.filter(method => method === 'GetBag').length, 2);
+  animal.can_feed = true;
+  await service.automate();
+  assert.equal(f.writes, 1);
+  assert.ok(!f.calls.includes('ShopInfo'));
+  f.reconnect(88);
+  assert.equal((await service.getAutomation()).data.policy.canEnabled, false);
+  await service.automate();
+  assert.equal(f.writes, 1);
+});
+
+test('牧场罐头先用一件库存，下一次才喂养，跨重建和更换目标仍遵守总上限', async () => {
+  const f = fixture();
+  f.realScene = true;
+  const rule = { ...canRule, canRefill: true, canRefillDailyLimit: 1, canRefillReserve: 1 };
+  await setOnlyAutomation(f, rule);
+  const { animal, stack, bucket } = stockCans(f, 0);
+  const first = await f.service.automate();
+  assert.equal(first.data?.outcome, 'confirmed', JSON.stringify(first));
+  assert.equal(first.data.action, 'fillCan');
+  assert.deepEqual(f.calls, ['PlayerSceneLogin', 'GetBag', 'Use', 'AllCells', 'GetBag', 'PlayerSceneLogin']);
+  assert.deepEqual(f.leases, [9]);
+  assert.equal(f.writes, 1);
+  assert.equal(stack.count, '1');
+  const service = f.make();
+  assert.equal((await service.getAutomation()).data.usage['fillCan:80021'], '1');
+  assert.equal((await service.automate()).data.action, 'feedCan');
+  assert.equal(f.writes, 2);
+  bucket.count = '0';
+  animal.can_feed = true;
+  animal.animal_inst_id++;
+  stack.id = '80022';
+  stack.count = '10';
+  await service.setAutomation({ ...(await service.getAutomation()).data.policy, canDailyMinutes: 30 });
+  await service.automate();
+  assert.equal(f.writes, 2);
+});
+
+test('勾选两种罐头后，已用普通罐头的目标可由足额有机桶加速', async () => {
+  const f = fixture();
+  await setOnlyAutomation(f, { ...canRule, canBucketIds: ['7003', '7004'], canOrdinaryReserveMinutes: 1, canOrganicReserveMinutes: 2 });
+  const { animal } = stockCans(f, 900);
+  animal.limited_can_used = true;
+  const organic = { id: '7004', count: '420' };
+  f.products.push(organic);
+  f.onCan = (method, request) => {
+    assert.equal(method, 'FeedAnimal');
+    assert.equal(request.bucket_type, 1);
+    organic.count = '122';
+    animal.can_feed = false;
+    return { op_results: [{ facility_inst_id: '11', kind: 1, target_id: '7', costs: [{ id: '7004', count: '298' }] }],
+      deduct_secs: '298', bucket_remain_secs: organic.count };
+  };
+  const service = f.make();
+  const result = await service.automate();
+  assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+  assert.equal((await service.getAutomation()).data.usage['feedCan:7004'], '298');
+  assert.equal((await service.getAutomation()).data.usage['feedCan:7003'], undefined);
+  animal.can_feed = true;
+  animal.limited_can_used = false;
+  f.advance(31000);
+  await service.automate();
+  assert.equal(f.writes, 1, '两个桶共用每日加速上限');
+});
+
+test('更换罐头不能恢复旧桶授权，旧单桶字段只保留当前允许的种类和下限', async () => {
+  const f = fixture();
+  await setOnlyAutomation(f, { ...canRule, canRefill: true, canRefillDailyLimit: 1, canBucketIds: ['7004'],
+    canOrganicReserveMinutes: 15, canOrganicRefillReserve: 2 });
+  const { policy } = (await f.make().getAutomation()).data;
+  assert.deepEqual([policy.canBucketId, policy.canReserveMinutes, policy.canRefillReserve], ['7004', 15, 2]);
+  for (const canBucketIds of [[], ['7004', '7004'], [7004], '7004', ['7005']])
+    assert.equal((await f.service.setAutomation({ ...policy, canBucketIds })).ok, false);
+  for (const key of ['canOrganicReserveMinutes', 'canOrganicRefillReserve']) {
+    const invalid = { ...policy };
+    delete invalid[key];
+    assert.equal((await f.service.setAutomation(invalid)).ok, false);
+  }
+  stockCans(f, 900);
+  await f.make().automate();
+  assert.equal(f.writes, 0);
+});
 
 test('牧草联动按实物启停，达到低水位不会提前停，重启后重读高水位', async () => {
   const f = fixture();
@@ -412,6 +547,58 @@ test('集市实时价含折扣边界，按额度和限购截断，原轮次跨�
   assert.equal(f.writes, 1, '下一轮仍受当日额度约束');
 });
 
+test('集市全货架在同轮按商品兑换，跨重启、模式切换仍保留防重和额度', async () => {
+  const f = marketFixture();
+  const first = f.market.goods[0];
+  f.market.shelves.push({ shelf_id: 2, shelf_name: '其他货架' });
+  const second = { ...first, goods_id: '202', shelf_id: 2, limit_used: '0',
+    discount_price: '0', discount_start_time: '0', discount_end_time: '0' };
+  f.market.goods.unshift({ ...first, goods_id: '204', slot: 3 }, { ...first, goods_id: '204', shelf_id: 2, slot: 3 });
+  f.market.goods.push(second);
+  f.cubs.set('7002', 70);
+  f.products.push({ id: '7002', count: '100', expire_time: Math.floor(f.time() / 1000) - 1 },
+    { id: '7002', count: '100', is_locked: true });
+  const allGoods = { ...marketRule, marketAllGoods: true, marketDiscount: 100, marketPerItem: 99,
+    marketDungLimit: 100, marketDungReserve: 33 };
+  await setOnlyAutomation(f, allGoods);
+  assert.equal((await f.service.automate()).data?.outcome, 'confirmed');
+  assert.equal(f.exchange.goods_id, first.goods_id);
+  assert.equal(f.exchange.count, 3);
+  assert.equal(f.writes, 1);
+
+  f.advance(31000);
+  const service = f.make();
+  assert.equal((await service.automate()).data?.outcome, 'confirmed');
+  assert.deepEqual(f.exchange, { goods_id: '202', period_day: '20261215', round_index: 2, count: 1 });
+  assert.equal((await service.getAutomation()).data.usage['exchange:7002'], '34');
+  assert.equal(f.cubs.get('7002'), 36);
+
+  f.market.goods.push({ ...first, goods_id: '203', slot: 2, limit_used: '0' });
+  await setOnlyAutomation(f, { ...marketRule, marketAllGoods: false, marketDungLimit: 100 });
+  assert.equal((await f.make().automate()).data?.skipped, true);
+  assert.equal((await service.prepare('exchange', {})).ok, false);
+  assert.equal(f.writes, 2);
+});
+
+test('旧集市订单没有商品编号时，整轮模式仍拦截同奖励并保留未决记录', async () => {
+  const f = marketFixture();
+  await setOnlyAutomation(f, { ...marketRule, marketAllGoods: true, marketItemIds: [] });
+  const stored = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  const oldOrder = { id: '11111111-1111-1111-1111-111111111111', owner: '42',
+    periodDay: f.period.period_day, roundIndex: f.period.round_index, reward: '80011', at: f.time(), outcome: 'unknown' };
+  stored.marketOrders = { '42:20261215:2:80011': oldOrder };
+  fs.writeFileSync(f.file, JSON.stringify(stored));
+  f.market.goods.push({ ...f.market.goods[0], goods_id: '202', slot: 1 });
+  const service = f.make();
+  assert.equal((await service.automate()).data?.skipped, true);
+  assert.deepEqual((await service.getState('market')).data.market.goods.map(card => card.held), ['unknown', 'unknown']);
+  assert.equal(f.writes, 0);
+  f.reconnect(88);
+  assert.equal((await service.getAutomation()).data.policy.marketEnabled, false);
+  assert.equal((await service.automate()).data?.skipped, true);
+  assert.equal(f.writes, 0);
+});
+
 test('集市商品、币种、时间、条件、原价、库存与轮次均复验，未选货币不会代扣', async () => {
   for (const patch of [{ item_id: '80012' }, { cost_item_id: '1007' }, { cost_item_id: '1008' },
     { discount_price: '9' }, { discount_price: '0' }, { limit_used: '4' }, { discount_end_time: 1800000007 },
@@ -450,6 +637,46 @@ test('集市读到两张同物品卡按更低折扣选择，金券与松果各�
   }
 });
 
+test('全货架订单结果不明仅保留该商品，原单跨重建不重发，其他货架仍受共享预算约束', async () => {
+  const f = marketFixture();
+  const all = { ...marketRule, marketAllGoods: true, marketItemIds: [], marketDungLimit: 24, marketPerItem: 2 };
+  await setOnlyAutomation(f, all);
+  f.market.goods.push({ ...f.market.goods[0], goods_id: '202', slot: 1 });
+  f.timeout();
+  assert.equal((await f.service.automate()).data?.outcome, 'unknown');
+  f.timeout(false);
+  f.advance(31000);
+  const service = f.make();
+  assert.equal((await service.automate()).data?.outcome, 'confirmed');
+  assert.equal(f.exchange.goods_id, '202');
+  assert.equal(f.exchange.count, 1);
+  assert.equal((await service.getAutomation()).data.usage['exchange:7002'], '24');
+  assert.deepEqual((await service.getState('market')).data.market.goods.map(row => row.held), ['unknown', 'confirmed']);
+  f.advance(31000);
+  await f.make().automate();
+  assert.equal(f.writes, 2);
+});
+
+test('全货架最后核价遇到撤权、切号、冻结或商品变化后停止', async () => {
+  for (const mode of ['account', 'policy', 'price', 'eligibility', 'wallet', 'closing', 'pause']) {
+    const f = marketFixture();
+    await setOnlyAutomation(f, { ...marketRule, marketAllGoods: true });
+    f.onRead = async method => {
+      if (method !== 'RotationShopInfo' || f.calls.filter(x => x === method).length !== 3) return;
+      if (mode === 'account') f.reconnect(88);
+      if (mode === 'policy') await f.service.setAutomation({ ...marketRule, enabled: false });
+      if (mode === 'price') f.market.goods[0].discount_price = '7';
+      if (mode === 'eligibility') f.market.goods[0].buy_conds = [{ type: '其他条件', params: '1' }];
+      if (mode === 'wallet') f.market.goods[0].cost_item_id = '1008';
+      if (mode === 'closing') f.advance(866600);
+      if (mode === 'pause') f.allow(false);
+    };
+    await f.service.automate();
+    assert.equal(f.writes, 0, mode);
+    assert.equal(Number((await f.make().getAutomation()).data.usage['exchange:7002'] || 0), 0, mode);
+  }
+});
+
 test('集市下单前最后一读发生改价或换轮，旧授权失效', async () => {
   for (const change of ['price', 'round', 'limit']) {
     const f = marketFixture();
@@ -467,13 +694,14 @@ test('集市下单前最后一读发生改价或换轮，旧授权失效', async
 });
 
 test('集市超时、扣费不符或限购及奖励不符时保留本轮额度，不重发也不阻断牧场', async () => {
-  for (const failure of ['timeout', 'wallet', 'receipt', 'limit']) {
+  for (const failure of ['timeout', 'wallet', 'receipt', 'limit', 'missing_credit']) {
     const f = marketFixture();
     await setOnlyAutomation(f, { ...marketRule, marketDungLimit: 99 });
     if (failure === 'timeout') f.timeout();
     if (failure === 'wallet') f.exchangePrice = 7;
     if (failure === 'receipt') f.mutateReply = reply => ({ ...reply, awards: [] });
     if (failure === 'limit') f.mutateReply = reply => ({ ...reply, card: { ...reply.card, limit_used: 1 } });
+    if (failure === 'missing_credit') f.skipMarketCredit = true;
     assert.equal((await f.service.automate()).data?.outcome, 'unknown', failure);
     f.advance(31000);
     const replacement = f.make();
@@ -491,6 +719,11 @@ test('集市本地明确未发送时释放预算，禁止手工绕过每日授�
   assert.equal((await f.service.prepare('exchange', {})).ok, false);
   for (const bad of [{ marketItemIds: [] }, { marketDungLimit: 0 }, { marketPerItem: 100 }, { marketDiscount: 0 }])
     assert.equal((await f.service.setAutomation({ ...marketRule, ...bad })).ok, false);
+  const defaults = (await f.service.getAutomation()).data.policy;
+  for (const marketDungReserve of [-1, 0.1, null, '', 1000000001]) {
+    const bad = { ...defaults, ...marketRule, marketAllGoods: true, marketDungReserve };
+    assert.equal((await f.service.setAutomation(bad)).ok, false);
+  }
   await setOnlyAutomation(f, marketRule);
   f.queueFull = true;
   assert.equal((await f.service.automate()).data?.outcome, 'not_sent');
@@ -4374,4 +4607,180 @@ test('declined upgrade consumes its attempt budget without a success event or a 
   assert.equal(f.writes, 1);
   const { actionFromLog } = require('../src/services/automation-observability');
   assert.equal(records.filter(({ message, meta }) => actionFromLog(message, meta)).length, 0);
+});
+
+test('牧场罐头遵守真实场景优先级与通信余量，解除后沿原轮转恢复', async () => {
+  for (const gate of ['farmPriority', 'sceneWindowCount']) {
+    const f = fixture();
+    f.realScene = true;
+    await setOnlyAutomation(f, canRule);
+    stockCans(f);
+    f[gate] = gate === 'farmPriority' ? true : 70;
+    await f.service.automate();
+    assert.deepEqual(f.calls, []);
+    assert.equal((await f.service.getAutomation()).data.canPending, false);
+    delete f[gate];
+    f.advance(60000);
+    f.facilities[0].ranch.animals[0].grow_ready_at_ms = String(f.time() + 300000);
+    const result = await f.service.automate();
+    assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+    assert.deepEqual(f.calls, ['PlayerSceneLogin', 'GetBag', 'FeedAnimal', 'AllCells', 'GetBag', 'PlayerSceneLogin']);
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('牧场罐头拒绝信号冲突或缺少拒绝凭据时保持预占，跨重建不重放', async () => {
+  for (const flags of [
+    { isServerBusinessError: true },
+    { isServerBusinessError: true, serverErrorCode: 11, unknown: true },
+    { isGovernedRejection: true, governedReason: 'budget_method', isServerBusinessError: true, serverErrorCode: 11 },
+    { isLocalRequestRejection: true, outcome: 'not_sent', unknown: true },
+    { isGovernedRejection: true },
+  ]) {
+    const f = fixture();
+    await setOnlyAutomation(f, canRule);
+    stockCans(f);
+    f.onCan = () => { throw Object.assign(new Error('ambiguous'), flags); };
+    assert.equal((await f.service.automate()).data.outcome, 'unknown');
+    const replacement = f.make();
+    assert.equal((await replacement.getAutomation()).data.canPending, true);
+    await replacement.automate();
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('牧场罐头现场拒绝、预算未发不计费，账户、策略或日期变化不得沿用原许可', async () => {
+  for (const mode of ['rejected', 'not_sent', 'queue', 'day', 'disabled', 'connection', 'pause']) {
+    const f = fixture();
+    await setOnlyAutomation(f, canRule);
+    stockCans(f);
+    if (mode === 'rejected') f.onCan = () => { throw Object.assign(new Error('declined'), { isServerBusinessError: true, serverErrorCode: 11 }); };
+    else if (mode === 'not_sent') f.rejectUnsent = true;
+    else if (mode === 'queue') f.queueFull = true;
+    else {
+      f.onRead = async method => {
+        if (method !== 'GetBag') return;
+        if (mode === 'day') f.advance(86400000);
+        if (mode === 'disabled') await f.service.setAutomation({ ...canRule, enabled: false });
+        if (mode === 'connection') f.reconnect();
+        if (mode === 'pause') f.allow(false);
+      };
+    }
+    const result = await f.service.automate();
+    assert.equal(f.writes, mode === 'rejected' ? 1 : 0, mode);
+    if (['rejected', 'not_sent'].includes(mode)) assert.equal(result.data?.outcome, mode);
+    if (mode === 'queue') assert.equal(result.data?.outcome, 'not_sent');
+    const saved = (await f.make().getAutomation()).data;
+    assert.equal(saved.canPending, false);
+    assert.equal(Number(saved.usage['feedCan:7003'] || 0), 0);
+    if (mode === 'not_sent' || mode === 'queue') {
+      f.rejectUnsent = false;
+      f.queueFull = false;
+      assert.equal((await f.service.automate()).data.outcome, 'confirmed');
+    }
+  }
+});
+
+test('牧场罐头未知扣款跨重建和跨日只暂停罐头，不妨碍自家收获或复用原单', async () => {
+  const f = fixture();
+  await setOnlyAutomation(f, { ...canRule, canDailyMinutes: 60 });
+  const { animal, bucket } = stockCans(f, 900);
+  f.timeout();
+  const lost = (await f.service.automate()).data;
+  assert.equal(lost.outcome, 'unknown');
+  assert.equal((await f.service.getAutomation()).data.usage['feedCan:7003'], '300');
+  f.timeout(false);
+  const service = f.make();
+  assert.equal((await service.getAutomation()).data.canPending, true);
+  assert.equal((await service.automate()).data.skipped, true);
+  assert.equal(f.writes, 1);
+  await service.execute(lost.id);
+  assert.equal(f.writes, 1);
+  await service.setAutomation({ ...(await service.getAutomation()).data.policy, harvest: true });
+  assert.equal((await service.automate()).data.action, 'harvest');
+  assert.equal(f.calls.filter(method => method === 'FeedAnimal').length, 1);
+  await service.setAutomation({ ...(await service.getAutomation()).data.policy, harvest: false });
+  f.advance(86400000);
+  animal.grow_ready_at_ms = String(f.time() + 300000);
+  await service.automate();
+  assert.equal((await service.getAutomation()).data.canPending, true);
+  assert.equal(f.calls.filter(method => method === 'FeedAnimal').length, 1);
+  animal.stage = 3;
+  await service.getState();
+  assert.equal((await service.getAutomation()).data.canPending, true);
+  bucket.count = '602';
+  await service.getState();
+  assert.equal((await service.getAutomation()).data.canPending, false);
+  assert.equal((await service.getOperation(lost.id)).data.outcome, 'replanned');
+  assert.equal(f.calls.filter(method => method === 'FeedAnimal').length, 1);
+});
+
+test('牧场罐头回执错目标、迟到、重入和断线不得覆盖后续操作或按成功结算', async () => {
+  for (const mode of ['mismatch', 'disconnect', 'late']) {
+    const f = fixture();
+    await setOnlyAutomation(f, canRule);
+    const { animal } = stockCans(f);
+    if (mode === 'mismatch') f.mutateReply = reply => ({ ...reply, op_results: [{ ...reply.op_results[0], target_id: '8' }] });
+    if (mode === 'disconnect') f.beforeWrite(() => f.reconnect(88));
+    if (mode === 'late') {
+      const original = f.onCan;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      let ready;
+      const started = new Promise(resolve => { ready = resolve; });
+      f.onCan = async (...args) => { ready(); await gate; return original(...args); };
+      const pending = f.service.automate();
+      await started;
+      try {
+        const newer = f.make();
+        assert.equal((await f.service.automate()).data.skipped, true);
+        await newer.automate();
+        assert.equal(f.writes, 1);
+        await newer.setAutomation({ ...(await newer.getAutomation()).data.policy, harvest: true });
+        const other = (await newer.automate()).data;
+        assert.equal(other.action, 'harvest');
+        release();
+        const confirmed = (await pending).data;
+        assert.equal(confirmed.outcome, 'confirmed');
+        assert.equal(JSON.parse(fs.readFileSync(f.file)).lastOperation.id, other.id);
+        assert.equal((await newer.getAutomation()).data.usage['feedCan:7003'], '298');
+        await newer.execute(confirmed.id);
+        assert.equal(f.calls.filter(method => method === 'FeedAnimal').length, 1);
+      } finally { release(); }
+      continue;
+    }
+    const res = (await f.service.automate()).data;
+    assert.equal(res.outcome, 'unknown');
+    f.reconnect(42);
+    animal.can_feed = true;
+    const saved = (await f.service.getAutomation()).data;
+    assert.equal(saved.canPending, true);
+    assert.equal(saved.usage['feedCan:7003'], '300');
+    await f.make().automate();
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('牧场罐头补罐回执丢失后同时核对原批次和桶增量，不把后来观察当作原单成功', async () => {
+  const f = fixture();
+  await setOnlyAutomation(f, { ...canRule, canRefill: true, canRefillDailyLimit: 3, canRefillReserve: 0 });
+  const { bucket, stack } = stockCans(f, 0);
+  f.timeout();
+  const result = (await f.service.automate()).data;
+  assert.equal(result.outcome, 'unknown');
+  f.timeout(false);
+  const service = f.make();
+  bucket.count = '3600';
+  await service.automate();
+  assert.equal((await service.getAutomation()).data.canPending, true);
+  stack.count = '1';
+  bucket.count = '3599';
+  await service.getState();
+  assert.equal((await service.getAutomation()).data.canPending, true);
+  bucket.count = '3600';
+  await service.getState();
+  assert.equal((await service.getOperation(result.id)).data.outcome, 'replanned');
+  assert.equal((await service.getAutomation()).data.canPending, false);
+  assert.equal((await service.getAutomation()).data.usage['fillCan:80021'], '1');
+  assert.equal(f.writes, 1);
 });

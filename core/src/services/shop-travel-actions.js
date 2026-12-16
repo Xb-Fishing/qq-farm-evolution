@@ -43,7 +43,7 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
   const nextAt = () => Math.min(next.rare, next.travel);
   const warned = {};
   let reads;
-  async function readTravel(method, loader) {
+  async function readTravel(method, loader, historical = false) {
     const owner = getOwner();
     if (!reads || reads.owner.key !== owner.key || reads.owner.account !== owner.account
       || reads.owner.connection !== owner.connection || !reads.owner.valid()) {
@@ -54,8 +54,14 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
       }) };
     }
     const slot = reads;
+    if (historical && slot.page?.key !== method) {
+      if (slot.page) slot.cache.clear(slot.page.key);
+      slot.page = { key: method };
+    }
+    const page = slot.page;
     function check() {
-      if (reads !== slot || !owner.valid()) throw Object.assign(new Error('行程或连接已变化，请刷新'), { code: 'TRAVEL_STALE' });
+      if (reads !== slot || !owner.valid() || (historical && slot.page !== page))
+        throw Object.assign(new Error('行程或连接已变化，请刷新'), { code: 'TRAVEL_STALE' });
     }
     let snapshot;
     try {
@@ -88,8 +94,8 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
         const cursor = quantity(request?.cursor ?? 0);
         if (cursor === null) throw Object.assign(new Error('日记页码无效'), { code: 'TRAVEL_CURSOR' });
         // Keep at most one historical page per connection.
-        if (cursor !== '0') return travel.diaries({ cursor });
-        return readTravel(method, () => travel.diaries({ cursor }));
+        const historical = cursor !== '0';
+        return readTravel(historical ? method + ':' + cursor : method, () => travel.diaries({ cursor }), historical);
       }
       case 'getTravelFriends': return readTravel(method, travel.friends);
       case 'getTravelCards': {

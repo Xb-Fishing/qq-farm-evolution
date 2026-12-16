@@ -3,6 +3,8 @@
 const { items } = require('./pet-travel-model');
 const progress = require('./pet-travel-progress');
 const { saveResult, logPartyStatus } = require('./pet-travel-events');
+const history = require('./pet-travel-history');
+const { day } = require('./pet-travel-access');
 
 const labels = { initial: '初始行囊', letter: '旅途来信', settle: '归家结算', start: '出发', buy: '购买食物',
   album: '图册奖励', pass: '纪行奖励' };
@@ -148,7 +150,7 @@ function reconcile(ctx, state, direct) {
   }
   for (const [key, hold] of Object.entries(record.holds)) {
     // Free rewards are reconciled against the exact claim or a fresh source.
-    if (progress.isReward(key)) continue;
+    if (progress.isReward(key) || (direct?.purchaseOnly && key !== 'buy')) continue;
     const age = state.now - hold.at;
     const reply = direct?.key === key ? direct.reply : null;
     let result = checkedReceipt(record, state, key, hold, reply);
@@ -170,6 +172,9 @@ function reconcile(ctx, state, direct) {
       logPartyStatus(hold.source, result.message);
     }
     if (result.action) {
+      history.remember(record, key, hold, state.now, result.rewards);
+      if (key === 'buy' && hold.source === 'auto' && day(hold.at * 1000) === record.day)
+        record.confirmedGold = (record.confirmedGold ?? 0) + hold.cost;
       const source = key === 'initial' || key === 'start' ? hold : undefined;
       saveResult(ctx, result.action, { source });
       changed = false;

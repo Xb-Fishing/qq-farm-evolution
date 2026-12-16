@@ -12,6 +12,7 @@ const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)
 const planIdentity = plan => digest({ action: plan.action, route: plan.route, payload: plan.payload,
   costs: plan.costItems, rewards: plan.expectedRewards, targets: plan.resultKeys || null,
   ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
+  ...(plan.canTarget && { canTarget: plan.canTarget, bucketId: plan.bucketId, seconds: plan.seconds }),
   ...(plan.marketTerms && { marketTerms: plan.marketTerms }),
   ...(plan.taskSale && { taskSale: plan.taskSale }),
   ...(plan.mallGiftDay && { mallGiftDay: plan.mallGiftDay, mallGiftTerms: plan.mallGiftTerms }) });
@@ -124,6 +125,12 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
     if (!after) unknown('写入已回复，但新库存未能读取，请刷新核对');
     for (const cost of plan.costItems) if (BigInt(model.balance(before.bag, cost.id).total) - BigInt(model.balance(after.bag, cost.id).total) !== BigInt(cost.count))
       unknown('库存变化与本次费用未匹配，请核对结果');
+  }
+  if (plan.action === 'exchange') {
+    for (const reward of plan.expectedRewards) {
+      if (BigInt(model.balance(after.bag, reward.id).total) - BigInt(model.balance(before.bag, reward.id).total) !== BigInt(reward.count))
+        unknown('集市奖励未能在牧场库存中核对，本轮保留兑换记录');
+    }
   }
   const success = { upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
   const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;

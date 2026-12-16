@@ -124,17 +124,21 @@ function bagEntries(bag) {
     return [...bag.physical_items, ...bag.virtual_items];
 }
 
-function balance(bag, id) {
+function balance(bag, id, spendAt) {
     id = positiveId(id);
     if (!bag) return { resourceKey: `item:${id}`, state: 'unavailable', total: null, locked: null, available: null };
-    let total = 0n; let locked = 0n;
+    let total = 0n; let locked = 0n; let expired = 0n;
     for (const item of bagEntries(bag)) {
         if (positiveId(item.id) !== id) continue;
         const count = BigInt(decimal(item.count, '物品数量'));
         total += count;
         if (item.is_locked === true || item.locked === true) locked += count;
+        else if (spendAt !== undefined) {
+            const expiresAt = BigInt(signedMetadata(item.expire_time ?? 0, '物品到期时间'));
+            if (expiresAt !== 0n && expiresAt * 1000n <= BigInt(spendAt + 2500)) expired += count;
+        }
     }
-    return { resourceKey: `item:${id}`, state: 'known', total: total.toString(), locked: locked.toString(), available: (total - locked).toString() };
+    return { resourceKey: `item:${id}`, state: 'known', total: total.toString(), locked: locked.toString(), available: (total - locked - expired).toString() };
 }
 
 function taskList(reply) {
@@ -308,7 +312,10 @@ function normalizeState(raw, nowMs = Date.now()) {
         neededExp: next && level ? (BigInt(next.exp) - BigInt(level.exp)).toString() : null,
         facilities: ownFacilities, animals: ownFacilities.flatMap(row => row.ranch?.animals || []), inventory, bag: inventory,
         cubs: inventory.filter(item => item.animalId), grass: balance(raw.bag, '7001').available,
-        currencies: ['1007', '1002', '1005', '1008', '7002'].map(id => ({ ...itemDto({ id, count: balance(raw.bag, id).total }), ...balance(raw.bag, id) })),
+        currencies: ['1007', '1002', '1005', '1008', '7002'].map(id => {
+            const wallet = balance(raw.bag, id, raw.market ? nowMs : undefined);
+            return { ...itemDto({ id, count: wallet.total }), ...wallet };
+        }),
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
         shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };

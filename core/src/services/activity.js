@@ -95,7 +95,6 @@ const { getBag, getBagItems } = require('./bag-reader');
 
 const activityLogger = createModuleLogger('activity');
 const bearActivity = require('./season-bear-activity');
-const seasonWishActivities = require('./season-wish-activities');
 // 退役奶茶的旧声明与材料预留由兼容模块保留；通用发现不再加载其专属玩法。
 // 历史活动写方法只保留解析结构上下文；即使以后被误接线，也必须在发包前失败。
 const RETIRED_ACTIVITY_WRITES_DISABLED = true;
@@ -3432,7 +3431,9 @@ module.exports = {
   TRAVEL_PASS_ROOT_ACTIVITY_ID: require('./pet-travel-season').travelRoot,
   TRAVEL_PASS_ACTIVITY_ID: require('./pet-travel-season').travelPass,
   ...bearActivity,
-  ...seasonWishActivities,
+  // 仅供通用更新扫描识别历史活动，专属解析只在测试夹具中保留。
+  WISH_ACTIVITY_ID: 2026092400, WISH_SIGN_ACTIVITY_ID: 2026092401,
+  HAPPY_SHARE_ACTIVITY_ID: 2026092500, HAPPY_SHARE_PLAY_ACTIVITY_ID: 2026092501,
   getBearActivity,
   getWishActivity,
   getHappyShareActivity,

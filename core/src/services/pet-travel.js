@@ -3,7 +3,8 @@
 const { createFeatureJournal, fingerprint, isInt } = require('./feature-journal');
 const { walletBalance } = require('./manual-commerce');
 const { strictServerBusinessError } = require('./operation-error-meta');
-const { smartPlan } = require('./pet-travel-planner');
+const { smartPlan, preferredDog, manualSupply, affordsGold } = require('./pet-travel-planner');
+const history = require('./pet-travel-history');
 const { labels, reconcile, initialStock, stock } = require('./pet-travel-receipts');
 const progress = require('./pet-travel-progress');
 const { rememberReply, restoreEvents, logPartyStatus } = require('./pet-travel-events');
@@ -15,9 +16,13 @@ const social = require('./pet-travel-social');
 const access = require('./pet-travel-access');
 const { quantity } = require('./pet-travel-season');
 
-const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 };
+const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false,
+  dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1 };
 const dayOf = access.day;
+const validPriority = ids => ids === undefined || (Array.isArray(ids) && ids.length <= 32
+  && ids.every(id => isInt(id, 1)) && new Set(ids).size === ids.length);
 const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 1000000) && access.valid(p)
+  && validPriority(p.dogPriority)
   && (p.autoRewards === undefined || typeof p.autoRewards === 'boolean')
   && typeof p.autoDepart === 'boolean' && typeof p.autoClaim === 'boolean' && isInt(p.dogId)
   && (p.foodId === 0 || model.foods.some(([id]) => id === p.foodId))
@@ -31,6 +36,8 @@ const schema = {
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
     day: '', spent: 0, progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] } }),
   validate: r => validPolicy(r.policy) && isInt(r.seq) && r.holds && !Array.isArray(r.holds)
+    && history.valid(r.history) && (r.confirmedGold === undefined || isInt(r.confirmedGold, 0, r.spent))
+    && (r.legacyGold === undefined || isInt(r.legacyGold, 0, r.spent - (r.confirmedGold ?? 0)))
     && social.validJoinRejections(r.joinRejections)
     && typeof r.day === 'string' && isInt(r.spent) && r.progress?.checked && Array.isArray(r.seenLetters)
     && Array.isArray(r.finished?.album) && Array.isArray(r.finished?.pass) && r.blocked && typeof r.blocked === 'object'
@@ -60,6 +67,7 @@ function view(ctx, state, gold) {
   const canStart = !state.starter && !held.start && !held.buy && !held.settle && !held.initial && state.stage === 'home' && state.guardKnown;
   const result = { ...safe, letters, stamp, canStart,
     canBuy: !state.starter && !held.buy && !held.start && !held.initial && !record.replenishment,
+    awaitingSupply: Boolean(held.buy || record.replenishment),
     canSettle: !held.settle && state.stage === 'settle' && settlementKey !== record.stoppedTrip?.key && settlementKey !== record.settled,
     canClaim: !held.letter && letters.some(row => row.ready),
     canInitial: state.starter && !record.initialChecked && !record.stoppedInitial && !held.initial && !held.start && !held.buy && state.stage === 'home',
@@ -99,6 +107,11 @@ function tripTarget(state) {
   return fingerprint([state.start, state.end, state.foods.map(food => food.count), state.toys.map(toy => toy.count)]);
 }
 
+function sameSupply(a, b) {
+  return a?.action === 'buy' && b?.action === 'buy' && a.foodId === b.foodId && a.count === b.count
+    && a.cost === b.cost && (a.remaining === undefined || a.remaining === b.remaining);
+}
+
 function chooseAuto(record, panel) {
   const p = record.policy;
   if (p.smart) return panel.plan?.action ? panel.plan : null;
@@ -115,7 +128,7 @@ function chooseAuto(record, panel) {
   }
   if (!p.autoDepart || !panel.canStart) return null;
   const idle = panel.dogs.filter(d => d.state === 'idle' && (!p.dogId || d.id === p.dogId));
-  const dog = idle.find(d => d.id !== record.lastDog) || idle[0];
+  const dog = preferredDog(idle, p.dogPriority) || idle.find(d => d.id !== record.lastDog) || idle[0];
   const food = panel.foods.find(f => f.unlocked && f.count >= p.count && (!p.foodId || p.foodId === f.id));
   if (!dog || !food || (p.toyId && !panel.toys.some(toy => toy.id === p.toyId && toy.count))) return null;
   return { action: 'start', dogId: dog.id, foodId: food.id, toyId: p.toyId, count: p.count };
@@ -132,16 +145,16 @@ function planFor(input, panel, state, gold) {
     return { method: 'ClaimInitialItem', hold: { ...hold, total: initialStock(state) } };
   if (input.action === 'letter' && panel.canClaim) {
     const key = panel.letters.find(row => row.ready).key;
-    return { method: 'ClaimLetter', payload: { letter: state.letters.find(row => row.key === key).ref }, hold: { ...hold, key } };
+    const trip = state.tripProof.currentLetters.includes(key) ? history.tripKey(state.tripProof.serial) : null;
+    return { method: 'ClaimLetter', payload: { letter: state.letters.find(row => row.key === key).ref }, hold: { ...hold, key, trip } };
   }
   if (input.action === 'settle' && panel.canSettle)
-    return { method: 'ClaimSettle', hold: { ...hold, key: state.settlementKey } };
+    return { method: 'ClaimSettle', hold: { ...hold, key: state.settlementKey, trip: history.tripKey(state.tripProof.serial) } };
   if (input.action === 'buy' && panel.canBuy) {
     const food = state.foods.find(row => row.id === input.foodId);
     if (!food?.unlocked || !food.order || !isInt(input.count, 1, Math.min(food.order.remaining, 9)) || input.cost !== input.count * food.order.price)
       throw new Error('食物数量、价格或解锁条件已变化，请重新核对');
-    const balance = gold();
-    if (!balance.known || BigInt(balance.amount) < BigInt(input.cost)) throw new Error('金币不足或无法读取余额');
+    if (!affordsGold(gold(), input.cost)) throw new Error('金币不足或无法读取余额');
     return { method: 'BuyGoods', payload: { goods: food.order.goods, quantity: input.count },
       hold: { ...hold, food: food.id, before: food.count, cost: input.cost, count: input.count } };
   }
@@ -159,6 +172,7 @@ function configure(ctx, request) {
   if ((enableSmart || enableJoin) && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
+  policy.dogPriority = [...(input.dogPriority ?? record.policy.dogPriority ?? [])];
   for (const key of access.lists) {
     if (input[key] !== undefined || record.policy[key] !== undefined)
       policy[key] = input[key] === undefined ? record.policy[key] : input[key];
@@ -175,7 +189,9 @@ function configure(ctx, request) {
 function createPetTravel(deps = {}) {
   const run = createFeatureJournal('travel', deps);
   const gold = deps.gold || (() => walletBalance(1001));
-  const settings = ctx => ({ revision: ctx.revision(), policy: { ...defaultPolicy, ...ctx.record.policy }, spent: ctx.record.spent, fragmentsSpent: ctx.record.cards.spent });
+  const settings = ctx => ({ revision: ctx.revision(), policy: { ...defaultPolicy, ...ctx.record.policy }, spent: ctx.record.spent,
+    confirmedGold: ctx.record.confirmedGold ?? null, legacyGold: ctx.record.legacyGold ?? 0,
+    goldDay: ctx.record.day, fragmentsSpent: ctx.record.cards.spent });
 
   async function fetchState(ctx, checkGuard) {
     const { data } = await ctx.read('GetTravelInfo');
@@ -183,6 +199,9 @@ function createPetTravel(deps = {}) {
     if (checkGuard) {
       try { guard = model.guardId(await ctx.read('GetDogInfo')); } catch { ctx.assertCurrent(); }
     }
+    return currentState(ctx, data, guard);
+  }
+  function currentState(ctx, data, guard) {
     const state = model.snapshot(data, Math.floor(ctx.now() / 1000), guard);
     // Some servers retain visited cities as red dots after a completed trip.
     if (state.stage === 'settle' && state.settlementKey === ctx.record.settled && !data.pending && !state.travelingId) {
@@ -190,6 +209,23 @@ function createPetTravel(deps = {}) {
       state.settlementKey = '';
     }
     return state;
+  }
+  async function recheckSupply(ctx, state, selectedRef, automatic) {
+    // 先读好友和守卫，再在同一轮并发取自己的报价和原邀请。保留原读取次数，
+    // 不在确认邀请后再串行等待行程和守卫。两个独立读取都结束才能释放交易锁。
+    const currentRoster = await access.contacts(ctx);
+    if (!currentRoster.friends.length) return null;
+    const guard = model.guardId(await ctx.read('GetDogInfo'));
+    if (guard === null || !access.allowed(ctx)) return null;
+    const [info, offer] = await Promise.allSettled([
+      ctx.read('GetTravelInfo'),
+      social.selectPartner(ctx, state, {}, { selectedRef, automatic, currentRoster, eligible: () => true }),
+    ]);
+    ctx.assertCurrent();
+    if (info.status === 'rejected') throw info.reason;
+    if (offer.status === 'rejected') throw offer.reason;
+    if (!offer.value || access.seconds(ctx) < state.now || !social.live(ctx, offer.value)) return null;
+    return { state: currentState(ctx, info.value.data, guard), partner: offer.value };
   }
   async function operate(ctx, command, request) {
     const { record } = ctx;
@@ -203,6 +239,13 @@ function createPetTravel(deps = {}) {
     if (record.day !== day) {
       record.day = day;
       record.spent = 0;
+    }
+    if (!record.spent) {
+      record.confirmedGold = 0;
+      delete record.legacyGold;
+    } else if (record.confirmedGold === undefined && record.legacyGold === undefined) {
+      // 升级前的占用无法拆成已付和未决，仍计入上限，但不掩盖今天后续的新回执。
+      record.legacyGold = record.spent;
     }
     cardLedger.prepare(ctx);
     if (command === 'cards') return cards.panel(ctx, request);
@@ -218,7 +261,7 @@ function createPetTravel(deps = {}) {
         const entries = model.diaries(data);
         const last = quantity(data.entries?.[entries.length - 1]?.trip);
         const next = data.more && last && last !== '0' && (cursor === '0' || BigInt(last) < BigInt(cursor)) ? last : null;
-        return { entries, next };
+        return { entries, next, ...history.link(record, entries, data.entries, cursor === '0') };
       } catch (error) {
         ctx.assertCurrent();
         const code = strictServerBusinessError(error)?.code;
@@ -261,7 +304,10 @@ function createPetTravel(deps = {}) {
       await progress.sync(ctx, state.now, mode, state.starter);
       state.now = Math.floor(ctx.now() / 1000);
     }
-    if (command === 'friends') return social.panel(ctx, state, view(ctx, state, gold), gold);
+    if (command === 'friends') {
+      if (record.holds.buy || record.replenishment) reconcile(ctx, state, { purchaseOnly: true });
+      return social.panel(ctx, state, view(ctx, state, gold), gold);
+    }
     const checkedCard = await cardLedger.reconcile(ctx);
     const checkedInvite = await social.reconcile(ctx, state);
     const resolved = reconcile(ctx, state) || checkedInvite || checkedCard || record.seq !== beforeSync;
@@ -292,6 +338,20 @@ function createPetTravel(deps = {}) {
     let joinPurchase = false;
     let rechecked = false;
     const joining = !auto && input.action === 'start' && input.partner !== undefined;
+    const manualTopUp = !auto && input.action === 'buy' && input.partner !== undefined;
+    if (manualTopUp) {
+      if (input.confirm !== true || typeof input.partner !== 'string' || !input.partner)
+        throw new Error('请确认本次同游补给的数量与金币费用');
+      const checked = await recheckSupply(ctx, state, input.partner, false);
+      if (!checked) throw new Error('邀请、食物缺量或费用已变化，请重新核对');
+      state = checked.state;
+      partner = checked.partner;
+      panel = view(ctx, state, gold);
+      if (input.stamp !== panel.stamp || !sameSupply(input, manualSupply(record, panel, gold, partner.count)))
+        throw new Error('邀请、食物缺量或费用已变化，本次未购买');
+      rechecked = true;
+      joinPurchase = true;
+    }
     const flexible = auto && (record.policy.smart || !record.policy.autoDepart);
     const joinPlan = offer => {
       const canBuy = access.canFundJoin(record.policy) && panel.canBuy && !(record.blocked.buy?.until > state.now)
@@ -316,31 +376,29 @@ function createPetTravel(deps = {}) {
         : await social.selectPartner(ctx, state, selection, { selectedRef: input.partner });
       if (!partner && joining) throw new Error('邀请过期、好友状态或所需食物已变化，请重新选择');
       if (partner && auto) {
-        const needsSupply = flexible && joinPlan(partner).action === 'buy';
+        const original = flexible ? joinPlan(partner) : null;
+        const needsSupply = original?.action === 'buy';
         if (needsSupply) {
-          // Purchase only for the same invitation after an independent read.
-          const ends = partner.ends;
-          partner = await access.optional(ctx, () => social.selectPartner(ctx, state, selection, {
-            selectedRef: partner.ref, automatic: true, eligible: () => true,
-          }));
-          if (partner) partner.ends = Math.min(ends, partner.ends);
-        }
-        state = await fetchState(ctx, true);
+          const checked = await access.optional(ctx, () => recheckSupply(ctx, state, partner.ref, true));
+          if (!checked) return { ...payload(), changed: true, message: '同游邀请已变化或暂时无法核实，本轮未购买' };
+          checked.partner.ends = Math.min(partner.ends, checked.partner.ends);
+          partner = checked.partner;
+          state = checked.state;
+        } else state = await fetchState(ctx, true);
         panel = view(ctx, state, gold);
         rechecked = true;
         const eligible = partner && panel.canStart && social.live(ctx, partner) && social.matchesAutoJoin(ctx, partner)
           && record.stoppedStart?.key !== tripTarget(state);
         const choice = eligible ? flexible ? joinPlan(partner) : chooseAuto(record, panel) : null;
-        if (choice?.action === 'buy' && needsSupply) {
+        if (needsSupply && sameSupply(original, choice)) {
           joinPurchase = true;
           input = choice;
-        } else if (choice?.action === 'buy') {
-          return { ...payload(), changed: true, message: '行囊库存已变化，下一轮重新核对同游补给' };
+        } else if (needsSupply || choice?.action === 'buy') {
+          return { ...payload(), changed: true, message: '行囊库存或报价已变化，下一轮重新核对同游补给' };
         } else if (choice?.action === 'start' && choice.count === partner.count) {
           input = choice;
         } else {
-          partner = null;
-          input = chooseAuto(record, panel);
+          return { ...payload(), changed: true, message: '同游条件已变化，下一轮重新安排行程' };
         }
       }
       if (!partner && auto) {
@@ -365,7 +423,11 @@ function createPetTravel(deps = {}) {
       state = await fetchState(ctx, true);
       panel = view(ctx, state, gold);
       if (!auto && input.stamp !== panel.stamp) throw Object.assign(new Error('行程或行囊已变化，请刷新邀请'), { code: 'TRAVEL_STALE' });
-      if (auto) input = chooseAuto(record, panel);
+      if (auto) {
+        const fresh = chooseAuto(record, panel);
+        if (key === 'buy' && !sameSupply(input, fresh)) return { ...payload(), changed: true };
+        input = fresh;
+      }
       if (input?.action !== key) return { ...payload(), changed: true };
     }
     const plan = seasonal && !(key === 'album' && state.starter)
@@ -375,6 +437,8 @@ function createPetTravel(deps = {}) {
       return { ...payload(), changed: true, failed: true, message: '领取条件已变化或暂时无法核实，本次未提交' };
     }
     if (key === 'buy') {
+      if (manualTopUp && (!social.live(ctx, partner) || plan.hold.before + input.count !== partner.count))
+        throw new Error('同游邀请已失效或缺量已变化，本次未购买');
       if (auto && ((!joinPurchase && (!record.policy.smart || input.count !== 1))
         || (joinPurchase && !access.canFundJoin(record.policy))
         || (joinPurchase && (!social.live(ctx, partner) || !social.matchesAutoJoin(ctx, partner)

@@ -7,6 +7,18 @@ function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
   const routeContext = { getAccountIdFromRequest, canAccessAccount };
   const panelReads = createActivityReadCache();
+  const panelChanged = new Error('面板状态已变化');
+  const inventoryReads = createActivityReadCache({ cacheFailure: error => error !== panelChanged });
+  const inventories = new Map();
+  const inventoryKind = {
+    getFriendItems: 'friend', setFriendItemPolicy: 'friend', useFriendItem: 'friend',
+    getRareSeedShop: 'rare', setRareSeedPolicy: 'rare',
+  };
+  function invalidate(slot) {
+    const old = inventories.get(slot);
+    if (old) inventoryReads.clear(old.key);
+    inventories.delete(slot);
+  }
   const actions = [
     ['get', '/api/friend-items', 'getFriendItems'],
     ['post', '/api/friend-items/policy', 'setFriendItemPolicy'],
@@ -27,18 +39,39 @@ function registerAdminGameUpdateRoutes(context) {
       if (!requireConnectedAccount(res, provider, id, '账号未连接，请先登录')) return;
       const access = capturePanelAccess(context, req, id);
       if (access.rejectChanged(res)) return;
+      const kind = inventoryKind[method];
+      const slot = kind && JSON.stringify([id, kind]);
+      const writing = slot && verb === 'post';
+      let generation;
+      const stale = () => generation && inventories.get(slot) !== generation;
+      if (writing) invalidate(slot);
       try {
         const args = verb === 'post' ? [req.body]
           : method === 'getPetDiaries' ? [{ cursor: req.query?.cursor }]
             : method === 'getTravelCards' ? [{ card: req.query?.card }] : [];
-        const result = await provider[method](id, ...args);
-        if (access.rejectChanged(res)) return;
+        let result;
+        if (slot && !writing) {
+          generation = inventories.get(slot);
+          if (generation?.scope !== access.scope) {
+            invalidate(slot);
+            generation = { scope: access.scope, key: JSON.stringify([id, kind, access.scope]) };
+            inventories.set(slot, generation);
+          }
+          result = (await inventoryReads.read(generation.key, () => {
+            if (access.status() !== 200 || stale()) throw panelChanged;
+            return provider[method](id);
+          })).value;
+        } else result = await provider[method](id, ...args);
+        if (access.rejectChanged(res, stale())) return;
         return res.json({ ok: true, data: result });
       } catch (error) {
-        if (access.rejectChanged(res)) return;
+        if (access.rejectChanged(res, stale())) return;
         const detail = travelPanelError(error?.travelCode);
         if (detail) return res.status(detail.status).json({ ok: false, code: error.travelCode, error: detail.message });
         return sendProviderError(res, error);
+      } finally {
+        // A read started while the write was in progress may still have seen pre-write stock.
+        if (writing && inventories.get(slot)?.scope === access.scope) invalidate(slot);
       }
     });
   }

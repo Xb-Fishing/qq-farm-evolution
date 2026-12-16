@@ -1,6 +1,8 @@
 'use strict';
 const model = require('./ranch-model');
 const market = require('./ranch-market');
+const cans = require('./ranch-task-cans');
+const { BUCKETS } = require('../config/ranch-cans');
 
 const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: true, clean: true, tasks: true,
   growGrass: false, grassLow: 100, grassTarget: 300, grassMaxPlots: 4, grassSeedDailyGold: 0,
@@ -10,10 +12,15 @@ const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: t
   stockCoop: false, stockShed: false, useGiantCubs: false, buyMissingCubs: true, stockBudgetMode: 'live', eggSale: false,
   sellProducts: false, friendSteal: false, friendClean: false, mallGift: false,
   friendMosquito: false, mosquitoTarget: '', mosquitoDailyLimit: 0,
-  marketEnabled: false, marketItemIds: Object.freeze([]), marketPerItem: 1, marketDiscount: 80,
+  marketEnabled: false, marketAllGoods: false, marketItemIds: Object.freeze([]), marketPerItem: 1, marketDiscount: 80,
   marketDungLimit: 0, marketTicketLimit: 0, marketPineLimit: 0,
+  marketDungReserve: 0, marketTicketReserve: 0, marketPineReserve: 0,
+  canEnabled: false, canBucketId: '', canBucketIds: null, canRanchId: '', canStage: 0, canDailyMinutes: 0, canReserveMinutes: 0,
+  canRefill: false, canRefillDailyLimit: 0, canRefillReserve: 0,
+  canOrdinaryReserveMinutes: 0, canOrganicReserveMinutes: 0, canOrdinaryRefillReserve: 0, canOrganicRefillReserve: 0,
   upgradeEnabled: false, upgradeAdditional: Object.freeze([]), upgradeFacilityId: '', upgradeTargetLevel: 0, upgradeDailyLimit: 0, upgradeReserve: 0 });
 const upgradeSlot = { action: 'upgrade', key: 'upgradeEnabled', upgrade: true };
+const canSlot = { key: 'canEnabled', cans: true };
 const SLOTS = [
   { action: 'harvest', key: 'harvest' }, { action: 'produce', key: 'produce' },
   { action: 'clean', key: 'clean' }, { action: 'claimTasks', key: 'tasks', view: 'tasks' },
@@ -28,6 +35,7 @@ const SLOTS = [
   { action: 'placeMosquito', key: 'friendMosquito', friend: true },
   upgradeSlot,
   { action: 'exchange', key: 'marketEnabled', view: 'market' },
+  canSlot,
 ];
 const upgradeActions = new Set(['upgrade', 'completeUpgrade']);
 const maxUpgradeLevel = Math.max(...model.metadata.facilities.map(row => row.level));
@@ -64,7 +72,10 @@ function fixedConfigured(policy, action) {
 function slotEnabled(policy, slot) {
   if (!slot || (!policy[slot.key] && !(slot.feed && policy.growGrass))) return false;
   const { action } = slot;
-  if (action === 'exchange') return policy.marketItemIds.length > 0 && Object.values(market.CURRENCIES).some(key => policy[key] > 0);
+  if (slot.cans) return Boolean(policy.canRanchId && cans.selectedBuckets(policy).length
+    && [1, 2, 3, 4].includes(policy.canStage) && policy.canDailyMinutes > 0 && (!policy.canRefill || policy.canRefillDailyLimit > 0));
+  if (action === 'exchange') return (policy.marketAllGoods || policy.marketItemIds.length > 0)
+    && Object.values(market.CURRENCIES).some(key => policy[key] > 0);
   if (slot.upgrade) return Boolean(policy.upgradeFacilityId && policy.upgradeDailyLimit
     && policy.upgradeTargetLevel >= 2 && policy.upgradeTargetLevel <= maxUpgradeLevel);
   if ((policy.smartFeed || policy.growGrass) && (action === 'addGrass' || (action === 'buy' && fixedBuysFeed(policy))))
@@ -80,7 +91,7 @@ function actionSlot(action, index) {
 function isAutomaticActionEnabled(policy, action, index) {
   const slot = actionSlot(action, index);
   return policy.enabled && slotEnabled(policy, slot)
-    && (slot.upgrade ? upgradeActions.has(action)
+    && (slot.cans ? action === 'feedCan' || (action === 'fillCan' && policy.canRefill) : slot.upgrade ? upgradeActions.has(action)
       : slot.feed ? ['addGrass', 'buy'].includes(action) : slot.type ? ['place', 'buy'].includes(action) : slot.action === action);
 }
 
@@ -96,6 +107,12 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
           throw new Error('请为每座设施选择有效目标等级');
         return { facilityId: model.positiveId(row.facilityId), targetLevel: row.targetLevel };
       });
+    } else if (key === 'canBucketIds') {
+      if (value[key] === null) continue;
+      if (!Array.isArray(value[key]) || value[key].length > BUCKETS.length || new Set(value[key]).size !== value[key].length
+        || !value[key].every(id => BUCKETS.some(bucket => bucket.id === id)))
+        throw new Error('请选择有效的罐头种类');
+      result[key] = BUCKETS.filter(bucket => value[key].includes(bucket.id)).map(bucket => bucket.id);
     } else if (key === 'marketItemIds') {
       if (!Array.isArray(value[key]) || value[key].length > 50) throw new Error('请选择最多 50 种集市物品');
       result[key] = [...new Set(value[key].map(id => model.positiveId(id)))];
@@ -106,12 +123,31 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       if (typeof value[key] !== 'boolean') throw new Error('自动化开关无效');
       result[key] = value[key];
     } else if (typeof result[key] === 'number') {
+      if (key.startsWith('can') && !Number.isSafeInteger(value[key])) throw new Error('罐头策略须填写整数');
+      if (Object.values(market.RESERVES).includes(key) && !Number.isSafeInteger(value[key]))
+        throw new Error('集市货币保留量须填写非负整数');
       if (key === 'smartFeedThreshold' && !Number.isSafeInteger(value[key]))
         throw new Error('智能供草的补草阈值必须为非负整数');
       const n = Number(value[key]);
       if (!Number.isSafeInteger(n) || n < 0 || n > 1000000000) throw new Error('自动化数量或额度无效');
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
+  }
+  if (result.canEnabled) {
+    const reserveKeys = result.canBucketIds === null ? [{ minutes: 'canReserveMinutes', items: 'canRefillReserve' }]
+      : result.canBucketIds.map(id => cans.BUCKET_RESERVES[id]);
+    if (!slotEnabled(result, canSlot) || reserveKeys.some(({ minutes, items }) => !Number.isInteger(value[minutes])
+      || (result.canRefill && !Number.isInteger(value[items]))))
+      throw new Error('请选择栏舍、阶段和罐头种类，并填写每日上限和各类保留量');
+  }
+  // 单桶字段只镜像仍获授权的第一项，旧面板不能沿用已取消的桶或较低的保留量。
+  if (result.canBucketIds !== null) {
+    result.canBucketId = result.canBucketIds[0] || '';
+    const keys = cans.BUCKET_RESERVES[result.canBucketId];
+    if (keys) {
+      result.canReserveMinutes = result[keys.minutes];
+      result.canRefillReserve = result[keys.items];
+    }
   }
   if (result.friendMosquito && (!result.mosquitoTarget || !Number.isInteger(value.mosquitoDailyLimit)
     || result.mosquitoDailyLimit < 1 || result.mosquitoDailyLimit > 3))
@@ -128,8 +164,13 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
     throw new Error('自种牧草需要正数起种量、较高的停止量，以及 1 至 99 块的在田上限');
   if (result.marketDiscount < 1 || result.marketDiscount > 100 || result.marketPerItem < 1 || result.marketPerItem > 99)
     throw new Error('集市折扣应在 0.1 至 10 折之间，每种每轮 1 至 99 份');
-  if (result.marketEnabled && (!result.marketItemIds.length || !Object.values(market.CURRENCIES).some(key => result[key] > 0)))
-    throw new Error('请选择集市物品，并设置至少一种货币的每日上限');
+  if (result.marketEnabled) {
+    if (!slotEnabled(result, SLOTS.find(slot => slot.action === 'exchange')))
+      throw new Error('请选择集市物品或全部商品，并设置至少一种货币的每日上限');
+    if (result.marketAllGoods && [...Object.values(market.CURRENCIES), ...Object.values(market.RESERVES), 'marketPerItem', 'marketDiscount']
+      .some(key => !Number.isInteger(value[key])))
+      throw new Error('请填写每种货币的每日上限和保留量、最高折扣及每件商品最大份数');
+  }
   if (result.purchaseCount < 1 || result.purchaseCount > 99)
     throw new Error('购买数量应为1至99');
   if (!['5', '6'].includes(result.shopId) || !['1007', '1002', '1005', '1008', '7002'].includes(result.currencyId))
@@ -393,6 +434,15 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
 function allowance(policy, plan, raw, usage, slot, now) {
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
+  if (currentSlot.cans) {
+    const next = cans.planStep(raw, now, policy, usage).plan;
+    // A shorter remaining phase may cost less, but the approved target and batch cannot change.
+    return next?.action === plan.action && plan.count === 1 && next.bucketId === plan.bucketId
+      && JSON.stringify(next.canTarget) === JSON.stringify(plan.canTarget)
+      && JSON.stringify(next.payload) === JSON.stringify(plan.payload) && next.seconds === plan.seconds
+      && plan.costItems.length === 1 && plan.costItems[0].id === next.costItems[0].id
+      && BigInt(next.costItems[0].count) <= BigInt(plan.costItems[0].count);
+  }
   if (plan.action === 'exchange') {
     const candidate = market.inspect(policy, model.normalizeState(raw, now), usage).selected;
     return candidate?.input.count === plan.count && candidate.input.goodsId === plan.payload.goods_id

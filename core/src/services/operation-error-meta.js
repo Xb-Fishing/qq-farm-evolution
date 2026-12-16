@@ -124,7 +124,26 @@ function strictServerBusinessError(error) {
   return { code: parsed };
 }
 
+// 队列已满在交给传输层之前返回。常驻会话保留该布尔标记，不转发 outcome。
+// 有业务、超时或未知等冲突证据时不能仅凭标记解除本次预占。
+function classifyWriteFailure(error) {
+  if (!error || typeof error !== 'object' || (error.unknown !== undefined && error.unknown !== false)
+    || (error.outcome !== undefined && error.outcome !== 'not_sent')) return { unknown: true };
+  if (strictBudgetRejection(error)) return { unsent: true };
+  if (error.isLocalRequestRejection === true) {
+    if ((error.outcome === 'not_sent' || error.code == null)
+      && (error.business === undefined || error.business === false)
+      && (error.isGovernedRejection === undefined || error.isGovernedRejection === false)
+      && (error.isServerBusinessError === undefined || error.isServerBusinessError === false)
+      && error.serverErrorCode == null) return { unsent: true };
+    return { unknown: true };
+  }
+  const rejected = strictServerBusinessError(error);
+  return rejected && error.outcome === undefined ? { rejected: rejected.code } : { unknown: true };
+}
+
 module.exports = {
+  classifyWriteFailure,
   collectTravelErrorMeta,
   travelPanelError,
   bagSaleErrorStatus,

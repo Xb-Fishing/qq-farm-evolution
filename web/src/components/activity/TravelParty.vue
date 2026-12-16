@@ -9,6 +9,7 @@ export interface TravelOffer {
   available: boolean
   reason?: string
   supply?: string
+  topUp?: { stamp: string, foodId: number, name: string, stock: number, count: number, price: number, cost: number, remaining: number }
   ends: number
   ref: string
 }
@@ -40,7 +41,7 @@ const props = defineProps<{
   companions: string[]
   busy: boolean
 }>()
-const emit = defineEmits<{ invite: [person: TravelContact], join: [person: TravelOffer], settings: [] }>()
+const emit = defineEmits<{ invite: [person: TravelContact], join: [person: TravelOffer], supply: [person: TravelOffer], settings: [] }>()
 const search = ref('')
 const availableOnly = ref(false)
 const visible = ref(12)
@@ -58,7 +59,7 @@ const headline = computed(() => {
     return '邀请已发出，等待好友回应'
   if (props.info.phase === 'open' && timeLeft.value > 15)
     return `还可邀请 ${formatDuration(timeLeft.value)}`
-  if (props.info.incoming.some(offer => offer.available && offer.ends > props.now + 15))
+  if (props.info.incoming.some(offer => offer.ends > props.now + 15))
     return '有好友邀请你同游'
   return '等待下一次同游'
 })
@@ -117,8 +118,14 @@ const headline = computed(() => {
               {{ offer.reason || '需要空闲宠物、足量食物并完成上一趟行程。' }}
               <span v-if="offer.supply"> · {{ offer.supply }}</span>
             </p>
+            <p v-if="offer.topUp" class="mt-1 text-xs">
+              {{ offer.topUp.name }}已有 {{ offer.topUp.stock }} 份，还差 {{ offer.topUp.count }} 份。补足后再接受邀请。
+            </p>
           </div>
-          <BaseButton :disabled="busy || !offer.available || offer.ends <= now + 15" @click="emit('join', offer)">
+          <BaseButton v-if="offer.topUp" variant="outline" :disabled="busy || offer.ends <= now + 15" @click="emit('supply', offer)">
+            补足行囊 · {{ offer.topUp.cost.toLocaleString('zh-CN') }} 金币
+          </BaseButton>
+          <BaseButton v-else :disabled="busy || !offer.available || offer.ends <= now + 15" @click="emit('join', offer)">
             接受并出发
           </BaseButton>
         </div>

@@ -33,6 +33,23 @@ test('独立编码核对巨大幼崽字段、轮换集市的货架、数量与�
         limit_count: '4', limit_used: '1', buy_conds: [], goods_id: HUGE });
 });
 
+test('集市仅接受可核实的单价、开放状态、货架和购买条件', () => {
+    const market = require('../src/services/ranch-market');
+    const period = { shop_id: '7', present: true, period_day: '20261215', round_index: 1,
+        shop_start_time: String(NOW / 1000 - 100), shop_end_time: String(NOW / 1000 + 100) };
+    const card = dto('MarketCard', { shelf_id: 1, slot: 0, goods_id: HUGE, item_id: '7001', item_count: '1',
+        cost_item_id: '7002', cost_count: '10', buy_conds: [{ type: '最低等级', params: '2' }] });
+    const available = (fields, flags) => market.snapshot({
+        period, reply: { ...period, opened: true, goods: [{ ...card, ...fields }], shelves: [{ shelf_id: 1 }], ...flags },
+    }, NOW, 2, row => row).goods.some(row => row.available);
+    assert.equal(available(), true);
+    for (const fields of [{ cost_count: ['10'] }, { slot: '0' }, { limit_used: '03' }, { item_count: '9223372036854775808' },
+        { buy_conds: [null] }, { buy_conds: [{ type: '最低等级', params: [2] }] }])
+        assert.equal(available(fields), false);
+    for (const flags of [{ opened: 'true' }, { present: 1 }, { shelves: [] }, { goods: null }])
+        assert.equal(available({}, flags), false);
+});
+
 function fixture() {
     return {
         cells: dto('AllCellsReply', { facilities: [

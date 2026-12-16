@@ -442,3 +442,113 @@ test('the party panel shows operation sources and the actual restriction on an i
   assert.match(textOf(root), /同一种食物库存不足\s*·\s*今日金币补给额度不足/);
   assert.equal(button(root, '接受并出发').props.disabled, true);
 });
+
+test('an invitation supply quote confirms cost, reopens after cancel and cannot move to a new account', async t => {
+  const api = apiMock();
+  const offer = { ref: 'live', count: 3, name: '同行', ends: panel().travel.now + 120, available: false,
+    topUp: { stamp: 'fresh', foodId: 8010011, name: '宠物香肠', price: 5000, cost: 10000, count: 2, stock: 1, remaining: 2 } };
+  const team = { friends: [], incoming: [offer] };
+  api.setGet(url => response(url.endsWith('/friends') ? structuredClone(team) : panel()));
+  api.setPost(() => {
+    team.incoming = [{ ...offer, topUp: undefined, available: true }];
+    return response({ ...panel(), message: '已购入游历食物' });
+  });
+  const { root, press, account } = mount(t, api);
+  await flush();
+  await press('好友同游');
+  const buy = '补足行囊 · 10,000 金币';
+  await press(buy);
+  assert.match(textOf(root), /同行 的邀请需要 3 份宠物香肠，已有 1 份.*每份 5,000 金币补购 2 份，共 10,000 金币.*不出发/);
+  await press('取消');
+  await press(buy);
+  account.value = 'two';
+  await flush();
+  assert.doesNotMatch(textOf(root), /补足同游行囊|同行 的邀请/);
+  assert.equal(api.calls.post.length, 0);
+  await press('好友同游');
+  await press(buy);
+  await press('确定');
+  assert.deepEqual(api.calls.post.map(row => row.body), [{ action: 'buy', confirm: true, partner: 'live', stamp: 'fresh',
+    foodId: 8010011, count: 2, cost: 10000 }]);
+  assert.ok(button(root, '接受并出发'));
+  assert.equal(button(root, buy), undefined);
+});
+
+test('the upgrade day shows new confirmed and pending amounts without calling the old balance a payment', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data, { goldDay: '2026-12-12', spent: 67000, legacyGold: 57000, confirmedGold: null });
+  api.setGet(() => response(structuredClone(data)));
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  assert.match(textOf(root), /旧记录 57,000 金币未区分确认金额.*更新后回执确认 0 金币.*待核对 10,000 金币/s);
+  data.confirmedGold = 10000;
+  await press('刷新行程');
+  assert.match(textOf(root), /已占用 67,000 金币.*旧记录 57,000 金币.*更新后回执确认 10,000 金币/s);
+  assert.doesNotMatch(textOf(root), /待核对 [\d,]+ 金币/);
+});
+
+test('refresh preserves an unsaved dog order and shows current reserved and confirmed amounts', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data, { goldDay: '2026-12-12', spent: 20000, confirmedGold: 5000 });
+  data.travel.awaitingSupply = true;
+  data.travel.dogs.push({ id: 2, name: '比熊犬', state: 'guard' });
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = JSON.parse(JSON.stringify(body.policy));
+    data.revision += 'x';
+    return response(data);
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  assert.match(textOf(root), /上次补给仍在核对/);
+  assert.match(textOf(root), /2026-12-12.*已占用 20,000 金币.*回执确认 5,000 金币.*待核对 15,000 金币/s);
+  await press('优先选择牧羊犬 · 空闲');
+  await press('优先选择比熊犬 · 守卫中');
+  await press('下移');
+  data.confirmedGold = 20000;
+  await press('刷新行程');
+  assert.match(textOf(root), /回执确认 20,000 金币/);
+  assert.match(textOf(root), /1 · 比熊犬.*2 · 牧羊犬/s);
+  await press('保存游历设置');
+  assert.deepEqual(api.calls.post[0].body.policy.dogPriority, [2, 1]);
+  await press('移除');
+  assert.match(textOf(root), /1 · 牧羊犬/);
+  await press('清除排序');
+  await press('保存游历设置');
+  assert.deepEqual(api.calls.post[1].body.policy.dogPriority, []);
+});
+
+test('diary receipts move from the unmatched list to their trip once across paging, refresh and a failed retry', async t => {
+  const api = apiMock();
+  const row = { kind: 'letter', at: panel().travel.now, ref: 'letter', rewards: [{ name: '点券', count: '3' }] };
+  const first = { entries: [{ title: '新旅途', rewards: [{ name: '金币', count: '7' }] }], otherReceipts: [row], next: '3' };
+  const page = { entries: [{ title: '旧旅途', receipts: [row, { ...row, ref: 'settle', kind: 'settle' }] }], next: '3' };
+  let fail = true;
+  api.setGet(url => url.endsWith('cursor=3') ? (fail ? { data: { ok: false, error: '稍后再试' } } : response(page))
+    : response(url.endsWith('/diaries') ? first : panel()));
+  const { root, press, account } = mount(t, api);
+  await flush();
+  await press('游历日记');
+  assert.match(textOf(root), /日记记录.*金币 × 7.*尚未匹配.*来信领奖/s);
+  await press('查看更早的日记');
+  assert.match(textOf(root), /稍后再试.*新旅途/s);
+  fail = false;
+  await press('查看更早的日记');
+  assert.match(textOf(root), /旧旅途.*已确认领取.*来信领奖.*归家结算/s);
+  assert.equal(textOf(root).match(/来信领奖/g).length, 1);
+  assert.doesNotMatch(textOf(root), /尚未匹配|查看更早/);
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /旧旅途/);
+  first.otherReceipts = [null];
+  await press('游历日记');
+  assert.match(textOf(root), /日记内容不完整/);
+  assert.doesNotMatch(textOf(root), /新旅途|暂无游历日记/);
+  account.value = 'two';
+  await flush();
+  assert.doesNotMatch(textOf(root), /来信领奖|日记内容不完整/);
+  assert.equal(api.calls.post.length, 0);
+});

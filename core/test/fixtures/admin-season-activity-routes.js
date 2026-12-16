@@ -2,8 +2,8 @@ const {
   getAuthorizedAccountId,
   requireConnectedAccount,
   sendActivityUnavailable,
-} = require('./admin-activity-route-helpers');
-const { ACTIVITY_UPSTREAM_CACHE_MS } = require('./activity-read-cache');
+} = require('../../src/controllers/admin-activity-route-helpers');
+const { ACTIVITY_UPSTREAM_CACHE_MS } = require('../../src/controllers/activity-read-cache');
 
 
 // 秋祈良愿与快乐不独享共用一套说明驱动只读路由；两组活动当前均无写操作证据。

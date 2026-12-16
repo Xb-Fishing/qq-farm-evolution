@@ -467,6 +467,54 @@ test('steal-count-only, staggered and newly due cache targets dispatch through a
   assert.equal(h.state.composites.length, 1, 'all targets bypass only the summary gate');
 });
 
+test('sparse roster keeps original maturity, accepts newer evidence and dispatches each due friend once', async t => {
+  const h = makeHarness(t);
+  const start = h.clock.now;
+  seed(h, [dueFriend(81001, 120), dueFriend(81002, 120), dueFriend(81003, 120), dueFriend(81004, 120),
+    dueFriend(81005, 0, { steal_plant_num: 1 })]);
+  const sparse = [{ gid: 81001 }, { gid: 81002, plant: {} }, dueFriend(81003, 0), { gid: 81005 }];
+  h.clock.now += 30_000;
+  seed(h, [...sparse, dueFriend(81004, 120)]);
+  for (const gid of [81001, 81002, 81003, 81004, 81005]) h.watch.unwatchFriend(gid);
+  assert.deepEqual(stateOf(h).actionCache.map(({ gid, dueAt }) => [gid, dueAt]),
+    [81001, 81002, 81003, 81004].map(gid => [gid, start + (gid === 81004 ? 150_000 : 120_000)]));
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits, []);
+  h.clock.now = start + 120_000;
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  seed(h, [...sparse, { gid: 81004 }]);
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(({ gid }) => gid), [81001, 81002, 81003]);
+  h.clock.now = start + 150_000;
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(({ gid }) => gid), [81001, 81002, 81003, 81004]);
+});
+
+test('overdue sparse rows use absolute grace and roster removal and stop still clear cached maturity', async t => {
+  const h = makeHarness(t);
+  const due = h.clock.now + 120_000;
+  seed(h, [dueFriend(81001, 120), dueFriend(81002, 120), dueFriend(81003, 120), dueFriend(81004, 120)]);
+  for (const gid of [81001, 81002, 81003, 81004]) h.watch.unwatchFriend(gid);
+  h.clock.now = due + 90_000;
+  h.state.enterMode = 'budget';
+  h.orchestrator.applyStealScheduleFromFriends([{ gid: 81001 }, { gid: 81002 }, { gid: 81003 }], {
+    myGid: 80001, blacklist: new Set([81002]),
+  });
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), due);
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.deepEqual(h.state.visits.map(({ gid }) => gid), [81001, 81003]);
+  h.clock.now++;
+  seed(h, [{ gid: 81001 }, { gid: 81003 }]);
+  await h.orchestrator.checkFriends({ onlySteal: true });
+  assert.equal(h.state.visits.length, 2);
+  assert.deepEqual(stateOf(h).actionCache, []);
+  seed(h, [dueFriend(81001, 120)]);
+  seed(h, [{ gid: 81001 }]);
+  h.orchestrator.stopFriendCheckLoop();
+  assert.deepEqual(stateOf(h).actionCache, []);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), 0);
+});
+
 test('cache-plus-fresh same round deduplicates and keeps priority, level and stable ties', async t => {
   const h = makeHarness(t); h.state.priorities = [81003]; h.state.enterMode = 'budget';
   const friends = [
@@ -866,6 +914,24 @@ test('a due crop defers farm help only while automatic crop stealing is enabled'
   assert.equal(deferred, 1);
   assert.deepEqual(h.state.visits.map(visit => visit.gid), [81001]);
   assert.deepEqual(h.state.harvests, []);
+});
+
+test('expiry of a retained clock restores discovery even with a distant friend and no further summaries', t => {
+  const h = makeHarness(t);
+  const worker = workerEntry(h);
+  const start = h.clock.now;
+  seed(h, [dueFriend(81001, 120), dueFriend(81002, 1800)]);
+  seed(h, [{ gid: 81001 }, { gid: 81002 }]);
+  for (const gid of [81001, 81002]) h.watch.unwatchFriend(gid);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
+  h.clock.now = start + 210_001;
+  worker.armStealWake(h.clock.now);
+  assert.equal(h.orchestrator.getNextStealDueAtMs(), start + 1_800_000);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), true);
+  assert.equal(worker.nextStealAt(), h.clock.now + 60_000);
+  assert.deepEqual(h.state.visits, []);
+  seed(h, [dueFriend(81001, 900), { gid: 81002 }]);
+  assert.equal(h.orchestrator.hasPartialFriendStealTimes(), false);
 });
 
 test('a partial roster keeps discovery alongside known farm maturity', async t => {

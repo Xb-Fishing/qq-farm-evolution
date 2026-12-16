@@ -18,6 +18,8 @@ interface Supply { id: number, name: string, count: number }
 interface Food extends Supply { destination: string, unlocked: boolean, order?: { goods: number, price: number, remaining: number } }
 interface Dog { id: number, name: string, skill: string, state: 'idle' | 'rest' | 'guard' | 'away' | 'unknown', rest: number }
 interface Reward { name: string, count: string }
+interface DiaryReceipt { ref: string, kind: 'letter' | 'settle', at: number, rewards: Reward[] }
+interface DiaryPage { entries: Diary[], otherReceipts?: DiaryReceipt[], notice?: string, next?: string }
 interface Diary {
   title: string
   place: string
@@ -30,6 +32,7 @@ interface Diary {
   created: number
   body: string
   rewards: Reward[]
+  receipts?: DiaryReceipt[]
 }
 interface Travel {
   stage: 'home' | 'preparing' | 'traveling' | 'settle' | 'returning'
@@ -38,6 +41,7 @@ interface Travel {
   plan: { action?: string, reason: string, city?: string, dogId?: number, foodId?: number, toyId?: number }
   progress: TravelProgress
   pendingTrip?: boolean
+  awaitingSupply?: boolean
   unread?: Partial<Record<'trip' | 'diary' | 'atlas' | 'party', boolean>>
   start: number
   end: number
@@ -85,6 +89,7 @@ interface Policy extends ExtraPolicy {
   autoRewards: boolean
   autoDepart: boolean
   dogId: number
+  dogPriority?: number[]
   foodId: number
   toyId: number
   count: number
@@ -92,6 +97,9 @@ interface Policy extends ExtraPolicy {
 interface Panel {
   fragmentsSpent?: number
   spent: number
+  confirmedGold?: number | null
+  legacyGold?: number
+  goldDay?: string
   revision: string
   policy: Policy
   travel?: Travel
@@ -122,11 +130,19 @@ function unseen(key: Tab) {
 const policy = ref<Policy>({ ...extras, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
 const goldPresets = [0, 60000, 200000, 500000, 1000000]
 const goldRemaining = computed(() => data.value?.policy.smart ? Math.max(0, data.value.policy.dailyGold - data.value.spent) : 0)
+const pendingGold = computed(() => {
+  const panel = data.value
+  if (!panel || (panel.confirmedGold == null && !panel.legacyGold))
+    return 0
+  return Math.max(0, panel.spent - (panel.legacyGold ?? 0) - (panel.confirmedGold ?? 0))
+})
 const stale = ref(false)
 const awaitingReceipt = ref(false)
 const manual = ref(false)
 const requestReview = ref<{ title: string, text: string, body: object, path: string } | null>(null)
 const diaries = ref<Diary[] | null>(null)
+const otherReceipts = ref<DiaryReceipt[]>([])
+const readCursors = new Set<string>()
 const diaryNotice = ref('')
 const dogId = ref(0)
 const foodId = ref(0)
@@ -145,6 +161,18 @@ const now = computed(() => (state.value?.now || 0) + Math.max(0, Math.floor((clo
 const left = computed(() => Math.max(0, (state.value?.end || 0) - now.value))
 const stageNames = { home: '在家', preparing: '准备出发', traveling: '游历中', settle: '待结算', returning: '归家中' }
 const dogStates = { idle: '空闲', rest: '休息中', guard: '守卫中', away: '游历中', unknown: '状态未知' }
+const fixedDog = computed(() => !policy.value.smart && policy.value.autoDepart && !!policy.value.dogId)
+const priority = computed(() => policy.value.dogPriority || [])
+const orderControls = [{ name: '上移', step: -1 }, { name: '下移', step: 1 }, { name: '移除', step: 0 }] as const
+const ranked = computed(() => priority.value.map(id => ({ id, dog: state.value?.dogs.find(row => row.id === id) })))
+const unranked = computed(() => state.value?.dogs.filter(row => !priority.value.includes(row.id)) || [])
+function moveDog(index: number, step: -1 | 0 | 1) {
+  const draft = [...priority.value]
+  const [id] = draft.splice(index, 1)
+  if (step && id !== undefined)
+    draft.splice(index + step, 0, id)
+  policy.value.dogPriority = draft
+}
 
 const party = ref<TravelPartyState | null>(null)
 const contactFilters = [
@@ -179,15 +207,45 @@ async function readExtra(key: SocialTab, card = 0) {
       error.value = '图册内容不完整，请刷新。'
   }
 }
-async function moreDiaries() {
-  const cursor = diaryCursor.value
-  if (!cursor || busy.value)
+function receiptText(row: DiaryReceipt) {
+  return `${row.kind === 'settle' ? '归家结算' : '来信领奖'} · ${timeOf(row.at)} · ${rewardText(row.rewards)}`
+}
+async function readDiaries(cursor?: string) {
+  if (busy.value || requestReview.value || data.value?.unavailable || state.value?.starter)
     return
-  const result = await request<{ entries: Diary[], next?: string }>(`/diaries?cursor=${encodeURIComponent(cursor)}`)
-  if (!result || !Array.isArray(result.entries))
+  if (!cursor) {
+    readCursors.clear()
+    diaryCursor.value = null
+    diaries.value = null
+    diaryNotice.value = ''
+    otherReceipts.value = []
+  }
+  const result = await request<DiaryPage>(cursor ? `/diaries?cursor=${encodeURIComponent(cursor)}` : '/diaries')
+  if (!result)
     return
-  diaries.value = [...(diaries.value || []), ...result.entries]
-  diaryCursor.value = result.next && result.next !== cursor ? result.next : null
+  const valid = (rows?: DiaryReceipt[]) => rows === undefined || (Array.isArray(rows) && rows.every(row =>
+    row?.ref && ['letter', 'settle'].includes(row.kind) && Number.isSafeInteger(row.at)
+    && Array.isArray(row.rewards) && row.rewards.length && row.rewards.every(item => item?.name && item.count)))
+  if (!Array.isArray(result.entries) || !result.entries.every(row => row && typeof row === 'object' && valid(row.receipts))
+    || !valid(result.otherReceipts)) {
+    error.value = '日记内容不完整，请稍后重新查看。'
+    return
+  }
+  const linked = new Set((diaries.value || []).flatMap(row => row.receipts?.map(item => item.ref) || []))
+  const entries = result.entries.map(entry => ({ ...entry, receipts: entry.receipts?.filter((row) => {
+    if (linked.has(row.ref))
+      return false
+    linked.add(row.ref)
+    return true
+  }) }))
+  diaries.value = [...(diaries.value || []), ...entries]
+  otherReceipts.value = (cursor ? otherReceipts.value : result.otherReceipts || []).filter(row => !linked.has(row.ref))
+  if (cursor)
+    readCursors.add(cursor)
+  diaryCursor.value = result.next && !readCursors.has(result.next) ? result.next : null
+  diaryNotice.value = result.notice || ''
+  if (!result.notice)
+    viewed.value.diary = true
 }
 function reviewExtra(review: CardReview) {
   if (!state.value || stale.value || busy.value || requestReview.value)
@@ -196,6 +254,24 @@ function reviewExtra(review: CardReview) {
 }
 function invite(person: TravelContact) {
   reviewExtra({ title: '邀请好友同游', text: `向 ${person.name} 发出本次行程的同游邀请。仅在好友接受后才会结伴。`, body: { action: 'invite', ref: person.ref } })
+}
+function reviewSupply(offer: TravelOffer) {
+  if (!state.value || stale.value || busy.value || requestReview.value)
+    return
+  const quote = offer.topUp
+  if (!quote?.stamp || !offer.ref || offer.available || offer.ends <= now.value + 15
+    || ![quote.stock, quote.count, quote.price, quote.remaining, quote.cost].every(Number.isSafeInteger)
+    || quote.stock < 0 || quote.count < 1 || quote.count > 9 || quote.remaining < quote.count || quote.price <= 0
+    || quote.stock + quote.count !== offer.count || quote.count * quote.price !== quote.cost) {
+    error.value = '邀请或补给报价已变化，请刷新后再试。'
+    return
+  }
+  requestReview.value = {
+    title: '补足同游行囊',
+    text: `${offer.name} 的邀请需要 ${offer.count} 份${quote.name}，已有 ${quote.stock} 份。${purchaseLimit(quote.remaining)}。按每份 ${amount(quote.price)} 金币补购 ${quote.count} 份，共 ${amount(quote.cost)} 金币。本次只购买，不出发，不占自动补给额度。已开启的托管仍按原设置执行。`,
+    path: '/action',
+    body: { action: 'buy', confirm: true, partner: offer.ref, stamp: quote.stamp, foodId: quote.foodId, count: quote.count, cost: quote.cost },
+  }
 }
 function join(offer: TravelOffer) {
   const trip = state.value
@@ -287,15 +363,12 @@ function apply(value: Panel, resetPolicy = false) {
   if (resetPolicy || data.value?.revision !== value.revision)
     policy.value = { ...extras, ...value.policy, autoRewards: value.policy.autoRewards === true }
   const firstTrip = !state.value
-  const hadStarter = state.value?.starter
   data.value = value
   synced.value = Date.now()
   clock.value = synced.value
   const trip = value.travel
   if (!trip)
     return
-  if (hadStarter && !trip.starter && tab.value === 'diary')
-    void showTab('diary')
   if (dog.value?.state !== 'idle')
     dogId.value = trip.plan?.dogId || trip.dogs.find(row => row.state === 'idle')?.id || 0
   if (!food.value?.unlocked || (!food.value.count && !food.value.order))
@@ -314,6 +387,8 @@ async function refresh(resetPolicy = false) {
     apply(value, resetPolicy)
     if (!stale.value && (tab.value === 'party' || tab.value === 'book'))
       await readExtra(tab.value, book.value?.selected)
+    if (!stale.value && tab.value === 'diary')
+      await readDiaries()
   }
   else {
     stale.value = true
@@ -330,23 +405,10 @@ async function showTab(key: Tab) {
   }
   if (key === 'atlas' || key === 'trip')
     viewed.value[key] = true
-  if (key === 'diary') {
-    diaryCursor.value = null
-    diaries.value = null
-    diaryNotice.value = ''
-    if (data.value?.unavailable || state.value?.starter)
-      return
-    const value = await request<{ entries: Diary[], notice?: string, next?: string }>('/diaries')
-    if (value && Array.isArray(value.entries) && value.entries.every(entry => entry && typeof entry === 'object')) {
-      diaryNotice.value = value.notice || ''
-      diaries.value = value.entries
-      diaryCursor.value = value.next || null
-      viewed.value.diary = true
-    }
-    else if (value) {
-      error.value = '日记内容不完整，请稍后重新查看。'
-    }
-  }
+  if (key === 'diary')
+    await readDiaries()
+  if (key === 'policy' && !data.value?.unavailable && Date.now() - synced.value >= 15000)
+    await refresh()
 }
 function purchaseLimit(remaining: number) {
   return remaining === 99 ? '本次最多选择 9 份' : `当前还可购买 ${remaining} 份`
@@ -465,6 +527,8 @@ async function submit(path: string, body: object) {
       apply(result)
       if (!stale.value && (tab.value === 'party' || tab.value === 'book'))
         await readExtra(tab.value, book.value?.selected)
+      if (!stale.value && tab.value === 'diary')
+        await readDiaries()
     }
     else {
       await refresh(false)
@@ -567,7 +631,7 @@ defineExpose({ refresh, busy })
             {{ state?.plan?.reason || '自动选宠物、规划路线、收信和领奖' }}
           </p>
           <p class="travel-hint mt-1">
-            {{ data.policy.smart ? `今日已用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
+            {{ data.policy.smart ? `本日已占用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
             <template v-if="data.policy.smart">
               · {{ data.policy.dailyGold ? `今日自动补给剩余 ${amount(goldRemaining)} 金币` : '仅使用已有行囊' }}
             </template>
@@ -607,6 +671,9 @@ defineExpose({ refresh, busy })
         {{ message }}
       </p>
 
+      <p v-if="state?.awaitingSupply" role="status" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-900/20 dark:text-amber-100">
+        上次补给仍在核对库存和回执，暂不重复下单。可刷新行程查看最新进度。
+      </p>
       <div v-if="state?.starter && tab !== 'policy'" class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-50 p-4 text-sm text-amber-950 dark:bg-amber-900/20 dark:text-amber-100">
         <div>
           <h3 class="font-semibold">
@@ -780,7 +847,7 @@ defineExpose({ refresh, busy })
       <TravelParty
         v-else-if="tab === 'party' && state && !state.starter && party"
         :info="party" :now="now" :busy="busy || stale || !!requestReview" :companions="state.companions"
-        @invite="invite" @join="join" @settings="showTab('policy')"
+        @invite="invite" @join="join" @supply="reviewSupply" @settings="showTab('policy')"
       />
       <TravelPostcards
         v-else-if="tab === 'book' && state && !state.starter && book"
@@ -805,6 +872,9 @@ defineExpose({ refresh, busy })
         <p v-else-if="diaries && !diaries.length" class="travel-hint">
           暂无游历日记，宠物归家后再来看看。
         </p>
+        <p v-if="diaries?.length || otherReceipts.length" class="travel-hint col-span-full">
+          本账号保留最近 32 条有奖励明细的领取回执。日记记录与实际领取分列，奖励不相加。
+        </p>
         <article v-for="(entry, index) in diaries" :key="index" class="rounded-xl bg-amber-50/80 p-4 dark:bg-amber-900/15">
           <div class="flex flex-wrap items-baseline justify-between gap-2">
             <h3 class="font-bold">
@@ -822,15 +892,46 @@ defineExpose({ refresh, busy })
             {{ entry.body }}
           </p>
           <p v-if="entry.rewards?.length" class="mt-3 text-xs text-amber-700 dark:text-amber-300">
-            {{ rewardText(entry.rewards) }}
+            日记记录 · {{ rewardText(entry.rewards) }}
+          </p>
+          <div v-if="entry.receipts?.length" class="mt-3 border-t border-amber-500/20 pt-2 text-xs text-emerald-800 leading-relaxed space-y-1 dark:text-emerald-300">
+            <b>已确认领取</b>
+            <p v-for="receipt in entry.receipts" :key="receipt.ref">
+              {{ receiptText(receipt) }}
+            </p>
+          </div>
+          <p v-else class="travel-hint mt-2">
+            暂无可匹配到本次行程的领取回执
           </p>
         </article>
-        <BaseButton v-if="diaryCursor" variant="outline" :disabled="busy" @click="moreDiaries">
+        <section v-if="otherReceipts.length" class="col-span-full rounded-xl bg-slate-50 p-3 text-sm space-y-1 dark:bg-slate-900/50">
+          <h3 class="font-semibold">
+            已领取 · 尚未匹配到当前日记
+          </h3>
+          <p v-for="receipt in otherReceipts" :key="receipt.ref" class="travel-hint">
+            {{ receiptText(receipt) }}
+          </p>
+        </section>
+        <BaseButton v-if="diaryCursor" variant="outline" :disabled="busy" @click="readDiaries(diaryCursor)">
           查看更早的日记
         </BaseButton>
       </div>
 
       <div v-else-if="tab === 'policy' && data" class="space-y-4">
+        <section v-if="data.goldDay" class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-950 space-y-1 dark:bg-emerald-900/20 dark:text-emerald-100">
+          <h3 class="font-semibold">
+            自动补给 · {{ data.goldDay }}（北京时间）
+          </h3>
+          <p>
+            已占用 {{ amount(data.spent) }} 金币
+            <span v-if="data.legacyGold"> · 其中旧记录 {{ amount(data.legacyGold) }} 金币未区分确认金额 · 更新后回执确认 {{ amount(data.confirmedGold ?? 0) }} 金币</span>
+            <span v-else> · {{ data.confirmedGold == null ? '旧记录未区分确认金额' : `回执确认 ${amount(data.confirmedGold)} 金币` }}</span>
+            <span v-if="pendingGold"> · 待核对 {{ amount(pendingGold) }} 金币</span>
+          </p>
+          <p class="travel-hint">
+            智能托管与同游共用额度，零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
+          </p>
+        </section>
         <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
         <div v-if="policy.smart" class="grid gap-3 md:grid-cols-[minmax(0,1fr)_15rem]">
           <div class="space-y-1">
@@ -847,7 +948,7 @@ defineExpose({ refresh, busy })
               <span class="travel-hint">填 0 仅用库存 · 北京时间零点重置</span>
             </label>
             <div class="flex flex-wrap gap-2" aria-label="补给额度快捷选择">
-              <button v-for="cap in goldPresets" :key="cap" type="button" :aria-pressed="policy.dailyGold === cap" class="rounded-lg border border-slate-300 px-2 py-1 text-xs dark:border-slate-600" @click="policy.dailyGold = cap">
+              <button v-for="cap in goldPresets" :key="cap" type="button" :aria-pressed="policy.dailyGold === cap" class="border border-slate-300 rounded-lg px-2 py-1 text-xs dark:border-slate-600" @click="policy.dailyGold = cap">
                 {{ cap ? amount(cap) : '仅用库存' }}
               </button>
             </div>
@@ -884,6 +985,43 @@ defineExpose({ refresh, busy })
         <p v-if="!policy.smart" class="travel-hint">
           单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。守卫犬和休息中的宠物会被跳过。指定物品不足时暂停出发，不会自动购买。
         </p>
+        <section v-if="state?.dogs.length || priority.length" aria-label="出游优先级" class="rounded-2xl bg-slate-50 p-4 text-sm space-y-3 dark:bg-slate-900/50">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-bold">
+              出游优先级
+            </h3>
+            <button v-if="priority.length" type="button" class="px-2 text-xs underline" :disabled="busy" @click="policy.dogPriority = []">
+              清除排序
+            </button>
+          </div>
+          <p class="travel-hint">
+            {{ fixedDog ? '已指定出行伙伴，自动出发只等这只宠物。改为空闲宠物轮换后按下方顺序选择。' : '自动出发和接受同游时从上到下选空闲宠物。没有可用首选时，其他宠物仍按原策略选择。' }}
+          </p>
+          <ol v-if="ranked.length" class="space-y-2">
+            <li v-for="(item, index) in ranked" :key="item.id" class="flex flex-wrap items-center gap-2 rounded-xl bg-white px-3 py-1 dark:bg-slate-800">
+              <span class="min-w-0 flex-1 basis-28">
+                <b>{{ index + 1 }} · {{ item.dog?.name || '暂不可用的宠物' }}</b>
+                <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
+              </span>
+              <div class="flex gap-2 text-xs">
+                <button
+                  v-for="btn in orderControls" :key="btn.step" type="button" :aria-label="`${btn.name}第 ${index + 1} 位`" class="px-1 disabled:opacity-40"
+                  :disabled="busy || index + btn.step < 0 || index + btn.step >= ranked.length" @click="moveDog(index, btn.step)"
+                >
+                  {{ btn.name }}
+                </button>
+              </div>
+            </li>
+          </ol>
+          <div v-if="unranked.length" class="flex flex-wrap gap-2">
+            <button v-for="row in unranked" :key="row.id" type="button" class="dog-choice px-3 text-xs" :disabled="busy || priority.length >= 32" @click="policy.dogPriority = [...priority, row.id]">
+              优先选择{{ row.name }} · {{ dogStatus(row) }}
+            </button>
+          </div>
+          <p class="travel-hint">
+            保存游历设置后生效。清除排序可恢复默认选择。
+          </p>
+        </section>
         <section class="rounded-2xl bg-slate-50 p-4 space-y-3 dark:bg-slate-900/50" aria-label="同游与明信片托管">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h3 class="text-sm font-bold">
@@ -900,7 +1038,7 @@ defineExpose({ refresh, busy })
             <BaseSwitch v-model="policy.buyJoinFood" label="同游缺粮时补足本次行囊" />
             <label v-if="policy.buyJoinFood">每日补给上限（金币）
               <input v-model.number="policy.dailyGold" type="number" min="0" max="1000000" step="1" inputmode="numeric">
-              <span class="travel-hint">填 0 仅用库存 · 与智能托管共用当日额度，今日已用 {{ amount(data.spent) }} 金币</span>
+              <span class="travel-hint">填 0 仅用库存 · 与智能托管共用当日额度，已占用 {{ amount(data.spent) }} 金币</span>
             </label>
             <p class="travel-hint">
               先匹配库存够用的邀请。{{ policy.buyJoinFood && policy.dailyGold ? '库存不足时，从已解锁的食物中选一种，只买本次缺少的份数。' : '库存不足时不购买。' }}没有合适邀请就留在家里。

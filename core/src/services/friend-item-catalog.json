@@ -1,4 +1,6 @@
 {
+  "6001": { "name": "烟花·玉兔望月", "intervalHours": 1, "placement": true },
+  "6002": { "name": "烟花·花好月圆", "intervalHours": 1, "placement": true },
   "6011": { "name": "小兔子", "intervalHours": 1 },
   "6012": { "name": "发疯大葱", "intervalHours": 4 }
 }

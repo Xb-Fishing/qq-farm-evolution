@@ -216,3 +216,23 @@ test('a partial ranch collection records exactly its paid shelves and the readba
     assert.deepEqual(rows.map(row => row[2]), ['自动偷取好友牧场产物已确认 · 1 项']);
   }
 });
+
+test('互动道具与罐头只记录单次已核回执，不采用原文、昵称或未证实的亲密度', () => {
+  const rows = [];
+  for (const base of [
+    { module: 'friend', event: 'friend_item_used', itemId: 6001, source: 'manual', count: 1, result: 'ok' },
+    { module: 'friend', event: 'friend_item_used', itemId: 6002, source: 'automatic', count: 1, result: 'ok' },
+    { module: 'ranch', event: 'ranch_automation_action', action: 'feedCan', result: 'confirmed', completed: 1, requested: 1, costs: [{ count: '298' }] },
+    { module: 'ranch', event: 'ranch_automation_action', action: 'fillCan', result: 'confirmed', completed: 1, requested: 1, costs: [{ count: '1' }] },
+  ]) {
+    for (const override of [{}, { result: 'unknown' }, { result: 'not_sent' }, { result: 'rejected' },
+      { replayed: true }, { count: 0, completed: 0 }, { count: 2, completed: 2 }])
+      observe.observeAutomationLog('fixture', '', '昵称与亲密度', false, { ...base, ...override }, (...args) => rows.push(args));
+  }
+  assert.deepEqual(rows.map(row => row[1]), ['friend', 'friend', 'ranch', 'ranch']);
+  assert.match(rows[0][2], /手动.*玉兔望月/);
+  assert.match(rows[1][2], /自动.*花好月圆/);
+  assert.match(rows[2][2], /罐头.*298 秒/);
+  assert.match(rows[3][2], /补罐.*1 件/);
+  assert.doesNotMatch(JSON.stringify(rows), /昵称|亲密度/);
+});

@@ -13,6 +13,11 @@ function gidOf(value) {
   try { return positiveId(typeof value === 'object' && value !== null ? String(value) : value, '好友'); } catch { return ''; }
 }
 
+function summaryFromReply(row) {
+  const status = row.big_farm_status;
+  return status && typeof status === 'object' && !Array.isArray(status) ? ranchSummary(status) : undefined;
+}
+
 // Advance only on a checked reply. Automation yields after one lease; manual
 // refresh joins that scan and waits for the remaining pages before returning.
 function createRanchFriendRoster({ network, types, platform, knownFriends, origin, now = Date.now, onRead, checkManualResume }) {
@@ -39,13 +44,15 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       ? { gid: row.gid, name: row.name, scannedRanchSummary: row.ranchSummary } : row);
     return { friends, knownOnly: work.knownOnly || partial, ...(partial && { partial: true }) };
   }
-  function report(work, roster) {
+  function report(roster) {
     try {
       const total = roster.friends.length;
-      const pending = work.ids.slice(work.offset).filter(gid => work.rows.has(gid)).length;
-      onRead?.({ checked: total - pending, total,
-        canSteal: roster.friends.filter(row => (row.ranchSummary || row.scannedRanchSummary)?.canSteal).length,
-        canHelp: roster.friends.filter(row => (row.ranchSummary || row.scannedRanchSummary)?.canHelp).length, complete: !roster.partial });
+      const summaries = roster.friends.map(row => row.ranchSummary || row.scannedRanchSummary).filter(Boolean);
+      const complete = !roster.partial && summaries.length === total;
+      onRead?.({ checked: summaries.length, total,
+        canSteal: summaries.filter(row => row.canSteal).length,
+        canHelp: summaries.filter(row => row.canHelp).length,
+        complete, ...(!roster.partial && !complete && { pagesComplete: true }) });
     } catch { /* Logging does not change scan progress. */ }
     return roster;
   }
@@ -60,12 +67,12 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
     const work = progress;
     work.refusal = undefined;
     const qq = platform() === 'qq';
-    function merge(rows, allowed) {
+    function merge(rows, allowed, fromReply = true) {
       for (const row of rows) {
         const gid = gidOf(row.gid);
         if (!gid || gid === self || work.removed.has(gid) || (allowed && !allowed.has(gid))) continue;
         if (Number(row.level) === 1 && [row.name, row.remark].includes('小小农夫')) { work.rows.delete(gid); continue; }
-        const hint = ranchSummary(row.big_farm_status);
+        const hint = fromReply ? summaryFromReply(row) : undefined;
         const prev = work.rows.get(gid);
         work.rows.set(gid, { gid, name: row.remark || row.name || prev?.name || gid,
           ranchSummary: hint ? { ...hint, observedAt: now() } : prev?.ranchSummary });
@@ -114,7 +121,7 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
           work.syncPending = false;
           const listedIds = new Set(rows.map(friend => gidOf(friend.gid)));
           work.knownOnly = qq && (!listedIds.size || seeds.some(row => !listedIds.has(gidOf(row.gid))));
-          merge(seeds);
+          merge(seeds, undefined, false);
           merge(rows);
           // A present BigFarmStatus (even an empty proto3 message) already
           // answers both questions. Only page the gaps in this scene's reply.
@@ -145,12 +152,12 @@ function createRanchFriendRoster({ network, types, platform, knownFriends, origi
       if (lease.sceneRecoveryRequired) throw Object.assign(new Error('正在恢复农场场景，请稍后刷新好友列表'), { code: 'RANCH_SCENE_RECOVERING' });
       if (incremental && work.offset < work.ids.length) {
         work.nextAt = Math.max(nextRosterPageAt(now()), pageAllowance().retryAt);
-        return report(work, result(work, true));
+        return report(result(work, true));
       }
     } while (work.syncPending || work.offset < work.ids.length);
     saved = { scope, roster: result(work, false), at: now() };
     progress = undefined;
-    return report(work, saved.roster);
+    return report(saved.roster);
   }
   async function getFriends(useKnown = false, force = false, incremental = false, beforeRequest) {
     const scope = origin();

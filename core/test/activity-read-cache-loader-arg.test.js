@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createActivityReadCache } = require('../src/controllers/activity-read-cache');
-const { registerAdminSeasonActivityRoutes } = require('../src/controllers/admin-season-activity-routes');
+const { registerAdminSeasonActivityRoutes } = require('./fixtures/admin-season-activity-routes');
 
 // 2026-09-25 事故回归：read 缓存曾以无参调用 loader，参数风格的
 // `read: (accountId) => provider.getX(accountId)` 拿到 undefined →

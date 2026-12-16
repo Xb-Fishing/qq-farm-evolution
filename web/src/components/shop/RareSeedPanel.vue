@@ -186,7 +186,7 @@ defineExpose({ refresh, busy })
           <span class="rounded-full bg-white/15 px-2 py-1 text-xs">{{ data?.policy.enabled ? data.policy.smart ? '智能补货中' : '自动购买中' : '自动购买关闭' }}</span>
         </div>
         <p class="mt-1 text-sm text-white/85">
-          换货后自动补齐缺货品种，不花钻石刷新。
+          自动购买仅限本轮普通货架，不花钻石刷新。若游戏提供看广告后再买一次的机会，请在游戏内自行完成。
         </p>
       </div>
       <div v-if="remaining != null" class="rounded-xl bg-black/15 px-4 py-2">

@@ -112,3 +112,70 @@ test('a feed needs an exact target, bag debit and reply balance, with no additio
   });
   assert.equal(helper.verifyStep(plan, before, fasterReply, state({ ordinary: 1 })).costs[0].count, '299');
 });
+
+const policy = { enabled: true, canEnabled: true, canRanchId: ranchId, canStage: 2, canBucketId: '7003',
+  canDailyMinutes: 5, canReserveMinutes: 1, canRefill: false, canRefillDailyLimit: 1, canRefillReserve: 1 };
+
+function autoState(fields = {}) {
+  const raw = state({ ordinary: 360, organic: 600, ...fields });
+  const [facility] = raw.cells.facilities;
+  Object.assign(facility, { module_type: 6, state: 1 });
+  Object.assign(facility.ranch, { husbandry_type: 1, animal_count: 1, capacity: 2 });
+  return raw;
+}
+test('常驻策略不跨桶或阶段借用，剩余时长、保留量和跨桶累计预算同时达标才能加速', () => {
+  const choose = (raw, change, usage) => helper.planStep(raw, now, { ...policy, ...change }, usage).plan;
+  const before = autoState();
+  assert.equal(choose(before).bucketId, '7003');
+  assert.equal(choose(before, { canBucketId: '7004' }).payload.bucket_type, 1);
+  for (const change of [{ canRanchId: '1' }, { canStage: 3 }, { canBucketId: '7009' },
+    { canReserveMinutes: 2 }, { canDailyMinutes: 4 }, { canEnabled: false }, { enabled: false }])
+    assert.equal(choose(before, change), null);
+  assert.equal(choose(before, {}, { 'feedCan:7004': '1' }), null);
+  assert.equal(choose(autoState({ ordinary: 359 })), null);
+  assert.equal(choose(autoState({ ordinary: 800, animal: { grow_ready_at_ms: now + 300001 } })), null);
+  for (const animal of [{ can_feed: false }, { limited_can_used: true }, { limited_can_used: undefined },
+    { stage: 6 }, { grass_blocked: true }, { grow_ready_at_ms: null }, { grow_ready_at_ms: now + 100 }])
+    assert.equal(choose(autoState({ animal })), null);
+  const organic = autoState({ animal: { limited_can_used: true } });
+  assert.equal(choose(organic, { canBucketId: '7004' }).action, 'feedCan');
+  before.cells.facilities[0].state = 3;
+  assert.equal(choose(before), null);
+  before.cells.facilities[0].state = 1;
+  before.cells.facilities.push(structuredClone(before.cells.facilities[0]));
+  assert.equal(choose(before), null);
+});
+
+test('库存只补一次足额的最小罐，不计入过期、重复、锁定和错误类型的保留数', () => {
+  const stack = item('80021', 1, { uid: '20' });
+  const extra = item('80022', 1, { uid: '21' });
+  const choose = (items, change = {}, usage) => helper.planStep(autoState({ ordinary: 0, items }), now,
+    { ...policy, canRefill: true, ...change }, usage).plan;
+  const plan = choose([stack, extra]);
+  assert.equal(plan?.action, 'fillCan', '指定的无机桶不足时不能改用余额充足的有机桶喂养');
+  assert.equal(plan.bucketId, '7003');
+  assert.deepEqual(plan.payload.item, { id: '80021', uid: '20', count: '1' });
+  assert.equal(choose([stack, extra], { canRefill: false }), null);
+  assert.equal(choose([stack, extra], {}, { 'fillCan:80031': '1' }), null);
+  assert.equal(choose([stack, extra], { canDailyMinutes: 4 }), null);
+  for (const change of [{ uid: '0' }, { uid: '20' }, { uid: ['21'] }, { uid: Number.MAX_SAFE_INTEGER + 1 },
+    { uid: '9223372036854775808' }, { id: '80031' }, { locked: true },
+    { is_locked: true }, { count: '0' }, { expire_time: now / 1000 }, { expire_time: '-1' }])
+    assert.equal(choose([stack, { ...extra, ...change }]), null);
+});
+
+test('两桶共用补罐上限，单独核对保留量并优先使用已有储时', () => {
+  const items = [item('80021', 1, { uid: '20' }), item('80031', 2, { uid: '21' })];
+  const config = { ...policy, canBucketIds: ['7003', '7004'], canRefill: true,
+    canOrdinaryReserveMinutes: 1, canOrganicReserveMinutes: 2, canOrdinaryRefillReserve: 1, canOrganicRefillReserve: 1 };
+  const choose = (fields, usage) => helper.planStep(autoState({ ordinary: 0, items, ...fields }), now, config, usage).plan;
+  const funded = choose({ organic: 420 });
+  assert.equal(funded?.action, 'feedCan');
+  assert.equal(funded.bucketId, '7004');
+  const refill = choose({ organic: 419, animal: { limited_can_used: true } });
+  assert.equal(refill?.action, 'fillCan');
+  assert.equal(refill.bucketId, '7004');
+  assert.deepEqual(refill.payload.item, { id: '80031', uid: '21', count: '1' });
+  assert.equal(choose({ organic: 419 }, { 'fillCan:80021': '1' }), null);
+  assert.equal(choose({ organic: 419, items: [items[0], { ...items[1], locked: true }] }), null);
+});

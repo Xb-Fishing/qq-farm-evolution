@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { getDataDir } = require('../config/runtime-paths');
 const commerce = require('./manual-commerce');
-const { strictBudgetRejection, strictServerBusinessError } = require('./operation-error-meta');
+const { classifyWriteFailure } = require('./operation-error-meta');
 
 const fingerprint = data => crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const isInt = (n, min = 0, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(n) && n >= min && n <= max;
@@ -93,12 +93,7 @@ function createFeatureJournal(kind, deps = {}) {
         try {
           result = await send(method, input);
         } catch (err) {
-          const rejected = strictServerBusinessError(err);
-          if (rejected) return { rejected: rejected.code };
-          if (strictBudgetRejection(err) || (err?.isLocalRequestRejection === true && err.outcome === 'not_sent'
-            && err.isServerBusinessError !== true && err.serverErrorCode == null && err.unknown !== true && err.business !== true))
-            return { unsent: true };
-          return { unknown: true };
+          return classifyWriteFailure(err);
         }
         assertCurrent();
         return { reply: result };

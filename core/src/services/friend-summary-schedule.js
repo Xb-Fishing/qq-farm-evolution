@@ -32,16 +32,30 @@ function createFriendSummarySchedule() {
     const raw = toNum(plant?.ripe_time_sec ?? plant?.ripeTimeSec);
     const dueAt = raw > 1e9 && raw <= 1e12 ? now + (raw - getServerTimeSec()) * 1000 : ripeDueAtMs(raw, now);
     const details = { name: friend.remark || friend.name || `GID:${gid}`, level: toNum(friend.level), watch: false };
+    const cached = summaryDueActionCache.get(gid);
+    const previous = cached?.withdrawn || cached;
     if (count > 0) {
-      const previous = summaryDueActionCache.get(gid);
-      const stealableSince = previous?.stealableSince
+      const fruit = toNum(plant.ripe_fruit_id ?? plant.ripeFruitId);
+      const changed = previous?.stealableSince && (count > previous.count
+        || (fruit > 0 && previous.fruit > 0 && fruit !== previous.fruit));
+      const stealableSince = changed ? now : previous?.stealableSince
         || (previous?.dueAt > 0 && previous.dueAt <= now ? previous.dueAt : now);
+      // 留下原观察用于识别换果。相同的过期数量不能从普通名单再次触发进门。
       summaryDueActionCache.set(gid, { ...details, dueAt: 0, stealableSince, count,
-        fruit: toNum(plant.ripe_fruit_id ?? plant.ripeFruitId) });
-      friendSummaryDueByGid.set(gid, now);
+        fruit: fruit > 0 ? fruit : previous?.stealableSince ? previous.fruit : 0 });
+      if (cachedDueWithinGrace(stealableSince, now, STEAL_OVERDUE_GRACE_MS))
+        friendSummaryDueByGid.set(gid, stealableSince);
+      else friendSummaryDueByGid.delete(gid);
     } else if (dueAt > 0) {
       summaryDueActionCache.set(gid, { ...details, dueAt, stealableSince: 0 });
       friendSummaryDueByGid.set(gid, dueAt);
+    } else if (raw <= 0 && cachedDueWithinGrace(previous?.dueAt, now, STEAL_OVERDUE_GRACE_MS)) {
+      // 稀疏摘要只撤销即时可偷数，保留未结算时刻及原有绝对宽限。
+      friendSummaryDueByGid.set(gid, previous.dueAt);
+    } else if (!plant && previous?.stealableSince) {
+      // 缺少植物字段时停止派发，但不能把下一次相同计数当成新收成。
+      summaryDueActionCache.set(gid, { withdrawn: previous });
+      friendSummaryDueByGid.delete(gid);
     } else {
       summaryDueActionCache.delete(gid);
       friendSummaryDueByGid.delete(gid);
@@ -81,16 +95,20 @@ function createFriendSummarySchedule() {
       return;
     }
     const entry = summaryDueActionCache.get(id);
-    const ripeAt = Number(result.ripeAtMs) || 0;
+    const raw = result.ripeAtMs;
+    const time = typeof raw === 'string' && /^[1-9]\d*$/.test(raw) ? Number(raw) : raw;
+    const ripeAt = Number.isSafeInteger(time) ? time : 0;
     if (result.stealSettled) {
       settledStealSummaries.set(id, { checkedAt: visitedAt, until: visitedAt + rediscoveryDelay,
         nextAt: ripeAt > visitedAt ? ripeAt : 0, count: entry?.count, fruit: entry?.fruit });
     }
     if (ripeAt > visitedAt) {
       friendSummaryDueByGid.set(id, ripeAt);
-      if (entry) summaryDueActionCache.set(id, { ...entry, dueAt: ripeAt, stealableSince: 0, count: 0 });
+      // 初次进门可能来自地块观察，之前没有带成熟时间的好友摘要。
+      summaryDueActionCache.set(id, { ...(entry?.withdrawn || entry || { name: '', level: 0, watch: false }),
+        dueAt: ripeAt, stealableSince: 0, count: 0 });
     } else {
-      friendSummaryDueByGid.delete(id);
+      if (friendSummaryDueByGid.delete(id)) friendStealTimesPartial = true;
       summaryDueActionCache.delete(id);
     }
   }
@@ -99,13 +117,25 @@ function createFriendSummarySchedule() {
   function nearest(now, priority) {
     let minimum = 0;
     for (const [gid, dueAt] of friendSummaryDueByGid) {
-      if (!cachedDueWithinGrace(dueAt, now, STEAL_OVERDUE_GRACE_MS)) {
+      const entry = summaryDueActionCache.get(gid);
+      const observed = entry?.dueAt || entry?.stealableSince;
+      const expired = observed > 0 && !cachedDueWithinGrace(observed, now, STEAL_OVERDUE_GRACE_MS);
+      if (expired || !cachedDueWithinGrace(dueAt, now, STEAL_OVERDUE_GRACE_MS)) {
+        if (expired && !entry.stealableSince) summaryDueActionCache.delete(gid);
         friendSummaryDueByGid.delete(gid);
+        // 仍在名单中但已没有可派发时间。其他人的远期时刻不能推迟原有低频发现。
+        friendStealTimesPartial = true;
         continue;
       }
       if ((!priority || priority.has(gid)) && (!minimum || dueAt < minimum)) minimum = dueAt;
     }
     return minimum;
+  }
+
+  function* activeEntries() {
+    for (const [gid, entry] of summaryDueActionCache) {
+      if (!entry.withdrawn && friendSummaryDueByGid.has(gid)) yield [gid, entry];
+    }
   }
 
   function collectTargets({ myGid, blacklist, now, watchlistSet, snapshots }) {
@@ -122,7 +152,7 @@ function createFriendSummarySchedule() {
         seen.add(gid);
       }
     }
-    for (const [gid, entry] of summaryDueActionCache.entries()) {
+    for (const [gid, entry] of activeEntries()) {
       if (seen.has(gid) || gid === myGid || blacklist.has(gid)) continue;
       const dueAt = Number(entry.dueAt) || 0;
       const stealableSince = Number(entry.stealableSince) || 0;
@@ -158,8 +188,8 @@ function createFriendSummarySchedule() {
 
   return { update, visit, reset, forget, nearest, collectTargets, capture, restore,
     partial: () => friendStealTimesPartial,
-    available: gid => summaryDueActionCache.get(gid)?.count || 0,
-    entries: () => [...summaryDueActionCache].map(([gid, entry]) => ({ gid, ...entry })) };
+    available: gid => friendSummaryDueByGid.has(gid) ? summaryDueActionCache.get(gid)?.count || 0 : 0,
+    entries: () => [...activeEntries()].map(([gid, entry]) => ({ gid, ...entry })) };
 }
 
 module.exports = { createFriendSummarySchedule, STEAL_OVERDUE_GRACE_MS };
