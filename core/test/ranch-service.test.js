@@ -4784,3 +4784,21 @@ test('牧场罐头补罐回执丢失后同时核对原批次和桶增量，不�
   assert.equal((await service.getAutomation()).data.usage['fillCan:80021'], '1');
   assert.equal(f.writes, 1);
 });
+
+test('stale buy dedup hold is retired after TTL while recent ones still protect the currency', async () => {
+  const f = fixture();
+  await quoteBuy(f);
+  const stored = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  const now = f.time();
+  stored.autoOperationHolds = {
+    fresh: { owner: '42', action: 'buy', keys: ['70001'], limits: { 70001: '3' }, currencies: ['1007'], at: now - 1000 },
+    stale: { owner: '42', action: 'buy', keys: ['60001'], limits: { 60001: '3' }, currencies: ['1007'], at: now - 4 * 24 * 60 * 60 * 1000 },
+    noTime: { owner: '42', action: 'buy', keys: ['60002'], limits: { 60002: '3' }, currencies: ['1007'] },
+  };
+  fs.writeFileSync(f.file, JSON.stringify(stored));
+  await f.service.getState();
+  const after = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  assert.equal(after.autoOperationHolds.stale, undefined, 'expired buy hold must be retired');
+  assert.ok(after.autoOperationHolds.fresh, 'recent buy hold must remain');
+  assert.ok(after.autoOperationHolds.noTime, 'legacy hold without timestamp must remain');
+});
