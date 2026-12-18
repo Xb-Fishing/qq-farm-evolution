@@ -99,12 +99,14 @@ function supplyFor(rows, id, goods, now) {
   const limit = uint(offer.limit ?? 0);
   const bought = uint(offer.bought ?? 0);
   const ends = uint(offer.ends ?? 0);
-  const from = uint(offer.discountStarts ?? 0);
-  const until = uint(offer.discountEnds ?? 0);
-  if ([limit, bought, ends, from, until].includes(null)) return unavailable;
+  if ([limit, bought, ends].includes(null)) return unavailable;
+  // The game sends .NET DateTime.MinValue (-62135596800 Unix seconds, or its
+  // millisecond form) as a zero timestamp when a supply has no discount window.
+  // time() maps any non-positive/absent value to 0, which the checks below treat
+  // as "no active discount", so a plain-priced listing stays purchasable.
+  const discountStart = time(offer.discountStarts);
+  const discountEnd = time(offer.discountEnds);
   const remaining = limit ? limit - bought : 99;
-  const discountStart = time(from);
-  const discountEnd = time(until);
   if (!isInt(remaining, 1) || (ends && time(ends) <= now + 60)
     || (discountStart && discountStart >= discountEnd)
     || (discountStart > now && discountStart <= now + 60)
