@@ -35,6 +35,11 @@ const { reviewDelay, CLEAN_CHECK_LIMIT, CLEAN_DEFER_MS, QUICK_REVIEWS } = requir
 const STEAL_VISIT_CALLS = 8;
 const FRIEND_PANEL_TASK_ID = '300008';
 const FRIEND_PANEL_TASK_RECHECK_MS = 30000;
+// A buy dedup hold keeps blocking every purchase paid with the same currency until its
+// target count is observed. If the order never landed (or the goods are consumables),
+// that evidence never arrives and the hold becomes a permanent deadlock. Retire stale
+// buy holds after this window; short-lived dedup protection stays intact.
+const BUY_HOLD_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 const FRIEND_SLOTS = policyTools.SLOTS.flatMap((slot, index) => slot.friend ? [index] : []);
 const upgradeHoldKey = (owner, instance, action) => `${owner}:${instance}:${action}`;
 const AUTO_SCAN_REASONS = { RANCH_FARM_PRIORITY: 'farm_priority', RANCH_BUDGET_BUSY: 'request_budget',
@@ -1356,6 +1361,10 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const owner = String(network.getUserState().gid);
     for (const [id, guard] of Object.entries(data.autoOperationHolds || {})) {
       if (guard.owner !== owner) continue;
+      if (guard.action === 'buy' && guard.at && quoteNow() - guard.at > BUY_HOLD_TTL_MS) {
+        delete data.autoOperationHolds[id];
+        continue;
+      }
       const keys = ownAudit.outstanding(guard, snapshot, raw);
       if (keys?.length === 0) delete data.autoOperationHolds[id];
       else if (keys) guard.keys = keys;
