@@ -113,6 +113,11 @@ function createFriendSummarySchedule() {
     }
   }
 
+  function deferHarvest(id, until) {
+    const dueAt = friendSummaryDueByGid.get(id);
+    if (dueAt > 0 && dueAt < until) friendSummaryDueByGid.set(id, until);
+  }
+
   // 重点名单可以随时变更。只按当前成员取最早时间，不拷贝整张表。
   function nearest(now, priority) {
     let minimum = 0;
@@ -154,6 +159,7 @@ function createFriendSummarySchedule() {
     }
     for (const [gid, entry] of activeEntries()) {
       if (seen.has(gid) || gid === myGid || blacklist.has(gid)) continue;
+      if (friendSummaryDueByGid.get(gid) > now) continue;
       const dueAt = Number(entry.dueAt) || 0;
       const stealableSince = Number(entry.stealableSince) || 0;
       const dueNow = dueAt > 0 && dueAt <= now && now - dueAt <= STEAL_OVERDUE_GRACE_MS;
@@ -186,7 +192,7 @@ function createFriendSummarySchedule() {
     friendStealTimesPartial = !!value.friendStealTimesPartial;
   }
 
-  return { update, visit, reset, forget, nearest, collectTargets, capture, restore,
+  return { update, visit, reset, forget, nearest, collectTargets, capture, restore, deferHarvest,
     partial: () => friendStealTimesPartial,
     available: gid => friendSummaryDueByGid.has(gid) ? summaryDueActionCache.get(gid)?.count || 0 : 0,
     entries: () => [...activeEntries()].map(([gid, entry]) => ({ gid, ...entry })) };

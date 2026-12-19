@@ -52,6 +52,7 @@ function fixture(snapshot) {
       calls.push([...ids]); if (harvestReply instanceof Error) throw harvestReply; return harvestReply;
     },
       farming: prohibited, unlockLand: prohibited, upgradeLand: prohibited },
+    './harvest-capacity': require('../src/services/harvest-capacity'),
     './farm-land-analyzer': analyzer,
     './farm-fertilizer': { runFertilizerByConfig: prohibited },
     './planting-service': { autoPlantEmptyLands: prohibited },

@@ -5,6 +5,7 @@ const h = require('./activity-availability.test');
 
 function snapshot(account, policy = {}) {
   return {
+    active: true, activityId: '2026121702', dailyActivityId: '2026121701',
     name: account, stamp: 'stamp-' + account, next: '待巡查',
     policy: { revision: 2, claim: false, plant: false, brew: true, share: false, rounds: 2, ...policy },
     dailySeed: { closed: false, known: true, claimed: false },
@@ -269,7 +270,7 @@ test('保留库存的一键投料只发送选中的批次和数量，不改托�
 
 test('已停止的酿造只清除用量配置，不重开托管，取消不写入', async t => {
   const f = await mount(t);
-  const state = guided('账号 A', { policy: { revision: 3, fruitLimit: 10, fruitReserve: 3, brew: false, share: false } });
+  const state = guided('账号 A', { policy: { revision: 3, fruitLimit: 10, fruitReserve: 3, claim: false, plant: false, brew: false, share: false, rounds: 3 } });
   f.api.setGet(async () => response(state));
   f.click('刷新');
   await h.flush();
@@ -285,4 +286,39 @@ test('已停止的酿造只清除用量配置，不重开托管，取消不写�
   assert.equal(url, '/api/activity/qingmei/policy');
   assert.equal(body.clearLimits, true);
   assert.deepEqual(body.policy, { revision: 3 });
+});
+
+
+test('缺少当期数据和错期回包均撤下操作，保留已确认的回执', async t => {
+  const panel = await mount(t);
+  for (const broken of [{}, { ...snapshot('账号 A'), dailySeed: null }, { ...snapshot('账号 A'), activityId: '2026121602' }]) {
+    panel.api.setGet(async () => response(broken));
+    panel.click('刷新');
+    await h.flush();
+    assert.match(panel.text(), /本期活动数据不完整/);
+    assert.doesNotMatch(panel.text(), /本期累计投入上限/);
+    panel.click('领取今日黑布林种子');
+    assert.equal(panel.api.calls.post.length, 0);
+  }
+  panel.api.setGet(async () => response(snapshot('账号 A')));
+  panel.click('刷新');
+  await h.flush();
+  panel.api.setPost(async () => response({ message: '种子已到账', snapshot: {} }));
+  panel.click('领取今日黑布林种子');
+  await h.flush();
+  assert.match(panel.text(), /种子已到账/);
+  assert.match(panel.text(), /状态刷新失败/);
+  panel.click('领取今日黑布林种子');
+  assert.equal(panel.api.calls.post.length, 1);
+});
+
+test('即使操作字段错误放行，已领或缺资格时也不会再次提交', async t => {
+  const panel = await mount(t);
+  for (const [known, claimed] of [[true, true], [false, false]]) {
+    panel.api.setGet(async () => response(guided('账号 A', { dailySeed: { closed: false, known, claimed } })));
+    panel.click('刷新');
+    await h.flush();
+    panel.click(claimed ? '今日已领取' : '领取今日黑布林种子');
+    assert.equal(panel.api.calls.post.length, 0);
+  }
 });

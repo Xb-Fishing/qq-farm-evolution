@@ -45,7 +45,7 @@ let lastNextMatureDueAtMs = 0;
 let lastNextMatureLandIds = [];
 let ownMatureSchedule = new Map();
 let ownHarvestInFlight = null;
-const HARVEST_CAPACITY_RETRY_MS = 120_000;
+const { HARVEST_CAPACITY_RETRY_MS, isHarvestCapacityRejection } = require('./harvest-capacity');
 const { linkedHarvest } = require('./linked-harvest');
 const newOwnQuietState = () => ({ initialized: false, pending: [], retryAt: 0, attempts: 0,
   harvestCrops: {}, capacityRetries: {},
@@ -277,12 +277,6 @@ function reconcileOwnMaturityAfterHarvest(landIds, harvestReply) {
     updateOwnMaturitySchedule(replyLands, analyzeLands(replyLands, false), { futureOnly: true });
   }
   publishOwnMaturitySchedule('harvest_reply');
-}
-
-function isHarvestCapacityRejection(error) {
-  return error?.isServerBusinessError === true && error.serverErrorCode === 1003001
-    && error.isGovernedRejection !== true && error.unknown !== true
-    && /^(?:[\w.]+\.Harvest 错误: code=1003001 )?仓库已满[，,]请及时清理[。！!]?$/u.test(String(error.message || '').trim());
 }
 
 function capacityRetryActive(id, now) {

@@ -44,17 +44,34 @@ watch(() => props.accountId, () => {
 
 onBeforeUnmount(() => { alive = false; ++generation })
 
+function checkedSnapshot(next: any) {
+  const seed = next?.dailySeed
+  const policy = next?.policy
+  if (next?.active !== true || next.activityId !== '2026121702' || next.dailyActivityId !== '2026121701'
+    || typeof next.stamp !== 'string' || !next.stamp.trim()
+    || !Number.isSafeInteger(policy?.revision) || policy.revision < 0
+    || ![policy.claim, policy.plant, policy.brew, policy.share, seed?.closed, seed?.known].every(x => typeof x === 'boolean')
+    || (!seed.closed && typeof seed.claimed !== 'boolean')
+    || !next.actions || typeof next.actions !== 'object' || Array.isArray(next.actions)
+    || Object.values(next.actions).some((action: any) => typeof action?.enabled !== 'boolean'))
+    throw new Error('本期活动数据不完整，请刷新后再操作')
+  return next
+}
+
+const canClaim = computed(() => data.value?.dailySeed?.known === true && !data.value.dailySeed.closed
+  && !claimed.value && data.value.actions.claimSeed?.enabled === true)
+
 async function load(): Promise<any> {
   const turn = generation
   const response = await api.get('/api/activity/qingmei', {
-    headers: { 'x-account-id': props.accountId },
+    ...panelTransport(props.accountId, () => turn === generation && alive),
     timeout: 30000,
   })
   if (turn !== generation || !alive)
     return null
   if (response.data?.ok !== true)
     throw new Error(response.data?.error || '读取琼酿换万金失败')
-  return response.data.data
+  return checkedSnapshot(response.data.data)
 }
 
 async function refresh() {
@@ -95,7 +112,7 @@ async function act(path: string, body: Record<string, unknown>, label: string) {
     notice.value = response.data?.data?.message || label
     const snapshot = response.data?.data?.snapshot ?? await load()
     if (turn !== generation || !alive) return
-    data.value = snapshot
+    data.value = checkedSnapshot(snapshot)
   }
   catch (cause: any) {
     if (turn !== generation || !alive) return
@@ -201,7 +218,10 @@ function savePolicy() {
   if (share && !window.confirm('允许本期托管达到目标后向游戏上报分享并出售？')) return
   void act('/policy', { policy, plant, useStock, share }, '已保存托管设置')
 }
-function claimSeed() { void act('/daily-seed/claim', {}, '已领取今日黑布林种子') }
+function claimSeed() {
+  if (canClaim.value)
+    void act('/daily-seed/claim', {}, '已领取今日黑布林种子')
+}
 function startSelected() {
   const offer = data.value?.selection
   if (!offer?.count || !Array.isArray(offer.items) || quantityOf(offer.items) !== BigInt(offer.count))
@@ -299,7 +319,7 @@ defineExpose({ refresh })
             查看限购礼包 <span class="i-carbon-arrow-up-right" aria-hidden="true" />
           </RouterLink>
         </div>
-        <BaseButton :variant="claimed ? 'secondary' : 'primary'" :loading="busy" :disabled="busy || loading || !data?.actions?.claimSeed?.enabled" @click="claimSeed">
+        <BaseButton :variant="claimed ? 'secondary' : 'primary'" :loading="busy" :disabled="busy || loading || !canClaim" @click="claimSeed">
           {{ data?.dailySeed?.closed ? '领种已结束' : claimed ? '今日已领取' : '领取今日黑布林种子' }}
         </BaseButton>
         <BaseButton variant="secondary" :loading="loading" :disabled="loading || busy" @click="refresh">

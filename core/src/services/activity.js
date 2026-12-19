@@ -93,6 +93,7 @@ const { getItemImageById, getItemById, registerRuntimeItem } = require('../confi
 const { createModuleLogger } = require('./logger');
 const { getBag, getBagItems } = require('./bag-reader');
 
+const inviteGifts = require('./invite-gifts');
 const activityLogger = createModuleLogger('activity');
 // 退役奶茶的旧声明与材料预留由兼容模块保留；通用发现不再加载其专属玩法。
 // 历史活动写方法只保留解析结构上下文；即使以后被误接线，也必须在发包前失败。
@@ -321,7 +322,7 @@ function normalizeDiscoveryActivity(node) {
   if (exchangeShop) {
     details.exchangeShop = {
       items: (Array.isArray(exchangeShop.items) ? exchangeShop.items : [])
-        .map(normalizeExchangeShopItem)
+        .map(toNum(raw.id) === inviteGifts.SHOP ? normalizeInviteOffer : normalizeExchangeShopItem)
         .filter(Boolean)
         .slice(0, 80),
     };
@@ -466,7 +467,7 @@ async function getActivityGroupSnapshot(activityId, uid = '', options = {}) {
   const snapshot = normalizeDiscoveryActivity(reply?.group);
   const fallbackDetails = {};
   const randomShop = scanRandomShopInfoFromRawBody(reply?.__rawBody);
-  const exchangeShop = scanExchangeShopInfoFromRawBody(reply?.__rawBody);
+  const exchangeShop = scanExchangeShopInfoFromRawBody(reply?.__rawBody, snapshot.id === inviteGifts.ROOT);
   const drawInfo = scanDrawInfoFromRawBody(reply?.__rawBody);
   if (randomShop) fallbackDetails.randomShop = randomShop;
   if (exchangeShop) fallbackDetails.exchangeShop = exchangeShop;
@@ -1843,6 +1844,15 @@ function normalizeRandomShopInfo(raw) {
 /**
  * 标准化兑换商店单品
  */
+function normalizeInviteOffer(raw) {
+  // 通用道具展示会把缺失的数量补为 1。比较报价必须有原始数量与原始价格。
+  for (const value of [raw?.item, raw?.cost]) {
+    const count = getField(decodeItemHex(value) || value, 'count', 'field_2', 2);
+    if (!/^[1-9]\d*$/.test(String(count)) || !Number.isSafeInteger(Number(count))) return null;
+  }
+  return inviteGifts.quoteOnly(normalizeExchangeShopItem(raw));
+}
+
 function normalizeExchangeShopItem(raw) {
   if (!raw) return null;
 
@@ -2015,7 +2025,7 @@ function scanRandomShopInfoFromRawBody(rawBody) {
 /**
  * 从原始 body 中扫描兑换商店信息
  */
-function scanExchangeShopInfoFromRawBody(rawBody) {
+function scanExchangeShopInfoFromRawBody(rawBody, invite = false) {
   if (!rawBody || rawBody.length === 0) return null;
 
   const ExchangeShopInfo = types.ActivityExchangeShopInfo;
@@ -2028,7 +2038,7 @@ function scanExchangeShopInfoFromRawBody(rawBody) {
     try {
       const decoded = ExchangeShopInfo.decode(chunk);
       const items = (Array.isArray(decoded?.items) ? decoded.items : [])
-        .map(normalizeExchangeShopItem)
+        .map(invite ? normalizeInviteOffer : normalizeExchangeShopItem)
         .filter(Boolean);
       if (items.length === 0) continue;
 

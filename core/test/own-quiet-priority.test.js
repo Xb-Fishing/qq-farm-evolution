@@ -42,6 +42,7 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, 
         lands = lands.map(land => ids.includes(land.id) ? { ...land, ...(seasonOf(land.id) ? growing(land.id, now + 60) : dead(land.id)) } : land);
         return { land: lands.filter(land => ids.includes(land.id)) }; },
       farming(ids) { if (!care) throw new Error('unexpected Farming'); calls.push(['Farming', [...ids]]); }, unlockLand() { throw new Error('unexpected unlock'); }, upgradeLand() { throw new Error('unexpected upgrade'); } },
+    './harvest-capacity': require('../src/services/harvest-capacity'),
     './farm-land-analyzer': analyzer,
     './farm-fertilizer': { runFertilizerByConfig: async ids => calls.push(['Fertilize', [...ids]]) },
     './planting-service': { autoPlantEmptyLands: async (deadIds, emptyIds, _lands, options) => {

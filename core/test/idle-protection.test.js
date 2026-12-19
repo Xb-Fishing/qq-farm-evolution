@@ -465,7 +465,10 @@ test('queued push fast-lane rechecks protection before harvest, with normal beha
     stealHarvest: async () => { calls++; return {}; }, sumHarvestItemCount: () => ({ total: 1 }),
     recordOperation() {}, log() {}, recordEvent() {}, fastLaneDailyText: () => '', sellAllFruits: async () => {},
   };
-  vm.createContext(ctx); vm.runInContext(actualFunction('services/friend-visit.js', 'fastLaneSteal'), ctx);
+  Object.assign(ctx, require('../src/services/harvest-capacity'), { harvestHold: null, capacityStop: Symbol('capacity') });
+  vm.createContext(ctx);
+  for (const name of ['harvestOwner', 'capacityRetryAt', 'collectFromFriend', 'fastLaneSteal'])
+    vm.runInContext(actualFunction('services/friend-visit.js', name), ctx);
   await ctx.fastLaneSteal(42, []); const queued = ctx.fastLaneInFlight.get(42);
   paused = 60_000; release(); await queued; assert.equal(calls, 0);
   ctx.fastLaneRecent.clear(); ctx.fastLaneInFlight.clear(); paused = 0;

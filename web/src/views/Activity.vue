@@ -4,6 +4,7 @@ import { onBeforeUnmount, ref, watch } from 'vue'
 import ActivityHeader from '@/components/activity/ActivityHeader.vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
+import InviteGiftsPanel from '@/components/activity/InviteGiftsPanel.vue'
 import PetTravelPanel from '@/components/activity/PetTravelPanel.vue'
 import QingmeiActivityPanel from '@/components/activity/QingmeiActivityPanel.vue'
 import { useAccountStore } from '@/stores/account'
@@ -14,26 +15,32 @@ const activityStore = useActivityStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const travelPanel = ref<InstanceType<typeof PetTravelPanel> | null>(null)
 const plumPanel = ref<InstanceType<typeof QingmeiActivityPanel> | null>(null)
+const invitePanel = ref<InstanceType<typeof InviteGiftsPanel> | null>(null)
+const inviteSeason = ref(false)
 const plumSeason = ref(false)
 let boundaryTimer: ReturnType<typeof setTimeout> | undefined
-function updatePlumSeason() {
+function updateSeasons() {
   const now = Date.now()
   const start = 1797573600000
   const end = 1798214400000
+  // 两期同日开放，邀友活动在北京时间 12 月 21 日零点先结束。
+  inviteSeason.value = now >= start && now < 1797782400000
   plumSeason.value = now >= start && now < end
   if (now >= end) return
   const nextMidnight = Math.floor((now + 28800000) / 86400000 + 1) * 86400000 - 28800000
   const next = now < start ? start : Math.min(end, nextMidnight)
   boundaryTimer = setTimeout(() => {
-    updatePlumSeason()
+    updateSeasons()
     if (plumSeason.value) void plumPanel.value?.refresh()
+    if (inviteSeason.value) void invitePanel.value?.refresh()
   }, Math.min(next - now, 86400000))
 }
-updatePlumSeason()
+updateSeasons()
 onBeforeUnmount(() => clearTimeout(boundaryTimer))
 function refreshActivities() {
   void plumPanel.value?.refresh()
   void travelPanel.value?.refresh()
+  void invitePanel.value?.refresh()
 }
 onBeforeUnmount(() => activityStore.cancelActivityReads())
 watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync' })
@@ -54,10 +61,12 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
       <nav class="activity-nav" aria-label="活动快速导航">
         <a href="#pet-travel"><span class="i-fas-paw mr-1.5 text-amber-600" />宠物游历</a>
         <a v-if="plumSeason" href="#qingmei">琼酿换万金（黑布林）</a>
+        <a v-if="inviteSeason && invitePanel?.visible" href="#invite-gifts">邀友兑好礼</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
       <PetTravelPanel :key="`travel-${currentAccountId}`" ref="travelPanel" :account-id="String(currentAccountId)" />
       <QingmeiActivityPanel v-if="plumSeason" ref="plumPanel" :key="`qingmei-${currentAccountId}`" :account-id="String(currentAccountId)" />
+      <InviteGiftsPanel v-if="inviteSeason" ref="invitePanel" :key="'invite-' + currentAccountId" :account-id="String(currentAccountId)" />
       <GameUpdatePanel :key="`update-${currentAccountId}`" :open-guard-dog="$route?.query.panel === 'dog'" :account-id="String(currentAccountId || '')" />
       <FestivalSignInPanel :key="`festival-${currentAccountId}`" :account-id="String(currentAccountId)" />
     </template>

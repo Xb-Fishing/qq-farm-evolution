@@ -347,8 +347,15 @@ function scheduleWatchlistPollNext(gid, now, remainMs, slowdown) {
 
 function applyStealVisitResult(gid, result, visitedAt = Date.now(), meta = null) {
   const id = toNum(gid);
-  if (!id || !result || !result.entered) return;
+  if (!id || !result) return;
   if (Number.isSafeInteger(meta?.lifecycleSeq) && meta.lifecycleSeq !== friendReadLifecycleSeq) return;
+  if (result.capacityRetryAt > visitedAt) {
+    // 只推迟已排队的采摘。保留原始成熟时刻和宽限期，不能伪造一次进门或新一茬。
+    summarySchedule.deferHarvest(id, result.capacityRetryAt);
+    if (watchlistPollNextAt.has(id)) watchlistPollNextAt.set(id, result.capacityRetryAt);
+    return;
+  }
+  if (!result.entered) return;
 
   const ripeAt = Number(result.ripeAtMs) || 0;
   const delay = result.stealSettled && !result.retryNeeded ? stealRediscoveryDelayMs(undefined, CONFIG.stealRediscoveryMinutes) : 0;
@@ -1829,6 +1836,11 @@ async function watchlistPollTick() {
       }
       if (!watchlistPollLoopArmed) break;
       const visitedAt = Date.now();
+      if (result?.capacityRetryAt > visitedAt) {
+        watchlistPollNextAt.set(gid, result.capacityRetryAt);
+        summarySchedule.deferHarvest(gid, result.capacityRetryAt);
+        continue;
+      }
       // 失败时仍可信的 knownRipeAt 继续决定档位：观察窗内保持 45-75s，
       // 未知/窗口外退慢档。
       let remainMs = Math.max(0, knownRipeAt - visitedAt);

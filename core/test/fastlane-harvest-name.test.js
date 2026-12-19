@@ -44,6 +44,7 @@ require.cache[networkPath] = mockModule(networkPath, {
     if (methodName === 'Harvest') {
       const { types } = require('../src/utils/proto');
       state.harvestBodies.push(types.HarvestRequest.decode(payload).land_ids.map(Number));
+      if (state.full) throw Object.assign(new Error('仓库已满，请及时清理'), { isServerBusinessError: true, serverErrorCode: 1003001 });
       return {
         body: types.HarvestReply.encode(types.HarvestReply.create({
           items: state.replyItems || [],
@@ -303,4 +304,30 @@ test('20 minute setting gates ordinary and push harvests at the boundary', async
   assert.equal(analysis.nextStealAt, Date.now() + 1000);
   store.applyConfigSnapshot({ stealDelaySeconds: 0 }, { accountId: id });
   assert.deepEqual(fastLaneRipeLandIdsForTests(lands), [1, 2, 3]);
+});
+
+
+test('仓满暂停同一采摘者收到的其他成熟推送，换号后不会继承', async t => {
+  const { fastLaneSteal } = await loadServices();
+  const actor = state.actor;
+  const before = state.harvestBodies.length;
+  const daily = state.daily.length;
+  t.after(() => { state.full = false; state.actor = actor; });
+  state.full = true;
+  state.replyItems = [{ id: DOGTAIL_FRUIT, count: 5 }];
+  async function push(host) {
+    state.priorityGids.add(host);
+    await fastLaneSteal(host, [ripeLand(9)]);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await push(987654631);
+  assert.equal(state.harvestBodies.length, before + 1);
+  state.full = false;
+  await push(987654632);
+  assert.equal(state.harvestBodies.length, before + 1);
+  assert.equal(state.daily.length, daily);
+  state.actor++;
+  await push(987654633);
+  assert.equal(state.harvestBodies.length, before + 2);
+  assert.equal(state.daily.length, daily + 1);
 });

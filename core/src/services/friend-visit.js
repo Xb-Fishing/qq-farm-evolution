@@ -65,6 +65,7 @@ const {
 
 const crypto = require('node:crypto');
 const { strictServerBusinessError, strictBudgetRejection } = require('./operation-error-meta');
+const { HARVEST_CAPACITY_RETRY_MS, isHarvestCapacityRejection } = require('./harvest-capacity');
 const visitDiagnosticSalt = crypto.randomBytes(32);
 const visitDiagnosticWindows = new Map();
 // The optional query and the subsequent write have separate server replies.
@@ -104,6 +105,44 @@ function noteVisitFailure(trace, phase, count, error, details = {}) {
   } catch { /* Observability must not change the operation. */ }
 }
 
+// 仓满属于采摘者。换好友不能恢复容量，换账号也不能继承上个账号的限制。
+const capacityStop = Symbol('friend harvest capacity');
+let harvestHold = null;
+function harvestOwner() {
+  const user = getUserState?.();
+  if (!user?.gid) return '';
+  return JSON.stringify([String(process.env.FARM_ACCOUNT_ID || user.accountId || ''), String(user.gid)]);
+}
+
+function capacityRetryAt() {
+  if (!harvestHold || harvestHold.owner !== harvestOwner()) return 0;
+  const now = Date.now();
+  return harvestHold.until > now && harvestHold.until <= now + HARVEST_CAPACITY_RETRY_MS ? harvestHold.until : 0;
+}
+
+async function collectFromFriend(gid, ids, options, manual = false) {
+  if (!manual && capacityRetryAt()) return capacityStop;
+  const owner = harvestOwner();
+  const socket = getWs?.();
+  const previous = harvestHold;
+  try {
+    const reply = await stealHarvest(gid, ids, options);
+    // 主动清仓后，手动操作已收到果实即可结束这一轮暂停。不能清掉较新的拒绝。
+    if (manual && previous && previous === harvestHold && previous.owner === owner
+      && owner === harvestOwner() && socket === getWs?.() && sumHarvestItemCount(reply).total > 0) harvestHold = null;
+    return reply;
+  } catch (error) {
+    if (!isHarvestCapacityRejection(error)) throw error;
+    if (owner && owner === harvestOwner() && socket === getWs?.() && !capacityRetryAt()) {
+      harvestHold = { owner, until: Date.now() + HARVEST_CAPACITY_RETRY_MS };
+      logWarn('好友', '仓库已满，自动采摘暂停 2 分钟。清理仓库后可手动采摘。', {
+        module: 'friend', event: '好友采摘仓满', result: 'deferred', retryAt: harvestHold.until,
+      });
+    }
+    return capacityStop;
+  }
+}
+
 function nextStealVisitAt(observed, delayed) {
   if (!delayed) return Number(observed) || 0;
   return observed > Date.now() ? Math.min(observed, delayed) : delayed;
@@ -123,7 +162,12 @@ async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, 
       if (info) result.stolenNames.push(info.name);
     }
   };
-  try { collect(await stealHarvest(gid, targetLands, { all: false, linkedHarvestGuard: linked?.wireGuard }), targetLands); }
+  const attempt = ids => collectFromFriend(gid, ids, { all: false, linkedHarvestGuard: linked?.wireGuard });
+  try {
+    const reply = await attempt(targetLands);
+    if (reply === capacityStop) return result;
+    collect(reply, targetLands);
+  }
   catch (error) {
     if (!strictServerBusinessError(error)) {
       result.interrupted = true;
@@ -132,7 +176,11 @@ async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, 
       let finalError = error;
       for (const landId of targetLands) {
         if (linked && !linked.current()) break;
-        try { collect(await stealHarvest(gid, [landId], { all: false, linkedHarvestGuard: linked?.wireGuard }), [landId]); }
+        try {
+          const reply = await attempt([landId]);
+          if (reply === capacityStop) return result;
+          collect(reply, [landId]);
+        }
         catch (singleError) {
           if (!strictServerBusinessError(singleError)) {
             result.interrupted = true;
@@ -162,7 +210,7 @@ async function runBatchWithFallback(landIds, batchFn, singleFn, onDeferred = () 
   if (ids.length === 0) return 0;
 
   try {
-    await batchFn(ids);
+    if (await batchFn(ids) === capacityStop) return 0;
     return ids.length;
   } catch (error) {
     if (!strictServerBusinessError(error)) { onDeferred(); return 0; }
@@ -170,7 +218,7 @@ async function runBatchWithFallback(landIds, batchFn, singleFn, onDeferred = () 
     let ok = 0;
     for (const id of ids) {
       try {
-        await singleFn([id]);
+        if (await singleFn([id]) === capacityStop) break;
         ok++;
       } catch (error) {
         if (!strictServerBusinessError(error)) { onDeferred(); break; }
@@ -280,8 +328,10 @@ async function doFriendOperation(gid, opType) {
       const targetLands = analysis.stealable.slice(0, stealCount);
 
       let stolenQty = 0;
+      let full = false;
       const harvest = async ids => {
-        const reply = await stealHarvest(numericGid, ids, { all: false });
+        const reply = await collectFromFriend(numericGid, ids, { all: false }, true);
+        if (reply === capacityStop) { full = true; return capacityStop; }
         const quantity = sumHarvestItemCount(reply).total;
         rememberHarvest(reply, ids, lands, userState.gid, numericGid, quantity);
         stolenQty += quantity;
@@ -289,6 +339,7 @@ async function doFriendOperation(gid, opType) {
       okCount = await runBatchWithFallback(targetLands, harvest, harvest);
 
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, okCount);
+      if (full && !okCount) return { ok: false, opType, count: 0, message: '仓库已满，请清理后再采摘' };
       if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('偷菜');
       if (okCount > 0) {
         recordOperation('steal', stolenQty || okCount);
@@ -306,7 +357,7 @@ async function doFriendOperation(gid, opType) {
 
       return {
         ok: true, opType, count: okCount,
-        message: stolenQty > 0
+        message: full ? '已采摘 ' + okCount + ' 块，仓库已满，剩余地块未继续采摘' : stolenQty > 0
           ? `偷取完成 ${stolenQty} 个（${okCount} 块）`
           : `偷取完成 ${okCount} 块`,
       };
@@ -536,7 +587,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
   // ---- Steal first (highest priority vs water/weed/bug) ----
   const stealEnabled = !!isAutomationOn('friend_steal');
   let stealSettled = stealEnabled && !analysis.stealable.length;
-  if (stealEnabled && analysis.stealable.length > 0) {
+  if (stealEnabled && analysis.stealable.length > 0 && !capacityRetryAt()) {
     const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
     if (canOp.deferred === true) { stopVisit = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate) {
@@ -708,6 +759,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
   return {
     acted: actionLogs.length > 0,
     retryNeeded: stopVisit,
+    ...(stealEnabled && !stealSettled && capacityRetryAt() ? { capacityRetryAt: capacityRetryAt() } : {}),
     stealSettled,
     entered: true,
     ripeAtMs,
@@ -816,7 +868,7 @@ async function fastLaneSteal(gid, lands) {
   const current = () => socket && socket === getWs() && isConnected()
     && /^[1-9]\d*$/.test(actor) && actor !== String(id)
     && actor === String(getUserState()?.gid) && account() === accountId;
-  const eligible = () => current() && isPriorityGid(id) && friendActivity.isFriendOnlineRecently(id)
+  const eligible = () => current() && !capacityRetryAt() && isPriorityGid(id) && friendActivity.isFriendOnlineRecently(id)
     && getPauseRemainMs(accountId) <= 0 && isAutomationOn('friend', accountId)
     && isAutomationOn('friend_steal', accountId) && !getFriendBlacklist(accountId).includes(id);
   if (!eligible()) return;
@@ -858,8 +910,8 @@ async function fastLaneSteal(gid, lands) {
         return !ticket.cancelled && recent.get(landId) === ticket && allowed.has(landId);
       });
       if (!targets.length) return;
-      const reply = await stealHarvest(id, targets, { all: false });
-      if (!current()) return;
+      const reply = await collectFromFriend(id, targets, { all: false });
+      if (!current() || reply === capacityStop) return;
       const got = sumHarvestItemCount(reply);
       rememberHarvest(reply, targets, lands, actor, id, got.total);
       const qty = got.total || targets.length;
@@ -895,6 +947,9 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     ? options.preEnter
     : null;
   let enterReply;
+
+  const resumeAt = capacityRetryAt();
+  if (resumeAt && !preEnter?.enterReply) return { acted: false, entered: false, capacityRetryAt: resumeAt };
 
   // 本次结果携带实际 Enter 结局与发起代次（'real'=本次真实 Enter，'reused'=
   // 复用哨兵预进门，epoch 为该次 Enter 的代次）：暂停状态机据此区分
@@ -980,7 +1035,7 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
 
   // Steal
   let stealSettled = false;
-  if (analysis.stealable.length > 0 && (!linked || linked.current())) {
+  if (analysis.stealable.length > 0 && !capacityRetryAt() && (!linked || linked.current())) {
     const canOp = await checkCanOperateRemote(gid, 0x2714, linked ? { requireConfirmation: true } : undefined); // 10004
     if (canOp.deferred === true) { stealAttemptFailed = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate && (!linked || linked.current())) {
@@ -1033,7 +1088,8 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     acted: actionLogs.length > 0,
     entered: true,
     ripeAtMs,
-    retryNeeded: stealAttemptFailed && isPriorityGid(gid),
+    retryNeeded: stealAttemptFailed && !capacityRetryAt() && isPriorityGid(gid),
+    ...(!stealSettled && capacityRetryAt() ? { capacityRetryAt: capacityRetryAt() } : {}),
     stealSettled,
     enterOutcome,
     enterEpoch,
@@ -1428,8 +1484,13 @@ module.exports = {
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
   const { plots } = require('./friend-harvest-evidence');
-  registerDataState('services/friend-visit.js', () => ({ fastLaneRecent, plots }), value => {
+  registerDataState('services/friend-visit.js', () => ({ fastLaneRecent, plots, harvestHold }), value => {
+      harvestHold = value.harvestHold ?? null;
       restoreContainer(fastLaneRecent, value.fastLaneRecent);
       restoreContainer(plots, value.plots ?? new Map());
-  }, { idle: () => fastLaneInFlight.size === 0, });
+  }, { idle: () => fastLaneInFlight.size === 0, optionalKeys: ['plots', 'harvestHold'],
+    validate({ harvestHold: hold }) {
+      if (hold != null && (typeof hold.owner !== 'string' || !hold.owner || !Number.isSafeInteger(hold.until)
+        || Object.keys(hold).some(key => key !== 'owner' && key !== 'until'))) throw new Error('Invalid harvest hold');
+    } });
 }

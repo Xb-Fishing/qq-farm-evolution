@@ -120,7 +120,7 @@ function makeHarness(t, options = {}) {
         else reply = { lands: [], at_home: false };
       } else if (method === 'CheckCanOperate') {
         if (state.precheckHook) await state.precheckHook();
-        reply = { can_operate: state.remoteCan, can_steal_num: 2 };
+        reply = { can_operate: state.remoteCan, can_steal_num: state.maxSteal ?? 2 };
       }
       else if (method === 'Leave') reply = {};
       else throw new Error(`unexpected mock transport method ${  method}`);
@@ -160,6 +160,7 @@ function makeHarness(t, options = {}) {
     getCanGetHelpExp: () => true, getHelpAutoDisabledByLimit: () => false, updateOperationLimits: () => {},
     getRemainingTimes: () => state.canOperate ? 99 : 0, getBadRemainingTimes: () => 99,
     canGetExpByCandidates: () => true, setCanGetHelpExp: () => {},
+    helpWater: async (gid, ids) => { state.watering = { gid, ids }; },
     stealHarvest: async (gid, lands) => {
       state.harvests.push({ gid, lands: [...lands], at: clock.now });
       if (state.stealHandler) return state.stealHandler(gid, lands);
@@ -1028,4 +1029,120 @@ test('switching the friend session clears remaining clocks as well as actions', 
   h.orchestrator.startFriendCheckLoop({ externalScheduler: true });
   seed(h, [dueFriend(81002, 900)], true);
   assert.equal(h.orchestrator.getNextStealDueAtMs(), h.clock.now + 900000);
+});
+
+
+function fullWarehouse() {
+  return Object.assign(new Error('gamepb.plantpb.PlantService.Harvest 错误: code=1003001 仓库已满，请及时清理'), {
+    isServerBusinessError: true, serverErrorCode: 1003001,
+  });
+}
+
+function capacityHarness(t) {
+  const h = makeHarness(t);
+  h.state.priorities = [81001];
+  h.watch.setPriorityGids([81001]);
+  const ids = [1, 2, 3];
+  h.state.maxSteal = 3;
+  const lands = ids.map(id => ({ id, plant: { id: 1, stealable: true, phases: [{ phase: 4 }] } }));
+  h.state.analyzer = { stealable: ids, stealableInfo: ids.map(landId => ({ landId, name: '合成果实' })) };
+  h.state.stealHandler = () => { throw fullWarehouse(); };
+  const tally = { steal: 0, water: 0, weed: 0, bug: 0, putBug: 0, putWeed: 0 };
+  const read = (gid = 81001, reuse = true) => h.visit.visitFriendForSteal({ gid, name: '合成好友' },
+    tally, 80001, 'synthetic-budget-account', reuse
+      ? { preEnter: { gid, enteredAt: h.clock.now, epochAtSend: 7, enterReply: { lands } } } : {});
+  return { ...h, read, tally, lands };
+}
+
+test('a full warehouse stops the priority batch without a per-plot retry, then resumes via a fresh check', async t => {
+  const h = capacityHarness(t);
+  const result = await h.read();
+  assert.equal(result.capacityRetryAt, h.clock.now + 120000);
+  assert.equal(result.stealSettled, false);
+  assert.equal(result.retryNeeded, false);
+  assert.equal(h.tally.steal, 0);
+  h.state.stealHandler = () => ({});
+  h.clock.now += 119999;
+  const held = await h.read(81002, false);
+  assert.equal(held.entered, false);
+  assert.equal(held.capacityRetryAt, result.capacityRetryAt);
+  await h.read();
+  assert.equal(h.state.visits.length, 0);
+  assert.equal(h.state.attempts.filter(r => r.method === 'CheckCanOperate').length, 1);
+  assert.deepEqual(h.state.harvests.map(r => r.lands), [[1, 2, 3]]);
+  h.clock.now++;
+  await h.read(81002);
+  assert.equal(h.state.attempts.filter(r => r.method === 'CheckCanOperate').length, 2);
+  assert.equal(h.state.harvests.length, 2);
+  assert.equal(h.tally.steal, 3);
+});
+
+test('a warehouse refusal during per-plot fallback preserves receipts already received', async t => {
+  const h = capacityHarness(t);
+  h.state.stealHandler = (_, ids) => {
+    if (ids.length > 1) throw Object.assign(new Error('competition'), { isServerBusinessError: true, serverErrorCode: 12345 });
+    if (ids[0] === 2) throw fullWarehouse();
+    return {};
+  };
+  const result = await h.read();
+  assert.deepEqual(h.state.harvests.map(r => r.lands), [[1, 2, 3], [1], [2]]);
+  assert.equal(result.capacityRetryAt, h.clock.now + 120000);
+  assert.equal(h.tally.steal, 1);
+  assert.equal(result.acted, true);
+  assert.equal(result.stealSettled, false);
+});
+
+test('manual harvest reports full storage and a later manual fruit receipt releases only this hold', async t => {
+  const h = capacityHarness(t);
+  h.state.enterGate = { promise: Promise.resolve({ lands: h.lands }) };
+  const fail = await h.visit.doFriendOperation(81001, 'steal');
+  assert.equal(fail.ok, false);
+  assert.match(fail.message, /仓库已满/);
+  assert.equal(h.state.harvests.length, 1);
+  h.state.stealHandler = () => ({});
+  await h.read();
+  assert.equal(h.state.harvests.length, 1);
+  assert.equal((await h.visit.doFriendOperation(81001, 'steal')).count, 3);
+  await h.read();
+  assert.equal(h.state.harvests.length, 3);
+});
+
+test('a timeout with the same message cannot become a full warehouse conclusion', async t => {
+  const h = capacityHarness(t);
+  h.state.stealHandler = () => { throw Object.assign(fullWarehouse(), { unknown: true }); };
+  const result = await h.read();
+  assert.equal(result.capacityRetryAt, undefined);
+  assert.equal(result.retryNeeded, true);
+  assert.equal(h.state.harvests.length, 1);
+});
+
+test('a confirmed capacity refusal in a mixed visit still allows enabled watering', async t => {
+  const h = capacityHarness(t);
+  h.state.automation.friend_help = true;
+  Object.assign(h.state.analyzer, { needWater: [5], needBug: [], needWeed: [] });
+  h.state.enterGate = { promise: Promise.resolve({ lands: h.lands }) };
+  const visit = () => h.visit.visitFriend({ gid: 81001, name: '合成好友' }, h.tally, 80001, 'synthetic-budget-account');
+  const result = await visit();
+  assert.ok(result.capacityRetryAt > h.clock.now);
+  assert.deepEqual(h.state.watering, { gid: 81001, ids: [5] });
+  assert.equal(h.tally.water, 1);
+  assert.equal(h.tally.steal, 0);
+  h.state.analyzer.needWater = [6];
+  await visit();
+  assert.equal(h.state.harvests.length, 1);
+  assert.equal(h.tally.water, 2);
+  assert.deepEqual(h.state.watering.ids, [6]);
+});
+
+test('warehouse cooldown never upgrades expired summary evidence into a new maturity', () => {
+  const schedule = require('../src/services/friend-summary-schedule').createFriendSummarySchedule();
+  const now = 1800000000000;
+  const opts = { myGid: 80001, blacklist: new Set(), watchlistSet: new Set(), snapshots: [], now };
+  schedule.update([dueFriend(81001, 0, { steal_plant_num: 1 })], opts);
+  assert.equal(schedule.nearest(now), now);
+  schedule.deferHarvest(81001, now + 120000);
+  assert.equal(schedule.nearest(now), now + 120000);
+  assert.deepEqual(schedule.collectTargets(opts), []);
+  assert.equal(schedule.nearest(now + 120000), 0);
+  assert.deepEqual(schedule.collectTargets({ ...opts, now: now + 120000 }), []);
 });

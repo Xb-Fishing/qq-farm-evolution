@@ -109,11 +109,15 @@ test('黑布林面板领取后直接显示回执快照，清空账号会卸载�
   let now = Date.parse('2026-12-20T00:00:01+08:00');
   t.mock.method(Date, 'now', () => now);
   const api = apiMock();
-  const state = { stamp: 'current', dailySeed: { known: true, claimed: false }, actions: { claimSeed: { enabled: true } } };
+  const state = {
+    active: true, activityId: '2026121702', dailyActivityId: '2026121701', stamp: 'current',
+    policy: { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 },
+    dailySeed: { closed: false, known: true, claimed: false }, actions: { claimSeed: { enabled: true } },
+  };
   api.setGet(async url => url === '/api/activity/qingmei'
     ? { data: { ok: true, data: state } } : { data: { ok: true, activity: h.snapshot() } });
   api.setPost(async () => ({ data: { ok: true, data: { message: '领种已完成',
-    snapshot: { ...state, dailySeed: { known: true, claimed: true }, actions: { claimSeed: { enabled: false } } } } } }));
+    snapshot: { ...state, dailySeed: { ...state.dailySeed, claimed: true }, actions: { claimSeed: { enabled: false } } } } } }));
   const page = mountActivityPage(api);
   try {
     await flush();

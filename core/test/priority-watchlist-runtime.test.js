@@ -127,7 +127,9 @@ function fixture(t, options = {}) {
         'applyStealScheduleFromFriends']
         .map(name => sourceFunction(orchestrator, name));
     vm.createContext(context);
+    Object.assign(context, require('../src/services/harvest-capacity'), { harvestHold: null });
     vm.runInContext([sourceReadState(), ...functions,
+        sourceFunction(visits, 'harvestOwner'), sourceFunction(visits, 'capacityRetryAt'),
         sourceFunction(visits, 'captureGovernedWarnSeq'), sourceFunction(visits, 'wireGovernedEnterWarn'),
         sourceFunction(api, 'enterFriendFarm'),
         sourceFunction(visits, 'nextStealVisitAt'), sourceFunction(visits, 'visitTrace'), sourceFunction(visits, 'visitFriendForSteal')].join('\n'), context);
