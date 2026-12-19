@@ -99,12 +99,18 @@ function supplyFor(rows, id, goods, now) {
   const limit = uint(offer.limit ?? 0);
   const bought = uint(offer.bought ?? 0);
   const ends = uint(offer.ends ?? 0);
-  const from = uint(offer.discountStarts ?? 0);
-  const until = uint(offer.discountEnds ?? 0);
+  // A pair of .NET DateTime.MinValue markers denotes a missing promotion.
+  // Keep malformed or inconsistent fields out of the purchase decision.
+  const start = offer.discountStarts ?? 0;
+  const end = offer.discountEnds ?? 0;
+  const noPromotion = [-62135596800, '-62135596800', -62135596800000, '-62135596800000'].includes(start)
+    && start === end;
+  const from = noPromotion ? 0 : uint(start);
+  const until = noPromotion ? 0 : uint(end);
   if ([limit, bought, ends, from, until].includes(null)) return unavailable;
-  const remaining = limit ? limit - bought : 99;
   const discountStart = time(from);
   const discountEnd = time(until);
+  const remaining = limit ? limit - bought : 99;
   if (!isInt(remaining, 1) || (ends && time(ends) <= now + 60)
     || (discountStart && discountStart >= discountEnd)
     || (discountStart > now && discountStart <= now + 60)
