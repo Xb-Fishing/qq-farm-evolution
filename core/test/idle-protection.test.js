@@ -458,6 +458,8 @@ test('queued push fast-lane rechecks protection before harvest, with normal beha
   const ctx = {
     process: { env: { FARM_ACCOUNT_ID: 'synthetic-idle-account' } }, Date,
     getPauseRemainMs: () => paused, toNum: Number, isPriorityGid: () => true,
+    getWs: () => oldRun, isConnected: () => true, getUserState: () => ({ gid: 19 }),
+    isAutomationOn: () => true, getFriendBlacklist: () => [], rememberHarvest() {},
     friendActivity: { isFriendOnlineRecently: () => true }, fastLaneRipeLandIds: () => [1],
     fastLaneRecent: new Map(), fastLaneInFlight: new Map([[42, oldRun]]),
     stealHarvest: async () => { calls++; return {}; }, sumHarvestItemCount: () => ({ total: 1 }),

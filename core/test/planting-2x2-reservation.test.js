@@ -237,10 +237,11 @@ test('explicit bag priority gets free blue plots first even with random order; n
     '../utils/network': { getUserState: () => ({ gid: 1 }), sendMsgAsync: async (_, method, data) => {
       assert.equal(method, 'Plant');
       calls.push([Number(data.seed_id), Number(data.land_ids[0])]);
-      return { body: {} };
+      const plant = require('../src/config/gameConfig').getPlantBySeedId(Number(data.seed_id));
+      return { body: { land: [{ id: data.land_ids[0], plant: { id: plant.id } }] } };
     } },
     '../utils/proto': { types: { PlantRequest: { create: x => x, encode: x => ({ finish: () => x.items[0] }) },
-      PlantReply: { decode: () => ({}) } } },
+      PlantReply: { decode: body => body } } },
     './warehouse': { getBagSeeds: async () => [20001, 20003, 20002].map(seedId => ({ seedId, count: 1, plantSize: 1 })) },
     './farm-land-analyzer': { buildLandMap: () => new Map(), getDisplayLandContext: () => ({ occupiedLandIds: [] }) },
   };

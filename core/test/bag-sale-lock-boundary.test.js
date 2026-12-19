@@ -163,6 +163,15 @@ test('ordinary fruit sales skip a locked stack and confirm every eligible stack 
   assert.deepEqual(f.claims(), {});
 });
 
+test('普通果实和好友获得的黑布林同时入包时，仅自动出售普通果实', async t => {
+  const f = fixture(t, [stock(40017, uidA), stock(40002, uidB), stock(40017, uidC, '8', { mutant_types: [3] })]);
+  const view = await f.warehouse.getBagDetail();
+  assert.equal(view.items.find(item => item.id === 40017).sellable, false);
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stock(40002, uidB)]]);
+  assert.deepEqual(f.claims(), {});
+});
+
 test('a proven unsent manual sale releases the stack for a new manual confirmation', async t => {
   const f = fixture(t, [stock(40002, uidA)]);
   const detail = await f.warehouse.getBagDetail();

@@ -55,7 +55,6 @@ test('plantFromBagSeeds plants seeds outside the priority list instead of droppi
   const plantCalls = [];
   const logs = [];
 
-  const emptyReply = Buffer.from([0x0A, 0x00]);
 
   // 优先列表只含 20001；25995（活动种子）在列表外，也必须被种植。
   require.cache[warehousePath] = mockModule(warehousePath, {
@@ -84,9 +83,10 @@ test('plantFromBagSeeds plants seeds outside the priority list instead of droppi
     logWarn: () => {},
   });
   require.cache[networkPath] = mockModule(networkPath, {
-    sendMsgAsync: async () => {
+    sendMsgAsync: async (_service, _method, item) => {
       plantCalls.push(Date.now());
-      return { body: emptyReply };
+      const plant = require('../src/config/gameConfig').getPlantBySeedId(Number(item.seed_id));
+      return { body: { land: [{ id: item.land_ids[0], plant: { id: plant.id } }] } };
     },
     getUserState: () => ({ level: 100 }),
     getWsErrorState: () => ({}),
@@ -111,9 +111,9 @@ test('plantFromBagSeeds plants seeds outside the priority list instead of droppi
     types: {
       PlantRequest: {
         create: value => value,
-        encode: () => ({ finish: () => Buffer.alloc(0) }),
+        encode: request => ({ finish: () => request.items[0] }),
       },
-      PlantReply: { decode: () => ({ land: [] }) },
+      PlantReply: { decode: body => body },
     },
   });
 

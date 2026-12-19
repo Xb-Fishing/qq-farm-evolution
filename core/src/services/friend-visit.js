@@ -20,10 +20,12 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   visitFriendForAutoBad = require('./business-state').wrapBusinessFunction('services/friend-visit.js:visitFriendForAutoBad', visitFriendForAutoBad);
 }
-const { alreadyHarvested, rememberHarvest } = require('./friend-harvest-evidence');
-const { getPlantById } = require('../config/gameConfig');
-const { getPlantBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
-const { getUserState } = require('../utils/network');
+const { cropStamp, alreadyHarvested, rememberHarvest } = require('./friend-harvest-evidence');
+const { getPlantByIdOrSeedId, isSeedItem } = require('../config/gameConfig');
+const { PlantPhase } = require('../config/config');
+const { getCurrentPhase } = require('./plant-phase');
+const { getPlantBlacklist, getFriendBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
+const { getUserState, getWs, isConnected } = require('../utils/network');
 const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay, sleep } = require('../utils/utils');
 const {
     getGovernedRejectionInfo,
@@ -735,22 +737,42 @@ async function visitFriend(friend, tally, myGid, accountId) {
 // 启用；失败忽略（多半已被主人收走）。自然成熟的常规偷收仍走 PREARM 布防。
 
 const fastLaneInFlight = new Map(); // gid -> Promise
-const fastLaneRecent = new Map(); // gid -> Map<landId, at>（防推送回声重复开火）
+const fastLaneRecent = new Map(); // gid -> Map<landId, { at, stamp, cancelled }>
 
-function fastLaneRipeLandIds(lands, host, actor = getUserState()?.gid) {
+function fastLaneRipeLandIds(lands, host, actor = getUserState()?.gid, accountId = process.env.FARM_ACCOUNT_ID || '') {
   const serverSec = getServerTimeSec();
-  const delay = getStealDelaySeconds(process.env.FARM_ACCOUNT_ID || '');
+  const delay = getStealDelaySeconds(accountId);
+  const excluded = new Set(getPlantBlacklist(accountId));
   const ids = [];
-  for (const land of Array.isArray(lands) ? lands : []) {
+  const seen = new Set();
+  const skip = new Set();
+  const updates = Array.isArray(lands) ? lands : [];
+  for (const land of updates) {
+    const id = toNum(land?.id);
+    const parent = toNum(land?.master_land_id);
+    if (seen.has(id) || (parent && parent !== id)) skip.add(id);
+    seen.add(id);
+    for (const child of land?.slave_land_ids || []) skip.add(toNum(child));
+  }
+  for (const land of updates) {
     const plant = land && land.plant;
     const phases = plant && plant.phases;
     const landId = toNum(land && land.id);
-    if (!landId || !Array.isArray(phases) || phases.length === 0) continue;
-    if (alreadyHarvested(plant, actor, host, landId)) continue;
+    if (!Number.isSafeInteger(landId) || landId <= 0 || skip.has(landId)
+      || !Array.isArray(phases) || !phases.length) continue;
+    // A compact push can omit stealable. A negative flag sent by the server
+    // must still veto the push even if its maturity timestamp is in the past.
+    if (Object.hasOwn(plant, 'stealable') && !plant.stealable) continue;
+    const raw = toNum(plant.id);
+    const config = getPlantByIdOrSeedId(raw);
+    const seed = toNum(config?.seed_id) || toNum(plant.seed_id) || (isSeedItem(raw) ? raw : 0);
+    if (excluded.has(seed) || alreadyHarvested(plant, actor, host, landId)) continue;
     const last = phases[phases.length - 1];
     const begin = toTimeSec(last?.begin_time ?? last?.beginTime);
-    // 已成熟（最后阶段开始时刻已过）且植株还在 = 可偷窗口
-    if (begin > 0 && begin + delay <= serverSec) ids.push(landId);
+    if (!(begin > 0 && begin + delay <= serverSec)) continue;
+    if ((toNum(last.phase) || toNum(last.phase_id))
+      && getCurrentPhase([last], false, '', toNum(config?.id) || raw)?.phase !== PlantPhase.MATURE) continue;
+    ids.push(landId);
   }
   return ids;
 }
@@ -770,7 +792,7 @@ function fastLaneDailyText(got, targets, lands) {
   for (const land of Array.isArray(lands) ? lands : []) {
     const landId = toNum(land && land.id);
     if (!targets.includes(landId)) continue;
-    const name = String(getPlantById(toNum(land && land.plant && land.plant.id))?.name || '').trim();
+    const name = String(getPlantByIdOrSeedId(toNum(land && land.plant && land.plant.id))?.name || '').trim();
     if (name && !seen.has(name)) {
       seen.add(name);
       names.push(name);
@@ -786,28 +808,60 @@ function fastLaneDailyText(got, targets, lands) {
 async function fastLaneSteal(gid, lands) {
   if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
   const id = toNum(gid);
-  if (!id || !isPriorityGid(id)) return;
-  // 在线闸门（用户定标）：离线时失败率高、也无施肥竞速意义
-  if (!friendActivity.isFriendOnlineRecently(id)) return;
-  const ripeIds = fastLaneRipeLandIds(lands, id);
-  if (ripeIds.length === 0) return;
-  // 防重复：3 秒内已开火过的地块不再发（我们自己偷完的推送回声会被这里挡住）
+  if (!Number.isSafeInteger(id) || id <= 0 || !isPriorityGid(id)) return;
+  const socket = getWs();
+  const actor = String(getUserState()?.gid || '');
+  const account = () => process.env.FARM_ACCOUNT_ID || getUserState()?.accountId || '';
+  const accountId = account();
+  const current = () => socket && socket === getWs() && isConnected()
+    && /^[1-9]\d*$/.test(actor) && actor !== String(id)
+    && actor === String(getUserState()?.gid) && account() === accountId;
+  const eligible = () => current() && isPriorityGid(id) && friendActivity.isFriendOnlineRecently(id)
+    && getPauseRemainMs(accountId) <= 0 && isAutomationOn('friend', accountId)
+    && isAutomationOn('friend_steal', accountId) && !getFriendBlacklist(accountId).includes(id);
+  if (!eligible()) return;
+  const ripeIds = fastLaneRipeLandIds(lands, id, actor, accountId);
   const recent = fastLaneRecent.get(id) || new Map();
   const now = Date.now();
-  for (const [landId, at] of recent) if (now - at > 3_000) recent.delete(landId);
-  const targets = ripeIds.filter(landId => !recent.has(landId));
-  if (targets.length === 0) return;
-  targets.forEach(landId => recent.set(landId, now));
+  // Older sessions saved a bare timestamp. Keep the three-second cooldown
+  // even when a newer partial push cancels a queued plot before dispatch.
+  for (const [landId, prior] of recent) {
+    if (now - (prior.at ?? prior) > 3_000) recent.delete(landId);
+  }
+  const stamps = new Map();
+  for (const land of Array.isArray(lands) ? lands : []) {
+    const landId = toNum(land?.id);
+    const stamp = cropStamp(land?.plant);
+    stamps.set(landId, stamp);
+    const prior = recent.get(landId);
+    if (prior && typeof prior === 'object' && (prior.stamp !== stamp || !ripeIds.includes(landId)))
+      prior.cancelled = true;
+  }
+  const queued = new Map();
+  for (const landId of ripeIds) {
+    if (recent.has(landId)) continue;
+    const ticket = { at: now, stamp: stamps.get(landId), cancelled: false };
+    recent.set(landId, ticket);
+    queued.set(landId, ticket);
+  }
+  if (!queued.size) return;
   fastLaneRecent.set(id, recent);
 
   // 串行化：同好友同一时刻只 1 个在途 Harvest，后到的地块并进下一次
   const prev = fastLaneInFlight.get(id) || Promise.resolve();
   const chain = () => prev.catch(() => undefined).then(async () => {
-    if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
     try {
+      if (!eligible()) return;
+      const allowed = new Set(fastLaneRipeLandIds(lands, id, actor, accountId));
+      const targets = [...queued.keys()].filter(landId => {
+        const ticket = queued.get(landId);
+        return !ticket.cancelled && recent.get(landId) === ticket && allowed.has(landId);
+      });
+      if (!targets.length) return;
       const reply = await stealHarvest(id, targets, { all: false });
+      if (!current()) return;
       const got = sumHarvestItemCount(reply);
-      rememberHarvest(reply, targets, lands, getUserState()?.gid, id, got.total);
+      rememberHarvest(reply, targets, lands, actor, id, got.total);
       const qty = got.total || targets.length;
       recordOperation('steal', qty);
       log('好友', `[重点] 快车道偷菜成功：${targets.length} 块（推送直达，未进门）`, {
@@ -815,8 +869,8 @@ async function fastLaneSteal(gid, lands) {
         actions: [`偷${targets.length}`], mode: 'fast_lane', result: 'ok',
         ...(got.detail ? { stealItems: got.detail } : {}),
       });
-      recordEvent(process.env.FARM_ACCOUNT_ID || '', 'info', 'steal', fastLaneDailyText(got, targets, lands));
-      void sellAllFruits().catch(() => {});
+      recordEvent(accountId, 'info', 'steal', fastLaneDailyText(got, targets, lands));
+      if (eligible()) void sellAllFruits().catch(() => {});
     } catch { /* 已被主人收走等预期失败，静默 */ }
   });
   const run = globalThis.process?.env?.FARM_SESSION_BUSINESS === '1'

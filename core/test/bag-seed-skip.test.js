@@ -70,9 +70,10 @@ test('skipped bag seeds are not planted and never trigger a shop fallback', asyn
     logWarn: () => {},
   });
   require.cache[networkPath] = mockModule(networkPath, {
-    sendMsgAsync: async () => {
+    sendMsgAsync: async (_service, _method, item) => {
       plantCalls.push(Date.now());
-      return { body: Buffer.from([0x0A, 0x00]) };
+      const plant = require('../src/config/gameConfig').getPlantBySeedId(Number(item.seed_id));
+      return { body: { land: [{ id: item.land_ids[0], plant: { id: plant.id } }] } };
     },
     getUserState: () => ({ level: 100 }),
     getWsErrorState: () => ({}),
@@ -97,9 +98,9 @@ test('skipped bag seeds are not planted and never trigger a shop fallback', asyn
     types: {
       PlantRequest: {
         create: value => value,
-        encode: () => ({ finish: () => Buffer.alloc(0) }),
+        encode: request => ({ finish: () => request.items[0] }),
       },
-      PlantReply: { decode: () => ({ land: [] }) },
+      PlantReply: { decode: body => body },
     },
   });
 

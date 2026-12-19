@@ -160,7 +160,7 @@ function fruitUsage(journal) {
   return { used: quantity(used) ? used : null, pending };
 }
 
-const { order, autoAllowance, autoIngredients } = require('./black-plum-batches');
+const { order, autoAllowance, autoIngredients, manualSelection } = require('./black-plum-batches');
 
 function session() {
   const gid = String(network.getUserState()?.gid);
@@ -384,7 +384,7 @@ async function getQingmeiActivity() {
   if (guide?.field?.count && next === '按需手动操作')
     next = guide.autoHarvest ? '成熟后自动收获黑布林' : '黑布林成熟后可收获';
   const nextFruit = auto === 'start' ? autoAllowance(snapshot) : 0;
-  return { ...snapshot, stamp, next, guide, nextFruit };
+  return { ...snapshot, stamp, next, guide, nextFruit, selection: manualSelection(snapshot) };
 }
 
 async function execute(action, input, patrolPermit) {

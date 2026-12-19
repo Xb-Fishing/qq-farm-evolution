@@ -16,6 +16,8 @@ const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'fastlane-harvest-name-')
 process.env.FARM_DATA_DIR = DATA_DIR;
 
 const state = {
+  socket: {},
+  actor: 123,
   harvestBodies: [],  // 每次原生 Harvest 请求解码后的 land_ids
   enters: 0,
   checks: 0,
@@ -50,7 +52,9 @@ require.cache[networkPath] = mockModule(networkPath, {
     }
     throw new Error(`合成场景不应出现 ${methodName} 请求`);
   },
-  getUserState: () => ({ accountId: 'fixture-account', level: 200, gold: 1000 }),
+  getWs: () => state.socket,
+  isConnected: () => Boolean(state.socket),
+  getUserState: () => ({ accountId: process.env.FARM_ACCOUNT_ID || 'fixture-account', gid: state.actor, level: 200, gold: 1000 }),
   getWsErrorState: () => null,
 });
 require.cache[dailyPath] = mockModule(dailyPath, {
@@ -147,6 +151,113 @@ test('只有杂物/回包缺 items：不宣称偷到果实，只如实报处理�
   state.daily = [];
   record = await runFastLane(987654325, [ripeLand(8, UNKNOWN_PLANT)]);
   assert.equal(record.message, '快车道已处理 1 块地（推送直达，到手果实未确认）');
+});
+
+test('黑布林同时遵守好友禁采、到账去重和推送筛选，普通地块仍可采摘', async t => {
+  const { fastLaneRipeLandIdsForTests: ripe } = await loadServices();
+  const { analyzeFriendLands } = require('../src/services/friend-land-analyzer');
+  const store = require('../src/models/store');
+  const accountId = 'black-plum-friend';
+  const old = process.env.FARM_ACCOUNT_ID;
+  process.env.FARM_ACCOUNT_ID = accountId;
+  t.after(() => {
+    if (old === undefined) delete process.env.FARM_ACCOUNT_ID; else process.env.FARM_ACCOUNT_ID = old;
+  });
+  const host = 987654326;
+  const land = (id, crop) => {
+    const row = ripeLand(id, crop);
+    row.plant.stealable = true;
+    row.plant.phases.shift();
+    return row;
+  };
+  const plots = [land(1, 1020017), land(2, 20017), land(3, DOGTAIL_PLANT), land(4, 1020017)];
+  plots[3].plant.stealers = [state.actor];
+  const configure = plantBlacklist => store.applyConfigSnapshot({ plantBlacklist }, { accountId, persist: false });
+  const ordinary = () => analyzeFriendLands(plots, state.actor, '', {
+    plantBlacklist: store.getPlantBlacklist(accountId), automaticSteal: true, accountId, hostGid: host,
+  });
+  configure([20017]);
+  assert.deepEqual(ordinary().stealable, [3]);
+  assert.deepEqual(ripe(plots, host, state.actor), [3]);
+  configure([]);
+  assert.deepEqual(ordinary().stealable, [1, 2, 3]);
+  assert.deepEqual(ripe(plots, host, state.actor), [1, 2, 3]);
+  assert.equal(ordinary().stealableInfo[0].name, '黑布林');
+  state.replyItems = [{ id: 40017, count: 5 }];
+  const record = await runFastLane(host, plots);
+  assert.deepEqual(state.harvestBodies.at(-1), [1, 2, 3]);
+  assert.match(record.message, /黑布林×5/);
+});
+
+test('推送排除明确拒绝、重复、枯死和副地，保留独立的成熟主地', async () => {
+  const { fastLaneRipeLandIdsForTests: ripe } = await loadServices();
+  const rows = [1, 2, 3, 4, 4, 5, 6].map(id => ripeLand(id));
+  rows[0].plant.stealable = false;
+  rows[1].plant.phases.at(-1).phase = 7;
+  rows[2].master_land_id = 5;
+  rows[5].slave_land_ids = [3, 7, 8];
+  rows[6].plant.phases.at(-1).phase = 5;
+  assert.deepEqual(ripe(rows, 987654327, state.actor), [5]);
+});
+
+test('排队及实际发送前检查好友和作物黑名单、账号、连接、重点资格与开关', async t => {
+  const { fastLaneSteal } = await loadServices();
+  const store = require('../src/models/store');
+  const accountId = 'plum-guard';
+  const old = process.env.FARM_ACCOUNT_ID;
+  process.env.FARM_ACCOUNT_ID = accountId;
+  const configure = patch => store.applyConfigSnapshot({ plantBlacklist: [], friendBlacklist: [],
+    automation: { friend: true, friend_steal: true }, ...patch }, { accountId, persist: false });
+  t.after(() => {
+    if (old === undefined) delete process.env.FARM_ACCOUNT_ID; else process.env.FARM_ACCOUNT_ID = old;
+    state.actor = 123;
+    state.online = true;
+  });
+  let host = 987654400;
+  const start = state.harvestBodies.length;
+  for (const change of [
+    () => configure({ plantBlacklist: [20017] }),
+    () => configure({ friendBlacklist: [host] }),
+    () => configure({ automation: { friend: false, friend_steal: true } }),
+    () => configure({ automation: { friend: true, friend_steal: false } }),
+    () => { state.socket = {}; },
+    () => { state.actor++; },
+    () => { state.priorityGids.delete(host); },
+    () => { state.online = false; },
+  ]) {
+    state.online = true;
+    state.priorityGids.add(++host);
+    configure({});
+    fastLaneSteal(host, [ripeLand(1, 1020017)]);
+    change();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(state.harvestBodies.length, start);
+  }
+  state.online = true;
+  state.priorityGids.add(++host);
+  configure({ friendBlacklist: [host] });
+  await fastLaneSteal(host, [ripeLand(1, 1020017)]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.harvestBodies.length, start);
+  configure({});
+  await runFastLane(host, [ripeLand(1, 1020017)]);
+  assert.equal(state.harvestBodies.length, start + 1);
+});
+
+test('新推送只撤销已清空、已换茬或失去资格的排队目标，未变化的地块只发一次', async () => {
+  const { fastLaneSteal } = await loadServices();
+  const host = 987654550;
+  const first = [1, 2, 3, 4, 5].map(id => ripeLand(id, 1020017));
+  const second = structuredClone(first.slice(0, 4));
+  second[0].plant = null;
+  second[1].plant.season++;
+  second[2].plant.stealable = false;
+  state.priorityGids.add(host);
+  const start = state.harvestBodies.length;
+  fastLaneSteal(host, first);
+  fastLaneSteal(host, second);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.harvestBodies.slice(start), [[4, 5]]);
 });
 
 test.after(() => fs.rmSync(DATA_DIR, { recursive: true, force: true }));

@@ -1,7 +1,7 @@
 {
   "name": "qq-farm-bot-web",
   "type": "module",
-  "version": "2.3.101",
+  "version": "2.3.102",
   "private": true,
   "scripts": {
     "dev": "vite",

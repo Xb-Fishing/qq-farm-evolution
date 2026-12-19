@@ -198,7 +198,9 @@ test('real planting selects one plot for the confirmed seed and leaves truly unk
     ['../src/services/warehouse', { getBagSeeds: async () => seeds }], ['../src/services/planting-service', null],
     ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-footprint', level: 1 }), getWsErrorState: () => null,
       sendMsgAsync: async (_service, method, bytes) => { assert.equal(method, 'Plant'); const row = types.PlantRequest.decode(bytes).items[0]; calls.push({ seed: Number(row.seed_id), ids: row.land_ids.map(Number) });
-        return { body: types.PlantReply.encode({ land: [{ id: 1, land_size: 1 }] }).finish() }; } }],
+        return { body: types.PlantReply.encode({ land: [{
+          id: 1, land_size: 1, plant: { id: config.getPlantBySeedId(Number(row.seed_id)).id },
+        }] }).finish() }; } }],
     ['../src/services/farm-api', { getShopInfo: async () => { throw new Error('unexpected_shop'); }, buyGoods: async () => { throw new Error('unexpected_buy'); }, getSeedShopId: () => 1, removePlant: async () => ({}) }],
     ['../src/services/farm-fertilizer', { runFertilizerByConfig: async () => ({}) }], ['../src/services/analytics', { getPlantRankings: () => [] }],
     ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedSkip: () => [], getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],

@@ -202,8 +202,17 @@ function savePolicy() {
   void act('/policy', { policy, plant, useStock, share }, '已保存托管设置')
 }
 function claimSeed() { void act('/daily-seed/claim', {}, '已领取今日黑布林种子') }
+function startSelected() {
+  const offer = data.value?.selection
+  if (!offer?.count || !Array.isArray(offer.items) || quantityOf(offer.items) !== BigInt(offer.count))
+    return
+  if (!window.confirm('手动投入 ' + offer.count + ' 个黑布林，留存 ' + offer.left + ' 个。优先选售价加成高的批次，跳过特殊变异。手动投入不计入托管用量。确认酿造？'))
+    return
+  void act('/brew/start', { ingredients: offer.items.map(({ uid, count }: any) => ({ uid, count })) }, '已开始酿造')
+}
 function startBrew() {
-  const warning = protectedCount.value ? '其中含托管保留的特殊变异 ' + protectedCount.value + ' 个。' : ''
+  const all = data.value?.policy?.fruitReserve ? '将用尽可选库存，不保留托管设置的数量。' : ''
+  const warning = all + (protectedCount.value ? '其中含托管保留的特殊变异 ' + protectedCount.value + ' 个。' : '')
   if (total.value <= 0n || !window.confirm(`投入全部 ${total.value} 个黑布林开始酿造？` + warning)) return
   void act('/brew/start', { ingredients: ingredients.value.map((item: any) => ({ uid: item.uid, count: item.count })) }, '已开始酿造')
 }
@@ -314,7 +323,10 @@ defineExpose({ refresh })
       </div>
 
       <div v-if="data?.actions?.start?.enabled || data?.actions?.continue?.enabled || data?.actions?.settle?.enabled" class="flex flex-wrap gap-3">
-        <BaseButton v-if="data?.actions?.start?.enabled" variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.start?.enabled" @click="startBrew">
+        <BaseButton v-if="data?.actions?.start?.enabled && data.selection" variant="primary" :loading="busy" :disabled="busy || loading" @click="startSelected">
+          投入 {{ data.selection.count }} 个 · 保留 {{ data.selection.left }} 个
+        </BaseButton>
+        <BaseButton v-if="data?.actions?.start?.enabled" :variant="data.selection || protectedCount ? 'secondary' : 'primary'" :loading="busy" :disabled="busy || loading" @click="startBrew">
           全部投入 · 开始酿造（{{ total }}）
         </BaseButton>
         <BaseButton v-if="data?.actions?.continue?.enabled" variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.continue?.enabled" @click="continueBrew">

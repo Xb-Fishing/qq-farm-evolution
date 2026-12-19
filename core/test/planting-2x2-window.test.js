@@ -57,8 +57,10 @@ async function plantReplyFor(landIds, seedId) {
       ...landIds.slice(1).map(id => ({ id, master_land_id: master })),
     ];
   } else {
-    land = landIds.map(id => ({ id }));
+    const plant = require('../src/config/gameConfig').getPlantBySeedId(seedId);
+    land = landIds.map(id => ({ id, plant: { id: plant.id } }));
   }
+  if (state.changeReply) land = state.changeReply(land);
   return { body: types.PlantReply.encode(types.PlantReply.create({ land })).finish() };
 }
 
@@ -154,6 +156,26 @@ async function loadService() {
   await require('../src/utils/proto').loadProto();
   return require('../src/services/planting-service');
 }
+
+test('四格播种逐项验证主从关系，允许乱序，拒绝重复、跨组和错误作物', async t => {
+  const planting = await loadService();
+  const group = { masterLandId: 5, landIds: [5, 6, 1, 2] };
+  t.after(() => { delete state.changeReply; });
+  state.changeReply = rows => [...rows.reverse(), { id: 9 }];
+  assert.deepEqual((await planting.plant2x2Seed(SEED_2X2, group)).occupiedLandIds, group.landIds);
+  for (const change of [
+    rows => [...rows, rows[1]],
+    ([master, ...rows]) => [{ ...master, plant: { id: DOGTAIL_PLANT } }, ...rows],
+    ([master, ...rows]) => [{ ...master, slave_land_ids: [...master.slave_land_ids, 9] }, ...rows],
+    rows => [...rows, { id: 9, master_land_id: 5 }],
+    rows => [...rows, { id: 9, slave_land_ids: [1] }],
+    ([master, ...rows]) => [{ ...master, master_land_id: 9 }, ...rows],
+    ([master, child, ...rows]) => [master, { ...child, master_land_id: 7 }, ...rows],
+  ]) {
+    state.changeReply = change;
+    await assert.rejects(planting.plant2x2Seed(SEED_2X2, group), /未确认 2x2/);
+  }
+});
 
 test('远期成熟的组合不预留：空地立即按 1x1 普通种植', async () => {
   const planting = await loadService();

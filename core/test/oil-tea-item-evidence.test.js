@@ -133,7 +133,7 @@ test('真实背包种植与四格优先入口分别消费正确种子，优先�
         calls.push({ seed: Number(item.seed_id), ids });
         const land = ids.length === 4
           ? [{ id: ids[0], land_size: 2, slave_land_ids: ids.slice(1) }, ...ids.slice(1).map(id => ({ id, master_land_id: ids[0] }))]
-          : ids.map(id => ({ id }));
+          : ids.map(id => ({ id, plant: { id: config.getPlantBySeedId(Number(item.seed_id)).id } }));
         return { body: types.PlantReply.encode({ land }).finish() };
       },
     }],

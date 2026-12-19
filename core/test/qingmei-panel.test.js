@@ -242,6 +242,31 @@ test('活动里的特惠入口只在可以播种时出现，显示托管和手�
   assert.equal(f.api.calls.post.length, 0);
 });
 
+test('保留库存的一键投料只发送选中的批次和数量，不改托管设置', async t => {
+  const f = await mount(t);
+  const items = [{ uid: '89999999999999999', count: '4' }, { uid: '15', count: '1' }];
+  const state = guided('账号 A', { actions: { start: { enabled: true } }, balance: '12',
+    ingredients: [{ ...items[0], priceFactor: 2 }, { uid: '15', count: '6', priceFactor: 1 },
+      { uid: '16', count: '2', priceFactor: null }],
+    selection: { items, count: 5, left: '7' } });
+  f.api.setGet(async () => response(state));
+  f.click('刷新');
+  await h.flush();
+  const label = '投入 5 个 · 保留 7 个';
+  f.confirm(false);
+  f.click(label);
+  assert.match(f.prompts.at(-1), /手动投入 5 个.*留存 7 个.*跳过特殊变异.*不计入托管用量/);
+  assert.equal(f.api.calls.post.length, 0);
+  f.api.setPost(async () => response({ snapshot: guided('账号 A') }));
+  f.confirm(true);
+  f.click(label);
+  await h.flush();
+  assert.equal(f.api.calls.post.length, 1);
+  const { url, body } = f.api.calls.post[0];
+  assert.equal(url, '/api/activity/qingmei/brew/start');
+  assert.deepEqual(body, { stamp: state.stamp, confirm: true, ingredients: items });
+});
+
 test('已停止的酿造只清除用量配置，不重开托管，取消不写入', async t => {
   const f = await mount(t);
   const state = guided('账号 A', { policy: { revision: 3, fruitLimit: 10, fruitReserve: 3, brew: false, share: false } });

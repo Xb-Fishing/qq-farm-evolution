@@ -275,7 +275,8 @@ test('future calendar reward items: isolated real codecs and exact assets', asyn
             assert.equal(service, 'gamepb.plantpb.PlantService');
             const { items } = types.PlantRequest.decode(bytes);
             assert.equal(Number(items[0].seed_id), 26084);
-            return { body: types.PlantReply.encode({ land: items.flatMap(item => item.land_ids.map(id => ({ id }))) }).finish() };
+            return { body: types.PlantReply.encode({ land: items.flatMap(item =>
+              item.land_ids.map(id => ({ id, plant: { id: config.getPlantBySeedId(Number(item.seed_id)).id } }))) }).finish() };
           }
           assert.equal(service, 'gamepb.itempb.ItemService');
           if (method === 'Sell') {

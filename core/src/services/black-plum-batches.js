@@ -50,4 +50,17 @@ function autoIngredients(state, allowance) {
   return items;
 }
 
-module.exports = { order, autoAllowance, autoIngredients };
+// Manual brewing keeps its own confirmation. Offer a partial selection
+// using the same batch order and stock boundaries as the patrol.
+function manualSelection(state) {
+  if (!state.actions.start.enabled || state.balance === null || state.fruitUsage.pending !== 0) return null;
+  const { fruitLimit, fruitReserve } = state.policy;
+  if (state.policy.brew && (fruitLimit === null || fruitReserve === null)) return null;
+  const count = autoAllowance({ ...state, policy: {
+    fruitLimit: fruitLimit ?? Number.MAX_SAFE_INTEGER, fruitReserve: fruitReserve ?? 0,
+  } });
+  if (!count || BigInt(count) >= BigInt(state.balance)) return null;
+  return { count, left: String(BigInt(state.balance) - BigInt(count)), items: autoIngredients(state, count) };
+}
+
+module.exports = { order, autoAllowance, autoIngredients, manualSelection };

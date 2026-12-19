@@ -396,16 +396,24 @@ async function plant2x2Seed(seedId, group) {
   const payload = encodePlantRequest(seedId, group.landIds);
   const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Plant', payload);
   const reply = types.PlantReply.decode(body);
-  const landMap = buildLandMap(reply?.land || []);
-  const master = landMap.get(group.masterLandId);
-  const actualSlaves = new Set(
-    (master?.slave_land_ids || []).map(toNum).filter(Boolean)
-  );
-  const expectedSlaves = group.landIds.filter(id => id !== group.masterLandId);
-  const linked = expectedSlaves.every((id) => {
-    return actualSlaves.has(id) && toNum(landMap.get(id)?.master_land_id) === group.masterLandId;
+  const expected = Number(getPlantBySeedId(seedId)?.id);
+  const ids = new Set(group.landIds);
+  const seen = new Set();
+  // The game can return just the four links. If it also provides the crop,
+  // that crop and every link touching these plots must agree with this group.
+  const linked = (reply?.land || []).every(row => {
+    const id = toNum(row.id);
+    const master = toNum(row.master_land_id);
+    const children = (row.slave_land_ids || []).map(toNum);
+    if (!ids.has(id)) return !ids.has(master) && !children.some(child => ids.has(child));
+    if (seen.has(id) || (toNum(row.plant?.id) && toNum(row.plant.id) !== expected)) return false;
+    seen.add(id);
+    if (id !== group.masterLandId) return master === group.masterLandId && children.length === 0;
+    return (!master || master === id) && toNum(row.land_size) === 2
+      && children.length === 3 && new Set(children).size === 3
+      && children.every(child => child !== id && ids.has(child));
   });
-  if (!master || toNum(master.land_size) !== 2 || !linked) {
+  if (!linked || seen.size !== 4 || !seen.has(group.masterLandId)) {
     throw new Error(`服务器未确认 2x2 土地关联: ${group.landIds.join(',')}`);
   }
   return {
@@ -594,6 +602,31 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
 
 // ─── 种植核心 ───
 
+// Some replies list the child only on its master, or the master only on
+// a child. Neither participant can confirm an independent single plot.
+function confirmedSingles(lands, selected, expected) {
+  const matched = new Set();
+  const blocked = new Set();
+  const seen = new Set();
+  for (const row of lands || []) {
+    const id = toNum(row.id);
+    const master = toNum(row.master_land_id);
+    const size = toNum(row.land_size);
+    if (seen.has(id) || (size !== 0 && size !== 1)) blocked.add(id);
+    seen.add(id);
+    if (master && master !== id) {
+      blocked.add(master);
+      blocked.add(id);
+    }
+    for (const child of row.slave_land_ids || []) {
+      blocked.add(id);
+      blocked.add(toNum(child));
+    }
+    if (toNum(row.plant?.id) === expected) matched.add(id);
+  }
+  return selected.filter(id => matched.has(id) && !blocked.has(id));
+}
+
 /**
  * 在指定地块种植指定种子
  * @param {number} seedId - 种子 ID
@@ -617,9 +650,9 @@ async function plantSeeds(seedId, landIds, options = {}) {
   const remainingLandIds = new Set(ids);
   // One PlantItem describes one footprint. Adjacent independent crops
   // must never be encoded as the four cells of a single giant crop.
-  if (options.batch && remainingLandIds.size > 1 && maxPlantCount > 1
-    && getPlantSizeBySeedId(seedId) === 1) {
-    const expected = options.expectedPlant || Number(getPlantBySeedId(seedId)?.id);
+  const single = getPlantSizeBySeedId(seedId) === 1;
+  const expected = options.expectedPlant || Number(getPlantBySeedId(seedId)?.id);
+  if (options.batch && single) {
     const selected = [...remainingLandIds].filter(id => Number.isSafeInteger(id) && id > 0).slice(0, maxPlantCount);
     if (!expected || !selected.length || (options.canPlant && !options.canPlant()))
       return { planted, plantedLandIds, occupiedLandIds: [] };
@@ -628,14 +661,7 @@ async function plantSeeds(seedId, landIds, options = {}) {
       const payload = types.PlantRequest.encode({ items }).finish();
       const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Plant', payload);
       const reply = types.PlantReply.decode(body);
-      for (const id of selected) {
-        const rows = reply.land.filter(land => toNum(land.id) === id);
-        const land = rows[0];
-        if (rows.length !== 1 || toNum(land.plant?.id) !== expected
-          || toNum(land.land_size) > 1 || land.slave_land_ids?.length
-          || (toNum(land.master_land_id) && toNum(land.master_land_id) !== id)) continue;
-        plantedLandIds.push(id);
-      }
+      plantedLandIds.push(...confirmedSingles(reply.land, selected, expected));
     } catch {
       logWarn('种植', '批量播种未收到完整回执，本轮不再重复播种');
     }
@@ -654,7 +680,8 @@ async function plantSeeds(seedId, landIds, options = {}) {
       const reply = types.PlantReply.decode(body);
       const replyLands = Array.isArray(reply && reply.land) ? reply.land : [];
       const landMap = buildLandMap(replyLands);
-      if (options.expectedPlant && toNum(landMap.get(landId)?.plant?.id) !== options.expectedPlant)
+      if (single ? !confirmedSingles(replyLands, [landId], expected).length
+        : options.expectedPlant && toNum(landMap.get(landId)?.plant?.id) !== options.expectedPlant)
         throw new Error('播种回执未确认目标作物');
       const tempLand = landMap.get(landId) || { id: landId };
       const displayCtx = getDisplayLandContext(tempLand, landMap);

@@ -692,6 +692,28 @@ test('限额投料优先选售价变异，数量变异不重复折算，保留�
   assert.equal((await qingmei.getQingmeiActivity()).fruitUsage.used, 8);
 });
 
+test('手动建议复用投料顺序和保留量，按确认批次发送且不修改托管用量', async t => {
+  const f = await fixture(t);
+  f.items = [
+    { uid: '12', id: 40017, count: '6' },
+    { uid: '9007199254740997', id: 40017, count: '3', mutant_types: [3] },
+    { uid: '17', id: 40017, count: '5', mutant_types: [18] },
+  ];
+  const initial = await qingmei.getQingmeiActivity();
+  assert.equal(initial.selection.count, 9);
+  assert.equal(initial.selection.left, '5');
+  await save(f, { brew: true, fruitLimit: 8, fruitReserve: 9 });
+  const view = await qingmei.getQingmeiActivity();
+  assert.deepEqual(view.selection, { count: 5, left: '9',
+    items: [{ uid: '9007199254740997', count: '3' }, { uid: '12', count: '2' }] });
+  await assert.rejects(qingmei.startQingmeiBrew({ stamp: initial.stamp, confirm: true, ingredients: initial.selection.items }));
+  assert.equal(f.starts.length, 0);
+  const result = await qingmei.startQingmeiBrew({ stamp: view.stamp, confirm: true, ingredients: view.selection.items });
+  assert.deepEqual(f.starts, [[['9007199254740997', 3], ['12', 2]]]);
+  assert.equal(result.snapshot.selection, null);
+  assert.equal(result.snapshot.fruitUsage.used, 0);
+});
+
 test('仅余特殊变异时不自动消费，仍可领种，批次属性变化后旧酿造确认失效', async t => {
   const f = await fixture(t);
   const step = steps(t);
