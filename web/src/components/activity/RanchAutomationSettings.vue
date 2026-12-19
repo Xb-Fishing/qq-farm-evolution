@@ -611,7 +611,7 @@ const routineActions = [
         </details>
       </div>
 
-      <section v-if="draft.shineResearch !== undefined" class="automation-card" aria-label="闪耀托管">
+      <section v-if="draft.shineResearch !== undefined" data-shine-settings tabindex="-1" class="automation-card scroll-mt-24 focus-visible:outline-teal-600" aria-label="闪耀托管">
         <div class="automation-card-heading automation-market-heading">
           <strong class="inline-flex items-center gap-2"><span class="i-fas-star text-amber-500" /> 闪耀托管</strong>
           <BaseButton type="button" variant="secondary" @click="suggestShine">

@@ -115,6 +115,7 @@ function itemDto(item) {
     const id = positiveId(item.id, '物品');
     const config = require('../config/gameConfig');
     const numericId = Number(id);
+    if (id === '300001') return { id, count: decimal(item.count, '物品数量'), name: '闪耀礼包' };
     const special = shine.byCub(id);
     if (special) return { id, count: decimal(item.count, '物品数量'), name: '闪耀' + special.name + '幼崽' };
     const fallback = Number.isSafeInteger(numericId) ? config.getItemById(numericId) : null;

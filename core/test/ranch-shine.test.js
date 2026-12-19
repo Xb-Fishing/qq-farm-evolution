@@ -76,6 +76,8 @@ test('培育、放养、展示使用独立回执，保留 64 位装扮实例', a
   const state = result(await f.api.getState('shine'));
   assert.equal(state.shine.remaining.pine, 3);
   assert.deepEqual(state.shine.animals.map(x => x.tickets), [1080, 2712, 4068, 5640]);
+  assert.deepEqual(state.shine.animals[0].missing, []);
+  assert.equal(state.shine.gifts, '0');
   assert.equal(state.shine.display.available[0].uid, uid);
   for (const [action, input] of [['research', duck], ['place', { ranchId: '11', itemId: '67002', count: 1 }], ['displayShine', { uid }]]) {
     const quote = result(await f.api.prepare(action, input));
@@ -205,4 +207,15 @@ test('培育所只显示明确拒绝的错误码和限定原因，不泄露传�
   f.error.unknown = true;
   const next = result(await f.api.prepare('activateLab', { facilityId: '20' }));
   assert.equal(result(await f.api.execute(next.id)).outcome, 'unknown');
+});
+
+test('培育前逐项展示材料缺口，已有闪耀礼包只显示实际可用库存', async () => {
+  const f = setup();
+  Object.assign(f.bag, { 1007: 1000, 1008: 760, 300001: 2 });
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.animals[0].affordable, false);
+  assert.deepEqual(state.shine.animals[0].missing, [{ name: '松果', count: 240 }, { name: '金券', count: 80 }]);
+  assert.equal(state.shine.gifts, '2');
+  assert.equal(state.inventory.find(x => x.id === '300001').name, '闪耀礼包');
+  assert.equal(f.writes.length, 0);
 });

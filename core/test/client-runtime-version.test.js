@@ -49,12 +49,14 @@ test('real manager snapshot includes configured version bound to the account; no
 
 test('version rejection and platform-specific defaults are kept distinct', () => {
  const { configuredClientVersion, isVersionKickout } = require('../src/runtime/client-runtime-version');
- assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.1.14_20261210');
+ assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), '1.18.2.25_20261218');
  for (const platform of ['qq', 'wx']) {
-  assert.equal(configuredClientVersion(platform, { platform, clientVersion: '1.18.0.6_20261201' }), '1.18.1.14_20261210');
+  const expected = platform === 'wx' ? '1.18.2.25_20261218' : '1.18.2.24_20261218';
+  for (const previous of ['1.18.0.6_20261201', '1.18.1.14_20261210', '1.18.1.20_20261210'])
+   assert.equal(configuredClientVersion(platform, { platform, clientVersion: previous }), expected);
  }
  // 兼容旧版设置中保存的界面版本。
- assert.equal(configuredClientVersion('wx', {platform:'wx',clientVersion:'1.18.0.7'}), '1.18.1.14_20261210');
+ assert.equal(configuredClientVersion('wx', {platform:'wx',clientVersion:'1.18.0.7'}), '1.18.2.25_20261218');
  assert.equal(configuredClientVersion('qq', {platform:'wx',clientVersion:'1.18.0.7'}), platformVersion('qq'));
  assert.equal(isVersionKickout(10,''), true);
  assert.equal(isVersionKickout(undefined,'客户端版本过低，请升级到最新版本。'), true);
@@ -63,7 +65,7 @@ test('version rejection and platform-specific defaults are kept distinct', () =>
 
 test('QQ first login upgrades old installations and honors a newer QQ build across manager and physical host', async () => {
  const { configuredClientVersion } = require('../src/runtime/client-runtime-version');
- const current = '1.18.1.14_20261210';
+ const current = '1.18.2.24_20261218';
  const newer = '1.19.0.1_20300101';
  for (const saved of [null, { clientVersion: old }, { platform: 'qq', clientVersion: '1.17.0.4_20261117' },
    { platform: 'qq', clientVersion: '1.18.0.7' }, { platform: 'wx', clientVersion: newer }])

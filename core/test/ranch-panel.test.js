@@ -1866,3 +1866,31 @@ test('旧罐头设置在面板中只选择原桶并保留原有时长和库存�
   assert.deepEqual([...rule.canBucketIds], ['7004']);
   assert.deepEqual([rule.canOrganicReserveMinutes, rule.canOrganicRefillReserve], [17, 3]);
 });
+
+test('shine overview explains missing materials and recommends a coupon-free draft without operating the ranch', async () => {
+  const f = fixture({ shineCouponLimit: 9 });
+  await h.flush();
+  f.store.state = { ...state(), level: 26, shine: {
+    unlocked: true, gifts: '2', remaining: { pine: 2, pineTotal: 3, coupons: 3 },
+    animals: [{ animalId: '60002', itemId: '67002', name: '鸭', source: '1008', price: 1000, tickets: 1080,
+      affordable: false, missing: [{ count: '78', name: '松果' }, { count: '2', name: '金券' }] }],
+  } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text, /闪耀鸭幼崽/);
+  assert.match(text, /还差78松果、2金券/);
+  assert.match(text, /背包内的闪耀礼包×2/);
+  assert.ok(button(f.root, '配置闪耀托管'));
+  h.click(button(f.root, '使用不花点券的推荐设置'));
+  await h.flush();
+  assert.equal(f.posts.length, 0);
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  assert.deepEqual(f.posts.map(p => p.url), ['/api/ranch/automation']);
+  const { body } = f.posts[0];
+  for (const key of ['enabled', 'shineResearch', 'shineRaise', 'shineDisplay', 'harvest', 'produce'])
+    assert.equal(body[key], true, key);
+  assert.equal(body.shineCouponLimit, 0);
+  assert.ok(body.shinePineLimit > 0 && body.shineTicketLimit > 0);
+});

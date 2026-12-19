@@ -42,6 +42,7 @@ const schema = {
   bindConnection: true,
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
     day: '', spent: 0, progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] } }),
+  migrate: record => require('./pet-travel-migration').upgrade(record, foodCatalog),
   validate: r => guards.valid(r) && validPolicy(r.policy) && isInt(r.seq) && r.holds && !Array.isArray(r.holds)
     && history.valid(r.history) && (r.confirmedGold === undefined || isInt(r.confirmedGold, 0, r.spent))
     && (r.legacyGold === undefined || isInt(r.legacyGold, 0, r.spent - (r.confirmedGold ?? 0)))

@@ -108,9 +108,17 @@ function summarize(raw, level, now, balance) {
   const funds = id => BigInt(balance(raw.bag, id, now).available);
   const source = remaining?.pine ? '1008' : remaining?.coupons && remaining.couponPrice ? '1002' : null;
   const price = source === '1008' ? 1000 : remaining?.couponPrice;
-  const animals = breeds.map(row => ({ ...row, source, price: source ? price : null,
-    affordable: !!source && funds('1007') >= BigInt(row.tickets) && funds(source) >= BigInt(price) }));
-  return { unlocked: true, remaining, display, animals };
+  const tickets = funds('1007');
+  const materials = source ? funds(source) : 0n;
+  const animals = breeds.map(row => {
+    const missing = [];
+    if (source && materials < BigInt(price))
+      missing.push({ name: source === '1008' ? '松果' : '点券', count: Number(BigInt(price) - materials) });
+    if (source && tickets < BigInt(row.tickets))
+      missing.push({ name: '金券', count: Number(BigInt(row.tickets) - tickets) });
+    return { ...row, source, price: source ? price : null, missing, affordable: !!source && !missing.length };
+  });
+  return { unlocked: true, remaining, display, animals, gifts: balance(raw.bag, '300001', now).available };
 }
 
 // Replies can include account-specific text. Expose only a fixed category

@@ -41,6 +41,19 @@ function files(kind, owner, root) {
         throw unreadableJournal();
       }
     },
+    backup(original) {
+      const stamp = fingerprint(original);
+      if (fingerprint(this.read() || null) !== stamp) throw new Error('操作记录已变更，请刷新');
+      const copy = commerce.safeTarget(root, file + '.' + stamp.slice(0, 16) + '.bak');
+      try {
+        const stat = fs.lstatSync(copy);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024
+          || fingerprint(JSON.parse(fs.readFileSync(copy, 'utf8'))) !== stamp) throw new Error('原操作记录备份不一致');
+      } catch (failure) {
+        if (failure.code !== 'ENOENT') throw new Error('原操作记录备份不可用，已保留原记录');
+        commerce.writeCommerceRecord(copy, original);
+      }
+    },
     write(data) {
       try {
         commerce.safeTarget(root, file);
@@ -58,26 +71,38 @@ function createFeatureJournal(kind, deps = {}) {
   const ownership = deps.ownership || commerce.ownership;
   const now = deps.now || (() => require('../utils/utils').getServerTimeMs());
   const send = deps.rpc || ((...args) => require('./shop-travel-rpc').rpc(...args));
-  const open = (owner, initial, validate) => {
+  const open = (owner, initial, validate, migrate) => {
     const io = files(kind, owner.account, deps.dir || getDataDir());
     const stored = io.read();
     const record = stored === undefined ? {
       version: 1, owner: owner.account, revision: 0, ...initial(),
     } : stored;
-    if (record?.version !== 1 || record.owner !== owner.account || !isInt(record.revision)
-      || !validate(record)) throw Object.assign(new Error('账号操作记录格式错误，已停止自动操作'), { code: 'FEATURE_JOURNAL_INVALID' });
-    return { record, save: () => io.write(record) };
+    const fail = () => { throw Object.assign(new Error('账号操作记录格式错误，已停止自动操作'), { code: 'FEATURE_JOURNAL_INVALID' }); };
+    if (record?.version !== 1 || record.owner !== owner.account || !isInt(record.revision)) fail();
+    if (validate(record)) return { record, save: () => io.write(record) };
+    // Only an account's own known-format journal can be migrated. Keep the
+    // original until the replacement has passed the same strict validation.
+    if (!stored || !migrate || !isInt(record.revision + 1)) fail();
+    const repaired = migrate(structuredClone(record));
+    if (!repaired || repaired.version !== record.version || repaired.owner !== record.owner
+      || repaired.revision !== record.revision || !validate(repaired)) fail();
+    repaired.revision++;
+    return { record: repaired, save: () => io.write(repaired), migrate: () => {
+      io.backup(stored);
+      io.write(repaired);
+    } };
   };
 
-  return function run({ initial, validate, active, bindConnection }, task, current) {
+  return function run({ initial, validate, active, bindConnection, migrate }, task, current) {
     const owner = ownership();
     const assertCurrent = () => {
       if (!owner.valid() || (current && !current())) throw Object.assign(new Error('账号连接或运行状态变化，请刷新'), { code: 'COMMERCE_OWNER' });
     };
-    const context = open(owner, initial, validate);
+    const context = open(owner, initial, validate, migrate);
     if (current && !active(context.record)) return Promise.resolve(null);
     return commerce.exclusive(async () => {
       assertCurrent();
+      context.migrate?.();
       const { record, save } = context;
       const session = bindConnection ? connectionKey(owner) : [];
       const readScope = bindConnection ? fingerprint(session) : undefined;

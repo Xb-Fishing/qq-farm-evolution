@@ -609,7 +609,12 @@ test('每次扫码先注册独立会话，完成后主动关闭，断线、超�
   assert.equal(ids.size, 2);
 });
 
-test('微信扫码从取码到授权回调使用同一注册会话，微信 cookie 不会交给应用宝', async () => {
+test('游戏版本切换不修改微信扫码链接或回调，注册会话与 Cookie 保持隔离', async t => {
+  const runtime = require('../src/config/config');
+  const { platformVersion } = require('../src/runtime/client-runtime-version');
+  const original = { ...runtime.CONFIG };
+  t.after(() => Object.assign(runtime.CONFIG, original));
+  runtime.updateRuntimeConfig({ platform: 'wx', clientVersion: '1.18.1.14_20261210' });
   const guid = 'b'.repeat(32);
   const phases = [];
   const svc = new (load('services/wx-login/service.js', {
@@ -617,11 +622,32 @@ test('微信扫码从取码到授权回调使用同一注册会话，微信 cook
   }, { fetch: async (url, { headers }) => {
     const { pathname, searchParams } = new URL(url);
     phases.push(pathname);
+    const address = new URL(url);
+    assert.equal(address.protocol, 'https:');
+    assert.ok(!address.href.includes(runtime.CONFIG.clientVersion));
     if (pathname === '/connect/qrconnect') {
+      assert.equal(address.hostname, 'open.weixin.qq.com');
+      const callback = new URL(searchParams.get('redirect_uri'));
+      assert.equal(callback.protocol, 'https:');
+      assert.equal(callback.hostname, 'yybadaccess.3g.qq.com');
+      assert.equal(callback.port, '');
+      assert.equal(callback.username + callback.password + callback.hash, '');
+      assert.equal(callback.pathname, '/pc_yyb/pcyyb_oauth');
+      assert.deepEqual([...callback.searchParams], [['login_type', 'WX']]);
+      assert.equal(searchParams.get('response_type'), 'code');
+      assert.equal(searchParams.get('scope'), 'snsapi_login,snsapi_runtime_pcsdk');
       assert.equal(searchParams.get('state'), guid);
       return reply('/connect/qrcode/fixture-image', 200, ['wx=private-cookie']);
     }
-    if (pathname === '/connect/qrcode/fixture-image') return reply('image');
+    if (pathname === '/connect/qrcode/fixture-image') {
+      assert.equal(address.hostname, 'open.weixin.qq.com');
+      assert.equal(address.search, '');
+      return reply('image');
+    }
+    if (pathname === '/connect/l/qrconnect') {
+      assert.equal(address.hostname, 'long.open.weixin.qq.com');
+      assert.equal(searchParams.get('uuid'), 'fixture-image');
+    }
     if (pathname === '/connect/l/qrconnect') return new Response('window.wx_errcode=405;window.wx_code="fixture";');
     if (pathname.endsWith('/pcyyb_oauth')) {
       assert.equal(headers.get('Cookie'), `guid=${guid}`);
@@ -636,7 +662,9 @@ test('微信扫码从取码到授权回调使用同一注册会话，微信 cook
     return reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['fixture-buffer'] } } } });
   } }).WxLoginService)();
   const { session } = await svc.createQrSession();
+  runtime.updateRuntimeConfig({ clientVersion: platformVersion('wx') });
   assert.equal(await svc.poll(session), 'authorized');
+  runtime.updateRuntimeConfig({ platform: 'qq', clientVersion: platformVersion('qq') });
   assert.equal((await svc.confirm(session)).openid, 'fresh');
   assert.equal(await svc.poll(session), 'authorized');
   assert.equal(session.oauthCode, undefined);
