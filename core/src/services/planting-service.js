@@ -1290,7 +1290,35 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = [], option
       if (plum && !getBagSeedSkip(accountId).map(Number).includes(plum.seed)
         && !(restricted && ordinary.priority.map(Number).includes(plum.seed))) {
         ordinary.bagSeeds ??= await getBagSeeds();
-        const stock = ordinary.bagSeeds.find(row => Number(row.seedId) === plum.seed && Number(row.plantSize) === 1);
+        const findStock = () => ordinary.bagSeeds.find(row => Number(row.seedId) === plum.seed && Number(row.plantSize) === 1);
+        let stock = findStock();
+        if (!stock && options.allowEventPurchase === true && options.automatic === true
+            && !options.bagOnly && !options.ownQuietPriority && plum.replenish) {
+          const store = require('../models/store');
+          const fieldReady = () => !!accountId && getCurrentAccountId() === accountId
+            && !ownQuietPriority.isActive() && store.getPauseRemainMs(accountId) === 0
+            && ['farm', 'harvest', 'plant'].every(key => store.isAutomationOn(key, accountId))
+            && !getBagSeedSkip(accountId).map(Number).includes(plum.seed)
+            && !(getBagSeedLandRule?.(accountId)?.enabled && getBagSeedPriority(accountId).map(Number).includes(plum.seed));
+          const emptyField = async () => {
+            const fresh = (await require('./farm-api').getAllLands())?.lands;
+            if (!Array.isArray(fresh)) return false;
+            const map = buildLandMap(fresh);
+            if (map.size !== fresh.length) return false;
+            return normalEmptyLands.every(id => {
+              const land = map.get(Number(id));
+              return land?.unlocked === true && !land.plant && !toNum(land.master_land_id)
+                && !getDisplayLandContext(land, map).occupiedByMaster;
+            });
+          };
+          if (await plum.replenish(fieldReady, emptyField)) {
+            if (!fieldReady() || !plum.ready()) return result;
+            ordinary.bagSeeds = await getBagSeeds();
+            stock = findStock();
+            if (!stock || !Number.isSafeInteger(Number(stock.count)) || Number(stock.count) < 12
+                || !fieldReady() || !plum.ready()) return result;
+          }
+        }
         ordinary.bagSeeds = ordinary.bagSeeds.filter(row => Number(row.seedId) !== plum.seed);
         excludedSeeds.add(plum.seed);
         if (stock && Number.isSafeInteger(Number(stock.count)) && Number(stock.count) > 0 && plum.ready()) {

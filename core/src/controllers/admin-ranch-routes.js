@@ -9,6 +9,24 @@ const TRANSIENT_READ_CODES = new Set(['RANCH_FARM_PRIORITY', 'RANCH_BUDGET_BUSY'
   'RANCH_FARM_BUSY', 'RANCH_SCENE_RECOVERING']);
 const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
+// A stage boundary expires only the affected read. It never grants a harvest,
+// starts production or turns a partial message into an eligible animal.
+function nextShineChange(data) {
+  const now = data?.serverTime;
+  if (!data?.shine?.unlocked || !Number.isSafeInteger(now) || now <= 0 || !Array.isArray(data.animals)) return 0;
+  let next = Infinity;
+  for (const animal of data.animals) {
+    if ((!animal?.shineCubId && animal?.mutation?.mutation_type !== 2)
+      || animal.canHarvest || animal.canProduce || animal.grassBlocked) continue;
+    for (const deadline of [animal.infantReadyAtMs, animal.growReadyAtMs, animal.deliveringUntilMs,
+      animal.produceReadyAtMs, animal.matureReadyAtMs]) {
+      const at = Number(deadline);
+      if (Number.isSafeInteger(at) && at > now && at - now <= 7 * 86400000) next = Math.min(next, at);
+    }
+  }
+  return Number.isFinite(next) ? next : 0;
+}
+
 function registerAdminRanchRoutes(context) {
   const { app, provider, activityReader, sendProviderError } = context;
   const readScopes = new Map();
@@ -114,10 +132,15 @@ function registerAdminRanchRoutes(context) {
     if (entry?.scope !== scope || entry.revision !== revision) {
       clearScope(id, entry);
       if (!scope) return unavailable(res);
-      entry = { scope, revision };
+      entry = { scope, revision, shineWindows: new Map() };
       readScopes.set(id, entry);
     }
     const key = stateKey(id, scope, view, shop);
+    const window = view === 'shine' && entry.shineWindows.get(shop);
+    if (window && (Date.now() >= window.until || Date.now() < window.receivedAt)) {
+      entry.shineWindows.delete(shop);
+      activityReader.clear(key);
+    }
     const giftDay = ['overview', 'mallGift'].includes(view) ? ranchDay(Date.now()) : null;
     if (giftDay && entry.mallGiftDay !== giftDay) {
       for (const giftView of ['overview', 'mallGift']) {
@@ -156,6 +179,23 @@ function registerAdminRanchRoutes(context) {
         ? result.value.data?.sceneRecoveryRequired : result.value?.sceneRecoveryRequired;
       if (recoveryRequired === true) activityReader.clear(key);
       const data = result.value?.data;
+      if (view === 'shine' && result.value?.ok === true && !recoveryRequired) {
+        const at = nextShineChange(data);
+        if (at) {
+          // Base the countdown on elapsed server time even on a cached read.
+          // Do not mutate a shared snapshot or restart its clock on a cache hit.
+          let timer = entry.shineWindows.get(shop);
+          if (!timer || timer.serverTime !== data.serverTime || timer.at !== at) {
+            const receivedAt = Date.now();
+            timer = { serverTime: data.serverTime, at, receivedAt, until: receivedAt + (at - data.serverTime) };
+            entry.shineWindows.set(shop, timer);
+          }
+          const nextChange = { at, remainingMs: Math.max(0, timer.until - Date.now()) };
+          return respond(res, { ...result.value, upstreamCached: result.upstreamCached,
+            data: { ...data, shine: { ...data.shine, nextChange } } });
+        }
+        entry.shineWindows.delete(shop);
+      }
       if (giftDay && data?.mallGift && provider.getStatus(id)?.ranchClaimedGiftDay === giftDay) {
         // An automatic claim can complete while the 60-second shop listing is cached.
         return respond(res, { ...result.value, upstreamCached: result.upstreamCached,

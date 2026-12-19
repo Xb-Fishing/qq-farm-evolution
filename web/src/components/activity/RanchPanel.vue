@@ -283,6 +283,45 @@ async function openFacility(task: any) {
 }
 const animals = computed(() => ranch.state?.animals || [])
 const shine = computed(() => ranch.state?.shine)
+const refreshAtBoundary = ref(false)
+let lastBoundary = 0
+watch(() => props.accountId, () => { lastBoundary = 0 }, { flush: 'sync' })
+watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId] as const, ([id, state, view, shop], _, onCleanup) => {
+  refreshAtBoundary.value = false
+  const next = state?.shine?.nextChange
+  if (!id || view !== 'shine' || !next || !Number.isSafeInteger(next.at) || next.at <= state.serverTime
+    || !Number.isSafeInteger(next.remainingMs) || next.remainingMs < 0 || next.remainingMs > 7 * 86400000
+    || lastBoundary === next.at)
+    return
+  const generation = viewGeneration
+  refreshAtBoundary.value = true
+  let due = false
+  const check = () => {
+    if (!due || generation !== viewGeneration || props.accountId !== id || ranch.accountId !== id || ranch.state !== state
+      || ranch.view !== view || ranch.shopId !== shop || ranch.blocked || ranch.quote || ranch.savingAutomation
+      || ranch.closingQuotes || ranch.error
+      || selectedBusy.value || (typeof document !== 'undefined' && document.hidden))
+      return
+    due = false
+    lastBoundary = next.at
+    refreshAtBoundary.value = false
+    // A single visible read, without the manual retry loop or any game write.
+    void ranch.refresh(view, shop)
+  }
+  const timer = setTimeout(() => {
+    due = true
+    check()
+  }, next.remainingMs + 2000)
+  const stop = watch(() => [ranch.blocked, ranch.quote, ranch.savingAutomation, selectedBusy.value, ranch.closingQuotes, ranch.error], check)
+  if (typeof document !== 'undefined')
+    document.addEventListener?.('visibilitychange', check)
+  onCleanup(() => {
+    clearTimeout(timer)
+    stop()
+    if (typeof document !== 'undefined')
+      document.removeEventListener?.('visibilitychange', check)
+  })
+}, { immediate: true })
 const automationRoot = ref<HTMLElement | null>(null)
 async function openShineSettings() {
   const group = automationRoot.value?.querySelector('details')
@@ -767,6 +806,10 @@ defineExpose({ refresh })
             <div>窝舍空位<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.room }}</strong></div>
           </div>
           <p class="mt-3 border-t border-teal-600/15 pt-3 text-sm leading-relaxed">{{ shineAdvice }}</p>
+          <p v-if="refreshAtBoundary" class="mt-2 inline-flex items-center gap-1.5 text-xs text-teal-800 dark:text-teal-200">
+            <span aria-hidden="true" class="i-carbon-time" />
+            成长和生产到点自动刷新，确认操作时暂停
+          </p>
           <ul v-if="shineStock.raised.length" class="mt-2 space-y-1.5">
             <li v-for="animal in shineStock.raised" :key="animal.ranchId + '-' + animal.id" class="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-white/75 px-2.5 py-2 text-xs dark:bg-slate-900/55">
               <span class="inline-flex items-center gap-1 font-semibold"><span class="i-carbon-star-filled text-amber-500" />{{ animal.name }}</span>

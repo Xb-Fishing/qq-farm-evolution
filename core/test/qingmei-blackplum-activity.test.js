@@ -980,3 +980,67 @@ test('单独清除已停用的酿造用量设置，保留本期累计，不恢�
   await step();
   assert.deepEqual(f.starts, [[['9007199254740999', 10]]]);
 });
+
+test('仅独立补给设置可授权购买，关闭领种撤销补给，推荐设置与旧面板不能恢复', async t => {
+  const f = await fixture(t);
+  const stock = { currencyId: 1002, goodsId: 10007, limit: 60, price: 60, seeds: 12 };
+  const request = { seedSupply: stock, authorizeSeedPurchase: true };
+  const original = await panel();
+  assert.equal(original.seedSupply.currencyId, 0);
+  const input = { stamp: original.stamp, confirm: true, ...request, policy: { revision: 0 } };
+  assert.throws(() => qingmei.setQingmeiPolicy(input));
+  const policy = { revision: 0, plant: true, claim: true };
+  assert.throws(() => qingmei.setQingmeiPolicy({ ...input, policy, plant: true }));
+  const latest = original;
+  qingmei.setQingmeiPolicy({ stamp: latest.stamp, confirm: true, plant: true, policy: { ...policy, revision: latest.policy.revision } });
+  const free = await panel();
+  assert.equal(free.seedSupply.currencyId, 0);
+  const paid = { stamp: free.stamp, confirm: true, ...request, policy: { revision: free.policy.revision } };
+  assert.throws(() => qingmei.setQingmeiPolicy({ ...paid, authorizeSeedPurchase: false }));
+  qingmei.setQingmeiPolicy(paid);
+  const next = await panel();
+  assert.equal(next.seedSupply.currencyId, 1002);
+  assert.equal(next.seedSupply.limit, 60);
+  assert.deepEqual(f.writes, []);
+  qingmei.setQingmeiPolicy({ stamp: next.stamp, confirm: true, policy: { revision: next.policy.revision, claim: false } });
+  assert.equal((await panel()).seedSupply.currencyId, 0);
+  assert.throws(() => qingmei.setQingmeiPolicy(paid));
+});
+
+test('补给锁绑定同一账号、同一天和托管修订，实际子活动须是本期已领 24 粒', async t => {
+  const f = await fixture(t);
+  const policy = { revision: 1, plant: true, claim: true };
+  const supply = require('../src/services/black-plum-supply');
+  const journal = { policy };
+  supply.configure(journal, { seedSupply: { currencyId: 1004, goodsId: 10008, limit: 60, price: 60, seeds: 12 },
+    policy: { revision: 1 }, authorizeSeedPurchase: true }, policy, f.now);
+  f.writeJournal(journal);
+  let calls = 0;
+  t.mock.method(supply, 'replenish', async ctx => {
+    calls++;
+    assert.equal(ctx.ready(), true);
+    assert.equal(await ctx.grantClaimed(), false);
+    f.claimed = true;
+    f.grant.item.count = 12;
+    assert.equal(await ctx.grantClaimed(), false);
+    f.grant.item.count = 24;
+    assert.equal(await ctx.grantClaimed(), true);
+    const next = await f.input();
+    assert.throws(() => qingmei.setQingmeiPolicy({ ...next, policy: { revision: 1, plant: false } }));
+    f.gid = '43';
+    assert.equal(ctx.ready(), false);
+    f.gid = '42';
+    return false;
+  });
+  const pass = qingmei.plantingDecision();
+  await pass.replenish(() => false, async () => true);
+  assert.equal(calls, 0);
+  await pass.replenish(() => true, async () => true);
+  await pass.replenish(() => true, async () => true);
+  assert.equal(calls, 1);
+  f.writeJournal({ ...journal, policy: { ...policy, revision: 2 } });
+  assert.equal(pass.ready(), false);
+  f.now += 86400;
+  assert.equal(pass.ready(), false);
+  assert.deepEqual(f.writes, []);
+});

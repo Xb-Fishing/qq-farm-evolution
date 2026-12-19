@@ -20,6 +20,7 @@ export const useRanchStore = defineStore('ranch', () => {
   const preparing = ref(false)
   const operating = ref(false)
   const acknowledging = ref(false)
+  const closingQuotes = ref(0)
   const error = ref('')
   const errorCode = ref('')
   const quote = ref<any>(null)
@@ -80,6 +81,7 @@ export const useRanchStore = defineStore('ranch', () => {
   function cancel() {
     void closeQuote()
     generation++
+    closingQuotes.value = 0
     friendDetailFlight = undefined
     optionsSequence++
     reads.clear()
@@ -653,6 +655,7 @@ export const useRanchStore = defineStore('ranch', () => {
     const session = sessionKey()
     const sequence = ++confirmationSequence
     const previousResult = result.value
+    closingQuotes.value++
     clearQuote()
     preparing.value = false
     try {
@@ -667,6 +670,10 @@ export const useRanchStore = defineStore('ranch', () => {
       }
       return false
     }
+    finally {
+      if (generation === token)
+        closingQuotes.value--
+    }
   }
-  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, refreshAutomaticReceipt, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
+  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, closingQuotes, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, refreshAutomaticReceipt, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
 })

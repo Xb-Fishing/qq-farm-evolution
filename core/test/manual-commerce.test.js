@@ -7,7 +7,7 @@ assert.equal(path.dirname(prefix), fs.realpathSync(os.tmpdir()));
 const temporary = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = temporary;
 const proto = require('../src/utils/proto');
 const config = require('../src/config/gameConfig');
-const sources = ['manual-commerce.js', 'mall.js', 'farm-api.js', 'warehouse.js', 'commerce-ledger.js', 'bag-sale.js', 'dog-feeding.js', 'bag-reader.js', 'mall-orders.js'].map(name => path.resolve(__dirname, '../src/services', name));
+const sources = ['manual-commerce.js', 'mall.js', 'farm-api.js', 'warehouse.js', 'commerce-ledger.js', 'bag-sale.js', 'dog-feeding.js', 'bag-reader.js', 'mall-orders.js', 'black-plum-supply.js'].map(name => path.resolve(__dirname, '../src/services', name));
 const before = sources.map(file => [file, fs.readFileSync(file), fs.statSync(file).mode]);
 // Keep routine commerce fixtures outside the last 30 seconds of the Beijing day.
 // Each isolated VM gets its own clock, without freezing the runner or other tests.
@@ -85,7 +85,8 @@ function fixture(now = commerceTime) {
   const mallRequest = () => ({ goodsId: state.goods.goods_id, count: '2', quoteFingerprint: mall.buildMallGoodsPanelEntry(proto.types.MallGoods.decode(proto.types.MallGoods.encode(proto.types.MallGoods.create(state.goods)).finish()), 0).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const shopRequest = () => ({ shopKind: 'seed', goodsId: '7', count: '2', quoteFingerprint: manual.shopPanelFields(state.shopGoods, 'seed', 1).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const saleRequest = () => ({ items: [{ id: 40001, uid: '9007199254740993', count: '3' }], quotes: { 40001: manual.quoteFingerprint(manual.bagItemQuote(40001, state.bag)) }, operationId: 'synthetic_operation_12345', explicitBatch: true });
-  return { reader: scoped["./bag-reader"], reload: loadCommerce, state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
+  const supply = () => evaluate(sources[9], scoped, env, bridge);
+  return { supply, reader: scoped["./bag-reader"], reload: loadCommerce, state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
 }
 test.before(async () => { await proto.loadProto(); });
 test.after(() => {
@@ -806,4 +807,184 @@ test('发疯大葱特惠独立按周限购，不混入种子，不因读取而�
   f.state.featured = [f.state.goods];
   await f.manual.guardedMallPurchase(request);
   assert.equal(f.writes().length, 1);
+});
+
+function plumSupply(currencyId = 1002) {
+  const f = fixture();
+  const supply = f.supply();
+  const p = supply.view({}, commerceTime / 1000).packs.find(x => x.currencyId === currencyId);
+  f.state.featured = [plumBundle(10007), plumBundle(10008)];
+  const request = { policy: { revision: 1 }, seedSupply: {
+    goodsId: p.goodsId, currencyId, price: 60, seeds: 12, limit: 120,
+  }, authorizeSeedPurchase: true };
+  const policy = { revision: 1, claim: true, plant: true };
+  const journal = {};
+  let saved = null;
+  const context = {
+    journal, now: () => commerceTime / 1000, ready: () => true,
+    grantClaimed: async () => true, emptyField: async () => true,
+    persist: () => { saved = structuredClone(journal); },
+  };
+  const enable = () => supply.configure(journal, request, policy, context.now());
+  return { ...f, reloadSupply: f.supply, supply, request, policy, journal, enable, context, saved: () => saved };
+}
+
+test('缺种补给必须单独授权，校验每份价格、种子数、币种、上限和本期时间', async () => {
+  const f = plumSupply();
+  assert.equal(await f.supply.replenish(f.context), false);
+  assert.equal(f.state.sends.length, 0);
+  for (const override of [{ goodsId: 10008 }, { currencyId: '1002' }, { price: 59 }, { seeds: 13 },
+    { limit: '60' }, { limit: 0 }, { limit: 61 }, { limit: 480 }, { currencyId: 1004, goodsId: 10008, limit: 420 }]) {
+    assert.throws(() => f.supply.configure({}, { ...f.request, seedSupply: { ...f.request.seedSupply, ...override } },
+      f.policy, f.context.now()));
+  }
+  for (const override of [{ authorizeSeedPurchase: 1 }, { clearLimits: true }, { policy: { revision: 1, claim: true } }])
+    assert.throws(() => f.supply.configure({}, { ...f.request, ...override }, f.policy, f.context.now()));
+  for (const key of ['claim', 'plant'])
+    assert.throws(() => f.supply.configure({}, f.request, { ...f.policy, [key]: false }, f.context.now()));
+  for (const time of [1797573599, 1798127980, 1798128000, 1797695995])
+    assert.throws(() => f.supply.configure({}, f.request, f.policy, time));
+  f.enable();
+  f.supply.configure(f.journal, { policy: {} }, { ...f.policy, plant: false }, f.context.now());
+  assert.equal(f.journal.seedSupply.currencyId, 0);
+  assert.equal(f.writes().length, 0);
+});
+
+test('免费发种未领、无空地、背包有种或无法确认库存时，既不查价也不下单', async () => {
+  for (const reason of ['grant', 'occupied', 'unknown', 'locked', 'bad', 'paused', 'poor', 'unknownWallet', 'walletConflict']) {
+    const f = plumSupply();
+    f.enable();
+    if (reason === 'grant') f.context.grantClaimed = async () => false;
+    if (reason === 'occupied') f.context.emptyField = async () => false;
+    if (reason === 'unknown') f.state.bag = [];
+    if (reason === 'locked') f.state.bag.push({ id: '20017', count: '2', is_locked: true });
+    if (reason === 'bad') f.state.bag.push({ id: '0', count: '2' });
+    if (reason === 'paused') f.context.ready = () => false;
+    if (reason === 'poor') f.state.wallet.coupon = '59';
+    if (reason === 'unknownWallet') delete f.state.wallet.coupon;
+    if (reason === 'walletConflict') f.state.bag.push({ id: '1002', count: '10' });
+    assert.equal(await f.supply.replenish(f.context), false, reason);
+    assert.equal(f.state.sends.some(x => x.method !== 'Bag'), false, reason);
+  }
+});
+
+test('缺种仅从特惠按选定币种买一份，跨币种同日合计一份，重启和开关不清零本期累计', async () => {
+  const f = plumSupply();
+  f.enable();
+  const buy = () => f.supply.replenish(f.context);
+  assert.equal(await buy(), true);
+  assert.equal(f.writes().length, 1);
+  const sent = proto.types.PurchaseRequest.decode(f.writes()[0].body);
+  assert.equal(sent.goods_id, 10007);
+  assert.equal(sent.count, 1);
+  const quote = f.state.sends.find(x => x.method === 'GetMallListBySlotType');
+  assert.equal(proto.types.GetMallListBySlotTypeRequest.decode(quote.body).slot_type, 5);
+  assert.equal(f.saved().seedSupply.spent[1002], 60);
+  assert.equal(f.saved().seedSupply.pending, undefined);
+  const publicView = f.supply.view(f.journal, f.context.now());
+  assert.equal(publicView.purchasedToday, true);
+  assert.equal(publicView.packs[0].spent, 60);
+  f.supply.configure(f.journal, { policy: {}, seedSupply: { currencyId: 0 } }, f.policy, f.context.now());
+  f.enable();
+  assert.equal(await buy(), false);
+  f.request.seedSupply = { ...f.request.seedSupply, currencyId: 1004, goodsId: 10008 };
+  f.enable();
+  assert.equal(await buy(), false);
+  f.context.now = () => commerceTime / 1000 + 86400;
+  assert.equal(await buy(), true);
+  assert.equal(proto.types.PurchaseRequest.decode(f.writes()[1].body).goods_id, 10008);
+  f.context.now = () => commerceTime / 1000 + 2 * 86400;
+  assert.equal(await buy(), true);
+  f.context.now = () => commerceTime / 1000 + 3 * 86400;
+  assert.equal(await buy(), false);
+  assert.equal(f.saved().seedSupply.spent[1004], 120);
+  assert.equal(f.saved().seedSupply.spent[1002], 60);
+  assert.equal(f.writes().length, 3);
+});
+
+test('自动补给遇到账户切换、预算改变、限购、重复商品、错误报价或发货数量变化均停止', async () => {
+  for (const reason of ['account', 'pause', 'different', 'limit', 'duplicate', 'closed', 'missing', 'wrongItem', 'wrongZone']) {
+    const f = plumSupply(1004);
+    f.enable();
+    const offer = f.state.featured[1];
+    if (reason === 'account') f.context.emptyField = async () => { f.state.epoch++; return true; };
+    if (reason === 'pause') {
+      f.context.ready = () => !f.state.paused;
+      f.context.grantClaimed = async () => { f.state.paused = true; return true; };
+    }
+    if (reason === 'different') offer.price = itemBytes(1002, 60);
+    if (reason === 'limit') f.state.featured[1] = plumBundle(10008, 6);
+    if (reason === 'duplicate') f.state.featured.push(offer);
+    if (reason === 'closed') offer.end_time--;
+    if (reason === 'missing') f.state.featured = [];
+    if (reason === 'wrongItem') offer.item_ids = [itemBytes(20017, 11)];
+    if (reason === 'wrongZone') { f.state.list = f.state.featured; f.state.featured = []; }
+    assert.equal(await f.supply.replenish(f.context), false, reason);
+    assert.equal(f.writes().length, 0);
+  }
+});
+
+test('订单异常不重发，异常记录不视作零花费，缺失活动写回只凭相同订单回执恢复', async () => {
+  for (const cause of ['empty', 'timeout', 'ambiguous', 'wrongDelivery', 'crash', 'unsent']) {
+    const f = plumSupply();
+    f.enable();
+    if (cause === 'empty') f.state.badReply = true;
+    if (cause === 'timeout') f.state.error = new Error('timeout');
+    if (cause === 'ambiguous') f.state.error = Object.assign(new Error('ambiguous'), { isLocalRequestRejection: true });
+    if (cause === 'wrongDelivery') f.state.reply = r => ({ ...r, reward_items: [itemBytes(20017, 1)] });
+    if (cause === 'unsent') f.state.error = Object.assign(new Error('budget'), { isGovernedRejection: true, governedReason: 'budget_total' });
+    if (cause === 'crash') {
+      const save = f.context.persist;
+      f.context.persist = () => { if (f.saved()) throw new Error('stop after receipt'); save(); };
+    }
+    await assert.rejects(f.supply.replenish(f.context));
+    const next = f.saved();
+    if (cause === 'unsent') {
+      assert.equal(next.seedSupply.pending, undefined);
+      continue;
+    }
+    assert.ok(next.seedSupply.pending);
+    const reload = f.reloadSupply();
+    const mismatch = structuredClone(next);
+    mismatch.seedSupply.pending.digest = 'a'.repeat(64);
+    assert.equal(reload.reconcile(mismatch), false);
+    assert.equal(reload.reconcile(next), cause === 'crash');
+    assert.equal(next.seedSupply.spent[1002], cause === 'crash' ? 60 : 0);
+    assert.equal(await reload.replenish({ ...f.context, journal: next }), false);
+    assert.equal(f.writes().length, 1);
+    next.seedSupply.spent[1002] = -60;
+    assert.equal(reload.view(next, f.context.now()).blocked, true);
+    assert.throws(() => reload.configure(next, f.request, f.policy, f.context.now()));
+  }
+});
+
+test('补给与手动订单共享互斥，声明落盘失败和相同拒单均不重复购买', async () => {
+  const f = plumSupply();
+  f.enable();
+  f.state.bag.push({ id: '20017', count: '0' });
+  let start, release;
+  const reading = new Promise(resolve => { start = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  f.context.emptyField = async () => { start(); await held; return true; };
+  const first = f.supply.replenish(f.context);
+  await reading;
+  assert.equal(await f.supply.replenish(f.context), false);
+  await assert.rejects(f.manual.guardedMallPurchase(f.mallRequest()), { code: 'COMMERCE_BUSY' });
+  f.state.error = Object.assign(new Error('synthetic rejection'), { isServerBusinessError: true, serverErrorCode: 1000019 });
+  release();
+  await assert.rejects(first, { code: 'COMMERCE_REJECTED' });
+  assert.equal(f.saved().seedSupply.pending, undefined);
+  assert.equal(await f.supply.replenish(f.context), false);
+  assert.equal(f.writes().length, 1);
+  const g = plumSupply();
+  g.enable();
+  g.state.failWrite = true;
+  await assert.rejects(g.supply.replenish(g.context), { code: 'COMMERCE_PERSIST' });
+  assert.equal(g.saved().seedSupply.pending, undefined);
+  assert.equal(g.writes().length, 0);
+  const h = plumSupply();
+  h.enable();
+  h.context.persist = () => { throw new Error('activity persistence'); };
+  await assert.rejects(h.supply.replenish(h.context), /activity persistence/);
+  assert.equal(h.writes().length, 0);
 });

@@ -38,6 +38,7 @@ const { randomUUID } = require('node:crypto');
 const network = require('../utils/network');
 const clock = require('../utils/utils');
 const bag = require('./bag-reader');
+const supply = require('./black-plum-supply');
 const { getDataFile } = require('../config/runtime-paths');
 const { createActivityReadCache } = require('../controllers/activity-read-cache');
 const { writeJsonFileAtomic } = require('./json-db');
@@ -54,6 +55,7 @@ let panelSlot;
 let writing = false;
 let generation = 0;
 let nextCheck = Date.now() + 4000;
+let lastSupplyCheck = null;
 
 function policyOf(journal) {
   const saved = journal.policy;
@@ -110,6 +112,7 @@ function setQingmeiPolicy(input) {
   if ((next.plant && !old.plant && input.plant !== true) || (expands && input.useStock !== true)
       || (next.share && !old.share && input.share !== true))
     throw new Error('请单独确认播种、酿造和分享出售的授权');
+  supply.configure(journal, input, next, clock.getServerTimeSec());
   journal.policy = next;
   writeJsonFileAtomic(ctx.file, journal);
   generation++;
@@ -122,7 +125,8 @@ function setQingmeiPolicy(input) {
 function plantingDecision() {
   if (!active() || !network.isConnected?.() || !/^[1-9]\d*$/.test(String(network.getUserState?.()?.gid))) return null;
   const ctx = session();
-  const saved = policyOf(readJournal(ctx));
+  const start = readJournal(ctx);
+  const saved = policyOf(start);
   if (!saved.plant) return null;
   const config = require('../config/gameConfig');
   const plant = config.getPlantBySeedId(QINGMEI_SEED_ITEM_ID);
@@ -135,7 +139,41 @@ function plantingDecision() {
         && clock.getServerTimeSec() + Number(duration) + 300 < QINGMEI_ACTIVITY_END_SEC;
     } catch { return false; }
   };
-  return { seed: QINGMEI_SEED_ITEM_ID, expectedPlant: Number(plant?.id), ready };
+  const plan = { seed: QINGMEI_SEED_ITEM_ID, expectedPlant: Number(plant?.id), ready };
+  if (!saved.claim || !supply.eligible(start.seedSupply, clock.getServerTimeSec())) return plan;
+  const replenish = async (fieldReady, emptyField) => {
+    const now = () => clock.getServerTimeSec();
+    if (writing || !ready() || !fieldReady()) return false;
+    const journal = readJournal(ctx);
+    if (!supply.eligible(journal.seedSupply, now()) || journal.brew
+        || (journal.claimDay === ctx.day && journal.claimedDay !== ctx.day)
+        || (journal.lastResult?.action === 'claimSeed' && Date.now() < journal.lastResult.at + 60000)) return false;
+    if (lastSupplyCheck?.gid === ctx.gid && lastSupplyCheck.socket === ctx.socket
+        && lastSupplyCheck.revision === saved.revision && lastSupplyCheck.day === ctx.day
+        && Date.now() < lastSupplyCheck.until) return false;
+    lastSupplyCheck = { gid: ctx.gid, socket: ctx.socket, day: ctx.day, revision: saved.revision, until: Date.now() + 300000 };
+    const original = JSON.stringify(journal.seedSupply);
+    writing = true;
+    try {
+      return await supply.replenish({ journal, now, emptyField,
+        ready: () => ready() && fieldReady() && JSON.stringify(readJournal(ctx).seedSupply) === original,
+        grantClaimed: async () => {
+          const daily = await readDailyGrant(ctx);
+          return expectedGrant(daily) && daily.claimed === true;
+        },
+        persist: () => {
+          // Another activity read may have reconciled the independent brewing receipt.
+          const latest = readJournal(ctx);
+          latest.seedSupply = journal.seedSupply;
+          writeJsonFileAtomic(ctx.file, latest);
+          generation++;
+          previews.clear();
+          invalidatePanelRead();
+        },
+      });
+    } finally { writing = false; }
+  };
+  return { ...plan, replenish };
 }
 
 function chooseNext(state) {
@@ -316,6 +354,11 @@ async function read(ctx, slot) {
   else check(ctx);
   if (startedAt !== generation) throw new Error('活动记录已变化，请刷新');
   const journal = readJournal(ctx);
+  if (!writing && supply.reconcile(journal)) {
+    writeJsonFileAtomic(ctx.file, journal);
+    generation++;
+    previews.clear();
+  }
   const claimed = (known && daily.claimed === true) || journal.claimedDay === ctx.day;
   const pending = journal.brew;
   // A missing response never authorizes another write. Only a new server state releases the hold.
@@ -340,6 +383,7 @@ async function read(ctx, slot) {
   const snapshot = {
     active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
     dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance, seedBalance,
+    seedSupply: supply.view(journal, clock.getServerTimeSec()),
     policy: policyOf(journal), fruitUsage: fruitUsage(journal), lastResult: journal.lastResult || null,
     currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
     quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,

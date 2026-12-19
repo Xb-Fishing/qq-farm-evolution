@@ -1994,3 +1994,91 @@ test('闪耀装扮预览遵守托管目标和空位，跳过更高分的其他�
   assert.deepEqual(f.posts.map(row => row.url), ['/api/ranch/prepare']);
   assert.deepEqual(f.posts[0].body, { action: 'displayShine', input: { uid: '9007199254740995' } });
 });
+
+function timedShineState() {
+  return { ...state(), level: 26, serverTime: 5000, animals: [
+    { id: 1, ranchId: '11', name: '闪耀鸭', shineCubId: '67002', growReadyAtMs: '10000' },
+  ], shine: { unlocked: true, animals: [], nextChange: { at: 10000, remainingMs: 5000 } } };
+}
+test('闪耀页只在一个阶段边界自动读取一次，同一旧快照不会循环或写入', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  await h.flush();
+  let reads = 0;
+  f.read(async (_url, config) => {
+    reads++;
+    assert.equal(config.params.view, 'shine');
+    return { data: { ok: true, data: timedShineState() } };
+  });
+  f.store.state = timedShineState();
+  f.store.view = 'shine';
+  await h.vue.nextTick();
+  await h.flush();
+  assert.equal(f.store.view, 'shine');
+  assert.equal(f.store.state?.shine?.nextChange?.remainingMs, 5000);
+  assert.match(h.textOf(f.root), /到点自动刷新/);
+  t.mock.timers.tick(4999); await h.flush();
+  assert.equal(reads, 0);
+  t.mock.timers.tick(3001); await h.flush();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(90000); await h.flush();
+  assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
+  h.render(null, f.root);
+});
+
+test('闪耀页不会中断确认，离开、换号、卸载后原定到点读取失效', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['preview', 'other', 'switched', 'removed']) {
+    const f = fixture();
+    await h.flush();
+    let shineReads = 0;
+    f.read(async (_url, config) => {
+      if (config.params.view === 'shine') shineReads++;
+      return { data: { ok: true, data: state() } };
+    });
+    f.store.view = 'shine'; f.store.state = timedShineState();
+    await h.flush();
+    if (mode === 'other') f.store.view = 'animals';
+    if (mode === 'switched') f.mount('account-b');
+    if (mode === 'removed') h.render(null, f.root);
+    if (mode === 'preview') f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+    await h.flush(); t.mock.timers.tick(10000); await h.flush();
+    assert.equal(shineReads, 0, mode);
+    assert.equal(f.posts.length, 0, mode);
+    if (mode === 'preview') {
+      assert.equal(f.store.quote.id, 'existing');
+      f.store.quote = null;
+      await h.flush();
+      assert.equal(shineReads, 1);
+    }
+    h.render(null, f.root);
+  }
+});
+
+test('闪耀自动刷新会等撤销操作完成，撤销失败保留原提示', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const cancelled of [true, false]) {
+    const f = fixture();
+    await h.flush();
+    let reads = 0;
+    const release = h.deferred();
+    f.cancel(() => release.promise);
+    f.read(async () => { reads++; return { data: { ok: true, data: state() } }; });
+    f.store.state = timedShineState();
+    f.store.view = 'shine';
+    f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+    await h.vue.nextTick();
+    t.mock.timers.tick(10000); await h.flush();
+    const close = f.store.closeQuote();
+    await h.flush();
+    assert.equal(reads, 0);
+    release.resolve({ data: { ok: true, data: { cancelled } } });
+    assert.equal(await close, cancelled);
+    await h.flush();
+    assert.equal(reads, cancelled ? 1 : 0);
+    if (!cancelled) assert.match(f.store.error, /取消未确认/);
+    assert.deepEqual(f.posts.map(p => p.url), ['/api/ranch/cancel']);
+    h.render(null, f.root);
+  }
+});

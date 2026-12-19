@@ -457,3 +457,54 @@ test('automatic stocking retires stale lists and in-flight results for only the 
   assert.equal((await read('fixture-b')).body.upstreamCached, true);
   assert.equal(f.reads.length, 5);
 });
+
+test('闪耀页缓存按同一只动物最近的服务端阶段到期，不推迟到下一分钟', async t => {
+  let now = 3000;
+  t.mock.method(Date, 'now', () => now);
+  const base = 1797711722590;
+  const load = () => ({ ok: true, data: { serverTime: base + now - 3000, shine: { unlocked: true }, animals: [
+    { shineCubId: '67002', growReadyAtMs: String(base + 8000), infantReadyAtMs: String(base - 1) },
+    { mutation: { mutation_type: 2 }, produceReadyAtMs: String(base + 12000) },
+    { produceReadyAtMs: String(base + 1000) },
+    { shineCubId: '67003', grassBlocked: true, growReadyAtMs: String(base + 2000) },
+    { shineCubId: '67004', canHarvest: true, growReadyAtMs: String(base + 3000) },
+  ] } });
+  const f = registerFixture(t, load);
+  const read = () => f.state('fixture-a', { view: 'shine' });
+  const first = await read();
+  assert.deepEqual(first.body.data.shine.nextChange, { at: base + 8000, remainingMs: 8000 });
+  assert.equal(first.body.upstreamCached, false);
+  now += 6000;
+  const second = await read();
+  assert.equal(second.body.data.shine.nextChange.remainingMs, 2000);
+  assert.equal(second.body.upstreamCached, true);
+  assert.equal(first.body.data.shine.nextChange.remainingMs, 8000);
+  now += 2000;
+  const [fresh, other] = await Promise.all([read(), read()]);
+  assert.equal(f.reads.length, 2);
+  assert.deepEqual(fresh.body.data.shine.nextChange, { at: base + 12000, remainingMs: 4000 });
+  assert.equal(other.body.data.shine.nextChange.at, base + 12000);
+  now += 4000;
+  assert.equal((await read()).body.data.shine.nextChange, undefined);
+  assert.equal((await read()).body.upstreamCached, true);
+});
+
+test('闪耀阶段缓存只对本页、本账号、本店生效，预览不产生额外牧场动作', async t => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const f = registerFixture(t, (id, view, shop) => {
+    const at = id === 'fixture-a' && shop === '5' ? 2000 : 9000;
+    return { ok: true, data: { serverTime: 1000, shine: { unlocked: true }, animals: [
+      { shineCubId: '67002', matureReadyAtMs: at, growReadyAtMs: 'invalid' },
+    ] } };
+  });
+  for (const round of [0, 1]) {
+    now += round * 2000;
+    const cache = async (id, view, shopId) => (await f.state(id, { view, shopId })).body;
+    assert.equal((await cache('fixture-a', 'animals', '5')).data.shine.nextChange, undefined);
+    assert.equal((await cache('fixture-a', 'shine', '5')).upstreamCached, false);
+    assert.equal((await cache('fixture-a', 'shine', '6')).upstreamCached, !!round);
+    assert.equal((await cache('fixture-b', 'shine', '5')).upstreamCached, !!round);
+  }
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});

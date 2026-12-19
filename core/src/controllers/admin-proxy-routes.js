@@ -1,3 +1,4 @@
+const { createHash } = require("node:crypto");
 const fetch = require("node-fetch");
 const wxLoginAdapter = require("../services/wx-login-adapter");
 const { DEFAULT_WX_CONFIG, getGlobalWxConfig } = require("../models/store");
@@ -93,6 +94,27 @@ async function requestLegacyProxy(config, action, payload) {
 
 function registerAdminProxyRoutes({ app, logger }) {
   const legacySessions = new Map();
+  // Logging only. The adapter still checks every poll and returns the same
+  // expired response regardless of ownership or cancellation history.
+  const recentlyCancelled = new Map();
+  const cancelKey = (owner, id) => createHash("sha256").update(JSON.stringify([owner, id])).digest("hex");
+  function noteCancellation(owner, id) {
+    const now = Date.now();
+    for (const [key, at] of recentlyCancelled) {
+      if (now < at || now - at >= 30000) recentlyCancelled.delete(key);
+    }
+    if (recentlyCancelled.size >= MAX_SCAN_SESSIONS)
+      recentlyCancelled.delete(recentlyCancelled.keys().next().value);
+    recentlyCancelled.set(cancelKey(owner, id), now);
+  }
+  function consumeCancellation(owner, id) {
+    if (!recentlyCancelled.size) return false;
+    const key = cancelKey(owner, id);
+    const at = recentlyCancelled.get(key);
+    if (!recentlyCancelled.delete(key)) return false;
+    const age = Date.now() - at;
+    return age >= 0 && age < 30000;
+  }
   function sameProxy(a, b) {
     return !!b && a.url === b.url && a.appId === b.appId && a.apiKey === b.apiKey;
   }
@@ -166,7 +188,8 @@ function registerAdminProxyRoutes({ app, logger }) {
       // forward cancellation or reveal whether another user's session exists.
       if (action === "cancelqr") {
         const current = wxLoginAdapter.getWxSessionInfo(sessionId, owner);
-        if (current && !current.confirmed) wxLoginAdapter.cancelWxSession(sessionId, owner);
+        if (current && !current.confirmed && wxLoginAdapter.cancelWxSession(sessionId, owner) === true)
+          noteCancellation(owner, sessionId);
         return res.json({ Success: true });
       }
       const config = legacyProxyConfig(settings);
@@ -175,6 +198,8 @@ function registerAdminProxyRoutes({ app, logger }) {
       let data;
       if (action === "getqr") {
         data = await wxLoginAdapter.getQRCode(owner);
+        if (data?.Success && data.Data?.Uuid && recentlyCancelled.size)
+          recentlyCancelled.delete(cancelKey(owner, data.Data.Uuid));
       } else if (action === "checkqr") {
         data = await wxLoginAdapter.checkQR(sessionId, owner);
       } else {
@@ -189,7 +214,10 @@ function registerAdminProxyRoutes({ app, logger }) {
             : /timeout|超时|无法连接|网络/i.test(message) ? "transport"
               : /callback|授权兑换/i.test(message) ? "oauth_callback"
                 : /buffer/i.test(message) ? "credential_exchange" : "unknown";
-        logger.warn?.("微信登录阶段未完成", { event: "wx_login_stage_failure", phase: action, reason });
+        if (action === "checkqr" && reason === "session_expired" && consumeCancellation(owner, sessionId))
+          logger.info?.("已拒绝主动取消的旧二维码", { event: "wx_scan_cancelled", phase: action });
+        else
+          logger.warn?.("微信登录阶段未完成", { event: "wx_login_stage_failure", phase: action, reason });
       }
       return res.json(data);
     } catch {

@@ -13,10 +13,15 @@ const error = ref('')
 const notice = ref('')
 const defaults = { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 }
 const includeShare = ref(false)
+type SeedPack = { currencyId: number, goodsId: number, name: string, max: number, spent: number }
+const supplyCurrency = ref(0)
+const supplyLimit = ref(0)
 const settings = ref({ ...defaults, fruitLimit: '', fruitReserve: '' })
 watch(data, (state) => {
   includeShare.value = false
   const policy = state?.policy
+  supplyCurrency.value = state?.seedSupply?.currencyId || 0
+  supplyLimit.value = state?.seedSupply?.limit || 0
   settings.value = { ...defaults, ...policy, rounds: policy?.rounds ?? defaults.rounds,
     fruitLimit: String(policy?.fruitLimit ?? ''), fruitReserve: String(policy?.fruitReserve ?? '') }
 }, { flush: 'sync' })
@@ -25,6 +30,49 @@ let alive = true
 
 const claimed = computed(() => !!data.value?.dailySeed?.claimed)
 const ingredients = computed<any[]>(() => Array.isArray(data.value?.ingredients) ? data.value.ingredients : [])
+const supply = computed(() => data.value?.seedSupply)
+const packs = computed<SeedPack[]>(() => {
+  const source = supply.value
+  if (!source || source.price !== 60 || source.seeds !== 12 || !Array.isArray(source.packs)) return []
+  const valid = source.packs.filter((p: SeedPack) =>
+    ((p?.currencyId === 1002 && p.goodsId === 10007 && p.name === '点券' && p.max === 420)
+      || (p?.currencyId === 1004 && p.goodsId === 10008 && p.name === '钻石' && p.max === 360))
+    && Number.isSafeInteger(p.spent) && p.spent >= 0 && p.spent <= p.max && p.spent % 60 === 0)
+  return valid.length === 2 && valid[0].currencyId !== valid[1].currencyId ? valid : []
+})
+const activePack = computed(() => packs.value.find(x => x.currencyId === supply.value?.currencyId))
+const pickedPack = computed(() => packs.value.find(x => x.currencyId === supplyCurrency.value))
+const limits = computed(() => {
+  const p = pickedPack.value
+  if (!p) return []
+  return Array.from({ length: (p.max - p.spent) / 60 }, (_, i) => p.spent + 60 * (i + 1))
+})
+const canSupply = computed(() => supply.value?.open === true && supply.value.pending === false
+  && !supply.value.blocked && packs.value.length > 0 && data.value?.policy?.claim && data.value.policy.plant
+  && data.value.guide?.sow && data.value.guide.autoPlant && data.value.guide.autoHarvest
+  && !data.value.dailySeed.closed)
+const changedSupply = computed(() => pickedPack.value && limits.value.includes(supplyLimit.value)
+  && (supplyCurrency.value !== supply.value.currencyId || supplyLimit.value !== supply.value.limit))
+
+function selectPack(p: SeedPack) {
+  if (!canSupply.value || p.max <= p.spent) return
+  supplyCurrency.value = p.currencyId
+  supplyLimit.value = p.currencyId === supply.value.currencyId && supply.value.limit > p.spent
+    ? supply.value.limit : p.spent + 60
+}
+function saveSupply() {
+  const p = pickedPack.value
+  if (!p || !canSupply.value || !changedSupply.value || busy.value || loading.value) return
+  const seedSupply = { currencyId: p.currencyId, goodsId: p.goodsId, limit: supplyLimit.value, price: 60, seeds: 12 }
+  if (!window.confirm('仅在今日免费种子已领、背包无种且有空地时，自动用 60 ' + p.name + ' 购买 12 粒黑布林种子。'
+    + '每天最多 1 份，本期累计上限 ' + seedSupply.limit + ' ' + p.name + '（已用 ' + p.spent
+    + '），不换币种。保存时不下单。确认授权？')) return
+  void act('/policy', { policy: { revision: data.value.policy.revision }, seedSupply, authorizeSeedPurchase: true }, '已保存缺种补给')
+}
+function stopSupply() {
+  if (!supply.value?.currencyId || busy.value || loading.value) return
+  void act('/policy', { policy: { revision: data.value.policy.revision }, seedSupply: { currencyId: 0 } }, '已关闭缺种补给')
+}
 function quantityOf(items: any[]) {
   return items.reduce((sum: bigint, row: any) => sum + (/^[1-9]\d*$/.test(row?.count) ? BigInt(row.count) : 0n), 0n)
 }
@@ -367,6 +415,49 @@ defineExpose({ refresh })
           <p v-if="data.guide && !data.guide.autoHarvest">农场自动收获未开启，成熟后需要手动收获。</p>
         </div>
       </div>
+
+      <p v-if="!managed && suggested?.policy.plant && supply?.open && !supply.pending" class="text-xs leading-relaxed opacity-75">
+        推荐托管只用已有和免费种子。开启每日领种与空地播种后，可另设缺种补给预算。
+      </p>
+      <div v-if="supply?.blocked || supply?.pending" role="status" class="rounded-xl bg-amber-500/10 p-3 text-sm">
+        {{ supply.blocked ? '补给记录异常，购买已停止。' : '上笔补给没有匹配的回执，已停止下单。' }}
+      </div>
+      <div v-if="activePack" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-violet-500/10 px-4 py-3 text-sm">
+        <div>
+          <strong>缺种补给 · {{ activePack.name }}</strong>
+          <p class="mt-1 text-xs opacity-80">
+            本期已用 {{ activePack.spent }} / {{ supply.limit }} {{ activePack.name }} ·
+            {{ activePack.spent >= supply.limit ? '已到上限' : supply.purchasedToday ? '今日已购' : canSupply ? '每次巡田按需检查' : '已暂停' }}
+          </p>
+        </div>
+        <BaseButton variant="secondary" :disabled="busy || loading" @click="stopSupply">关闭补给</BaseButton>
+      </div>
+      <details v-if="canSupply" class="rounded-xl border border-violet-200/70 px-3 dark:border-violet-900">
+        <summary class="flex min-h-12 cursor-pointer items-center justify-between gap-2 text-sm font-semibold">
+          <span class="flex items-center gap-2"><span class="i-carbon-wallet text-lg text-violet-500" />缺种补给</span>
+          <span class="flex items-center gap-2 text-xs font-normal opacity-80">{{ activePack ? '调整预算' : '默认关闭' }}<span class="i-carbon-chevron-down" /></span>
+        </summary>
+        <fieldset :disabled="busy || loading" class="space-y-3 pb-3 text-sm">
+          <p class="text-xs leading-relaxed opacity-80">每日免费种子已领、背包无种且有空地时才购买。每天最多 1 份，每份 12 粒。余额不足即停，不换币种。</p>
+          <div class="grid grid-cols-2 gap-2" role="group" aria-label="补给币种">
+            <button v-for="p in packs" :key="p.currencyId" type="button" :disabled="p.spent >= p.max"
+              :aria-pressed="supplyCurrency === p.currencyId" :aria-label="'选择' + p.name" class="rounded-xl border p-3 text-left disabled:opacity-50"
+              :class="supplyCurrency === p.currencyId ? 'border-violet-500 bg-violet-500/10' : 'border-gray-200 hover:border-violet-400 dark:border-gray-700'"
+              @click="selectPack(p)">
+              <span class="flex items-center justify-between font-semibold">60 {{ p.name }} <span v-if="supplyCurrency === p.currencyId" class="i-carbon-checkmark-filled text-violet-500" /></span>
+              <span class="mt-1 block text-xs opacity-75">本期已用 {{ p.spent }}</span>
+            </button>
+          </div>
+          <div v-if="pickedPack && limits.length" class="grid items-center gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+            <label class="flex flex-wrap items-center justify-between gap-2">本期累计上限
+              <select v-model.number="supplyLimit" aria-label="补给累计上限" class="min-h-11 rounded-lg border border-gray-200 bg-white px-2 dark:border-gray-700 dark:bg-gray-800">
+                <option v-for="value in limits" :key="value" :value="value">{{ value }} {{ pickedPack.name }} · 还可购 {{ (value - pickedPack.spent) / 60 }} 份</option>
+              </select>
+            </label>
+            <BaseButton :disabled="busy || loading || !changedSupply" @click="saveSupply">确认补给预算</BaseButton>
+          </div>
+        </fieldset>
+      </details>
 
       <details v-if="data?.policy">
         <summary class="flex min-h-11 cursor-pointer items-center justify-between text-sm font-semibold">自定义托管与轮次 <span class="i-carbon-chevron-down" /></summary>

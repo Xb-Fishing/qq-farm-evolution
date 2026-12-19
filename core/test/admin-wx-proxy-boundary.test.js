@@ -8,7 +8,7 @@ const vm = require('node:vm');
 const base = host => new URL('/compat', `https:` + `//${host}.invalid`).toString();
 const adminConfiguredValue = () => ['synthetic', 'configured', 'value'].join('-');
 
-function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
+function fixture({ config = {}, env = {}, fetchResult, fetchFailure, clock = Date } = {}) {
   const defaultConfig = { proxyApiUrl: base('default-proxy'), appId: 'fixture-default-app' };
   const serverConfig = { ...defaultConfig, ...config };
   const calls = { logs: [], network: [], native: [] };
@@ -41,6 +41,7 @@ function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
   function load(file) {
     const module = { exports: {} };
     const dependencies = {
+      'node:crypto': require('node:crypto'),
       'node-fetch': async (url, init) => {
         calls.network.push({ url, init });
         if (fetchFailure) throw fetchFailure;
@@ -57,10 +58,10 @@ function fixture({ config = {}, env = {}, fetchResult, fetchFailure } = {}) {
       '../models/store': { ...store, DEFAULT_WX_CONFIG: defaultConfig },
     };
     const source = fs.readFileSync(path.join(__dirname, '../src/controllers', file), 'utf8');
-    vm.compileFunction(source, ['require', 'module', 'process', 'URL', 'URLSearchParams', 'AbortSignal'])(name => {
+    vm.compileFunction(source, ['require', 'module', 'process', 'URL', 'URLSearchParams', 'AbortSignal', 'Date'])(name => {
       assert.ok(Object.hasOwn(dependencies, name), name);
       return dependencies[name];
-    }, module, { env }, URL, URLSearchParams, AbortSignal);
+    }, module, { env }, URL, URLSearchParams, AbortSignal, clock);
     return module.exports;
   }
   const log = (...args) => calls.logs.push(args);
@@ -302,4 +303,68 @@ test('cancelling a native QR only retires an unconfirmed session owned by the au
   await cancel(f.currentUser);
   assert.deepEqual(cancelled, [['fixture', f.currentUser.username]]);
   assert.equal(f.calls.network.length, 0);
+});
+
+
+function cancellationFixture() {
+  let now = 50000;
+  const f = fixture({ clock: { now: () => now } });
+  f.native.isWxScopeError = require('../src/services/wx-login-adapter').isWxScopeError;
+  const run = f.invoke;
+  const invoke = (action, uuid, currentUser = f.currentUser) => run('/api/proxy', { currentUser, body: { action, uuid } });
+  const live = new Set();
+  f.native.getWxSessionInfo = (id, owner) => owner === f.currentUser.username && live.has(id) ? { confirmed: false } : null;
+  f.native.cancelWxSession = id => live.delete(id);
+  f.native.checkQR = async () => ({ Success: false, Message: '二维码已过期，请重新获取' });
+  return Object.assign(f, {
+    elapsed: ms => { now += ms; },
+    cancel: async id => { live.add(id); await invoke('cancelqr', id); },
+    poll: async (id, user) => {
+      const before = f.calls.logs.length;
+      const result = await invoke('checkqr', id, user);
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.body.Success, false);
+      assert.equal(f.calls.logs.length, before + 1);
+      return f.calls.logs.at(-1)[1];
+    },
+    invoke,
+  });
+}
+
+test('active cancellation classifies one matching stale poll without changing the rejected response', async () => {
+  const f = cancellationFixture();
+  const id = 'synthetic-qr-a';
+  await f.cancel(id);
+  assert.equal((await f.poll(id, { username: 'different-user' })).event, 'wx_login_stage_failure');
+  assert.equal((await f.poll('synthetic-qr-b')).event, 'wx_login_stage_failure');
+  assert.deepEqual(await f.poll(id), { event: 'wx_scan_cancelled', phase: 'checkqr' });
+  assert.equal((await f.poll(id)).reason, 'session_expired');
+  const logged = JSON.stringify(f.calls.logs);
+  for (const detail of [id, f.currentUser.username, 'different-user', '二维码已过期']) assert(!logged.includes(detail));
+  assert.equal(f.calls.network.length, 0);
+});
+
+test('failed cancellation, confirmed sessions, unrelated errors, reuse and old markers cannot mask failures', async () => {
+  const id = 'fixture-session';
+  for (const mode of ['expired', 'failed', 'confirmed', 'transport', 'reissued', 'unowned', 'clock-back']) {
+    const f = cancellationFixture();
+    if (mode === 'failed') f.native.cancelWxSession = () => false;
+    if (mode === 'confirmed') f.native.getWxSessionInfo = () => ({ confirmed: true });
+    if (mode === 'unowned') f.native.getWxSessionInfo = () => null;
+    await f.cancel(id);
+    if (mode === 'expired') f.elapsed(30000);
+    if (mode === 'clock-back') f.elapsed(-1);
+    if (mode === 'transport') f.native.checkQR = async () => ({ Success: false, Message: '网络超时' });
+    if (mode === 'reissued') await f.invoke('getqr');
+    const entry = await f.poll(id);
+    assert.equal(entry.event, 'wx_login_stage_failure', mode);
+    assert.equal(entry.reason, mode === 'transport' ? 'transport' : 'session_expired', mode);
+  }
+});
+
+test('recent cancellation history is bounded even when nobody polls the old code', async () => {
+  const f = cancellationFixture();
+  for (let n = 0; n <= 512; n++) await f.cancel('sample-' + n);
+  assert.equal((await f.poll('sample-0')).reason, 'session_expired');
+  assert.equal((await f.poll('sample-512')).event, 'wx_scan_cancelled');
 });

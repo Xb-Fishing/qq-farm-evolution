@@ -678,7 +678,9 @@ async function runFarmOperation(opType, options = {}) {
     const shouldRefresh2x2 = shouldRefresh2x2Plan && getPrioritize2x2Crops();
     if (deadLands.length > 0 || emptyLands.length > 0 || shouldRefresh2x2) {
       try {
-        const plantResult = await autoPlantEmptyLands(deadLands, emptyLands, lands, { automatic: opType === 'all' });
+        const plantResult = await autoPlantEmptyLands(deadLands, emptyLands, lands, {
+          automatic: opType === 'all', allowEventPurchase: opType === 'all' && options.automatic === true,
+        });
         const removedCount = Number(plantResult && plantResult.removedCount) || 0;
         const plantedCount = Number(plantResult && (plantResult.occupiedCount || plantResult.plantedCount)) || 0;
         if (removedCount > 0) {

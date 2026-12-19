@@ -322,3 +322,52 @@ test('即使操作字段错误放行，已领或缺资格时也不会再次提�
     assert.equal(panel.api.calls.post.length, 0);
   }
 });
+
+const supplyPolicy = { revision: 8, claim: true, plant: true, brew: false, share: false, rounds: 3 };
+const supplyOffers = { currencyId: 0, limit: 0, purchasedToday: false, pending: false, open: true, seeds: 12, price: 60,
+  packs: [{ currencyId: 1002, goodsId: 10007, name: '点券', max: 420, spent: 0 },
+    { currencyId: 1004, goodsId: 10008, name: '钻石', max: 360, spent: 60 }] };
+
+test('补给需选币种和单独确认，取消零提交，关闭不改领种、播种或酿造', async t => {
+  const p = await mount(t);
+  const state = guided('账号 A', { policy: supplyPolicy, seedSupply: supplyOffers });
+  p.api.setGet(async () => response(state));
+  p.click('刷新');
+  await h.flush();
+  assert.match(p.text(), /缺种补给.*默认关闭/);
+  assert.doesNotMatch(p.text(), /确认补给预算/);
+  h.click(h.buttonsOf(p.root).find(b => b.props['aria-label'] === '选择钻石'));
+  await h.flush();
+  p.confirm(false);
+  p.click('确认补给预算');
+  assert.equal(p.api.calls.post.length, 0);
+  assert.match(p.prompts.at(-1), /60 钻石.*12 粒.*每天最多 1 份.*120 钻石.*已用 60/);
+  p.confirm(true);
+  p.api.setPost(async (_url, body) => response({ snapshot: { ...state, seedSupply: { ...supplyOffers, ...body.seedSupply } } }));
+  p.click('确认补给预算');
+  p.click('确认补给预算');
+  await h.flush();
+  assert.equal(p.api.calls.post.length, 1);
+  const first = p.api.calls.post[0];
+  assert.equal(first.url, '/api/activity/qingmei/policy');
+  assert.deepEqual(first.body, { policy: { revision: 8 }, confirm: true, stamp: state.stamp, authorizeSeedPurchase: true,
+    seedSupply: { currencyId: 1004, goodsId: 10008, price: 60, seeds: 12, limit: 120 } });
+  assert.match(p.text(), /本期已用 60.*120 钻石/);
+  p.click('关闭补给');
+  await h.flush();
+  assert.deepEqual(p.api.calls.post[1].body, { policy: { revision: 8 }, confirm: true, stamp: state.stamp, seedSupply: { currencyId: 0 } });
+  assert.doesNotMatch(p.text(), /关闭补给/);
+});
+
+test('关闭发种、未开播种、授权数据不完整或缺少回执时，面板不提供购买授权', async t => {
+  const p = await mount(t);
+  for (const extra of [{ policy: { ...supplyPolicy, plant: false } }, { dailySeed: { ...snapshot('').dailySeed, closed: true } },
+    { seedSupply: { ...supplyOffers, pending: true } }, { seedSupply: { ...supplyOffers, price: 80 } },
+    { seedSupply: { ...supplyOffers, packs: [supplyOffers.packs[0], supplyOffers.packs[0]] } }]) {
+    p.api.setGet(async () => response(guided('账号 A', { policy: supplyPolicy, seedSupply: supplyOffers, ...extra })));
+    p.click('刷新');
+    await h.flush();
+    assert.ok(!h.buttonsOf(p.root).some(b => b.props['aria-label'] === '选择钻石'));
+  }
+  assert.equal(p.api.calls.post.length, 0);
+});
