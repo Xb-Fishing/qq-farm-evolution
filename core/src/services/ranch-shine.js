@@ -6,6 +6,8 @@ message BreedingQuota {
   int32 pine_used = 1; int32 pine_max = 2; int32 coupon_used = 3; int32 coupon_max = 4;
   int32 coupon_price = 5; int64 reset_at = 6; int32 level = 9;
 }
+message OpenLabQuery { int64 instance_id = 1; }
+message OpenLabReply { FacilityInfo facility = 1; }
 message LabQuery {}
 message LabReply { repeated BreedingQuota quotas = 1; }
 message BreedQuery { int64 animal_id = 1; }
@@ -28,6 +30,7 @@ const route = (service, method, request, reply, writing) => ({ service, method, 
 const lab = 'gamepb.ranchlabpb.RanchLabService';
 const decor = 'gamepb.ranchdecorpb.RanchDecorService';
 const ROUTES = {
+  activateLab: route('gamepb.homesteadpb.HomesteadService', 'ActivateFacility', 'OpenLabQuery', 'OpenLabReply', true),
   lab: route(lab, 'GetLabInfo', 'LabQuery', 'LabReply', false),
   research: route(lab, 'ResearchAnimal', 'BreedQuery', 'BreedReply', true),
   exhibit: route(decor, 'GetRanchDecorPanel', 'ExhibitQuery', 'ExhibitReply', false),
@@ -41,9 +44,15 @@ const byCub = id => breeds.find(row => row.itemId === String(id));
 const effects = ['', '金券收益', '牧场经验', '生长提速', '产物数量', '变异概率'];
 const uid = n => /^[1-9]\d{0,18}$/.test(String(n)) && BigInt(n) <= 9223372036854775807n;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
-// The building state is omitted on some maps. Level and the live lab quota
-// determine eligibility. Neither an empty slot nor a missing state grants a write.
+// Qualifying by level is enough to read the quota. Spending also requires
+// the server-side building activation, even when a full quota was returned.
 const active = level => Number.isInteger(level) && level >= 26;
+
+function building(raw) {
+  const labs = raw?.cells?.facilities?.filter(f => f.module_type === 10 && String(f.facility_id) === '8001001');
+  const row = labs?.length === 1 && labs[0];
+  return row && uid(row.instance_id) ? row : null;
+}
 
 function quota(info, now) {
   if (!info || ![info.pine_used, info.pine_max, info.coupon_used, info.coupon_max].every(integer)
@@ -56,20 +65,21 @@ function quota(info, now) {
 }
 
 function exhibit(data) {
-  const panels = data?.exhibits?.filter(x => x.kind === 1);
+  // The request selects the decor tab (1), which serves the shine panel (3).
+  const panels = data?.exhibits?.filter(x => x.kind === 3);
   if (panels?.length !== 1) return null;
   const panel = panels[0];
   const entries = [], seen = new Set(), slots = new Set();
   for (const row of panel.pieces) {
-    if (!uid(row.uid) || seen.has(String(row.uid)) || !integer(row.slot)
-      || (row.slot && slots.has(row.slot))) return null;
-    seen.add(String(row.uid));
+    if ((!row.slot && !uid(row.uid)) || (uid(row.uid) && seen.has(String(row.uid))) || !integer(row.slot)
+      || row.slot > 3 || (row.slot && slots.has(row.slot))) return null;
+    if (uid(row.uid)) seen.add(String(row.uid));
     if (row.slot) slots.add(row.slot);
     const animal = row.box?.items?.[0]?.detail?.animals?.[0];
     const color = animal?.glow?.color;
     const breed = byCub(animal?.cub) || breeds.find(b => b.animalId === String(animal?.breed));
     const known = !!(breed && effects[color?.id] && integer(color.score) && integer(color.tier));
-    entries.push({ uid: String(row.uid), itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
+    entries.push({ uid: uid(row.uid) ? String(row.uid) : '', itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
       effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known });
   }
   return { entries, available: entries.filter(row => !row.slot && row.known), used: slots.size, limit: 3,
@@ -79,6 +89,9 @@ function exhibit(data) {
 
 function summarize(raw, level, now, balance) {
   if (!active(level)) return { unlocked: false };
+  const lab = building(raw);
+  if (lab?.state !== 1) return { unlocked: false,
+    activation: lab?.state === 3 ? String(lab.instance_id) : null, eligible: true };
   const remaining = raw.lab?.quotas?.length === 1 ? quota(raw.lab.quotas[0], now) : null;
   const display = exhibit(raw.exhibit);
   const funds = id => BigInt(balance(raw.bag, id, now).available);
@@ -91,6 +104,13 @@ function summarize(raw, level, now, balance) {
 
 function prepare(plan, input, state, itemDto, fail) {
   const data = state.shine;
+  if (plan.action === 'activateLab') {
+    if (!data?.activation || data.activation !== input.facilityId)
+      fail('RANCH_STATE_CHANGED', '培育所已经启用或开启条件已变化');
+    plan.payload = { instance_id: data.activation };
+    plan.shineTerms = { activation: data.activation };
+    return;
+  }
   if (!data?.unlocked) fail('RANCH_STATE_CHANGED', '牧场 26 级并启用培育所后可使用');
   if (plan.action === 'research') {
     const row = data.animals.find(x => x.animalId === String(input.animalId));
@@ -109,12 +129,18 @@ function prepare(plan, input, state, itemDto, fail) {
     if (!target || panel.used >= panel.limit) fail('RANCH_STATE_CHANGED', '此装扮不可用或展示位已满');
     plan.label = '放置' + target.name + ' · ' + target.effect;
     plan.payload = { uid: target.uid, kind: 1 };
-    plan.shineTerms = { target, used: panel.used };
+    plan.shineTerms = { target, used: panel.used, occupied: panel.entries.filter(x => x.slot).map(x => x.slot).sort() };
   }
 }
 
 function verify(plan, reply, after, now, sameItems, unknown) {
   if (!after) unknown('请先核对培育所最新进度');
+  if (plan.action === 'activateLab') {
+    const ready = row => row?.state === 1 && row.module_type === 10 && String(row.facility_id) === '8001001'
+      && String(row.instance_id) === plan.shineTerms.activation;
+    if (!ready(reply.facility) || !ready(building(after))) unknown('启用回执与培育所不一致');
+    return [];
+  }
   if (plan.action === 'research') {
     const old = plan.shineTerms.remaining;
     const ack = quota(reply.quota, now);
@@ -127,9 +153,15 @@ function verify(plan, reply, after, now, sameItems, unknown) {
   }
   const panel = exhibit(after.exhibit);
   const target = plan.shineTerms.target;
-  const matches = row => String(row.uid) === target.uid && row.slot > 0;
-  if (!(reply.pieces?.some(matches) || exhibit(reply)?.entries.some(matches))
-    || panel?.used !== plan.shineTerms.used + 1 || !panel.entries.some(row => matches(row) && row.itemId === target.itemId))
+  // Placed decorations can lose their bag uid. In that case require a
+  // newly occupied slot, the exact item, colour and score, and removal of the uid.
+  const matches = row => row.slot > 0 && !plan.shineTerms.occupied.includes(row.slot)
+    && row.itemId === target.itemId && (!row.uid || row.uid === target.uid)
+    && row.color === target.color && row.score === target.score && row.tier === target.tier;
+  const placed = panel?.entries.filter(matches);
+  if (placed?.length !== 1 || panel.used !== plan.shineTerms.used + 1 || panel.available.some(row => row.uid === target.uid)
+    || !(reply.pieces?.some(row => String(row.uid) === target.uid && row.slot === placed[0].slot)
+      || exhibit(reply)?.entries.some(row => matches(row) && row.slot === placed[0].slot)))
     unknown('装扮位置和实例尚未全部匹配');
   return [];
 }
@@ -145,7 +177,9 @@ function inspect(policy, state, action, usage = {}) {
       && Number.isInteger(f.ranch.count) && f.ranch.count < f.ranch.capacity);
     return room ? selected({ ranchId: room.id, itemId: cub.id, count: 1 }) : { reason: 'shine_full' };
   }
-  if (!data?.unlocked) return { reason: 'shine_locked' };
+  if (data?.activation && ['research', 'activateLab'].includes(action))
+    return { selected: { action: 'activateLab', input: { facilityId: data.activation } } };
+  if (!data?.unlocked || action === 'activateLab') return { reason: 'shine_locked' };
   if (action === 'displayShine') {
     const display = data.display;
     if (!display || display.used >= display.limit) return { reason: 'shine_slots' };
@@ -173,9 +207,12 @@ function inspect(policy, state, action, usage = {}) {
 function allows(policy, state, plan, usage) {
   const selected = inspect(policy, state, plan.action, usage).selected?.input;
   if (!selected) return false;
+  if (plan.action === 'activateLab') return selected.facilityId === plan.payload.instance_id
+    && selected.facilityId === plan.shineTerms.activation && !plan.costItems.length;
   if (plan.action === 'place') return plan.count === 1 && plan.payload.items.length === 1
     && plan.payload.items[0].ranch_inst_id === selected.ranchId && plan.payload.items[0].shine_cub_item_id === selected.itemId
     && plan.costItems.length === 1 && plan.costItems[0].id === selected.itemId && plan.costItems[0].count === '1';
+  if (plan.action === 'research' && !selected.animalId) return false;
   if (plan.action === 'displayShine') return selected.uid === plan.payload.uid && plan.payload.kind === 1 && !plan.costItems.length;
   const choice = state.shine.animals.find(x => x.animalId === selected.animalId);
   return selected.animalId === plan.payload.animal_id && plan.shineTerms?.source === selected.source && plan.costItems.length === 2

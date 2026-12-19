@@ -18,7 +18,7 @@ let serial = 0;
 function setup() {
   const f = { clock: now, used: 0, paid: 0, slot: 0, bag: { 1007: 9000, 1008: 3000, 1002: 50, 1102: 385600, 67002: 0 }, writes: [], animals: [] };
   const quota = () => ({ pine_used: f.used, pine_max: 3, coupon_used: f.paid, coupon_max: 3, coupon_price: 30, reset_at: String(now + 86400000) });
-  const display = () => ({ kind: 1, pieces: [{ slot: f.slot, uid, item: '2060002', box: { items: [{ id: '2060002', detail: {
+  const display = () => ({ kind: 3, pieces: [{ slot: f.slot, uid: f.slot && f.noPlacedUid ? '0' : uid, item: '2060002', box: { items: [{ id: '2060002', detail: {
     animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 2, score: 80, tier: 2 } } }],
   } }] } }] });
   const socket = {};
@@ -34,11 +34,16 @@ function setup() {
       if (method === 'AllCells') result = { grid_width: 6, grid_height: 6, facilities: [
         { instance_id: '11', facility_id: 6001002, module_type: 6, state: 1, level: 2, capacity: 4,
           ranch: { ranch_inst_id: '11', capacity: 4, animal_count: f.animals.length, husbandry_type: 1, animals: f.animals } },
-        { instance_id: '20', facility_id: 8001001, module_type: 10, state: f.closed ? 0 : 1 },
+        { instance_id: '20', facility_id: 8001001, module_type: 10, state: f.closed ? 3 : 1 },
       ] };
       else if (method === 'GetBag') result = { global_scene_id: 2,
         physical_items: [{ id: '67002', count: String(f.bag[67002]) }],
         virtual_items: Object.entries(f.bag).filter(([id]) => id !== '67002').map(([id, amount]) => ({ id, count: String(amount) })) };
+      else if (method === 'ActivateFacility') {
+        assert.equal(input.instance_id, '20');
+        f.closed = false;
+        result = { facility: { instance_id: '20', facility_id: 8001001, module_type: 10, state: 1 } };
+      }
       else if (method === 'GetLabInfo') result = { quotas: [quota()] };
       else if (method === 'GetRanchDecorPanel') result = { exhibits: [display()] };
       else if (method === 'ResearchAnimal') {
@@ -95,6 +100,11 @@ test('剩余松果次数、额度与点券授权在报价和写入前独立复�
   assert.equal(result(await f.api.execute(offer.id)).outcome, 'confirmed');
   assert.equal(f.bag[1002], 20);
   f.closed = true;
+  assert.equal(result(await f.api.getState('shine')).shine.activation, '20');
+  assert.equal((await f.api.prepare('research', duck)).ok, false);
+  assert.equal((await f.api.prepare('activateLab', { facilityId: '11' })).ok, false);
+  const opening = result(await f.api.prepare('activateLab', { facilityId: '20' }));
+  assert.equal(result(await f.api.execute(opening.id)).outcome, 'confirmed');
   assert.equal(result(await f.api.getState('shine')).shine.remaining.coupons, 2);
   f.bag[1102] = 0;
   assert.equal(result(await f.api.getState('shine')).shine.unlocked, false);
@@ -129,4 +139,41 @@ test('培育策略先补缺再比价格，额度、保留量、满栏、装扮�
   f.used = 3;
   p.shineTicketReserve = 0;
   assert.equal(inspect(result(await f.api.getState('shine')), 'shineResearch'), undefined);
+});
+
+test('自动培育先启用同一培育所，再核对用料，独立处理无背包编号的已放置装扮', async () => {
+  const f = setup();
+  f.closed = true;
+  const settings = { enabled: true, shineResearch: true, shineRaise: false, shineDisplay: false,
+    harvest: false, produce: false, clean: false, tasks: false };
+  result(await f.api.setAutomation(settings));
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  assert.deepEqual(f.writes.map(x => x.method), ['ActivateFacility']);
+  f.clock += 300000;
+  const breed = result(await f.api.automate());
+  assert.equal(breed.outcome, 'confirmed', breed.message);
+  assert.deepEqual(f.writes.map(x => x.method), ['ActivateFacility', 'ResearchAnimal']);
+  f.clock += 300000;
+  await f.api.automate();
+  assert.equal(f.writes.length, 2);
+  f.noPlacedUid = true;
+  const display = result(await f.api.prepare('displayShine', { uid }));
+  assert.equal(result(await f.api.execute(display.id)).outcome, 'confirmed');
+});
+
+test('重启后托管能自动放养、装扮，已使用的培育预算继续生效', async () => {
+  const f = setup();
+  const base = { enabled: true, harvest: false, produce: false, clean: false, tasks: false };
+  result(await f.api.setAutomation({ ...base, shineResearch: true }));
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  f.api = f.make();
+  f.clock += 180000;
+  await f.api.automate();
+  assert.equal(f.writes.length, 1);
+  result(await f.api.setAutomation({ ...base, shineRaise: true }));
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  result(await f.api.setAutomation({ ...base, shineDisplay: true }));
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  assert.deepEqual(f.writes.map(x => x.method), ['ResearchAnimal', 'PlaceAnimal', 'PlaceDecor']);
+  assert.equal(f.bag[67002], 0);
 });

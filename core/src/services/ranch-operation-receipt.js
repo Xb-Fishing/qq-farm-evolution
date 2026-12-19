@@ -138,7 +138,7 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
         unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
     }
   }
-  const success = { upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
+  const success = { activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
   const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;
   return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count, ...(stealReceipt && { stealReceipt }),
     ...(partial && ['harvest', 'produce', 'clean'].includes(plan.action) && { verifiedKeys: reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`) }),

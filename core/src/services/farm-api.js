@@ -32,7 +32,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   buyGoods = require('./business-state').wrapBusinessFunction('services/farm-api.js:buyGoods', buyGoods);
 }
-const { sendMsgAsync: nativeSendMsgAsync, getUserState } = require('../utils/network');
+const { sendMsgAsync: nativeSendMsgAsync, getUserState, networkEvents, getWs } = require('../utils/network');
 const ownQuietPriority = require('./own-quiet-priority');
 const sendMsgAsync = ownQuietPriority.wrapSend(nativeSendMsgAsync);
 const { types, waitForProtoReady } = require('../utils/proto');
@@ -238,7 +238,14 @@ async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
   if (!landIds.length) return 0;
   if (landIds.length > 1) return (await fertilizeBatch(landIds, fertilizerId)).count;
   try {
-    await sendFertilizerRequest(landIds, fertilizerId);
+    const ws = getWs?.();
+    const reply = await sendFertilizerRequest(landIds, fertilizerId);
+    if (reply?.body?.length) {
+      try {
+        const { updates } = require('./farm-batch').fertilizerReceipt(reply.body, landIds, fertilizerId);
+        publishFertilizerUpdate(ws, updates);
+      } catch { /* Older single-plot acknowledgements can omit land details. */ }
+    }
     return 1;
   } catch { return 0; }
 }
@@ -250,8 +257,17 @@ async function fertilizeBatch(landIds, fertilizerId) {
   if (!ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
     || ![NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID].includes(fertilizerId))
     throw new Error('施肥目标或肥料类型无效');
+  const ws = getWs?.();
   const { body } = await sendFertilizerRequest(ids, fertilizerId);
-  return require('./farm-batch').fertilizerReceipt(body, ids, fertilizerId);
+  const receipt = require('./farm-batch').fertilizerReceipt(body, ids, fertilizerId);
+  publishFertilizerUpdate(ws, receipt.updates);
+  return receipt;
+}
+
+function publishFertilizerUpdate(ws, updates) {
+  if (!ws || ws !== getWs?.() || !updates.length) return;
+  try { networkEvents?.emit('ownFertilized', updates); }
+  catch { /* Never retry a confirmed expense because a local observer failed. */ }
 }
 
 function sendFertilizerRequest(landIds, fertilizerId) {
@@ -263,8 +279,12 @@ function sendFertilizerRequest(landIds, fertilizerId) {
 }
 
 async function fertilizeOrganicOnce(landId) {
+  const ws = getWs?.();
   const { body } = await sendFertilizerRequest([landId], ORGANIC_FERTILIZER_ID);
-  return require('./farm-batch').decodeFertilizer(body);
+  const reply = require('./farm-batch').decodeFertilizer(body);
+  const updates = (reply.land || []).filter(land => Number(land.id) === Number(landId));
+  if (updates.length === 1) publishFertilizerUpdate(ws, updates);
+  return reply;
 }
 
 async function removePlant(landIds) {

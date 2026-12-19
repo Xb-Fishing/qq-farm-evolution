@@ -614,7 +614,13 @@ defineExpose({ refresh })
             <span class="rounded-full bg-white/15 px-3 py-1 text-xs">{{ ranch.automation?.policy?.enabled && ranch.automation.policy.shineResearch ? '自动培育中' : '手动培育' }}</span>
           </div>
           <p v-if="!shine" class="mt-3 text-sm">{{ ranch.loading ? '正在读取培育次数…' : '请刷新培育所查看新状态' }}</p>
-          <p v-else-if="!shine.unlocked" class="mt-3 text-sm">牧场达到 26 级并启用培育所后开放。</p>
+          <div v-else-if="shine.activation" class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-white/10 p-4 text-sm">
+            <span>已达开放等级。启用后可选择幼崽，开启自动培育也能完成这一步。</span>
+            <BaseButton variant="secondary" :disabled="ranch.blocked || !!ranch.quote" @click="ranch.prepare('activateLab', { facilityId: shine.activation })">
+              启用培育所
+            </BaseButton>
+          </div>
+          <p v-else-if="!shine.unlocked" class="mt-3 text-sm">{{ shine.eligible ? '当前地图未提供可启用的培育所。' : '牧场达到 26 级后可启用。' }}</p>
           <template v-else-if="shine.remaining">
             <div class="mt-5 grid grid-cols-2 gap-3 text-sm">
               <div class="rounded-xl bg-white/10 p-3">
@@ -645,10 +651,10 @@ defineExpose({ refresh })
         <section v-if="shine?.display" class="rounded-2xl border border-slate-400/25 p-4">
           <h4 class="flex items-center gap-2 font-semibold">闪耀装扮 <span class="text-sm opacity-70">{{ shine.display.used }} / {{ shine.display.limit }}</span></h4>
           <div v-if="shine.display.effects.length" class="mt-2 flex flex-wrap gap-2">
-            <span v-for="effect in shine.display.effects" :key="effect.name" class="rounded-full bg-teal-500/10 px-3 py-1 text-xs">{{ effect.name }} · {{ effect.count }} 件</span>
+            <span v-for="effect in shine.display.effects" :key="effect.name" class="rounded-full bg-teal-500/10 px-3 py-1 text-xs">{{ effect.name }} +{{ effect.value / 100 }}% · {{ effect.count }} 件</span>
           </div>
           <p v-if="!shine.display.entries.length" class="mt-3 text-sm opacity-75">收获闪耀动物后，装扮会出现在这里。</p>
-          <div v-for="entry in shine.display.entries" :key="entry.uid" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
+          <div v-for="entry in shine.display.entries" :key="entry.uid || entry.slot" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
             <span>{{ entry.name }} · {{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</span>
             <strong v-if="entry.slot" class="text-teal-600">已放置 · {{ entry.slot }} 号位</strong>
             <BaseButton v-else variant="secondary" :disabled="!entry.known || ranch.blocked || !!ranch.quote || shine.display.used >= shine.display.limit" @click="ranch.prepare('displayShine', { uid: entry.uid })">

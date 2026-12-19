@@ -211,9 +211,12 @@ async function read(ctx) {
     } catch { check(ctx); }
   }
   const known = expectedGrant(daily);
-  let ingredients = [], balance = null, rewardBalance = null;
+  let ingredients = [], balance = null, rewardBalance = null, seedBalance = null;
   try {
     const items = bag.getBagItems(await bag.getBag());
+    const seeds = items.filter(i => Number(i.id) === QINGMEI_SEED_ITEM_ID && !i.is_locked && !i.isLocked && !i.locked);
+    if (seeds.every(item => /^\d+$/.test(String(item.count))))
+      seedBalance = seeds.reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
     const fruit = items.filter(i => Number(i.id) === QINGMEI_ITEM_ID && Number(i.count) !== 0
       && !i.is_locked && !i.isLocked && !i.locked);
     ingredients = fruit.length ? picks(fruit).sort((a, b) => a.uid.localeCompare(b.uid)) : [];
@@ -239,7 +242,7 @@ async function read(ctx) {
   const canBrew = usable && !journal.brew;
   return {
     active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
-    dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance,
+    dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance, seedBalance,
     policy: policyOf(journal), lastResult: journal.lastResult || null,
     currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
     quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,
@@ -272,9 +275,16 @@ async function getQingmeiActivity() {
     else if (policy.claim && !snapshot.dailySeed.known && !snapshot.dailySeed.closed) next = '重新核对当天发种资格';
     else if (policy.brew && snapshot.balance === null) next = '重新读取背包';
     else if (policy.brew && !positive(snapshot.balance)) next = '等待收获黑布林';
-    else if (policy.claim && snapshot.dailySeed.claimed && !snapshot.dailySeed.closed) next = '明日零点再领种';
+    else if (policy.claim && snapshot.dailySeed.claimed && !snapshot.dailySeed.closed) next = '次日巡查时领种';
     else if (policy.plant) next = '巡田时检查可用空地';
     else next = '按需手动操作';
+  }
+  if (auto && process.env.FARM_ACCOUNT_ID) {
+    const pauseMs = require('../models/store').getPauseRemainMs(process.env.FARM_ACCOUNT_ID);
+    if (pauseMs > 0) {
+      const at = new Date(Date.now() + pauseMs + 28800000).toISOString().slice(11, 16);
+      next = '免打扰至 ' + at + '（北京），恢复巡查后' + next;
+    }
   }
   return { ...snapshot, stamp, next };
 }

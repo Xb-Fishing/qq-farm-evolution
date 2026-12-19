@@ -618,7 +618,7 @@ const routineActions = [
             使用不花点券的推荐设置
           </BaseButton>
         </div>
-        <p class="automation-note">推荐设置会开启牧场托管、自动生产与收获、培育、放养和装扮。核对额度后保存即可生效。</p>
+        <p class="automation-note">推荐设置会开启牧场托管、自动生产与收获、培育、放养和装扮。达到 26 级且地图允许时，自动启用培育所。核对额度后保存即可生效。</p>
         <div class="mt-3 flex flex-wrap gap-3">
           <label class="automation-control"><input v-model="draft.shineResearch" class="automation-switch" type="checkbox" role="switch"> 自动培育</label>
           <label class="automation-control"><input v-model="draft.shineRaise" class="automation-switch" type="checkbox" role="switch"> 优先放养闪耀幼崽</label>

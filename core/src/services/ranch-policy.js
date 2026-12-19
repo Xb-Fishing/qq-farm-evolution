@@ -99,6 +99,7 @@ function isAutomaticActionEnabled(policy, action, index) {
   const slot = actionSlot(action, index);
   return policy.enabled && slotEnabled(policy, slot)
     && (slot.cans ? action === 'feedCan' || (action === 'fillCan' && policy.canRefill) : slot.upgrade ? upgradeActions.has(action)
+      : slot.key === 'shineResearch' ? ['activateLab', 'research'].includes(action)
       : slot.feed ? ['addGrass', 'buy'].includes(action) : slot.type ? ['place', 'buy'].includes(action) : slot.action === action);
 }
 

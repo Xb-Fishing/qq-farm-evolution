@@ -384,3 +384,21 @@ test('领种仅返回子活动已领也能核实到账并清空背包缓存，�
   assert.equal(invalidated.mock.callCount(), 1);
   assert.deepEqual(f.writes, [4, 4]);
 });
+
+test('免打扰下仅提示恢复时间，不改变领种资格和授权', async t => {
+  const f = await fixture(t);
+  const original = process.env.FARM_ACCOUNT_ID;
+  t.after(() => {
+    if (original === undefined) delete process.env.FARM_ACCOUNT_ID;
+    else process.env.FARM_ACCOUNT_ID = original;
+  });
+  process.env.FARM_ACCOUNT_ID = '42';
+  await save(f, { claim: true });
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-20T00:00:00+08:00'));
+  t.mock.method(require('../src/models/store'), 'getPauseRemainMs', () => 30600000);
+  const state = await qingmei.getQingmeiActivity();
+  assert.match(state.next, /免打扰至 08:30.*恢复巡查后领取今日种子/);
+  assert.equal(state.actions.claimSeed.enabled, true);
+  assert.equal(state.policy.claim, true);
+  assert.equal(f.writes.length, 0);
+});

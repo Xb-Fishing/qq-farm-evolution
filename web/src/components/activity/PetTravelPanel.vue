@@ -2,7 +2,7 @@
 import type { TravelContact, TravelOffer, TravelPartyState } from '@/components/activity/TravelParty.vue'
 import type { Book, CardReview } from '@/components/activity/TravelPostcards.vue'
 import type { TravelProgress } from '@/components/activity/TravelRewards.vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import TravelAtlas from '@/components/activity/TravelAtlas.vue'
 import TravelLandscape from '@/components/activity/TravelLandscape.vue'
 import TravelParty from '@/components/activity/TravelParty.vue'
@@ -455,6 +455,15 @@ async function refresh(resetPolicy = false) {
     stale.value = true
   }
 }
+const rotationSettings = ref<HTMLElement | null>(null)
+async function openRotationSettings() {
+  if (busy.value || requestReview.value)
+    return
+  await showTab('policy')
+  await nextTick()
+  rotationSettings.value?.scrollIntoView?.({ block: 'center' })
+  rotationSettings.value?.querySelector?.<HTMLElement>('input, button, [role="switch"]')?.focus({ preventScroll: true })
+}
 async function showTab(key: Tab) {
   if (busy.value || requestReview.value)
     return
@@ -696,7 +705,7 @@ defineExpose({ refresh, busy })
             <span class="i-fas-paw text-amber-600" /> 我的宠物
             <span class="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-900">{{ state.dogs.length }} 只</span>
           </h3>
-          <button type="button" class="inline-flex min-h-11 items-center gap-1 text-sm font-medium text-emerald-700 dark:text-emerald-300" @click="showTab('policy')">
+          <button type="button" class="inline-flex min-h-11 items-center gap-1 text-sm font-medium text-emerald-700 dark:text-emerald-300" @click="openRotationSettings">
             {{ data?.policy.rotateGuard ? '自动换岗已开启' : '配置自动换岗' }} <span class="i-carbon-arrow-right" />
           </button>
         </div>
@@ -1031,7 +1040,9 @@ defineExpose({ refresh, busy })
             智能托管与同游共用额度，零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
           </p>
         </section>
-        <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="policy.rotateGuard = !!$event" />
+        <div ref="rotationSettings" class="scroll-mt-20 rounded-xl px-2 focus-within:ring-2 focus-within:ring-emerald-500">
+          <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="policy.rotateGuard = !!$event" />
+        </div>
         <p class="travel-hint mb-3">按出游优先顺序安排接班。空闲宠物上岗并核对保护时间后，原守卫才可出游。没有合适的接班宠物时保留当前守卫。</p>
         <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
         <div v-if="policy.smart" class="grid gap-3 md:grid-cols-[minmax(0,1fr)_15rem]">

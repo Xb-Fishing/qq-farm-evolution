@@ -530,3 +530,22 @@ test('手动一键务农合并缺水、草和虫的地块，自动跳过草虫�
   assert.ok(manual.actions.includes('一键务农草2/虫2/水2'));
   assert.ok(automatic.actions.includes('一键务农水2'));
 });
+
+test('施肥回执提前唤醒抢收且保留其他地块，换季和不完整回执不覆盖原日程', async () => {
+  const h = harness({ initial: [growing(1, base + 7200), growing(2, base + 3600), growing(3, base + 7200)] });
+  await h.strike();
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 3600) * 1000);
+  const events = [];
+  h.events.on('ownMaturityChanged', e => events.push(e));
+  h.events.emit('ownFertilized', [growing(1, base + 1800), growing(3, base + 1800)]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 1800) * 1000);
+  assert.deepEqual(Array.from(events.at(-1).landIds), [1, 3]);
+  const nextSeason = growing(1, base + 15);
+  nextSeason.plant.season = 2;
+  h.events.emit('ownFertilized', [nextSeason, empty(3)]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 1800) * 1000);
+  h.events.emit('landsChanged', [empty(1), empty(3)]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 3600) * 1000);
+  h.farm.stopFarmCheckLoop();
+  assert.equal(h.events.listenerCount('ownFertilized'), 0);
+});

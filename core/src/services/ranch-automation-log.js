@@ -3,7 +3,7 @@
 const policyTools = require('./ranch-policy');
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
-const AUTOMATION_LABELS = { research: '自动培育闪耀幼崽', displayShine: '自动放置闪耀装扮', harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
+const AUTOMATION_LABELS = { activateLab: '自动启用培育所', research: '自动培育闪耀幼崽', displayShine: '自动放置闪耀装扮', harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   exchange: '自动兑换集市商品', addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
   claimMallGift: '自动领取牧场每日礼包',
   feedCan: '自动加速动物', fillCan: '自动补充罐头桶',

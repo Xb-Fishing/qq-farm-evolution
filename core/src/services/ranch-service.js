@@ -297,7 +297,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (Object.values(state.friendCursors).some(value => !Number.isSafeInteger(value) || value < 0)
         || !Number.isSafeInteger(state.revision) || state.revision < 0
         || !Number.isSafeInteger(state.cursor) || state.cursor < 0 || !state.usage || typeof state.usage !== 'object' || Array.isArray(state.usage)
-        || Object.entries(state.usage).some(([key, value]) => !/^(?:mosquito|upgrade:1007|forage:1001|feedCan:700[34]|fillCan:800[23][1-4]|exchange:(?:7002|1007|1008)|(?:buy|place|addGrass|sell):[1-9]\d*|smartFeed:(?:buy:1007|addGrass:7001))$/.test(key) || !/^\d{1,19}$/.test(String(value)))
+        || Object.entries(state.usage).some(([key, value]) => !/^(?:mosquito|upgrade:1007|forage:1001|feedCan:700[34]|fillCan:800[23][1-4]|exchange:(?:7002|1007|1008)|research:(?:1002|1007|1008)|(?:buy|place|addGrass|sell):[1-9]\d*|smartFeed:(?:buy:1007|addGrass:7001))$/.test(key) || !/^\d{1,19}$/.test(String(value)))
         || !Number.isSafeInteger(state.friendCursor) || state.friendCursor < 0)
         throw new Error('Invalid automation record');
     } catch { throw error('RANCH_STORAGE_ERROR', '自动化记录不完整，已暂停执行'); }
@@ -607,7 +607,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     raw.shop = await rpc('shop', { shop_id: id });
   }
   function viewFor(action, input) {
-    if (action === 'research') return 'lab';
+    if (action === 'research' || action === 'activateLab') return 'lab';
     if (action === 'displayShine') return 'exhibit';
     if (action === 'claimMallGift') return 'mallGift';
     if (action === 'exchange') return 'market';
@@ -939,7 +939,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     return state;
   }
   async function prepare(action, input = {}, autoRevision, autoSlot, activeScene) {
-    if (!['research', 'displayShine', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'upgrade', 'completeUpgrade'].includes(action)
+    if (!['activateLab', 'research', 'displayShine', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'upgrade', 'completeUpgrade'].includes(action)
       && !(action === 'exchange' && autoRevision !== undefined)
       && !friends.actions.has(action) && !(social.ACTIONS.has(action) && activeScene?.friend?.taskPlan)
       && !(Object.hasOwn(cans.ROUTES, action) && activeScene?.taskPlan?.action === action))
@@ -1123,11 +1123,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
           const canFailure = plan.canTarget && classifyWriteFailure(failure);
           const local = canFailure ? !operationAttempted || canFailure.unsent
             : expiredBeforeDispatch || failure.isLocalRequestRejection === true || failure.isGovernedRejection === true
-              || (plan.upgradeTarget || orderKey ? !operationAttempted
+              || (plan.upgradeTarget || plan.shineTerms || orderKey ? !operationAttempted
                 : /^SESSION_(?:CONFIG_CHANGED|EPOCH_RETIRED|CONNECTION_CHANGED|BINDING_REVOKED)$/.test(failure.code || ''));
-          const rejected = operationAttempted && (canFailure ? canFailure.rejected : plan.upgradeTarget && failure.isServerBusinessError === true);
+          const rejected = operationAttempted && (canFailure ? canFailure.rejected : (plan.upgradeTarget || plan.shineTerms) && failure.isServerBusinessError === true);
           result = { ...pending, outcome: local ? 'not_sent' : rejected ? 'rejected' : 'unknown', completed: 0,
-            message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作' : '服务端已拒绝本次升级') : '请求结果尚未确认，不会自动重试；请刷新核对' };
+            message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作' : plan.shineTerms ? '牧场已拒绝本次操作，已停止提交' : '服务端已拒绝本次升级') : '请求结果尚未确认，不会自动重试；请刷新核对' };
         }
         let receiptProof;
         if (reply || (baseline && operationAttempted && result?.outcome === 'unknown')) {

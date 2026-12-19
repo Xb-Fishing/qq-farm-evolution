@@ -128,7 +128,22 @@ defineExpose({ refresh })
 
 <template>
   <section id="qingmei" class="overflow-hidden rounded-2xl border border-violet-400/20 bg-white shadow-sm dark:bg-gray-800">
-    <div class="plum-heading px-5 py-6 text-white sm:px-7">
+    <div class="plum-heading relative px-5 py-6 text-white sm:px-7 sm:pr-44">
+      <svg class="pointer-events-none absolute right-3 top-2 h-16 w-20 sm:right-7 sm:top-3 sm:h-28 sm:w-36" viewBox="0 0 144 112" aria-hidden="true">
+        <defs>
+          <radialGradient id="fruitGlow" cx=".33" cy=".23" r=".82">
+            <stop stop-color="#dfb8f3" /><stop offset=".37" stop-color="#a36cc9" /><stop offset="1" stop-color="#53265b" />
+          </radialGradient>
+        </defs>
+        <ellipse cx="72" cy="93" rx="50" ry="7" fill="#301035" opacity=".23" />
+        <path d="M63 52Q53 22 88 10M92 56Q72 42 75 19" fill="none" stroke="#f1d3a0" stroke-width="4" stroke-linecap="round" />
+        <path d="M76 21Q107 3 126 23Q93 45 76 21" fill="#a6dcc0" />
+        <path d="M75 20Q55 4 30 10Q48 40 75 20" fill="#68bc9e" />
+        <circle cx="52" cy="61" r="31" fill="url(#fruitGlow)" />
+        <circle cx="93" cy="71" r="27" fill="url(#fruitGlow)" />
+        <path d="M32 55Q35 43 47 42M78 64Q81 56 90 55" fill="none" stroke="white" opacity=".53" stroke-width="4" stroke-linecap="round" />
+        <path d="M16 18l2 6 6 2-6 2-2 6-2-6-6-2 6-2zm111 27 2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="#fff0b3" />
+      </svg>
       <p class="mb-2 text-xs font-medium tracking-widest text-violet-100">限时活动 · 12.18 — 12.25</p>
       <h2 class="text-2xl font-bold">
         {{ data?.name || '琼酿换万金' }}
@@ -152,12 +167,12 @@ defineExpose({ refresh })
       <div v-if="data && !data.dailySeed.closed && !data.dailySeed.known && !claimed" class="text-sm">暂未读到发种记录，请刷新。</div>
       <div v-if="notice" class="rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ notice }}</div>
 
-      <div class="flex flex-wrap items-center gap-4">
-        <div class="text-sm text-gray-600 dark:text-gray-300">
-          今日黑布林种子：<span class="font-semibold">× {{ data?.dailySeed?.reward?.itemCount ?? 24 }}</span>
-          <span v-if="claimed" class="ml-2 text-emerald-600">已领取</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="mr-auto text-sm text-gray-600 dark:text-gray-300">
+          每日种子 <span class="font-semibold">× {{ data?.dailySeed?.reward?.itemCount ?? 24 }}</span>
+          <p v-if="data?.seedBalance != null" class="mt-1 text-xs">可用 {{ data.seedBalance }} 颗</p>
         </div>
-        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.claimSeed?.enabled" @click="claimSeed">
+        <BaseButton :variant="claimed ? 'secondary' : 'primary'" :loading="busy" :disabled="busy || loading || !data?.actions?.claimSeed?.enabled" @click="claimSeed">
           {{ data?.dailySeed?.closed ? '领种已结束' : claimed ? '今日已领取' : '领取今日黑布林种子' }}
         </BaseButton>
         <BaseButton variant="secondary" :loading="loading" :disabled="loading || busy" @click="refresh">
@@ -172,17 +187,22 @@ defineExpose({ refresh })
         <div>底价：<span class="font-semibold">{{ data?.baseGold ?? 0 }}</span> ｜ 最高：<span class="font-semibold">{{ data?.quoteTotals?.[data.quoteTotals.length - 1] ?? 0 }}</span></div>
       </div>
 
-      <div class="flex flex-wrap gap-3">
-        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.start?.enabled" @click="startBrew">
+      <div v-if="data?.actions?.start?.enabled || data?.actions?.continue?.enabled || data?.actions?.settle?.enabled" class="flex flex-wrap gap-3">
+        <BaseButton v-if="data?.actions?.start?.enabled" variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.start?.enabled" @click="startBrew">
           全部投入 · 开始酿造（{{ total }}）
         </BaseButton>
-        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.continue?.enabled" @click="continueBrew">
+        <BaseButton v-if="data?.actions?.continue?.enabled" variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.continue?.enabled" @click="continueBrew">
           继续酿造
         </BaseButton>
-        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.settle?.enabled" @click="settleBrew">
+        <BaseButton v-if="data?.actions?.settle?.enabled" variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.settle?.enabled" @click="settleBrew">
           分享出售（1.5 倍）
         </BaseButton>
       </div>
+
+      <p v-else-if="data?.balance === '0' && !data.pending && !Number(data.baseGold)" class="flex items-start gap-2 rounded-xl bg-emerald-500/10 p-3 text-sm leading-relaxed">
+        <span class="i-carbon-sprout mt-0.5 shrink-0 text-lg text-emerald-600" />
+        {{ Number(data.seedBalance) > 0 ? '黑布林生长需要 12 小时。' + (data.policy?.plant ? '巡田时自动安排可用空地。' : '开启优先播种后，巡田会自动安排空地。') : '收获黑布林后，可在这里开始酿造。' }}
+      </p>
 
       <details v-if="data?.policy">
         <summary class="flex min-h-11 cursor-pointer items-center justify-between text-sm font-semibold">自定义托管与轮次 <span class="i-carbon-chevron-down" /></summary>
