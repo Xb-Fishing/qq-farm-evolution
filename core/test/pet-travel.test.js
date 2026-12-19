@@ -837,3 +837,29 @@ test('travel events cannot override a completed trip, an active dog or an incomp
   for (const diaries of [[], [1], [3, 4], [12, 34]])
     assert.notEqual(snapshot({ ...data, serial: 4, settlement: { diaries } }, now, 0).stage, 'settle');
 });
+
+test('a current pending reward bundle wins over old atlas flags and missing clocks, with no duplicate settlement after restart', async t => {
+  const f = setup(t);
+  const data = f.data;
+  data.settlement = { marker: [101], diaries: [3], stops: [{ city: 4010102 }] };
+  data.pending = { cities: [4010101], rewards: [{ items: [1103, 70110000, 8010011, 1005].map(id => ({ item: { id, count: 1 } })) }] };
+  for (const serial of [0, undefined, 5]) {
+    const s = snapshot({ ...data, serial }, f.now, 0);
+    assert.equal(s.stage, 'settle');
+    assert.equal(s.stops.length, 1);
+    assert.equal(s.stops[0].id, 4010101);
+    assert.equal(s.pendingRewards.length, 4);
+    assert.equal(s.hasSettlement, true);
+  }
+  assert.equal(snapshot({ ...data, pending: { rewards: [{ items: [] }] } }, f.now, 0).hasSettlement, false);
+  assert.equal(snapshot({ ...data, pending: { cities: [4010101], rewards: [{ items: [{ item: { id: 1, count: 0 } }] }] } }, f.now, 0).stage, 'home');
+  assert.equal(snapshot({ ...data, trip: { ...data.trip, roster: [{ dog: 90003, state: 2 }] } }, f.now, 0).stage, 'traveling');
+  await f.configure({ autoClaim: true, autoDepart: true });
+  f.response = () => ({ claimed: data.pending });
+  const result = await f.api.tick(() => true);
+  assert.equal(result.travel.recent.rewards.length, 4);
+  assert.equal(result.travel.canStart, false);
+  f.now += 90;
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(([method]) => method), ['ClaimSettle']);
+});

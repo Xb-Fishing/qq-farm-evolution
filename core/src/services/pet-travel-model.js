@@ -155,8 +155,12 @@ function snapshot(data, now, guard) {
   // explicit cities or rewards without sending a serial.
   const diary = data.settlement?.diaries;
   const eventOnly = data.pending?.events?.length || (diary?.length === 1 && diary[0] === 3);
-  const contents = arrival.length > 0 || !!data.pending?.rewards?.length;
-  const settled = !!data.settlement?.marker?.length || (!activeTrip && (!contents || data.serial != null));
+  // The atlas can retain markers from a previous trip while the server
+  // already supplies the new trip's itemized payout, even with both clocks
+  // omitted. Only a positive item is stronger evidence than those flags.
+  const pendingRewards = items((data.pending?.rewards || []).flatMap(group => group.items?.map(row => row.item) || []));
+  const contents = arrival.length > 0 || pendingRewards.length > 0;
+  const settled = !pendingRewards.length && (!!data.settlement?.marker?.length || (!activeTrip && (!contents || data.serial != null)));
   const onRoad = !!traveling || end > now || (activeTrip && end > 0 && end <= start);
   const hasSettlement = !settled && !preparing && !onRoad && (contents || (activeTrip && !!eventOnly));
   const awaiting = trip.roster.some(d => Number(d.state) === 3) && activeTrip && start > 0;
@@ -194,7 +198,7 @@ function snapshot(data, now, guard) {
     },
     hasSettlement, starter: data.starter?.pending === true,
     starterItems: items(data.starter?.items),
-    pendingRewards: items((data.pending?.rewards || []).flatMap(group => group.items?.map(row => row.item) || [])),
+    pendingRewards,
     now, stage, start, end, preparedAt: preparing ? time(trip.returning) : 0, travelingId, travelingName: travelingId ? dogName(travelingId) : '',
     level: Number(data.progress?.level || 0), exp: String(data.progress?.exp ?? '0'),
     guardKnown: guard != null, dogs, foods: provisions, toys: toys.map(([id, name]) => ({ id, name, count: stock(id) })),
