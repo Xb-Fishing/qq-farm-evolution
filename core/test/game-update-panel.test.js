@@ -104,3 +104,34 @@ test('read-only panel errors retain success and an account switch drops late own
   api.setGet(async () => ({ data: { ok: true, state: { ...state, items: [null] } } })); click(button(page.root, '读取珍藏室状态')); await flush(); assert.match(textOf(page.root), /珍藏室状态不完整/); assert.match(textOf(page.root), /合成持有藏品/);
   const gate = deferred(); api.setGet(async () => { await gate.promise; return { data: { ok: true, state } }; }); click(button(page.root, '读取珍藏室状态')); await flush(); page.accountRef.value = 'synthetic-second'; await flush(); gate.resolve(); await flush(); assert.doesNotMatch(textOf(page.root), /合成持有藏品/); assert.equal(api.calls.post.length, 0); render(null, page.root);
 });
+
+test('黑布林面板领取后直接显示回执快照，清空账号会卸载，活动结束不再请求', async t => {
+  let now = Date.parse('2026-12-20T00:00:01+08:00');
+  t.mock.method(Date, 'now', () => now);
+  const api = apiMock();
+  const state = { stamp: 'current', dailySeed: { known: true, claimed: false }, actions: { claimSeed: { enabled: true } } };
+  api.setGet(async url => url === '/api/activity/qingmei'
+    ? { data: { ok: true, data: state } } : { data: { ok: true, activity: h.snapshot() } });
+  api.setPost(async () => ({ data: { ok: true, data: { message: '领种已完成',
+    snapshot: { ...state, dailySeed: { known: true, claimed: true }, actions: { claimSeed: { enabled: false } } } } } }));
+  const page = mountActivityPage(api);
+  try {
+    await flush();
+    click(button(page.root, '领取今日黑布林种子'));
+    await flush();
+    assert.equal(api.calls.post.length, 1);
+    assert.deepEqual(api.calls.post[0], { url: '/api/activity/qingmei/daily-seed/claim',
+      body: { confirm: true, stamp: 'current' }, accountId: 'acc-1' });
+    assert.equal(button(page.root, '今日已领取').props.disabled, true);
+    page.accountRef.value = '';
+    await flush();
+    assert.doesNotMatch(textOf(page.root), /领种已完成/);
+  } finally { render(null, page.root); }
+  now = Date.parse('2026-12-26T00:00:00+08:00');
+  const ended = mountActivityPage(api);
+  try {
+    await flush();
+    assert.doesNotMatch(textOf(ended.root), /琼酿换万金/);
+    assert.equal(api.calls.get.filter(row => row.url === '/api/activity/qingmei').length, 1);
+  } finally { render(null, ended.root); }
+});

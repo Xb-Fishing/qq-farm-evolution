@@ -14,10 +14,23 @@ const activityStore = useActivityStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const travelPanel = ref<InstanceType<typeof PetTravelPanel> | null>(null)
 const plumPanel = ref<InstanceType<typeof QingmeiActivityPanel> | null>(null)
-const inSeason = () => Date.now() >= 1797573600000 && Date.now() < 1798214400000
-const plumSeason = ref(inSeason())
-const timer = window.setInterval(() => { plumSeason.value = inSeason() }, 1000)
-onBeforeUnmount(() => window.clearInterval(timer))
+const plumSeason = ref(false)
+let boundaryTimer: ReturnType<typeof setTimeout> | undefined
+function updatePlumSeason() {
+  const now = Date.now()
+  const start = 1797573600000
+  const end = 1798214400000
+  plumSeason.value = now >= start && now < end
+  if (now >= end) return
+  const nextMidnight = Math.floor((now + 28800000) / 86400000 + 1) * 86400000 - 28800000
+  const next = now < start ? start : Math.min(end, nextMidnight)
+  boundaryTimer = setTimeout(() => {
+    updatePlumSeason()
+    if (plumSeason.value) void plumPanel.value?.refresh()
+  }, Math.min(next - now, 86400000))
+}
+updatePlumSeason()
+onBeforeUnmount(() => clearTimeout(boundaryTimer))
 function refreshActivities() {
   void plumPanel.value?.refresh()
   void travelPanel.value?.refresh()
