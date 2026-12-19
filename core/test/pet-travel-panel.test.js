@@ -55,6 +55,62 @@ function mount(t, api) {
   return { root, account, press };
 }
 
+function journalResponseError(code) {
+  const { message, status } = require('../src/services/operation-error-meta').travelPanelError(code);
+  return Object.assign(new Error('Request failed'), { response: { status, data: { ok: false, code, error: message } } });
+}
+
+test('journal read and write refusals render a diagnostic and allow recovery through the existing read', async t => {
+  const api = apiMock();
+  const unreadable = journalResponseError('FEATURE_JOURNAL_UNREADABLE');
+  const invalid = journalResponseError('FEATURE_JOURNAL_INVALID');
+  api.setGet(async () => { throw unreadable; });
+  const { root, press } = mount(t, api);
+  const alert = () => findAll(root, node => node.props.role === 'alert').map(textOf).join('');
+  await flush();
+  assert.match(alert(), /保留原记录.*版本.*FEATURE_JOURNAL_UNREADABLE/);
+  assert.equal(button(root, '领取免费档'), undefined);
+  assert.equal(api.calls.get.length, 1);
+  assert.deepEqual(api.calls.post, []);
+
+  api.setGet(() => response(panel()));
+  await press('刷新行程');
+  assert.equal(alert(), '');
+  api.setPost(async () => { throw invalid; });
+  await press('领取免费档');
+  assert.match(alert(), /保留原记录.*版本.*FEATURE_JOURNAL_INVALID/);
+  assert.equal(button(root, '领取免费档')?.props.disabled ?? true, true);
+  assert.equal(api.calls.get.length, 2);
+  assert.equal(api.calls.post.length, 1);
+  await press('刷新行程');
+  assert.equal(alert(), '');
+  assert.equal(button(root, '领取免费档').props.disabled, false);
+  assert.equal(api.calls.get.length, 3);
+  assert.equal(api.calls.post.length, 1);
+});
+
+test('late journal diagnostics are ignored after switching account or unmounting travel', async t => {
+  const api = apiMock();
+  const read = deferred();
+  const submit = deferred();
+  api.setGet((_url, config) => config.headers['x-account-id'] === 'one' ? read.promise : response(panel()));
+  api.setPost(() => submit.promise);
+  const { root, account, press } = mount(t, api);
+  await flush();
+  account.value = 'two';
+  await flush();
+  read.reject(journalResponseError('FEATURE_JOURNAL_UNREADABLE'));
+  await flush();
+  assert.doesNotMatch(textOf(root), /FEATURE_JOURNAL/);
+  await press('领取免费档');
+  render(null, root);
+  submit.reject(journalResponseError('FEATURE_JOURNAL_INVALID'));
+  await flush();
+  assert.equal(textOf(root), '');
+  assert.deepEqual(api.calls.get.map(call => call.accountId), ['one', 'two']);
+  assert.deepEqual(api.calls.post.map(call => call.accountId), ['two']);
+});
+
 test('a free claim renders actual tiers, sends only a stamp and action, and prevents duplicate submissions', async t => {
   const api = apiMock();
   const load = deferred();

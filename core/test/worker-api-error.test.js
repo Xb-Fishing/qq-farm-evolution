@@ -376,6 +376,8 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     assert.ok(prefix.startsWith(dataDir + path.sep));
     const dir = fs.mkdtempSync(prefix);
     const now = 1797057000;
+    let clock = now * 1000;
+    const nowMs = () => clock;
     const season = 2026122501;
     const gift = { id: 1002, count: 10 };
     const calls = [];
@@ -409,14 +411,21 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     }
     const socket = { readyState: 1 };
     const ownership = () => ({ account: 'fixture', key: 'session', connection: socket, valid: () => socket.readyState === 1 });
-    const travel = createPetTravel({ now: () => now * 1000, dir, ownership,
+    const travel = createPetTravel({ now: nowMs, dir, ownership,
       rpc: (method, input) => rpc(method, input, offline), gold: () => ({ known: true, amount: '0' }) });
-    const actions = createShopTravelActions({}, travel, () => {}, () => now * 1000, ownership);
+    const warnings = [];
+    const actions = createShopTravelActions({ tick: async () => null }, travel,
+      (_label, message) => warnings.push(message), nowMs, ownership);
     let wakeups = 0;
+    let lastWorkerResponse;
     const sandbox = {
       isRunning: true, loginReady: true, friendSyncPaused: false, getWs: () => socket,
       unifiedSchedulerRunning: true, unifiedTickActive: false, scheduleUnifiedNextTick: () => { wakeups++; },
-      sendToMaster: response => proc.emitMessage(wire(response)), log() {},
+      sendToMaster(response) {
+        lastWorkerResponse = wire(response);
+        proc.emitMessage(lastWorkerResponse);
+      },
+      log() {},
       require: spec => {
         if (spec === '../services/shop-travel-actions') return actions;
         if (spec === '../services/operation-error-meta') return require('../src/services/operation-error-meta');
@@ -432,8 +441,9 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     provider.getStatus = () => ({ connection: { connected: true } });
     const routes = new Map();
     const register = (url, handler) => routes.set(url, handler);
+    let allowed = true;
     registerAdminGameUpdateRoutes({ app: { get: register, post: register }, provider,
-      getAccountIdFromRequest: () => 'acct-1', canAccessAccount: () => true,
+      getAccountIdFromRequest: () => 'acct-1', canAccessAccount: () => allowed,
       sendProviderError: (res, err) => res.json({ ok: false, error: err.message }) });
     let status;
     async function request(suffix = '', body, query) {
@@ -453,8 +463,69 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     assert.equal(status, 400);
     assert.equal(calls.length, 0);
 
+    const journal = path.join(dir, 'game-actions', 'fixture.travel.json');
+    fs.mkdirSync(path.dirname(journal));
+    const oldRecord = { version: 1, owner: 'fixture', revision: 4, seq: 0,
+      policy: { smart: false, dailyGold: 900, autoClaim: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 },
+      day: require('../src/services/pet-travel-access').day(now * 1000), spent: 45, holds: {}, blocked: {},
+      progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] },
+      replenishment: { automatic: true, food: 8010011, before: 1, count: 3, at: now - 5 } };
+    const version = require('../package.json').version;
+    const brokenJson = '{"fixture-private":';
+    fs.writeFileSync(journal, brokenJson);
+    const lstat = fs.lstatSync;
+    const denyJournalPath = t.mock.method(fs, 'lstatSync', (target, ...options) => {
+      if (target === journal) throw Object.assign(new Error(`synthetic file permission error: ${journal}`), { code: 'EACCES' });
+      return lstat(target, ...options);
+    });
+    try {
+      assert.equal((await request()).code, 'FEATURE_JOURNAL_UNREADABLE');
+      assert.equal(status, 503);
+      assert.equal(lastWorkerResponse.error, '本地操作记录不可读，已暂停提交');
+      assert.deepEqual(lastWorkerResponse.errorMeta, { travelCode: 'FEATURE_JOURNAL_UNREADABLE' });
+    } finally {
+      denyJournalPath.mock.restore();
+    }
+    clock += 2100;
+    await actions.tick(() => true);
+    assert.deepEqual(warnings, ['宠物游历检查暂缓，请检查连接和操作记录']);
+    assert.equal(fs.readFileSync(journal, 'utf8'), brokenJson);
+    assert.deepEqual(calls, []);
+    for (const [source, code, reason] of [
+      [brokenJson, 'FEATURE_JOURNAL_UNREADABLE', '无法读取'],
+      [JSON.stringify({ ...oldRecord, owner: 'other-private' }), 'FEATURE_JOURNAL_INVALID', '格式校验失败'],
+      [JSON.stringify({ ...oldRecord, version: 999 }), 'FEATURE_JOURNAL_INVALID', '格式校验失败'],
+      [JSON.stringify({ ...oldRecord, holds: [] }), 'FEATURE_JOURNAL_INVALID', '格式校验失败'],
+    ]) {
+      const bytes = Buffer.from(source);
+      fs.writeFileSync(journal, bytes);
+      for (const result of [
+        () => request('/action', { action: 'pass', stamp: 'old' }),
+        () => request('/policy', { revision: 'old', policy: oldRecord.policy }),
+        () => request(),
+        () => request('/diaries'),
+      ]) {
+        assert.deepEqual(await result(), {
+          ok: false, code, error: `游历操作记录${reason}，已暂停操作。请保留原记录并反馈版本 ${version} 和诊断码 ${code}`,
+        });
+        assert.equal(status, 503);
+      }
+      assert.throws(() => travel.tick(() => true), { code });
+      assert.deepEqual(fs.readFileSync(journal), bytes);
+      assert.deepEqual(calls, []);
+    }
+    allowed = false;
+    assert.deepEqual(await request(), { ok: false, error: '无权访问此账号' });
+    assert.equal(status, 403);
+    allowed = true;
+    // Recover the same fixture without advancing the clock to the read cooldown.
+    fs.writeFileSync(journal, JSON.stringify(oldRecord));
     const initial = await request();
     assert.equal(initial.ok, true, initial.error);
+    assert.equal(initial.data.policy.dailyGold, 900);
+    assert.equal(initial.data.spent, 45);
+    assert.equal(initial.data.travel.awaitingSupply, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(journal, 'utf8')).replenishment, oldRecord.replenishment);
     assert.equal(initial.data.travel.progress.passReady, 1);
     assert.equal((await request()).data.travel.stamp, initial.data.travel.stamp);
     assert.deepEqual((await request('/diaries')).data.entries, []);
@@ -484,9 +555,35 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
     assert.equal(status, 429);
     assert.equal(limited.code, 'TRAVEL_READ_LIMIT');
     assert.doesNotMatch(limited.error, /private/);
+    const attempts = calls.length;
+    diaryError = null;
+    assert.equal((await request('/diaries', null, { cursor: '123' })).code, 'TRAVEL_READ_LIMIT');
+    assert.equal(calls.length, attempts);
+    clock += 15_001;
+    assert.equal((await request('/diaries', null, { cursor: '123' })).ok, true);
+    assert.equal(calls.length, attempts + 1);
+    diaryError = Object.assign(new Error('private upstream diagnostic'), { isGovernedRejection: true, governedReason: 'budget_method' });
     diaryError.unknown = true;
-    assert.equal((await request('/diaries', null, { cursor: '123' })).code, undefined);
+    assert.equal((await request('/diaries', null, { cursor: '124' })).code, undefined);
     assert.equal(commands.length, 1);
+
+    // A readable ledger with an unresolved purchase of unknown shape still
+    // fences buying. Reading an independent diary does not need that order.
+    diaryError = null;
+    const prior = JSON.parse(fs.readFileSync(journal, 'utf8'));
+    fs.writeFileSync(journal, JSON.stringify({ ...prior, replenishment: [] }));
+    clock += 15_001;
+    const heldPurchase = await request();
+    assert.equal(heldPurchase.data.travel.awaitingSupply, true);
+    assert.equal(heldPurchase.data.travel.canBuy, false);
+    assert.equal((await request('/action', { action: 'buy', stamp: heldPurchase.data.travel.supplyStamp,
+      foodId: 8010011, count: 1, cost: 10000 })).ok, false);
+    assert.equal((await request('/diaries', null, { cursor: '125' })).ok, true);
+    assert.equal(calls.filter(method => method === 'BuyGoods').length, 0);
+    const after = JSON.parse(fs.readFileSync(journal, 'utf8'));
+    assert.deepEqual(after.replenishment, []);
+    assert.equal(after.spent, prior.spent);
+    assert.deepEqual(after.policy, prior.policy);
     socket.readyState = 3;
     assert.equal((await request()).ok, false);
   });

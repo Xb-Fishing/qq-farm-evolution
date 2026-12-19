@@ -7,6 +7,7 @@ const { active } = require('./pet-travel-access');
 const { cardById } = require('./pet-travel-guide');
 const { quantity, uint } = require('./pet-travel-season');
 const { ownership } = require('./manual-commerce');
+const { isFeatureJournalReadError } = require('./operation-error-meta');
 
 function delayFor(kind, result) {
   if (!result) return Infinity;
@@ -47,10 +48,9 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
     const owner = getOwner();
     if (!reads || reads.owner.key !== owner.key || reads.owner.account !== owner.account
       || reads.owner.connection !== owner.connection || !reads.owner.valid()) {
-      // A busy local mutex never sent a read. It should not poison a fresh
-      // panel for the rest of the upstream cooldown.
+      // Local mutex and journal failures occur before the upstream read.
       reads = { owner, cache: createActivityReadCache({
-        ttlMs: 15000, now, cacheFailure: error => error?.code !== 'COMMERCE_BUSY',
+        ttlMs: 15000, now, cacheFailure: error => error?.code !== 'COMMERCE_BUSY' && !isFeatureJournalReadError(error),
       }) };
     }
     const slot = reads;

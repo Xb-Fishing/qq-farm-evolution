@@ -567,7 +567,10 @@ defineExpose({ refresh })
                 栏舍为空，可从背包放养或购买幼崽。
               </p>
               <div v-for="animal in facility.ranch.animals" :key="animal.id" class="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 py-2 dark:border-gray-700">
-                <div><span v-if="animal.mutation?.mutation_type === 2" class="mr-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-bold text-amber-800">闪耀</span><span class="font-medium">{{ animal.name }}</span><span class="ml-2 text-sm text-gray-500">{{ stage(animal) }}</span></div>
+                <div>
+                  <span class="font-medium" :class="{ 'text-amber-800 dark:text-amber-300': animal.mutation?.mutation_type === 2 }">{{ animal.name }}</span>
+                  <span class="ml-2 text-sm text-gray-500">{{ stage(animal) }}</span>
+                </div>
                 <div class="flex gap-2">
                   <BaseButton v-if="animal.canProduce" :disabled="ranch.blocked" @click="ranch.prepare('produce', { targets: [{ ranchId: facility.id, animalId: animal.id }] })">
                     生产

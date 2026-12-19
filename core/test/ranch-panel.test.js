@@ -34,9 +34,9 @@ test.after(() => {
     assert.equal(fs.existsSync(privateDir), false);
   }
 });
-function fixture(initialPolicy = {}) {
+function fixture(initialPolicy = {}, initialState = state()) {
   const maturities = [];
-  const posts = []; let read = async () => ({ data: { ok: true, data: state() } }); let prepare; let operate; let acknowledge; let cancel;
+  const posts = []; let read = async () => ({ data: { ok: true, data: initialState } }); let prepare; let operate; let acknowledge; let cancel;
   const api = {
     get: async (url, config) => url.endsWith('/automation') ? { data: { ok: true, data: { policy: { ...DEFAULT_POLICY, ...initialPolicy }, targetTypes, revision: 0, friendMaturities: [...maturities] } } } : read(url, config),
     post: async (url, body, config) => {
@@ -69,6 +69,32 @@ const giftState = mallGift => ({ data: { ok: true, data: { ...state(), mallGift 
 const giftQuote = id => ({ data: { ok: true, data: { id, label: '领取牧场每日礼包', count: 1,
   costItems: [], expectedRewards: [giftReward], validForMs: 60000 } } });
 const giftBadge = root => h.findAll(root, node => node.props['aria-label'] === '可领取').length;
+
+test('decoded ranch mutations keep the species name and render one label per animal without writes', async () => {
+  const codec = require('../src/services/ranch-codec');
+  const { normalizeState } = require('../src/services/ranch-model');
+  const decode = (message, value) => codec.decode(message, codec.encode(message, value));
+  const animals = [undefined, 0, 1, 2, 9].map((type, index) => ({
+    animal_inst_id: index + 1, ranch_inst_id: 11, animal_id: 60002, slot_index: index + 1, can_harvest: true,
+    ...(type === undefined ? {} : { mutation: { mutation_type: type } }),
+  }));
+  const snapshot = normalizeState({
+    bag: decode('GetBagReply', { global_scene_id: 2 }),
+    cells: decode('AllCellsReply', { facilities: [{
+      instance_id: 11, facility_id: 6001002, module_type: 6, state: 1, level: 2, capacity: 5,
+      ranch: { ranch_inst_id: 11, capacity: 5, animal_count: 5, animals },
+    }] }),
+  });
+  const expected = ['鸭', '鸭', '巨大鸭', '闪耀鸭', '鸭'];
+  assert.deepEqual(snapshot.animals.map(animal => animal.name), expected);
+  const { root, posts } = fixture({}, snapshot);
+  await h.flush();
+  const labels = h.findAll(root, node => node.tag === 'span' && expected.includes(h.textOf(node)));
+  assert.deepEqual(labels.map(h.textOf), expected);
+  assert.match(h.textOf(labels[3].parent), /^闪耀鸭/);
+  assert.equal((h.textOf(labels[3].parent).match(/闪耀/g) || []).length, 1);
+  assert.deepEqual(posts, []);
+});
 
 test('the ranch tab distinguishes balances, progress and daily receipts, including zero, max level and a missing snapshot', () => {
   assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Ranch.vue'), 'utf8'), /<RanchStats :snapshot="snapshot"/);

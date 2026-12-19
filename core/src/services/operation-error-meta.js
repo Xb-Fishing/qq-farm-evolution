@@ -1,4 +1,6 @@
 'use strict';
+const path = require('node:path');
+const { installedVersion } = require('./program-version');
 /**
  * 跨 Worker 传输的操作错误元数据（无状态白名单校验，2026-10-30 奶茶 502 定位修复）。
  *
@@ -51,6 +53,8 @@ function collectOperationErrorMeta(error) {
 
 // Only a known local precondition or a proven read refusal can be relayed.
 // Never suggest a retry for an operation whose outcome is unknown.
+const version = installedVersion(path.resolve(__dirname, '../../..'));
+const diagnosticDetails = version ? `版本 ${version} 和诊断码` : '程序版本和诊断码';
 const TRAVEL_ERRORS = Object.freeze({
   COMMERCE_OWNER: [409, '账号连接已变化，请刷新行程'],
   COMMERCE_BUSY: [409, '另一笔操作正在处理，请稍后刷新'],
@@ -58,7 +62,13 @@ const TRAVEL_ERRORS = Object.freeze({
   TRAVEL_CURSOR: [400, '日记页码无效，请从第一页重新查看'],
   TRAVEL_READ_LIMIT: [429, '本次查询未发出，稍后刷新即可'],
   TRAVEL_READ_REFUSED: [409, '当前无法读取游历信息，请稍后刷新'],
+  FEATURE_JOURNAL_INVALID: [503, `游历操作记录格式校验失败，已暂停操作。请保留原记录并反馈${diagnosticDetails} FEATURE_JOURNAL_INVALID`],
+  FEATURE_JOURNAL_UNREADABLE: [503, `游历操作记录无法读取，已暂停操作。请保留原记录并反馈${diagnosticDetails} FEATURE_JOURNAL_UNREADABLE`],
 });
+
+function isFeatureJournalReadError(error) {
+  return error?.code === 'FEATURE_JOURNAL_INVALID' || error?.code === 'FEATURE_JOURNAL_UNREADABLE';
+}
 
 function travelPanelError(code) {
   if (typeof code !== 'string' || !Object.hasOwn(TRAVEL_ERRORS, code)) return null;
@@ -73,7 +83,8 @@ function collectTravelErrorMeta(method, error) {
     if (strictServerBusinessError(error)) return { travelCode: 'TRAVEL_READ_REFUSED' };
   }
   if (error.isGovernedRejection || error.isServerBusinessError || error.serverErrorCode != null) return null;
-  if (['COMMERCE_OWNER', 'COMMERCE_BUSY', 'TRAVEL_STALE', 'TRAVEL_CURSOR'].includes(error.code)) {
+  if (isFeatureJournalReadError(error)
+    || ['COMMERCE_OWNER', 'COMMERCE_BUSY', 'TRAVEL_STALE', 'TRAVEL_CURSOR'].includes(error.code)) {
     return { travelCode: error.code };
   }
   return null;
@@ -146,6 +157,7 @@ module.exports = {
   classifyWriteFailure,
   collectTravelErrorMeta,
   travelPanelError,
+  isFeatureJournalReadError,
   bagSaleErrorStatus,
   strictBudgetRejection,
   collectOperationErrorMeta,

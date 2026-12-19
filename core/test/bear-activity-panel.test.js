@@ -51,7 +51,7 @@ function compileSfcModule(absPath) {
   return mod.exports.default;
 }
 
-const Panel = compileSfcModule(path.join(REPO_ROOT, 'web/src/components/activity/BearActivityPanel.vue'));
+const Panel = compileSfcModule(path.join(__dirname, 'fixtures/retired-s3/BearActivityPanel.vue'));
 
 function makeNode(tag) {
   return { tag, children: [], props: {}, text: '', parent: null };

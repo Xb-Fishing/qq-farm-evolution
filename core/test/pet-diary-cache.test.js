@@ -1,8 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createActivityReadCache } = require('../src/controllers/activity-read-cache');
-const { registerAdminBearActivityRoutes } = require('../src/controllers/admin-bear-activity-routes');
-const { registerAdminPetDiaryOperateRoutes } = require('../src/controllers/admin-pet-diary-operate-routes');
+const { registerAdminBearActivityRoutes } = require('./fixtures/retired-s3/admin-bear-activity-routes');
+const { registerAdminPetDiaryOperateRoutes } = require('./fixtures/retired-s3/admin-pet-diary-operate-routes');
 
 test('手动萌宠操作清除真实读取缓存，权限拒绝不触发操作', async () => {
   const routes = new Map();

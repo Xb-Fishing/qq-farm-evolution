@@ -2,8 +2,8 @@ const {
   getAuthorizedAccountId,
   requireConnectedAccount,
   sendActivityUnavailable,
-} = require('./admin-activity-route-helpers');
-const { createActivityReadCache, ACTIVITY_UPSTREAM_CACHE_MS } = require('./activity-read-cache');
+} = require('../../../src/controllers/admin-activity-route-helpers');
+const { createActivityReadCache, ACTIVITY_UPSTREAM_CACHE_MS } = require('../../../src/controllers/activity-read-cache');
 
 
 function registerAdminBearActivityRoutes({

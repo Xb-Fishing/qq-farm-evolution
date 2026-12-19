@@ -287,8 +287,10 @@ function normalizeState(raw, nowMs = Date.now()) {
                 grass: ranch.grass ? { amount: decimal(ranch.grass.amount), emptyAtMs: optionalTime(ranch.grass.empty_at_ms, '牧草耗尽时间') } : null,
                 animals: (ranch.animals || []).map(animal => {
                     const animalId = positiveId(animal.animal_id); const cfg = animals.get(animalId);
+                    const mutationType = animal.mutation?.mutation_type;
+                    const prefix = mutationType === 1 ? '巨大' : mutationType === 2 ? '闪耀' : '';
                     return { id: positiveCount(animal.animal_inst_id), ranchId: id, animalId, slot: animal.slot_index,
-                        name: `${animal.mutation?.mutation_type ? '巨大' : ''}${cfg?.name || `动物${animalId}`}`, stage: animal.stage,
+                        name: `${prefix}${cfg?.name || `动物${animalId}`}`, stage: animal.stage,
                         canProduce: animal.can_deliver === true, canHarvest: animal.can_harvest === true,
                         canFeed: animal.can_feed === true, canRelease: animal.can_donate === true,
                         grassBlocked: animal.grass_blocked === true, producing: animal.producing === true, limitedCanUsed: animal.limited_can_used === true,

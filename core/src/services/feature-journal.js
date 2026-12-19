@@ -19,8 +19,17 @@ function connectionKey(owner) {
   return [owner.key, socket && sockets.get(socket)];
 }
 
+function unreadableJournal() {
+  return Object.assign(new Error('本地操作记录不可读，已暂停提交'), { code: 'FEATURE_JOURNAL_UNREADABLE' });
+}
+
 function files(kind, owner, root) {
-  const file = commerce.safeTarget(root, path.join(root, 'game-actions', `${owner}.${kind}.json`));
+  let file;
+  try {
+    file = commerce.safeTarget(root, path.join(root, 'game-actions', `${owner}.${kind}.json`));
+  } catch {
+    throw unreadableJournal();
+  }
   return {
     read() {
       try {
@@ -29,7 +38,7 @@ function files(kind, owner, root) {
         return JSON.parse(fs.readFileSync(file, 'utf8'));
       } catch (err) {
         if (err.code === 'ENOENT') return undefined;
-        throw new Error('本地操作记录不可读，已暂停提交');
+        throw unreadableJournal();
       }
     },
     write(data) {
@@ -56,7 +65,7 @@ function createFeatureJournal(kind, deps = {}) {
       version: 1, owner: owner.account, revision: 0, ...initial(),
     } : stored;
     if (record?.version !== 1 || record.owner !== owner.account || !isInt(record.revision)
-      || !validate(record)) throw new Error('账号操作记录格式错误，已停止自动操作');
+      || !validate(record)) throw Object.assign(new Error('账号操作记录格式错误，已停止自动操作'), { code: 'FEATURE_JOURNAL_INVALID' });
     return { record, save: () => io.write(record) };
   };
 
