@@ -558,8 +558,12 @@ let panelRevision = 0;
 // harvested plots must not shrink the map, even while its cache is empty.
 let panelLandIds = [];
 
+function occupiedCells(land) {
+  return land.occupiedLandIds?.length ? land.occupiedLandIds : [land.id];
+}
+
 function cachePanelDetail(detail) {
-  if (detail.lands.length) panelLandIds = detail.lands.map(land => land.id);
+  if (detail.lands.length) panelLandIds = detail.lands.flatMap(occupiedCells);
   panelLandsCache = detail;
   panelLandsCacheAt = Date.now();
 }
@@ -590,6 +594,30 @@ async function getLandsDetailForPanel({ cachedOnly = false } = {}) {
   return pending;
 }
 
+// A four-cell crop contributes one card, but all four ids remain part of
+// the layout. Accept a complete linked group or its master-only equivalent.
+function coversPanelLayout(lands, detail, required) {
+  const rows = new Map(lands.map(row => [toNum(row?.id), row]));
+  if (rows.size !== lands.length) return false;
+  const owners = new Map();
+  for (const card of detail.lands) {
+    const cells = occupiedCells(card);
+    if (cells[0] !== card.id || (cells.length !== 1 && cells.length !== 4)
+      || (card.plantSize === 2 && cells.length !== 4)) return false;
+    const present = cells.filter(id => rows.has(id)).length;
+    if (present !== cells.length && present !== 1) return false;
+    for (const cell of cells) {
+      if (!Number.isSafeInteger(cell) || cell <= 0 || owners.has(cell)) return false;
+      owners.set(cell, card.id);
+    }
+  }
+  for (const [id, row] of rows) {
+    const parent = toNum(row?.master_land_id);
+    if (!owners.has(id) || (parent && parent !== owners.get(id))) return false;
+  }
+  return [...required].every(id => owners.has(id));
+}
+
 // The harvest loop already reads a full snapshot to verify a new season or
 // replant. Only publish it if every target is represented and no intervening
 // own-land change invalidated the request. Never prime from a partial push.
@@ -599,11 +627,8 @@ function capturePanelUpdate(targets) {
   return snapshot => {
     if (revision !== panelRevision || !Array.isArray(snapshot?.lands) || !snapshot.lands.length) return false;
     try {
-      const ids = new Set(snapshot.lands.map(row => toNum(row?.id)));
-      if (ids.size !== snapshot.lands.length || [...ids].some(id => !Number.isSafeInteger(id) || id <= 0)
-        || [...required].some(id => !ids.has(id))) return false;
       const detail = describeLands(snapshot);
-      if (detail.lands.length !== ids.size || revision !== panelRevision) return false;
+      if (revision !== panelRevision || !coversPanelLayout(snapshot.lands, detail, required)) return false;
       invalidatePanelLandsCache();
       cachePanelDetail(detail);
       return true;
@@ -644,6 +669,6 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       panelLandsCache = value.panelLandsCache;
       panelLandsCacheAt = value.panelLandsCacheAt;
       panelRevision++;
-      panelLandIds = panelLandsCache?.lands?.map(land => land.id) || [];
+      panelLandIds = panelLandsCache?.lands?.flatMap(occupiedCells) || [];
   }, { idle: () => !panelLandsInFlight, });
 }

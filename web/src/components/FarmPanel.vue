@@ -95,9 +95,11 @@ const nextHarvest = computed(() => {
   const seconds = Math.min(...plots.map(land => land.matureInSec))
   const batch = plots.filter(land => land.matureInSec === seconds)
   const crops = [...new Set(batch.map(land => land.plantName || '作物'))]
+  const cells = batch.reduce((sum, land) =>
+    sum + (Array.isArray(land.occupiedLandIds) && land.occupiedLandIds.length ? land.occupiedLandIds.length : 1), 0)
   const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(part => String(part).padStart(2, '0')).join(':')
-  return { time, count: batch.length, name: crops.length > 1 ? crops[0] + '等' + crops.length + '种' : crops[0] }
+  return { time, count: batch.length, cells, name: crops.length > 1 ? crops[0] + '等' + crops.length + '种' : crops[0] }
 })
 
 function checkMaturity(now: number) {
@@ -635,9 +637,10 @@ onUnmounted(() => {
         <span class="i-carbon-time shrink-0 text-xl text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
         <div class="min-w-0 flex-1 text-xs sm:flex sm:items-center sm:gap-2 sm:text-sm">
           <span class="block shrink-0 font-semibold">下一批成熟</span>
-          <div class="flex min-w-0 items-center gap-1 opacity-80">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-1 opacity-80">
             <span class="truncate">{{ nextHarvest.name }}</span>
-            <span class="shrink-0">· {{ nextHarvest.count }} 块</span>
+            <span v-if="nextHarvest.cells > nextHarvest.count" class="shrink-0">{{ nextHarvest.count }} 株占 {{ nextHarvest.cells }} 格</span>
+            <span v-else class="shrink-0">· {{ nextHarvest.count }} 块</span>
           </div>
         </div>
         <span class="shrink-0 font-mono text-lg font-semibold tabular-nums" role="timer">{{ nextHarvest.time }}</span>

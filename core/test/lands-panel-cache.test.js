@@ -274,3 +274,60 @@ test('成熟快照使用原账号权限，查不到缓存时不自动改成在�
   await invoke('active');
   assert.deepEqual(calls, [['active', true], ['active']]);
 });
+
+test('24 格含一株四格作物，收获换季、拆分和再次合并均可直接刷新 21 张主地卡', async () => {
+  const cell = id => ({ id, unlocked: true, level: 1 });
+  const plant = at => ({ id: 1020001, phases: [{ phase: 1, begin_time: 900 }, { phase: 6, begin_time: at }] });
+  const single = Array.from({ length: 24 }, (_, i) => ({ ...cell(i + 1), plant: plant(1300) }));
+  const merged = single.map(x => x.id === 1 ? { ...x, slave_land_ids: [2, 7, 8] }
+    : [2, 7, 8].includes(x.id) ? { ...cell(x.id), master_land_id: 1 } : x);
+  let calls = 0;
+  const fixture = loadLandsFixture(async () => { calls++; return landReply(merged); });
+  try {
+    const s = fixture.service;
+    const peek = () => s.getLandsDetailForPanel({ cachedOnly: true });
+    assert.equal((await s.getLandsDetailForPanel()).lands.length, 21);
+    s.invalidatePanelLandsCache();
+    const next = s.capturePanelUpdate([3, 4]);
+    const fresh = merged.map(x => [3, 4].includes(x.id) ? { ...x, plant: plant(2300) } : x);
+    assert.equal(next(landReply(fresh)), true);
+    const current = await peek();
+    assert.deepEqual(current.lands.find(x => x.id === 1).occupiedLandIds, [1, 2, 7, 8]);
+    assert.equal(current.lands.find(x => x.id === 3).matureAtSec, 2300);
+    assert.equal(current.summary.growing, 21);
+    s.invalidatePanelLandsCache();
+    const split = s.capturePanelUpdate([1]);
+    assert.equal(split(landReply(single.filter(x => x.id !== 8))), false);
+    assert.equal(split(landReply(single)), true);
+    assert.equal((await peek()).lands.length, 24);
+    const replant = s.capturePanelUpdate([1, 2, 7, 8]);
+    assert.equal(replant(landReply(merged.filter(x => !x.master_land_id))), true);
+    assert.equal((await peek()).lands.length, 21);
+    assert.equal(calls, 1);
+  } finally { fixture.restore(); }
+});
+
+test('占地数量相同但主从地冲突、重叠、缺格或部分附属地缺失时保持原图', async () => {
+  const plant = { id: 1020001, phases: [{ phase: 1, begin_time: 900 }, { phase: 6, begin_time: 1500 }] };
+  const plain = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, unlocked: true, level: 1 }));
+  const fixture = loadLandsFixture(async () => landReply(plain));
+  try {
+    const s = fixture.service;
+    const base = await s.getLandsDetailForPanel();
+    const commit = s.capturePanelUpdate([5]);
+    const main = { ...plain[0], plant, slave_land_ids: [2, 3, 4] };
+    const sibling = { ...plain[4], plant, slave_land_ids: [2, 3, 4] };
+    for (const items of [
+      [main, ...plain.slice(2)],
+      [main, { ...plain[1], master_land_id: 5 }, ...plain.slice(2)],
+      [{ ...main, slave_land_ids: [2, 2, 3] }, ...plain.slice(1)],
+      [main, ...plain.slice(1, 4), sibling],
+      [{ ...main, slave_land_ids: [2, 3, 6] }, ...plain.slice(1)],
+      [{ ...plain[0], master_land_id: 99 }, ...plain.slice(1)],
+    ]) {
+      assert.equal(commit(landReply(items)), false);
+      assert.deepEqual(await s.getLandsDetailForPanel({ cachedOnly: true }), base);
+    }
+    assert.equal(commit(landReply([main, ...plain.slice(1)])), true);
+  } finally { fixture.restore(); }
+});
