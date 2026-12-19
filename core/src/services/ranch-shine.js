@@ -287,6 +287,28 @@ function openSlots(ranch) {
   return Math.max(0, ranch.capacity - ranch.count - ready.size);
 }
 
+function stockStage(state, breed) {
+  if (state.animals.some(row => row.animalId === breed.animalId
+    && (row.shineCubId === breed.itemId || row.mutation?.mutation_type === 2))) return 'raising';
+  return state.cubs.some(row => row.id === breed.itemId && BigInt(row.count) > 0n) ? 'cub' : 'missing';
+}
+
+// A cub, an animal and a decoration are successive stages of the same goal.
+// Locked cubs count as owned, but the placement step must never use them.
+function collection(state) {
+  const display = state.shine?.display;
+  if (!display || display.entries.some(row => !row.known)
+    || state.facilities.some(f => (f.active && f.moduleType === 6 && !f.ranch)
+      || (f.ranch && f.ranch.animals?.length !== f.ranch.count))) return null;
+  const rows = breeds.map(breed => {
+    const pieces = display.entries.filter(row => row.animalId === breed.animalId);
+    const status = pieces.some(row => row.slot) ? 'placed' : pieces.length ? 'stored'
+      : stockStage(state, breed);
+    return { animalId: breed.animalId, name: breed.name, status };
+  });
+  return { rows, count: rows.filter(row => row.status !== 'missing').length };
+}
+
 // Recompute from the live wallet and the same per-day reservations used at dispatch.
 function inspect(policy, state, action, usage = {}) {
   const selected = input => ({ selected: { action, input } });
@@ -311,18 +333,23 @@ function inspect(policy, state, action, usage = {}) {
   }
   if (!data.remaining || data.remaining.resetAt <= state.serverTime + 2500) return { reason: 'shine_refresh' };
   if (!data.remaining.pine && (!data.remaining.coupons || !policy.shineCouponLimit)) return { reason: 'shine_quota' };
+  const collect = policy.shineCollectSet === true;
+  const progress = collect ? collection(state) : null;
+  if (collect && !progress) return { reason: 'shine_collection_unavailable' };
+  if (progress && progress.count === progress.rows.length) return { reason: 'shine_complete' };
   const wallet = id => state.currencies.find(x => x.id === id)?.available;
   const canSpend = (id, amount, limit, reserve) => wallet(id) !== undefined && BigInt(wallet(id)) >= BigInt(amount) + BigInt(reserve)
     && BigInt(usage['research:' + id] || 0) + BigInt(amount) <= BigInt(limit);
   const rows = data.animals.filter(x => x.affordable && (!policy.shineAnimal || x.animalId === policy.shineAnimal)
+    && (!progress || progress.rows.some(row => row.animalId === x.animalId && row.status === 'missing'))
     && canSpend('1007', x.tickets, policy.shineTicketLimit, policy.shineTicketReserve)
     && (x.source === '1008' ? canSpend(x.source, x.price, policy.shinePineLimit, policy.shinePineReserve)
       : x.source === '1002' && canSpend(x.source, x.price, policy.shineCouponLimit, 0)));
   // Fill gaps first, then favour the least expensive eligible breed.
-  const owned = row => state.cubs.some(c => c.id === row.itemId && BigInt(c.count) > 0n)
-    || state.animals.some(a => a.animalId === row.animalId && (a.shineCubId || a.mutation?.mutation_type === 2));
+  const owned = row => stockStage(state, row) !== 'missing';
   const pick = rows.sort((a, b) => Number(owned(a)) - Number(owned(b)) || a.tickets - b.tickets)[0];
-  return pick ? selected({ animalId: pick.animalId, source: pick.source, allowCoupons: pick.source === '1002' })
+  return pick ? selected({ animalId: pick.animalId, source: pick.source, allowCoupons: pick.source === '1002',
+    ...(collect && { collectSet: true }) })
     : { reason: 'shine_budget' };
 }
 
@@ -342,4 +369,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };
+module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };

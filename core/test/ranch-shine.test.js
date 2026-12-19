@@ -38,20 +38,25 @@ function setup() {
         { instance_id: '20', facility_id: 8001001, module_type: 10, state: f.closed ? 3 : 1 },
       ] };
       else if (method === 'GetBag') result = { global_scene_id: 2,
-        physical_items: [{ id: '67002', count: String(f.bag[67002]) }],
-        virtual_items: Object.entries(f.bag).filter(([id]) => id !== '67002').map(([id, amount]) => ({ id, count: String(amount) })) };
+        physical_items: Object.entries(f.bag).filter(([id]) => id.startsWith('67')).map(([id, amount]) => ({ id, count: String(amount) })),
+        virtual_items: Object.entries(f.bag).filter(([id]) => !id.startsWith('67')).map(([id, amount]) => ({ id, count: String(amount) })) };
       else if (method === 'ActivateFacility') {
         assert.equal(input.instance_id, '20');
         f.closed = false;
         result = { facility: { instance_id: '20', facility_id: 8001001, module_type: 10, state: 1 } };
       }
       else if (method === 'GetLabInfo') result = { quotas: [quota()] };
-      else if (method === 'GetRanchDecorPanel') result = { exhibits: [display()] };
+      else if (method === 'GetRanchDecorPanel') {
+        const panel = display();
+        result = { exhibits: [f.decor ? f.decor(panel) : panel] };
+      }
       else if (method === 'ResearchAnimal') {
         if (f.used < 3) { f.used++; f.bag[1008] -= 1000; } else { f.paid++; f.bag[1002] -= 30; }
-        f.bag[1007] -= f.badCost ? 1081 : 1080;
-        f.bag[67002]++;
-        result = { quota: quota(), obtained: [{ id: '67002', count: '1' }] };
+        const id = { 60002: 67002, 60003: 67003 }[input.animal_id];
+        assert.ok(id);
+        f.bag[1007] -= f.badCost ? 1081 : id === 67002 ? 1080 : 2712;
+        f.bag[id] = (f.bag[id] || 0) + 1;
+        result = { quota: quota(), obtained: [{ id: String(id), count: '1' }] };
       } else if (method === 'PlaceAnimal') {
         f.bag[67002]--;
         f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', slot_index: 1, stage: f.baby ? 1 : 2, grow_ready_at_ms: String(f.clock + 7200000), mutation: { mutation_type: f.type ?? 2 } });
@@ -63,6 +68,7 @@ function setup() {
       return { body: codec.encode(route.reply, result) };
     },
   };
+  f.network = network;
   const file = path.join(dir, String(++serial) + '.json');
   f.make = () => createRanchService({ network, file: () => file, now: () => f.clock, quoteNow: () => f.clock, canAutomate: () => true });
   f.api = f.make();
@@ -325,4 +331,156 @@ test('摆放凭据同时核对旧装扮、新展示位、品种、色系与原�
   for (const after of [view(old, placed, picked), view(old, changed), view(placed), view(piece(2, '0', 90), placed),
     view(piece(1, '0', 75), placed), view(old, piece(3, '111')), view(old, piece(3, '0', 5))])
     assert.throws(() => verify(view(old, placed), after), /invalid placement/);
+});
+
+const collectSet = { enabled: true, shineResearch: true, shineCollectSet: true,
+  harvest: false, produce: false, clean: false, tasks: false };
+
+function addDecor(panel, n) {
+  const piece = structuredClone(panel.pieces[0]);
+  piece.uid = String(BigInt(uid) + BigInt(panel.pieces.length));
+  piece.slot = 0;
+  piece.item = '206000' + n;
+  const item = piece.box.items[0];
+  item.id = piece.item;
+  Object.assign(item.detail.animals[0], { breed: '6000' + n, cub: '6700' + n });
+  panel.pieces.push(piece);
+  return panel;
+}
+
+test('按品种收集同时计算已放置、未放置、在养和锁定幼崽，一种只计一次', async () => {
+  const f = setup();
+  f.slot = 1;
+  f.noPlacedUid = true;
+  f.decor = panel => addDecor(addDecor(panel, 3), 3);
+  const service = require('../src/services/ranch-shine');
+  const state = result(await f.api.getState('shine'));
+  assert.deepEqual(state.shine.collection.rows.map(x => x.status), ['placed', 'stored', 'missing', 'missing']);
+  const p = policy.normalizePolicy(collectSet);
+  assert.equal(service.inspect(p, state, 'research').selected.input.animalId, '60004');
+  state.cubs.push({ id: '67004', shineCub: true, count: '1', locked: true });
+  state.animals.push({ animalId: '60005', shineCubId: '67005', mutation: { mutation_type: 0 } });
+  assert.equal(service.inspect(p, state, 'research').reason, 'shine_complete');
+  state.animals[0] = { animalId: '60005', mutation: { mutation_type: 2 } };
+  assert.equal(service.inspect(p, state, 'research').reason, 'shine_complete');
+  state.animals[0].mutation.mutation_type = 1;
+  assert.equal(service.inspect(p, state, 'research').selected.input.animalId, '60005');
+  const coop = state.facilities.find(row => row.moduleType === 6);
+  coop.ranch.count++;
+  assert.equal(service.inspect(p, state, 'research').reason, 'shine_collection_unavailable');
+  coop.ranch.count--;
+  const { ranch } = coop;
+  coop.ranch = null;
+  assert.equal(service.inspect(p, state, 'research').reason, 'shine_collection_unavailable');
+  coop.ranch = ranch;
+  state.shine.display.entries[0].known = false;
+  assert.equal(service.inspect(p, state, 'research').reason, 'shine_collection_unavailable');
+  state.shine.display = null;
+  assert.equal(service.inspect(p, state, 'research').reason, 'shine_collection_unavailable');
+  assert.equal(service.inspect({ ...p, shineCollectSet: false }, state, 'research').selected.input.animalId, '60002');
+  assert.throws(() => policy.normalizePolicy({ ...collectSet, shineAnimal: '60002' }));
+  assert.equal(policy.normalizePolicy({ shineResearch: true }).shineCollectSet, false);
+});
+
+test('补齐策略的费用须满足上限和留存，不能退回更便宜的已有种类', async () => {
+  const f = setup();
+  const inspect = (p, state, usage = {}) => require('../src/services/ranch-shine').inspect(
+    policy.normalizePolicy({ ...collectSet, ...p }), state, 'research', usage);
+  const state = result(await f.api.getState('shine'));
+  assert.equal(inspect({}, state).selected.input.animalId, '60003');
+  assert.equal(inspect({ shineTicketLimit: 2711 }, state).reason, 'shine_budget');
+  assert.equal(inspect({ shineTicketReserve: 6289 }, state).reason, 'shine_budget');
+  assert.equal(inspect({}, state, { 'research:1007': 3289 }).reason, 'shine_budget');
+  assert.equal(inspect({ shineTicketLimit: 2712, shineTicketReserve: 6288 }, state).selected.input.animalId, '60003');
+  f.used = 3;
+  const paid = result(await f.api.getState('shine'));
+  assert.equal(inspect({}, paid).reason, 'shine_quota');
+  assert.equal(inspect({ shineCouponLimit: 29 }, paid).reason, 'shine_budget');
+  assert.equal(inspect({ shineCouponLimit: 30 }, paid).selected.input.animalId, '60003');
+});
+
+test('自动补齐在真实场景预算内三次读装扮、培育一次，核对扣款及幼崽，重启后不重复', async () => {
+  const f = setup(), calls = [];
+  const { createGameSceneCoordinator, SCENE_METHOD } = require('../src/runtime/game-scene-coordinator');
+  const rpc = f.network.sendMsgAsync;
+  const scene = createGameSceneCoordinator({
+    now: () => f.clock, identity: () => ({ key: 'shine-collection', connected: true, level: 30, revision: 1 }),
+    profile: () => ({ totalLimit: 80, windowCount: 0, perMethodLimit: 5, top: [] }),
+    encodeScene: id => Buffer.from([id]), decodeScene: id => ({ global_scene_id: id[0],
+      ...(id[0] === 1 ? { farm_scene_ext_data: Buffer.from([1]) } : { big_farm_scene_ext_data: Buffer.from([8, 1]) }) }),
+    send: async (s, m, body) => {
+      calls.push(m === SCENE_METHOD ? body[0] : m);
+      return m === SCENE_METHOD ? { body } : rpc(s, m, body);
+    },
+  });
+  Object.assign(f.network, { withRanchScene: scene.run, sendMsgAsync: scene.send });
+  result(await f.api.setAutomation(collectSet));
+  const r = result(await f.api.automate());
+  assert.equal(r.outcome, 'confirmed', r.message);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].input.animal_id, '60003');
+  assert.equal(f.bag[1007], 6288);
+  assert.equal(f.bag[67003], 1);
+  assert.equal(calls.filter(x => x === 'GetRanchDecorPanel').length, 3);
+  assert.deepEqual(calls.slice(calls.indexOf('ResearchAnimal') + 1), ['GetBag', 'GetLabInfo', 1]);
+  f.api = f.make();
+  f.clock += 180000;
+  await f.api.automate();
+  assert.equal(f.writes.length, 1);
+  const state = result(await f.api.getState('shine'));
+  assert.deepEqual(state.shine.collection.rows.map(r => r.status), ['stored', 'cub', 'missing', 'missing']);
+});
+
+test('补齐前重新读到目标已入库、已集齐或未知装扮，均零请求写入', async () => {
+  for (const mode of ['changed', 'complete', 'unknown']) {
+    const f = setup();
+    let reads = 0;
+    f.decor = panel => {
+      reads++;
+      if (mode === 'unknown') panel.pieces[0].box = {};
+      else if (mode === 'complete') addDecor(addDecor(addDecor(panel, 3), 4), 5);
+      else if (reads === 3) addDecor(panel, 3);
+      return panel;
+    };
+    result(await f.api.setAutomation(collectSet));
+    await f.api.automate();
+    assert.equal(reads, mode === 'changed' ? 3 : 1);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.bag[1007], 9000);
+  }
+});
+
+test('补齐提示与真实额度一致，切换玩家不继承培育授权，也不降级到连续培育', async () => {
+  const f = setup();
+  result(await f.api.setAutomation({ ...collectSet, shineTicketLimit: 2711 }));
+  const paused = result(await f.api.getState('shine')).shine.collection;
+  assert.equal(paused.plan.reason, 'shine_budget');
+  assert.equal(paused.plan.animalId, null);
+  const setting = result(await f.api.setAutomation(collectSet));
+  const next = result(await f.api.getState('shine')).shine.collection;
+  assert.equal(next.plan.animalId, '60003');
+  assert.equal(next.plan.revision, setting.revision);
+  assert.equal(f.writes.length, 0);
+  f.network.getUserState = () => ({ gid: 43 });
+  f.api = f.make();
+  const other = result(await f.api.getAutomation()).policy;
+  assert.equal(other.shineResearch, false);
+  assert.equal(other.shineCollectSet, true);
+  await f.api.automate();
+  assert.equal(f.writes.length, 0);
+  assert.equal(result(await f.api.getState('shine')).shine.collection.plan, undefined);
+});
+
+test('手动和原有连续培育不依赖装扮接口，显式指定鸭仍可培育', async () => {
+  const f = setup();
+  let queries = 0;
+  f.decor = panel => { queries++; return panel; };
+  const quote = result(await f.api.prepare('research', duck));
+  assert.equal(result(await f.api.execute(quote.id)).outcome, 'confirmed');
+  f.clock += 180000;
+  result(await f.api.setAutomation({ ...collectSet, shineCollectSet: false, shineAnimal: '60002' }));
+  assert.equal(result(await f.api.automate()).outcome, 'confirmed');
+  assert.equal(f.writes.length, 2);
+  assert.equal(queries, 0);
+  assert.ok(f.writes.every(x => x.input.animal_id === '60002'));
 });

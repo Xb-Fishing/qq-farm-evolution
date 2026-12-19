@@ -1889,7 +1889,7 @@ test('shine overview explains missing materials and recommends a coupon-free dra
   await h.flush();
   assert.deepEqual(f.posts.map(p => p.url), ['/api/ranch/automation']);
   const { body } = f.posts[0];
-  for (const key of ['enabled', 'shineResearch', 'shineRaise', 'shineDisplay', 'harvest', 'produce'])
+  for (const key of ['enabled', 'shineResearch', 'shineCollectSet', 'shineRaise', 'shineDisplay', 'harvest', 'produce'])
     assert.equal(body[key], true, key);
   assert.equal(body.shineCouponLimit, 0);
   assert.ok(body.shinePineLimit > 0 && body.shineTicketLimit > 0);
@@ -2080,5 +2080,56 @@ test('闪耀自动刷新会等撤销操作完成，撤销失败保留原提示',
     if (!cancelled) assert.match(f.store.error, /取消未确认/);
     assert.deepEqual(f.posts.map(p => p.url), ['/api/ranch/cancel']);
     h.render(null, f.root);
+  }
+});
+
+test('品种收集按当前授权展示进度、费用和停止原因，旧策略不沿用新报价', async () => {
+  const f = fixture({ enabled: true, shineResearch: true, shineCollectSet: true });
+  await h.flush();
+  const rows = ['鸭', '鹅', '兔子', '火鸡'].map((name, i) => ({ name, animalId: String(60002 + i),
+    status: ['placed', 'missing', 'raising', 'stored'][i] }));
+  const plan = { revision: 0, animalId: '60003' };
+  f.store.state = { ...state(), level: 26, shine: { unlocked: true, collection: { rows, count: 3, plan },
+    animals: [{ animalId: '60003', name: '鹅', source: '1008', price: 1000, tickets: 2712 }] } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /品种收集3\/4鸭展示中鹅缺少兔子在养火鸡入库/);
+  assert.match(text(), /优先补齐闪耀鹅，预计使用1000松果和2712金券/);
+  const c = f.store.state.shine.collection;
+  c.plan.revision++;
+  await h.flush();
+  assert.doesNotMatch(text(), /优先补齐闪耀鹅/);
+  c.plan = { revision: 0, reason: 'shine_budget' };
+  await h.flush();
+  assert.match(text(), /剩余材料或今日额度不足/);
+  c.count = 4;
+  c.rows[1].status = 'cub';
+  await h.flush();
+  assert.match(text(), /四个品种已集齐，自动培育已暂停/);
+  f.store.state.shine.collection = null;
+  await h.flush();
+  assert.match(text(), /已暂停补齐并保留材料/);
+  assert.equal(f.posts.length, 0);
+});
+
+test('推荐设置保留品种和正数限额，确认后只保存互斥的培育目标', async () => {
+  for (const [value, target, collect] of [['60004', '60004', false], ['collect', '', true], ['', '', false]]) {
+    const f = fixture({ shineAnimal: '60003', shineTicketLimit: 3751, shinePineLimit: 2000 });
+    await h.flush();
+    h.click(button(f.root, '使用不花点券的推荐设置'));
+    await h.flush();
+    const select = h.findAll(f.root, node => node.props['aria-label'] === '闪耀培育目标')[0];
+    assert.equal(select.props.value, '60003');
+    select.props.onChange({ target: { value } });
+    await h.flush();
+    assert.equal(f.posts.length, 0);
+    h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+    await h.flush();
+    const { body } = f.posts[0];
+    assert.equal(body.shineCollectSet, collect);
+    assert.equal(body.shineAnimal, target);
+    assert.equal(body.shineTicketLimit, 3751);
+    assert.equal(body.shinePineLimit, 2000);
   }
 });

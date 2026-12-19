@@ -7,7 +7,7 @@ const { BUCKETS } = require('../config/ranch-cans');
 const shine = require('./ranch-shine');
 const DEFAULT_POLICY = Object.freeze({ enabled: false, shineResearch: false, shineRaise: false, shineDisplay: false,
   shinePineLimit: 1000, shineTicketLimit: 6000, shineCouponLimit: 0, shinePineReserve: 0, shineTicketReserve: 0,
-  shineColor: 0, shineAnimal: '', harvest: true, produce: true, clean: true, tasks: true,
+  shineColor: 0, shineCollectSet: false, shineAnimal: '', harvest: true, produce: true, clean: true, tasks: true,
   growGrass: false, grassLow: 100, grassTarget: 300, grassMaxPlots: 4, grassSeedDailyGold: 0,
   smartFeed: false, smartFeedThreshold: 0, grassEnabled: false, grassDailyLimit: 0, grassReserve: 0,
   placeEnabled: false, cubId: '', ranchId: '', cubDailyLimit: 0, cubReserve: 0,
@@ -141,6 +141,8 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
   }
+  if (result.shineCollectSet && result.shineAnimal)
+    throw new Error('收集四个品种与持续培育指定动物只能选择一项');
   if (result.shineColor > 5 || (result.shineAnimal && !shine.breeds.some(x => x.animalId === result.shineAnimal)))
     throw new Error('请选择可培育的动物和装扮加成');
   if (result.shineResearch && (!result.shineTicketLimit || (!result.shinePineLimit && !result.shineCouponLimit)))

@@ -283,6 +283,29 @@ async function openFacility(task: any) {
 }
 const animals = computed(() => ranch.state?.animals || [])
 const shine = computed(() => ranch.state?.shine)
+const shineStages: Record<string, string> = { missing: '缺少', cub: '幼崽', raising: '在养', stored: '入库', placed: '展示中' }
+const shineCollection = computed(() => shine.value?.collection)
+const collectHint = computed(() => {
+  const settings = ranch.automation?.policy
+  if (!settings?.enabled || !settings.shineResearch || !settings.shineCollectSet)
+    return ''
+  const progress = shineCollection.value
+  if (!progress)
+    return '装扮或在养清单不完整，已暂停补齐并保留材料。'
+  if (progress.count === progress.rows.length)
+    return '四个品种已集齐，自动培育已暂停。'
+  const plan = progress.plan
+  if (plan && plan.revision === ranch.automation?.revision) {
+    const target = shine.value.animals?.find((row: any) => row.animalId === plan.animalId)
+    if (target)
+      return '优先补齐闪耀' + target.name + '，预计使用 ' + target.price + (target.source === '1008' ? ' 松果' : ' 点券') + ' 和 ' + target.tickets + ' 金券。'
+    if (plan.reason === 'shine_budget')
+      return '剩余材料或今日额度不足，保留材料，不重复培育已有品种。'
+    if (plan.reason === 'shine_quota')
+      return '本轮可用培育次数已用完，刷新后自动继续。'
+  }
+  return '按材料和今日额度补齐缺少的品种，集齐后暂停培育。'
+})
 const refreshAtBoundary = ref(false)
 let lastBoundary = 0
 watch(() => props.accountId, () => { lastBoundary = 0 }, { flush: 'sync' })
@@ -827,17 +850,36 @@ defineExpose({ refresh })
           <BaseButton v-if="shineStep" class="mt-3 w-full sm:w-auto" variant="primary" :disabled="ranch.blocked || !!ranch.quote" @click="ranch.prepare(shineStep.action, shineStep.input)">
             {{ shineStep.text }}
           </BaseButton>
-          <button v-if="shineStock.cubs || shineStock.raised.length" type="button" class="mt-2 inline-flex min-h-10 items-center text-sm font-semibold text-teal-800 dark:text-teal-300" @click="refresh('animals')">
+          <button v-if="shineStock.cubs || shineStock.raised.length" type="button" class="mt-2 inline-flex min-h-10 items-center text-sm font-semibold text-teal-800 dark:text-teal-300" :class="{ 'sm:ml-4': shineStep }" @click="refresh('animals')">
             查看动物与库存 <span class="i-carbon-chevron-right" />
           </button>
         </div>
+        <section v-if="shineCollection || collectHint" aria-label="闪耀品种收集" class="rounded-2xl border border-slate-400/20 bg-white p-4 dark:bg-slate-800">
+          <div class="flex items-center justify-between gap-2">
+            <h4 class="inline-flex items-center gap-2 font-semibold"><span class="i-carbon-catalog text-teal-600 dark:text-teal-300" /> 品种收集</h4>
+            <strong v-if="shineCollection" class="tabular-nums text-teal-800 dark:text-teal-200">{{ shineCollection.count }} / {{ shineCollection.rows.length }}</strong>
+          </div>
+          <ul v-if="shineCollection" class="mt-3 grid grid-cols-4 gap-1.5 text-center text-xs sm:gap-3">
+            <li v-for="item in shineCollection.rows" :key="item.animalId" class="flex min-w-0 flex-col items-center gap-1 rounded-xl border py-2"
+              :class="item.status === 'missing' ? 'border-dashed border-slate-400/40 text-slate-600 dark:text-slate-300' : 'border-teal-500/20 bg-teal-500/10 text-teal-900 dark:text-teal-100'">
+              <strong class="text-sm">{{ item.name }}</strong>
+              <span>{{ shineStages[item.status] }}</span>
+            </li>
+          </ul>
+          <p v-if="collectHint" class="mt-3 text-sm leading-relaxed">{{ collectHint }}</p>
+        </section>
         <div v-if="shine?.remaining" class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <article v-for="row in shine.animals" :key="row.itemId" class="flex min-w-0 flex-col gap-3 rounded-2xl border border-slate-400/20 bg-white p-4 shadow-sm dark:bg-slate-800">
             <div class="flex flex-1 items-center gap-3">
               <img v-if="row.image" :src="row.image" alt="" class="h-14 w-14 shrink-0 rounded-2xl">
               <div class="min-w-0">
                 <h4 class="font-semibold">闪耀{{ row.name }}幼崽</h4>
-                <p class="mt-1 text-xs leading-relaxed tabular-nums">{{ row.source ? (row.source === '1008' ? '松果' : '点券') + ' × ' + row.price + ' · 金券 × ' + row.tickets : '本轮无可用次数' }}</p>
+                <p class="mt-1 text-xs leading-relaxed tabular-nums">
+                  <template v-if="row.source">
+                    <span class="whitespace-nowrap">{{ row.source === '1008' ? '松果' : '点券' }} × {{ row.price }}</span> · <span class="whitespace-nowrap">金券 × {{ row.tickets }}</span>
+                  </template>
+                  <template v-else>本轮无可用次数</template>
+                </p>
               </div>
             </div>
             <p v-if="row.missing?.length" class="text-sm font-medium text-amber-800 dark:text-amber-300">

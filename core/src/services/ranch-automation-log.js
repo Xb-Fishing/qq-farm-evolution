@@ -15,6 +15,8 @@ const AUTO_STATUS = {
   shine_shelf: '先收取空位上的货架产物，保留闪耀幼崽和空位',
   shine_priority: '优先放养已有闪耀幼崽', shine_no_cub: '暂无可放养的闪耀幼崽', shine_full: '等窝舍腾出空位再放养',
   shine_locked: '牧场 26 级并启用培育所后开放', shine_slots: '装扮位已满或展示数据不可用', shine_no_decor: '暂无匹配的装扮',
+  shine_complete: '四个闪耀品种已集齐，不再重复培育',
+  shine_collection_unavailable: '装扮或在养清单不完整，保留培育材料',
   shine_refresh: '下一轮读取培育次数', shine_quota: '可用次数已用完，等次数刷新', shine_budget: '可用材料或剩余额度不足',
   can_no_target: '指定栏舍和阶段暂无可用此类罐头的动物', can_unavailable: '罐头库存或动物阶段未确认',
   can_limit: '剩余加速额度不足', can_balance: '扣除保留时长后罐头余额不足',

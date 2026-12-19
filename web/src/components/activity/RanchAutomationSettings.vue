@@ -197,11 +197,16 @@ function changeGood(id: string) {
   if (selectedGood.value)
     draft.value.currencyId = selectedGood.value.price.id
 }
+function changeShineGoal(event: Event) {
+  const value = (event.target as HTMLSelectElement).value
+  draft.value.shineCollectSet = value === 'collect'
+  draft.value.shineAnimal = draft.value.shineCollectSet ? '' : value
+}
 function suggestShine() {
   Object.assign(draft.value, {
     enabled: true, shineResearch: true, shineRaise: true, shineDisplay: true, harvest: true, produce: true,
     shinePineLimit: draft.value.shinePineLimit || 1000, shineTicketLimit: draft.value.shineTicketLimit || 6000,
-    shineCouponLimit: 0,
+    shineCollectSet: !draft.value.shineAnimal, shineCouponLimit: 0,
   })
 }
 const shineLimits = [
@@ -618,7 +623,7 @@ const routineActions = [
             使用不花点券的推荐设置
           </BaseButton>
         </div>
-        <p class="automation-note">推荐设置会开启牧场托管、自动生产与收获、培育、放养和装扮。达到 26 级且地图允许时，自动启用培育所。核对额度后保存即可生效。</p>
+        <p class="automation-note">推荐设置会开启牧场托管、生产与收获、培育、放养和装扮。默认先集齐四种，保留已指定的品种。达到 26 级且地图允许时，自动启用培育所。保存后生效。</p>
         <div class="mt-3 flex flex-wrap gap-3">
           <label class="automation-control"><input v-model="draft.shineResearch" class="automation-switch" type="checkbox" role="switch"> 自动培育</label>
           <label class="automation-control"><input v-model="draft.shineRaise" class="automation-switch" type="checkbox" role="switch"> 优先放养闪耀幼崽</label>
@@ -626,14 +631,18 @@ const routineActions = [
         </div>
         <div v-if="draft.shineResearch" class="mt-4 grid gap-3 sm:grid-cols-2">
           <label class="grid gap-1 text-sm">培育目标
-            <select v-model="draft.shineAnimal">
-              <option value="">优先补缺，再选金券消耗少的</option>
+            <select aria-label="闪耀培育目标" :value="draft.shineCollectSet ? 'collect' : draft.shineAnimal" @change="changeShineGoal">
+              <option value="collect">收集四种 · 集齐即停</option>
+              <option value="">持续培育 · 优先补齐在养品种</option>
               <option value="60002">鸭 · 1080 金券</option>
               <option value="60003">鹅 · 2712 金券</option>
               <option value="60004">兔子 · 4068 金券</option>
               <option value="60005">火鸡 · 5640 金券</option>
             </select>
           </label>
+          <p v-if="draft.shineCollectSet" class="automation-note sm:col-span-2">
+            幼崽、在养动物和装扮都算已拥有。只培育缺少的品种，先选金券消耗少的。余额或额度不足时保留材料。
+          </p>
           <label v-for="[key, name] in shineLimits" :key="key" class="grid gap-1 text-sm">{{ name }}
             <input v-model.number="draft[key]" type="number" min="0" max="1000000000" step="1" required>
           </label>

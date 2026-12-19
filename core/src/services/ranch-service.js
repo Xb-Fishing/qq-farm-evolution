@@ -284,6 +284,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const state = data.automation || { policy: { ...policyTools.DEFAULT_POLICY }, revision: 0, cursor: 0, day: '', usage: {} };
     try {
       state.policy = policyTools.normalizePolicy(state.policy, { fromStorage: true });
+      if (state.policy.shineCollectSet && data.shineCollectionOwner !== String(network.getUserState().gid))
+        state.policy.shineResearch = false;
       if (state.policy.canEnabled && data.canOwner !== String(network.getUserState().gid))
         state.policy.canEnabled = state.policy.canRefill = false;
       if (state.policy.marketAllGoods && data.marketAllGoodsOwner !== String(network.getUserState().gid))
@@ -367,6 +369,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const owner = String(network.getUserState().gid);
     if (!policy.growGrass || !policy.enabled || data.forageOwner !== owner) delete data.forage;
     if (policy.growGrass) data.forageOwner = owner;
+    if (policy.shineCollectSet && policy.shineResearch) data.shineCollectionOwner = model.positiveId(owner);
+    else delete data.shineCollectionOwner;
     if (policy.canEnabled) data.canOwner = model.positiveId(owner);
     if (policy.marketEnabled && policy.marketAllGoods) data.marketAllGoodsOwner = model.positiveId(owner);
     grass.invalidate();
@@ -561,14 +565,18 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     });
     return stage(routeName, 'decode', () => codec.decode(route.reply, response.body));
   }
+  async function loadRanchBag() {
+    const bag = await rpc('bag', { global_scene_id: 2 });
+    if (bag.global_scene_id !== 2) throw error('RANCH_RESPONSE_MISMATCH', '牧场背包场景不匹配');
+    return bag;
+  }
   async function loadRaw(initial, view = 'animals', shopId = '5', manualOpen = false) {
     let cells;
     if (initial) cells = (await stage('scene_data', 'decode', () => codec.decode('SceneData', initial))).homestead_cells;
     if (!cells) cells = await rpc('cells');
     if (!Number.isInteger(cells.grid_width) || cells.grid_width <= 0 || !Number.isInteger(cells.grid_height) || cells.grid_height <= 0)
       throw error('RANCH_RESPONSE_MISMATCH', '牧场地块信息未完整提供');
-    const bag = await rpc('bag', { global_scene_id: 2 });
-    if (bag.global_scene_id !== 2) throw error('RANCH_RESPONSE_MISMATCH', '牧场背包场景不匹配');
+    const bag = await loadRanchBag();
     const raw = { cells, bag };
     if (['shine', 'lab', 'exhibit'].includes(view)) {
       raw.shineView = true;
@@ -610,7 +618,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     raw.shopId = id;
     raw.shop = await rpc('shop', { shop_id: id });
   }
-  function viewFor(action, input) {
+  function viewFor(action, input, autoRevision) {
+    if (action === 'research' && autoRevision !== undefined && input?.collectSet === true) return 'shine';
     if (action === 'research' || action === 'activateLab') return 'lab';
     if (action === 'displayShine') return 'exhibit';
     if (action === 'claimMallGift') return 'mallGift';
@@ -780,7 +789,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         throw error('RANCH_RESULT_UNCONFIRMED', '本好友上次清理结果仍未知，原目标消失后才能再次清理');
       return { raw: null, plan: friends.plan(action, friend) };
     }
-    const raw = activeScene?.taskRaw || await loadRaw(initial, viewFor(action, input), input.shopId);
+    const raw = activeScene?.taskRaw || await loadRaw(initial, viewFor(action, input, autoRevision), input.shopId);
     assertCurrent();
     if (activeScene?.taskPlan?.action === action) return { raw, plan: activeScene.taskPlan };
     try {
@@ -881,6 +890,14 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       observeOwn(snapshot, data);
       observeUpgradeHolds(data, snapshot);
       observeCan(data, raw, observedCan);
+      if (view === 'shine' && snapshot.shine?.collection) {
+        const { policy, usage, revision } = autoState(data);
+        if (policy.enabled && policy.shineResearch && policy.shineCollectSet) {
+          const choice = require('./ranch-shine').inspect(policy, snapshot, 'research', usage);
+          snapshot.shine.collection.plan = { revision,
+            animalId: choice.selected?.input.animalId || null, reason: choice.reason || null };
+        }
+      }
       snapshot.canPending = !!canHold(data);
       const reconciled = reconcileObserved(data, raw, observedId);
       const giftReconciled = gifts.reconcile(data, raw, observedGift || observedId);
@@ -978,7 +995,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       data.quotes.push(quote); save(data);
       return { id: quote.id, action, label: plan.label, count: plan.count,
         costItems: action === 'sell' ? sumItems(plan.costItems) : plan.costItems, expectedRewards: sumItems(plan.expectedRewards), expiresAt: quote.expiresAt };
-    }, READ_CALLS[policyTools.SLOTS[autoSlot]?.type ? 'shop' : viewFor(action, input)]
+    }, READ_CALLS[policyTools.SLOTS[autoSlot]?.type ? 'shop' : viewFor(action, input, autoRevision)]
       + (action === 'upgrade' || (action === 'completeUpgrade' && autoRevision !== undefined) ? 1 : 0), activeScene);
     // Device clocks can differ from the game clock. Report time left after scene restoration.
     return { ...prepared, validForMs: Math.min(QUOTE_TTL_MS, Math.max(0, prepared.expiresAt - quoteNow())) };
@@ -1149,7 +1166,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
             const view = plan.shineTerms ? viewFor(plan.action, quote.input)
               : plan.taskSale ? 'tasks' : plan.mallGiftDay ? 'mallGift' : 'animals';
             try {
-              after = await loadRaw(null, view);
+              // Inspect decorations before spending. Only the bag and quota affect
+              // this receipt. Preserve both scene restore calls even without embedded cells.
+              after = plan.action === 'research' && quote.autoRevision !== undefined && quote.input.collectSet === true
+                ? { bag: await loadRanchBag(), lab: await rpc('lab') }
+                : await loadRaw(null, view);
               assertCurrent();
               if ((plan.canTarget || orderKey) && quote.origin !== origin()) after = null;
             } catch { after = null; }
@@ -1180,7 +1201,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         if (after?.mallGiftDay === plan.mallGiftDay && plan.mallGiftDay && result.outcome === 'confirmed')
           after.mallGiftOutcome = 'confirmed';
         let snapshot = null;
-        try { if (after) snapshot = model.normalizeState(after, now()); } catch { /* Preserve a confirmed write when the refreshed DTO is invalid. */ }
+        try { if (after?.cells) snapshot = model.normalizeState(after, now()); } catch { /* Preserve a confirmed write when the refreshed DTO is invalid. */ }
 
         // Read the latest ledger after refresh so a policy saved while awaiting it survives.
         data = read();
@@ -1969,7 +1990,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       if (viewedSlot.cans) return await automateCans(state, cursor, markOperationNotSent);
       const checkingGift = cursor === MALL_GIFT_SLOT;
       if (checkingGift) gifts.startCheck(at);
-      const { type, feed, view = 'animals' } = viewedSlot;
+      const { type, feed } = viewedSlot;
+      const view = viewedSlot.key === 'shineResearch' && state.policy.shineCollectSet ? 'shine' : viewedSlot.view || 'animals';
       const snapshot = await getState(view, state.policy.shopId, (type || feed) && { ...state, type, feed });
       if (checkingGift && snapshot.mallGift?.status === 'claimed') gifts.observeClaimed(at);
       const fresh = autoState(read());

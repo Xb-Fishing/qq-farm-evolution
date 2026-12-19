@@ -316,7 +316,7 @@ function normalizeState(raw, nowMs = Date.now()) {
         husbandryType: cubAnimal(item.id) ? (cubAnimal(item.id).husbandry_type === '窝' ? 1 : 2) : null,
         sellPrices: (item.show?.sells || []).map(itemDto), canSell: physicalItems.has(item) && salePrices(item).length > 0,
         product: item.item_detail?.ranch_product || null }));
-    return { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState: level ? 'known' : 'unavailable',
+    const state = { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState: level ? 'known' : 'unavailable',
         exp, currentExp: level ? (BigInt(exp) - BigInt(level.exp)).toString() : null,
         neededExp: next && level ? (BigInt(next.exp) - BigInt(level.exp)).toString() : null,
         facilities: ownFacilities, animals: ownFacilities.flatMap(row => row.ranch?.animals || []), inventory, bag: inventory,
@@ -329,6 +329,8 @@ function normalizeState(raw, nowMs = Date.now()) {
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
         shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
+    if (state.shine?.unlocked && raw.exhibit) state.shine.collection = shine.collection(state);
+    return state;
 }
 
 function salePrices(item) {
