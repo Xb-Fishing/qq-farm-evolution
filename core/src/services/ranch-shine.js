@@ -121,11 +121,44 @@ function summarize(raw, level, now, balance) {
   return { unlocked: true, remaining, display, animals, gifts: balance(raw.bag, '300001', now).available };
 }
 
+// 来源只由放养回执和实扣库存共同确认。服务端的变异类型保持原值。
+function markCub(animal, sources) {
+  if (!Array.isArray(sources) || ![0, 2].includes(animal.mutation?.mutation_type)) return;
+  const source = sources.find(row => row.id === animal.id && row.ranchId === animal.ranchId
+    && row.animalId === animal.animalId && row.slot === animal.slot
+    && (!animal.growReadyAtMs || !row.growReadyAtMs || row.growReadyAtMs === animal.growReadyAtMs));
+  const breed = byCub(source?.itemId);
+  if (breed && breed.animalId === animal.animalId) {
+    animal.shineCubId = breed.itemId;
+    animal.name = '闪耀' + breed.name;
+    return source;
+  }
+}
+function observePlacements(data, snapshot, owner, placement) {
+  if (!Array.isArray(snapshot?.animals) || !owner || (!placement && !data.shinePlacements)) return;
+  const saved = Array.isArray(data.shinePlacements) ? data.shinePlacements : [];
+  const own = saved.filter(row => row?.owner === owner);
+  const kept = saved.filter(row => row?.owner && row.owner !== owner);
+  const breed = byCub(placement?.itemId);
+  for (const { id, ranchId, animalId, slot, growReadyAtMs } of snapshot.animals) {
+    if (breed && placement.ranchId === ranchId && placement.ids.includes(String(id))
+      && breed.animalId === animalId && slot > 0)
+      own.push({ owner, id, ranchId, animalId, slot, growReadyAtMs, itemId: breed.itemId });
+  }
+  for (const animal of snapshot.animals) {
+    const source = markCub(animal, own);
+    if (source) kept.push(source);
+  }
+  if (kept.length) data.shinePlacements = kept.slice(-32);
+  else delete data.shinePlacements;
+}
+
 // Replies can include account-specific text. Expose only a fixed category
 // and the numeric business error, never the raw transport message.
 function refusal(failure, code) {
   const text = typeof failure?.message === 'string' ? failure.message.slice(0, 360) : '';
   const categories = [
+    [/货架|shel(?:f|ves)/i, '请先收取货架上的产物'],
     [/版本|version/i, '客户端版本不满足要求'],
     [/等级|level/i, '牧场等级未满足要求'],
     [/区域|地块|土地|region|cell/i, '请检查设施所在区域的解锁状态'],
@@ -207,6 +240,13 @@ function verify(plan, reply, after, now, sameItems, unknown) {
   return [];
 }
 
+// 等待已可收的货架腾空。仍有其他空位时允许放养。
+function openSlots(ranch) {
+  const occupied = new Set((ranch.animals || []).map(a => a.slot));
+  const ready = new Set((ranch.shelves || []).filter(s => s.canCollect && s.slot > 0 && !occupied.has(s.slot)).map(s => s.slot));
+  return Math.max(0, ranch.capacity - ranch.count - ready.size);
+}
+
 // Recompute from the live wallet and the same per-day reservations used at dispatch.
 function inspect(policy, state, action, usage = {}) {
   const selected = input => ({ selected: { action, input } });
@@ -214,9 +254,11 @@ function inspect(policy, state, action, usage = {}) {
   if (action === 'place') {
     const cub = state.cubs.find(row => row.shineCub && !row.locked && BigInt(row.count) > 0n);
     if (!cub) return { reason: 'shine_no_cub' };
-    const room = state.facilities.find(f => f.active && f.ranch?.husbandryType === cub.husbandryType
+    const rooms = state.facilities.filter(f => f.active && f.ranch?.husbandryType === cub.husbandryType
       && Number.isInteger(f.ranch.count) && f.ranch.count < f.ranch.capacity);
-    return room ? selected({ ranchId: room.id, itemId: cub.id, count: 1 }) : { reason: 'shine_full' };
+    const room = rooms.find(f => openSlots(f.ranch) > 0);
+    if (!room) return { reason: rooms.length ? 'shine_shelf' : 'shine_full' };
+    return selected({ ranchId: room.id, itemId: cub.id, count: 1 });
   }
   if (data?.activation && ['research', 'activateLab'].includes(action))
     return { selected: { action: 'activateLab', input: { facilityId: data.activation } } };
@@ -239,7 +281,7 @@ function inspect(policy, state, action, usage = {}) {
       : x.source === '1002' && canSpend(x.source, x.price, policy.shineCouponLimit, 0)));
   // Fill gaps first, then favour the least expensive eligible breed.
   const owned = row => state.cubs.some(c => c.id === row.itemId && BigInt(c.count) > 0n)
-    || state.animals.some(a => a.animalId === row.animalId && a.mutation?.mutation_type === 2);
+    || state.animals.some(a => a.animalId === row.animalId && (a.shineCubId || a.mutation?.mutation_type === 2));
   const pick = rows.sort((a, b) => Number(owned(a)) - Number(owned(b)) || a.tickets - b.tickets)[0];
   return pick ? selected({ animalId: pick.animalId, source: pick.source, allowCoupons: pick.source === '1002' })
     : { reason: 'shine_budget' };
@@ -261,4 +303,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, prepare, verify, inspect, allows, refusal };
+module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };

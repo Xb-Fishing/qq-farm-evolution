@@ -290,7 +290,7 @@ function normalizeState(raw, nowMs = Date.now()) {
                     const animalId = positiveId(animal.animal_id); const cfg = animals.get(animalId);
                     const mutationType = animal.mutation?.mutation_type;
                     const prefix = mutationType === 1 ? '巨大' : mutationType === 2 ? '闪耀' : '';
-                    return { id: positiveCount(animal.animal_inst_id), ranchId: id, animalId, slot: animal.slot_index,
+                    const dto = { id: positiveCount(animal.animal_inst_id), ranchId: id, animalId, slot: animal.slot_index,
                         name: `${prefix}${cfg?.name || `动物${animalId}`}`, stage: animal.stage,
                         canProduce: animal.can_deliver === true, canHarvest: animal.can_harvest === true,
                         canFeed: animal.can_feed === true, canRelease: animal.can_donate === true,
@@ -300,11 +300,16 @@ function normalizeState(raw, nowMs = Date.now()) {
                         infantReadyAtMs: optionalTime(animal.infant_ready_at_ms, '动物阶段时间'), growReadyAtMs: optionalTime(animal.grow_ready_at_ms, '动物阶段时间'),
                         produceReadyAtMs: optionalTime(animal.produce_ready_at_ms, '动物阶段时间'), matureReadyAtMs: optionalTime(animal.mature_ready_at_ms, '动物阶段时间'),
                         mutation: animal.mutation || null };
+                    shine.markCub(dto, raw.shinePlacements);
+                    return dto;
                 }),
                 shelves: (ranch.shelves || []).map(shelf => ({ slot: shelf.slot_index, remaining: decimal(shelf.total_remain), canCollect: shelf.can_collect === true,
                     products: (shelf.lots || []).map(lot => itemDto({ id: lot.item_id, count: lot.remain_num })) })),
                 hazards: (ranch.hazards || []).map(hazard => ({ id: positiveId(hazard.hazard_id), type: hazard.hazard_type })) } : null };
     });
+    for (const { ranch } of ownFacilities) {
+        if (ranch) ranch.openSlots = shine.openSlots(ranch);
+    }
     const physicalItems = new Set(raw.bag.physical_items);
     const inventory = entries.map(item => ({ ...itemDto(item), uid: signedMetadata(item.uid ?? 0, '物品实例标识'), locked: item.is_locked === true || item.locked === true,
         type: giantCub(item.id) || shine.byCub(item.id) ? 105 : items.get(String(item.id))?.type || 0,
@@ -330,8 +335,8 @@ function normalizeState(raw, nowMs = Date.now()) {
 }
 
 function salePrices(item) {
-    const product = item.detail?.ranch_product;
-    if (product?.glow || Number(product?.shine_item) > 0) return [];
+    const products = [item.item_detail?.ranch_product, item.detail?.ranch_product];
+    if (products.some(product => product?.glow || Number(product?.shine_item) > 0 || Number(product?.shine_weight) > 0)) return [];
     if (!isRanchProduct(items.get(String(item.id))) || item.is_locked || item.locked
         || item.show?.sell_cond?.length || item.show?.cond_sells?.length || !item.show?.sells?.length
         || !/^\d+$/.test(String(item.uid)) || BigInt(item.uid) <= 0n || BigInt(item.count) <= 0n) return [];

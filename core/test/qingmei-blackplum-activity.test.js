@@ -640,3 +640,32 @@ test('免打扰下仅提示恢复时间，不改变领种资格和授权', async
   assert.equal(state.policy.claim, true);
   assert.equal(f.writes.length, 0);
 });
+
+test('托管建议按本期免费种子基础产量给出上限，保留设置，展示实际成熟日程且不修改报价', async t => {
+  const f = await fixture(t);
+  const farm = require('../src/services/farming-orchestrator');
+  const plant = gameConfig.getPlantBySeedId(20017);
+  let nextAt = f.now + 34560;
+  t.mock.method(farm, 'getCropProgress', id => {
+    assert.equal(id, plant.id);
+    return { count: 2, nextAt };
+  });
+  const view = await qingmei.getQingmeiActivity();
+  assert.deepEqual(view.guide.field, { count: 2, nextAt });
+  assert.equal(view.guide.baseSeconds, 43200);
+  assert.equal(view.guide.sow, true);
+  assert.equal(view.guide.seedDays, 7);
+  assert.equal(view.guide.fruitPerSeed, 10);
+  assert.deepEqual(view.guide.budget, { limit: 1680, reserve: 0, rounds: 3 });
+  nextAt -= 100;
+  assert.equal(f.writes.length, 0);
+  await save(f, { brew: false, fruitLimit: 77, fruitReserve: 30, rounds: 1 });
+  const saved = await qingmei.getQingmeiActivity();
+  assert.equal(saved.guide.field.nextAt, nextAt);
+  assert.deepEqual(saved.guide.budget, { limit: 77, reserve: 30, rounds: 1 });
+  f.now = qingmei.QINGMEI_ACTIVITY_END_SEC - 43200;
+  const finalDay = await qingmei.getQingmeiActivity();
+  assert.equal(finalDay.guide.sow, false);
+  assert.equal(finalDay.dailySeed.closed, true);
+  assert.equal(f.writes.length, 0);
+});

@@ -1894,3 +1894,39 @@ test('shine overview explains missing materials and recommends a coupon-free dra
   assert.equal(body.shineCouponLimit, 0);
   assert.ok(body.shinePineLimit > 0 && body.shineTicketLimit > 0);
 });
+
+test('闪耀卡按幼崽来源显示北京时间，生产只预览就绪的闪耀目标', async () => {
+  const f = fixture();
+  await h.flush();
+  const animals = [
+    { id: 1, ranchId: '11', name: '闪耀鸭', stage: 1, mutation: { mutation_type: 0 }, shineCubId: '67002', infantReadyAtMs: '1797708122590' },
+    { id: 2, ranchId: '11', name: '闪耀鹅', canProduce: true, mutation: { mutation_type: 2 } },
+    { id: 3, ranchId: '11', name: '鸡', canProduce: true },
+  ];
+  f.store.state = { ...state(), level: 26, animals, serverTime: 1797704534000, shine: { unlocked: true, animals: [] } };
+  f.store.view = 'shine';
+  await h.flush();
+  assert.match(h.textOf(f.root).replace(/\s+/g, ''), /在养闪耀2.*闪耀鸭幼崽期·03:22进入成长期/);
+  assert.equal(f.posts.length, 0);
+  h.click(button(f.root, '开始生产 × 1'));
+  await h.flush();
+  assert.deepEqual(f.posts.map(row => row.url), ['/api/ranch/prepare']);
+  assert.deepEqual(f.posts[0].body, { action: 'produce', input: { targets: [{ ranchId: '11', animalId: 2 }] } });
+});
+
+test('闪耀卡只在有干净空位时预览放养，空位货架待收时先说明收获范围', async () => {
+  const f = fixture();
+  await h.flush();
+  const cubs = [{ id: '67002', name: '闪耀鸭幼崽', shineCub: true, count: '1', husbandryType: 1 }];
+  const ranch = { capacity: 2, count: 1, husbandryType: 1, openSlots: 0, animals: [], shelves: [{ slot: 2, canCollect: true }], hazards: [] };
+  f.store.state = { ...state(), level: 26, cubs, facilities: [{ id: '11', active: true, ranch }], shine: { unlocked: true, animals: [] } };
+  f.store.view = 'shine';
+  await h.flush();
+  assert.ok(button(f.root, '收获全部动物与货架 × 1'));
+  assert.equal(button(f.root, '放养闪耀鸭幼崽'), undefined);
+  f.store.state = { ...f.store.state, facilities: [{ id: '12', active: true, ranch: { ...ranch, openSlots: 1, shelves: [] } }] };
+  await h.flush();
+  h.click(button(f.root, '放养闪耀鸭幼崽 × 1'));
+  await h.flush();
+  assert.deepEqual(f.posts.map(row => row.body), [{ action: 'place', input: { itemId: '67002', ranchId: '12', count: 1 } }]);
+});

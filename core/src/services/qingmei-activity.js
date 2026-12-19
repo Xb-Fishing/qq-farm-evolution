@@ -333,6 +333,29 @@ async function read(ctx) {
   };
 }
 
+// 只读建议不进入交易凭据。施肥造成的时间变化不能使同一份酿造报价失效。
+function seasonGuide(snapshot) {
+  const config = require('../config/gameConfig');
+  const crop = config.getPlantBySeedId(QINGMEI_SEED_ITEM_ID);
+  if (Number(crop?.size) !== 1 || Number(crop?.fruit?.id) !== QINGMEI_ITEM_ID) return null;
+  const baseSeconds = config.getPlantGrowTime(crop.id);
+  const seedDays = Math.floor((QINGMEI_SEED_END_SEC + 28800) / 86400)
+    - Math.floor((QINGMEI_ACTIVITY_BEGIN_SEC + 28800) / 86400);
+  const fruitPerSeed = Number(crop.fruit.count);
+  const standard = seedDays * QINGMEI_DAILY_SEED_COUNT * fruitPerSeed;
+  if (![baseSeconds, seedDays, fruitPerSeed, standard].every(n => Number.isSafeInteger(n) && n > 0)) return null;
+  const { policy } = snapshot;
+  const { isAutomationOn } = require('../models/store');
+  const farm = isAutomationOn('farm');
+  const field = require('./farming-orchestrator').getCropProgress(Number(crop.id));
+  return {
+    baseSeconds, seedDays, fruitPerSeed, field,
+    sow: clock.getServerTimeSec() + baseSeconds + 300 < QINGMEI_ACTIVITY_END_SEC,
+    autoPlant: !!(farm && isAutomationOn('plant')), autoHarvest: !!(farm && isAutomationOn('harvest')),
+    budget: { limit: policy.fruitLimit ?? standard, reserve: policy.fruitReserve ?? 0, rounds: policy.rounds ?? 3 },
+  };
+}
+
 async function getQingmeiActivity() {
   if (!active()) return null;
   const ctx = session();
@@ -367,7 +390,12 @@ async function getQingmeiActivity() {
       next = '免打扰至 ' + at + '（北京），恢复巡查后' + next;
     }
   }
-  return { ...snapshot, stamp, next };
+  const guide = seasonGuide(snapshot);
+  if (!auto && !snapshot.pending && policy.plant && guide && !guide.sow && !policy.brew && !policy.share
+      && (!policy.claim || snapshot.dailySeed.closed)) next = '新播种已赶不上本期酿造';
+  if (guide?.field?.count && next === '按需手动操作')
+    next = guide.autoHarvest ? '成熟后自动收获黑布林' : '黑布林成熟后可收获';
+  return { ...snapshot, stamp, next, guide };
 }
 
 async function execute(action, input, patrolPermit) {

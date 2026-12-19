@@ -54,7 +54,7 @@ function setup() {
         result = { quota: quota(), obtained: [{ id: '67002', count: '1' }] };
       } else if (method === 'PlaceAnimal') {
         f.bag[67002]--;
-        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', mutation: { mutation_type: 2 } });
+        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', slot_index: 1, stage: f.baby ? 1 : 2, grow_ready_at_ms: String(f.clock + 7200000), mutation: { mutation_type: f.type ?? 2 } });
         result = { op_results: [{ kind: 1, target_id: '7', facility_inst_id: '11' }] };
       } else if (method === 'PlaceDecor') {
         f.slot = 1;
@@ -218,4 +218,72 @@ test('培育前逐项展示材料缺口，已有闪耀礼包只显示实际可�
   assert.equal(state.shine.gifts, '2');
   assert.equal(state.inventory.find(x => x.id === '300001').name, '闪耀礼包');
   assert.equal(f.writes.length, 0);
+});
+
+test('闪耀幼崽先入栏、变异类型仍为零时，按实例和实扣库存核验并在重启后保留来源', async () => {
+  const f = setup();
+  f.bag[67002] = 1; f.baby = true; f.type = 0;
+  const q = result(await f.api.prepare('place', { ranchId: '11', itemId: '67002', count: 1 }));
+  const saved = result(await f.api.execute(q.id));
+  assert.equal(saved.outcome, 'confirmed');
+  assert.equal(saved.snapshot.animals[0].name, '闪耀鸭');
+  assert.equal(saved.snapshot.animals[0].mutation.mutation_type, 0);
+  f.api = f.make();
+  assert.equal(result(await f.api.getState('shine')).animals[0].shineCubId, '67002');
+  assert.equal(result(await f.api.execute(q.id)).replayed, true);
+  assert.equal(f.writes.length, 1);
+  f.animals[0].animal_inst_id = 9;
+  assert.equal(result(await f.api.getState('animals')).animals[0].name, '鸭');
+  f.animals[0].animal_inst_id = 7;
+  assert.equal(result(await f.api.getState('animals')).animals[0].name, '鸭');
+});
+
+test('闪耀放养拒绝与断线分开，冲突的变异类型和成长期缺少来源不能认领', async () => {
+  for (const scenario of ['refused', 'ambiguous', 'giant', 'grown']) {
+    const f = setup();
+    f.bag[67002] = 1; f.baby = scenario !== 'grown'; f.type = scenario === 'giant' ? 1 : 0;
+    if (['refused', 'ambiguous'].includes(scenario))
+      f.error = Object.assign(new Error('货架有产物 private-detail'), { isServerBusinessError: true, serverErrorCode: 56789, unknown: scenario === 'ambiguous' });
+    const q = result(await f.api.prepare('place', { ranchId: '11', itemId: '67002', count: 1 }));
+    const r = result(await f.api.execute(q.id));
+    assert.equal(r.outcome, scenario === 'refused' ? 'rejected' : 'unknown', scenario);
+    if (scenario === 'refused') assert.match(r.message, /货架.*56789/);
+    assert.doesNotMatch(JSON.stringify(r), /private-detail/);
+    assert.equal(result(await f.api.execute(q.id)).replayed, true);
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('空位中的可收货架优先，空闲的第二间窝舍仍可用，普通采购不能抢占名额', async () => {
+  const f = setup();
+  f.bag[67002] = 1;
+  const state = result(await f.api.getState('shine'));
+  const p = policy.normalizePolicy({ enabled: true, shineRaise: true });
+  const inspect = () => policy.inspectAction(p, state, policy.SLOTS.findIndex(s => s.key === 'shineRaise'), {});
+  const room = state.facilities.find(f => f.ranch);
+  Object.assign(room.ranch, { capacity: 2, count: 1, animals: [{ slot: 2 }], shelves: [{ slot: 1, canCollect: true }] });
+  assert.equal(inspect().reason, 'shine_shelf');
+  assert.equal(policy.chooseStock(p, state, 1, {}).reason, 'shine_shelf');
+  state.facilities.push({ ...room, id: '99', ranch: { ...room.ranch, shelves: [] } });
+  assert.equal(inspect().selected.input.ranchId, '99');
+  room.ranch.shelves[0].slot = 2;
+  assert.equal(inspect().selected.input.ranchId, room.id);
+  room.ranch.shelves[0] = { slot: 1, canCollect: false };
+  assert.equal(inspect().selected.input.ranchId, room.id);
+});
+
+test('闪耀来源只绑定同一账号、窝舍、实例、位置与生长周期', () => {
+  const shine = require('../src/services/ranch-shine');
+  const data = {};
+  const baby = { id: 9, animalId: '60002', slot: 2, ranchId: '11', growReadyAtMs: '1000', mutation: { mutation_type: 0 } };
+  const fresh = () => ({ animals: [{ ...baby }] });
+  shine.observePlacements(data, fresh(), '10', { itemId: '67002', ranchId: '11', ids: ['9'] });
+  const other = fresh();
+  shine.observePlacements(data, other, '11');
+  assert.equal(other.animals[0].shineCubId, undefined);
+  for (const changed of [{ ranchId: '12' }, { slot: 1 }, { animalId: '60004' }, { growReadyAtMs: '2000' }, { mutation: { mutation_type: 1 } }])
+    assert.equal(shine.markCub({ ...baby, ...changed }, data.shinePlacements), undefined);
+  assert.equal(shine.markCub(fresh().animals[0], data.shinePlacements).itemId, '67002');
+  shine.observePlacements(data, { animals: [] }, '10');
+  assert.equal(data.shinePlacements, undefined);
 });

@@ -12,6 +12,7 @@ const AUTOMATION_LABELS = { activateLab: '自动启用培育所', research: '自
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 const automaticLabel = slot => slot?.cans ? '罐头加速' : slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
 const AUTO_STATUS = {
+  shine_shelf: '先收取空位上的货架产物，保留闪耀幼崽和空位',
   shine_priority: '优先放养已有闪耀幼崽', shine_no_cub: '暂无可放养的闪耀幼崽', shine_full: '等窝舍腾出空位再放养',
   shine_locked: '牧场 26 级并启用培育所后开放', shine_slots: '装扮位已满或展示数据不可用', shine_no_decor: '暂无匹配的装扮',
   shine_refresh: '下一轮读取培育次数', shine_quota: '可用次数已用完，等次数刷新', shine_budget: '可用材料或剩余额度不足',

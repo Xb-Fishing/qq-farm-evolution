@@ -410,3 +410,41 @@ test('shop zero timestamps are not quantities or active free discounts', () => {
     goods.discount_price = '3';goods.is_display_countdown = true;goods.end_time = '-62135596800';
     assert.equal(model.normalizeState(raw, NOW).shop.goods[0].available, false);
 });
+
+test('批量收获和生产按目标集合核对，栏舍或货架顺序变化不使确认失效', () => {
+    const { planIdentity } = require('../src/services/ranch-operation-receipt');
+    const raw = fixture();
+    const coop = raw.cells.facilities[0].ranch;
+    coop.animals.push({ ...coop.animals[0], animal_inst_id: 8, slot_index: 3 });
+    coop.animal_count = 2;
+    coop.shelves.push({ ...coop.shelves[0], slot_index: 3 });
+    const all = action => planIdentity(model.planAction(action, { all: true }, raw, NOW));
+    for (const action of ['harvest', 'produce']) {
+        const token = all(action);
+        coop.animals.reverse();
+        coop.shelves.reverse();
+        assert.equal(all(action), token);
+        const key = action === 'harvest' ? 'can_harvest' : 'can_deliver';
+        coop.animals[0][key] = false;
+        assert.notEqual(all(action), token);
+        coop.animals[0][key] = true;
+    }
+    const token = all('harvest');
+    coop.shelves[0].slot_index = 4;
+    assert.notEqual(all('harvest'), token);
+});
+
+test('闪耀成体的两种真实背包标记均保护装扮，手动选择与批量出售只允许普通产物', () => {
+    const raw = fixture();
+    const product = (uid, mark) => ({ id: '2060002', count: '1', uid, item_detail: { ranch_product: mark },
+        show: { sells: [{ id: '1007', count: '2800' }] } });
+    raw.bag = dto('GetBagReply', { global_scene_id: 2, physical_items: [product('101', { shine_item: '67002' }),
+        product('102', { glow: { color: { id: 2, score: 70 } } }), product('103', { weight_x10: 70 })] });
+    const state = model.normalizeState(raw, NOW);
+    assert.deepEqual(state.inventory.map(x => x.canSell), [false, false, true]);
+    assert.deepEqual(model.planAction('sell', { all: true }, raw, NOW).payload.items.map(i => i.uid), ['103']);
+    assert.deepEqual(model.planAction('sell', { autoProducts: true }, raw, NOW).payload.items.map(i => i.uid), ['103']);
+    const sell = uid => model.planAction('sell', { uid, itemId: '2060002', count: 1 }, raw, NOW);
+    assert.equal(sell('103').payload.items[0].uid, '103');
+    for (const uid of ['101', '102']) assert.throws(() => sell(uid), { code: 'RANCH_STATE_CHANGED' });
+});

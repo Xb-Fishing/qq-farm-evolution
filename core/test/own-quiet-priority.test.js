@@ -549,3 +549,22 @@ test('施肥回执提前唤醒抢收且保留其他地块，换季和不完整�
   h.farm.stopFarmCheckLoop();
   assert.equal(h.events.listenerCount('ownFertilized'), 0);
 });
+
+test('活动进度只汇总本账号目标作物，跟随施肥和收获更新，不触发额外读地', async () => {
+  const other = growing(2, base + 600);
+  other.plant.id = 1002;
+  const h = harness({ initial: [growing(1, base + 7200), other, growing(3, base + 3600)] });
+  await h.strike();
+  const peek = id => JSON.parse(JSON.stringify(h.farm.getCropProgress(id)));
+  const before = h.calls.length;
+  assert.deepEqual(peek(1001), { count: 2, nextAt: base + 3600 });
+  assert.deepEqual(peek(3003), { count: 0, nextAt: null });
+  assert.equal(peek(0), null);
+  assert.equal(h.calls.length, before);
+  h.events.emit('ownFertilized', [growing(1, base + 1800)]);
+  assert.deepEqual(peek(1001), { count: 2, nextAt: base + 1800 });
+  h.events.emit('landsChanged', [empty(1), empty(3)]);
+  assert.deepEqual(peek(1001), { count: 0, nextAt: null });
+  h.farm.stopFarmCheckLoop();
+  assert.equal(peek(1002), null);
+});

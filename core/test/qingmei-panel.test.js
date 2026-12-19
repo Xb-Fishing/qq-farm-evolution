@@ -146,3 +146,76 @@ test('保存已确认时，状态补读失败仅提示刷新并保留成功回�
   assert.equal(panel.input('本期累计投入上限').value, '100');
   assert.equal(panel.api.calls.post.length, 1);
 });
+
+const guided = (name, extra = {}) => ({
+  ...snapshot(name, { brew: false, rounds: 3 }),
+  seedBalance: '22', balance: '0', currentRound: 0, fruitUsage: { used: 0, pending: 0 },
+  dailySeed: { closed: false, known: true, claimed: true, reward: { itemCount: 24 } },
+  guide: { baseSeconds: 43200, seedDays: 7, fruitPerSeed: 10, sow: true, autoPlant: true, autoHarvest: true,
+    field: { count: 2, nextAt: 1797736621 }, budget: { limit: 1680, reserve: 0, rounds: 3 } },
+  ...extra,
+});
+
+test('琼酿快捷方案展示在田实况，取消零写入，确认一次下发个人上限，不默认分享', async t => {
+  const panel = await mount(t);
+  const state = guided('账号 A');
+  panel.api.setGet(async () => response(state));
+  panel.click('刷新');
+  await h.flush();
+  assert.match(panel.text(), /在田 2 株.*11:17/);
+  assert.match(panel.text(), /1680 个/);
+  panel.confirm(false);
+  panel.click('启用推荐托管');
+  assert.equal(panel.api.calls.post.length, 0);
+  assert.match(panel.prompts.at(-1), /播种.*上限 1680.*留存 0.*第 3 轮.*手动出售/);
+  panel.confirm(true);
+  panel.api.setPost(async (_url, body) => response({ snapshot: guided('账号 A', { policy: body.policy }) }));
+  panel.click('启用推荐托管');
+  await h.flush();
+  assert.equal(panel.api.calls.post.length, 1);
+  const { url, body } = panel.api.calls.post[0];
+  assert.equal(url, '/api/activity/qingmei/policy');
+  assert.deepEqual(body.policy, { revision: 2, claim: true, plant: true, brew: true, share: false, rounds: 3, fruitLimit: 1680, fruitReserve: 0 });
+  assert.deepEqual([body.confirm, body.useStock, body.plant, body.share], [true, true, true, false]);
+  assert.match(panel.text(), /停止本期托管/);
+});
+
+test('琼酿快捷方案保留旧预算、分享只采纳显式勾选，末日不领种且来不及成熟不播种', async t => {
+  const panel = await mount(t);
+  const state = guided('账号 A', { balance: '35', dailySeed: { closed: true, known: true } });
+  Object.assign(state.guide, { sow: false, budget: { limit: 80, reserve: 5, rounds: 2 } });
+  Object.assign(state.policy, { fruitLimit: 80, fruitReserve: 5, rounds: 2 });
+  panel.api.setGet(async () => response(state));
+  panel.click('刷新');
+  await h.flush();
+  panel.input('自动上报分享并出售（1.5 倍）').props['onUpdate:modelValue'](true);
+  await h.flush();
+  panel.api.setPost(async (_url, body) => response({ snapshot: guided('账号 A', { policy: body.policy }) }));
+  panel.click('启用推荐托管');
+  await h.flush();
+  assert.match(panel.prompts.at(-1), /上限 80.*留存 5.*第 2 轮.*分享并出售/);
+  const { body } = panel.api.calls.post[0];
+  assert.equal(body.share, true);
+  assert.equal(body.plant, false);
+  assert.deepEqual(body.policy, { revision: 2, claim: false, plant: false, brew: true, share: true, rounds: 2, fruitLimit: 80, fruitReserve: 5 });
+});
+
+test('琼酿快捷方案切号清空分享授权，缺预算或有未决投料时仍可单独领种', async t => {
+  const panel = await mount(t);
+  const state = guided('账号 A');
+  panel.api.setGet(async () => response(state));
+  panel.click('刷新');
+  await h.flush();
+  panel.input('自动上报分享并出售（1.5 倍）').props['onUpdate:modelValue'](true);
+  panel.api.setGet(async () => response(guided('账号 B', { pending: true, fruitUsage: { used: 50, pending: 10 } })));
+  panel.bind('账号 B');
+  await h.flush();
+  assert.doesNotMatch(panel.text(), /启用推荐托管/);
+  panel.api.setPost(async (_url, body) => response({ snapshot: guided('账号 B', { policy: body.policy }) }));
+  panel.click('仅自动领种');
+  await h.flush();
+  const { body, accountId } = panel.api.calls.post[0];
+  assert.equal(accountId, '账号 B');
+  assert.deepEqual(body.policy, { revision: 2, claim: true });
+  assert.ok(!body.share && !body.useStock && !body.plant);
+});

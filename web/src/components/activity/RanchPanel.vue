@@ -104,7 +104,10 @@ function selectFriend(gid: string) {
 async function executeQuote() {
   const host = ranch.quote?.intent?.input?.hostGid
   const generation = viewGeneration
+  const wasShine = ranch.view === 'shine'
   const confirmed = await ranch.execute()
+  if (wasShine && confirmed && generation === viewGeneration && ranch.view === 'shine')
+    await refresh('shine')
   if (host && confirmed && generation === viewGeneration && selectedFriend.value === host)
     await readFriend(host)
 }
@@ -293,37 +296,74 @@ async function openShineSettings() {
   card.focus({ preventScroll: true })
   card.scrollIntoView({ block: 'center' })
 }
+const harvests = computed(() => animals.value.filter((row: any) => row.canHarvest).length + facilities.value.reduce((n: number, row: any) => n + (row.ranch?.shelves?.filter((s: any) => s.canCollect).length || 0), 0))
 const shineStock = computed(() => {
-  const cubs = (ranch.state?.cubs || []).filter((item: any) => item.shineCub && !item.locked)
+  const cubs = (ranch.state?.cubs || []).filter((item: any) => item.shineCub && !item.locked && Number(item.count) > 0)
+  const coops = facilities.value.filter((row: any) => row.active && row.ranch?.husbandryType === 1)
+  const raised = animals.value.filter((row: any) => row.shineCubId || row.mutation?.mutation_type === 2)
+  const free = (row: any) => row.ranch.openSlots ?? Math.max(0, row.ranch.capacity - row.ranch.count)
   return {
     cubs: cubs.reduce((total: number, item: any) => total + Number(item.count), 0),
-    raised: animals.value.filter((row: any) => row.mutation?.mutation_type === 2),
-    room: facilities.value.filter((row: any) => row.active && row.ranch?.husbandryType === 1)
-      .reduce((total: number, row: any) => total + Math.max(0, row.ranch.capacity - row.ranch.count), 0),
+    cub: cubs[0],
+    raised,
+    room: coops.reduce((total: number, row: any) => total + free(row), 0),
+    coop: coops.find((row: any) => free(row) > 0),
+    collectFirst: coops.some((row: any) => row.ranch.capacity > row.ranch.count && !free(row)),
   }
 })
+const shineStep = computed(() => {
+  const { raised, cub, coop, collectFirst } = shineStock.value
+  const mature = raised.filter((row: any) => row.canHarvest)
+  const ready = raised.filter((row: any) => row.canProduce)
+  const targets = (rows: any[]) => rows.map(row => ({ ranchId: row.ranchId, animalId: row.id }))
+  if (mature.length)
+    return { action: 'harvest', input: { targets: targets(mature) }, text: '收获闪耀动物 × ' + mature.length }
+  if (ready.length)
+    return { action: 'produce', input: { targets: targets(ready) }, text: '开始生产 × ' + ready.length }
+  if (cub && coop)
+    return { action: 'place', input: { itemId: cub.id, ranchId: coop.id, count: 1 }, text: '放养' + cub.name + ' × 1' }
+  if (cub && collectFirst && harvests.value)
+    return { action: 'harvest', input: { all: true }, text: '收获全部动物与货架 × ' + harvests.value }
+  return null
+})
 const shineAdvice = computed(() => {
-  const { cubs, room, raised } = shineStock.value
+  const { cubs, room, raised, collectFirst } = shineStock.value
   const display = shine.value?.display
   if (raised.some((row: any) => row.canHarvest))
-    return '有闪耀动物可以收获，收获后就能在下方放置装扮。'
+    return '闪耀动物已成熟，收获后可查看新增装扮。'
+  if (raised.some((row: any) => row.canProduce))
+    return '闪耀动物可以生产，开启自动生产后按就绪状态执行。'
   if (raised.some((row: any) => row.grassBlocked))
     return '闪耀动物缺草，补充牧草后才能继续成长。'
+  if (cubs && !room && collectFirst)
+    return '空位还有货架产物。先收取产物，自动放养会保留已有幼崽。'
+  if (cubs)
+    return room ? '窝舍有空位，优先放养库存里的闪耀幼崽。' : '窝舍已满。收获成熟动物后即可放养已有幼崽。'
   if (display?.available?.length && display.used < display.limit)
     return '下方有可放置的装扮，按颜色和成色选择牧场加成。'
-  if (cubs)
-    return room ? '窝舍有空位，可在动物与库存中放养闪耀幼崽。' : '窝舍已满。收获成熟动物后即可放养已有幼崽。'
   if (raised.length)
-    return '闪耀动物正在成长。记得保持牧草充足，成熟后收获。'
+    return '闪耀动物正在成长。开启自动生产与收获后可按阶段处理。'
   return '在培育所获得幼崽，放入窝舍养至成熟。收获后可放置装扮。'
 })
+function shinePhase(animal: any) {
+  if (animal.canHarvest || animal.canProduce || animal.grassBlocked)
+    return stage(animal)
+  const now = Number(ranch.state?.serverTime)
+  const next = [
+    [animal.infantReadyAtMs, '进入成长期'], [animal.growReadyAtMs, '长成'],
+    [animal.deliveringUntilMs, '生产完成'], [animal.produceReadyAtMs, '可生产'], [animal.matureReadyAtMs, '成熟'],
+  ].filter(([value]) => Number(value) > now).sort((a, b) => Number(a[0]) - Number(b[0]))[0]
+  if (!next)
+    return stage(animal)
+  const clock = new Date(Number(next[0])).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Shanghai' })
+  return stage(animal) + ' · ' + clock + ' ' + next[1]
+}
 const shinePalette: Record<string, string> = { 60002: '#ffeaad', 60003: '#ccf1ed', 60004: '#fee1e2', 60005: '#ffe1c5' }
 const resetLabel = computed(() => {
   const at = shine.value?.remaining?.resetAt
   return at ? new Date(at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
 })
 const producers = computed(() => animals.value.filter((row: any) => row.canProduce).length)
-const harvests = computed(() => animals.value.filter((row: any) => row.canHarvest).length + facilities.value.reduce((n: number, row: any) => n + (row.ranch?.shelves?.filter((s: any) => s.canCollect).length || 0), 0))
 const hazards = computed(() => facilities.value.reduce((n: number, row: any) => n + (row.ranch?.hazards?.length || 0), 0))
 const saleItems = computed(() => (ranch.state?.inventory || []).filter((row: any) => row.canSell === true))
 function cap(...values: any[]) {
@@ -608,7 +648,7 @@ defineExpose({ refresh })
               </p>
               <div v-for="animal in facility.ranch.animals" :key="animal.id" class="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 py-2 dark:border-gray-700">
                 <div>
-                  <span class="font-medium" :class="{ 'text-amber-800 dark:text-amber-300': animal.mutation?.mutation_type === 2 }">{{ animal.name }}</span>
+                  <span class="font-medium" :class="{ 'text-amber-800 dark:text-amber-300': animal.shineCubId || animal.mutation?.mutation_type === 2 }">{{ animal.name }}</span>
                   <span class="ml-2 text-sm text-gray-500">{{ stage(animal) }}</span>
                 </div>
                 <div class="flex gap-2">
@@ -689,6 +729,15 @@ defineExpose({ refresh })
             <div>窝舍空位<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.room }}</strong></div>
           </div>
           <p class="mt-3 border-t border-teal-600/15 pt-3 text-sm leading-relaxed">{{ shineAdvice }}</p>
+          <ul v-if="shineStock.raised.length" class="mt-2 space-y-1.5">
+            <li v-for="animal in shineStock.raised" :key="animal.ranchId + '-' + animal.id" class="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-white/75 px-2.5 py-2 text-xs dark:bg-slate-900/55">
+              <span class="inline-flex items-center gap-1 font-semibold"><span class="i-carbon-star-filled text-amber-500" />{{ animal.name }}</span>
+              <span class="tabular-nums">{{ shinePhase(animal) }}</span>
+            </li>
+          </ul>
+          <BaseButton v-if="shineStep" class="mt-3 w-full sm:w-auto" variant="primary" :disabled="ranch.blocked || !!ranch.quote" @click="ranch.prepare(shineStep.action, shineStep.input)">
+            {{ shineStep.text }}
+          </BaseButton>
           <button v-if="shineStock.cubs || shineStock.raised.length" type="button" class="mt-2 inline-flex min-h-10 items-center text-sm font-semibold text-teal-800 dark:text-teal-300" @click="refresh('animals')">
             查看动物与库存 <span class="i-carbon-chevron-right" />
           </button>

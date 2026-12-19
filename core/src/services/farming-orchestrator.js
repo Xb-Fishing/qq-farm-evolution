@@ -819,6 +819,20 @@ function getNextMatureInMs() {
   return due ? Math.max(0, due - Date.now()) : 0;
 }
 
+// 复用账号自己的成熟日程。页面查询不会拉取地块或改变收获优先级。
+function getCropProgress(plantId) {
+  if (!farmLoopRunning || !Number.isSafeInteger(plantId) || plantId <= 0
+    || (!ownQuietState.initialized && !ownMatureSchedule.size)) return null;
+  let count = 0;
+  let nextAt = null;
+  for (const [id, sec] of ownMatureSchedule) {
+    if (ownQuietState.harvestCrops[id]?.plantId !== plantId || !Number.isSafeInteger(sec) || sec <= 0) continue;
+    count++;
+    if (nextAt === null || sec < nextAt) nextAt = sec;
+  }
+  return { count, nextAt };
+}
+
 // Display crop maturity only. Discovery, capacity and retry timers are not harvests.
 function getHarvestRemainSec() {
   let next = Infinity;
@@ -931,6 +945,7 @@ module.exports = {
   getNextMatureInMs,
   getNextMatureDueAtMs,
   getHarvestRemainSec,
+  getCropProgress,
   serverMatureSecToLocalMs,
   startFarmCheckLoop,
   stopFarmCheckLoop,

@@ -12,8 +12,10 @@ const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const defaults = { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 }
+const includeShare = ref(false)
 const settings = ref({ ...defaults, fruitLimit: '', fruitReserve: '' })
 watch(data, (state) => {
+  includeShare.value = false
   const policy = state?.policy
   settings.value = { ...defaults, ...policy, rounds: policy?.rounds ?? defaults.rounds,
     fruitLimit: String(policy?.fruitLimit ?? ''), fruitReserve: String(policy?.fruitReserve ?? '') }
@@ -99,6 +101,59 @@ async function act(path: string, body: Record<string, unknown>, label: string) {
   finally { if (turn === generation) busy.value = false }
 }
 
+const managed = computed(() => {
+  const p = data.value?.policy
+  return p && (p.claim || p.plant || p.brew || p.share)
+})
+const fieldLabel = computed(() => {
+  const field = data.value?.guide?.field
+  if (!field?.count || !field.nextAt)
+    return ''
+  const at = new Date(field.nextAt * 1000).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+  return '在田 ' + field.count + ' 株 · 最早 ' + at + ' 成熟（北京）'
+})
+const suggested = computed(() => {
+  const state = data.value
+  const guide = state?.guide
+  const budget = guide?.budget
+  const usage = state?.fruitUsage
+  if (!state?.policy || state.policy.plant || state.policy.brew || state.policy.share
+    || state.pending || state.balance == null || !budget
+    || !Number.isSafeInteger(usage?.used) || usage.used < 0 || usage.pending !== 0
+    || !Number.isSafeInteger(budget.limit) || budget.limit <= usage.used
+    || !Number.isSafeInteger(budget.reserve) || budget.reserve < 0 || ![1, 2, 3].includes(budget.rounds))
+    return null
+  const policy = {
+    revision: state.policy.revision,
+    claim: state.dailySeed?.closed === false,
+    plant: guide.sow && guide.autoPlant,
+    brew: true,
+    share: includeShare.value,
+    rounds: budget.rounds,
+    fruitLimit: budget.limit,
+    fruitReserve: budget.reserve,
+  }
+  const actions = [policy.claim && '每日领种', policy.plant && '空地优先播种', '自动酿造'].filter(Boolean).join('、')
+  return { policy, actions }
+})
+function enableSuggested() {
+  const plan = suggested.value
+  if (!plan)
+    return
+  const { actions, policy } = plan
+  const sale = policy.share ? '到达目标后向游戏上报分享并出售（1.5 倍）' : '保留报价，手动出售'
+  if (!window.confirm(actions + '。可使用已有和后续收获的未锁定黑布林，本期累计投入上限 '
+    + policy.fruitLimit + ' 个，最少留存 ' + policy.fruitReserve + ' 个，目标第 ' + policy.rounds + ' 轮。' + sale + '。不购买种子。'))
+    return
+  void act('/policy', { policy, plant: policy.plant, useStock: true, share: policy.share }, '已启用推荐托管')
+}
+function seedsOnly() {
+  if (!managed.value && data.value?.policy && !data.value.dailySeed.closed)
+    void act('/policy', { policy: { revision: data.value.policy.revision, claim: true } }, '已启用每日领种')
+}
+
 function disablePolicy() {
   if (!data.value?.policy) return
   const policy = { revision: data.value.policy.revision, claim: false, plant: false, brew: false, share: false }
@@ -178,9 +233,36 @@ defineExpose({ refresh })
       <div v-if="data?.policy" class="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-violet-500/10 p-4">
         <div class="min-w-0">
           <strong class="inline-flex items-center gap-2 text-sm"><span class="i-carbon-compass text-lg text-violet-500" /> {{ data.next }}</strong>
-          <p class="mt-1 text-xs leading-relaxed opacity-75">领种 → 空地播种 → 收获酿造 → 分享出售</p>
+          <p class="mt-1 text-xs leading-relaxed opacity-75">
+            {{ fieldLabel || (data.guide?.sow === false ? '酿造 → 出售' : '领种 → 空地播种 → 收获酿造 → 出售') }}
+          </p>
         </div>
-        <BaseButton v-if="data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share" variant="secondary" :disabled="loading || busy" @click="disablePolicy">停止本期托管</BaseButton>
+        <BaseButton v-if="managed" variant="secondary" :disabled="loading || busy" @click="disablePolicy">停止本期托管</BaseButton>
+        <BaseButton v-else-if="!data.dailySeed.closed" variant="secondary" :disabled="loading || busy" @click="seedsOnly">仅自动领种</BaseButton>
+        <div v-if="suggested" class="w-full border-t border-violet-500/15 pt-3 text-sm">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold">{{ suggested.actions }}</span>
+            <span class="rounded-full bg-violet-600/10 px-2.5 py-1 text-xs font-medium text-violet-800 dark:text-violet-200">不购买种子</span>
+          </div>
+          <div class="my-3 grid grid-cols-3 divide-x divide-violet-500/15 rounded-xl bg-white py-3 text-center text-xs dark:bg-gray-800">
+            <div>本期上限<strong class="mt-1 block break-all text-sm tabular-nums">{{ suggested.policy.fruitLimit }} 个</strong></div>
+            <div>最少留存<strong class="mt-1 block break-all text-sm tabular-nums">{{ suggested.policy.fruitReserve }} 个</strong></div>
+            <div>酿造目标<strong class="mt-1 block text-sm">第 {{ suggested.policy.rounds }} 轮</strong></div>
+          </div>
+          <p class="text-xs leading-relaxed opacity-80">
+            {{ data.policy.fruitLimit == null ? '按本期免费种子的基础产量估算上限。' : '沿用已保存的上限。' }}仅使用未锁定的黑布林，可在下方自定义。
+          </p>
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <label class="flex min-h-10 cursor-pointer items-center gap-2 text-xs">
+              <input v-model="includeShare" type="checkbox" class="h-4 w-4 accent-violet-600" :disabled="loading || busy">
+              自动上报分享并出售（1.5 倍）
+            </label>
+            <BaseButton class="w-full sm:w-auto" variant="primary" :disabled="loading || busy" @click="enableSuggested">启用推荐托管</BaseButton>
+          </div>
+        </div>
+        <p v-if="managed && data.policy.brew && data.policy.fruitLimit != null" class="w-full text-xs leading-relaxed">
+          已用 {{ data.fruitUsage?.used ?? '—' }} / {{ data.policy.fruitLimit }} 个 · 留存 {{ data.policy.fruitReserve ?? '—' }} 个 · 第 {{ data.policy.rounds ?? '—' }} 轮{{ data.policy.share ? '分享出售' : '保留报价' }}
+        </p>
       </div>
       <div v-if="error" class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{{ error }}</div>
       <div v-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
@@ -219,10 +301,16 @@ defineExpose({ refresh })
         </BaseButton>
       </div>
 
-      <p v-else-if="data?.balance === '0' && !data.pending && !Number(data.baseGold)" class="flex items-start gap-2 rounded-xl bg-emerald-500/10 p-3 text-sm leading-relaxed">
+      <div v-if="data && !data.pending && ((!fieldLabel && Number(data.seedBalance) > 0) || (!fieldLabel && data.balance === '0' && !Number(data.baseGold)) || (data.guide && (!data.guide.sow || !data.guide.autoPlant || !data.guide.autoHarvest)))" class="flex items-start gap-2 rounded-xl bg-emerald-500/10 p-3 text-sm leading-relaxed">
         <span class="i-carbon-sprout mt-0.5 shrink-0 text-lg text-emerald-600" />
-        {{ Number(data.seedBalance) > 0 ? '黑布林生长需要 12 小时。' + (data.policy?.plant ? '巡田时自动安排可用空地。' : '开启优先播种后，巡田会自动安排空地。') : '收获黑布林后，可在这里开始酿造。' }}
-      </p>
+        <div>
+          <p v-if="data.guide && !data.guide.sow">本期剩余时间不足以新种一茬，可继续酿造和出售。</p>
+          <p v-else-if="data.guide && !data.guide.autoPlant">农场自动种植未开启，推荐方案不改变农场开关。</p>
+          <p v-else-if="!fieldLabel && Number(data.seedBalance) > 0">黑布林基础生长时间 {{ (data.guide?.baseSeconds ?? 43200) / 3600 }} 小时，实际收获按地块进度安排。</p>
+          <p v-else-if="!fieldLabel && data.balance === '0' && !Number(data.baseGold)">收获黑布林后可开始酿造。</p>
+          <p v-if="data.guide && !data.guide.autoHarvest">农场自动收获未开启，成熟后需要手动收获。</p>
+        </div>
+      </div>
 
       <details v-if="data?.policy">
         <summary class="flex min-h-11 cursor-pointer items-center justify-between text-sm font-semibold">自定义托管与轮次 <span class="i-carbon-chevron-down" /></summary>

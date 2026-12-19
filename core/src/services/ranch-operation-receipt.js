@@ -9,8 +9,14 @@ const cans = require('./ranch-task-cans');
 
 // 预览和执行使用相同的目标、费用和奖励签名。这里只校验已取得的凭据，不发送请求。
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// 服务端全选不依赖栏舍遍历顺序。保留重复项，显式点选仍核对原始顺序。
+function receiptTargets(plan) {
+  const all = (plan.action === 'harvest' && plan.payload?.op === 1)
+    || (plan.action === 'produce' && plan.payload?.targets?.length === 0);
+  return all && Array.isArray(plan.resultKeys) ? [...plan.resultKeys].sort() : plan.resultKeys || null;
+}
 const planIdentity = plan => digest({ action: plan.action, route: plan.route, payload: plan.payload,
-  costs: plan.costItems, rewards: plan.expectedRewards, targets: plan.resultKeys || null,
+  costs: plan.costItems, rewards: plan.expectedRewards, targets: receiptTargets(plan),
   ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
   ...(plan.canTarget && { canTarget: plan.canTarget, bucketId: plan.bucketId, seconds: plan.seconds }),
   ...(plan.shineTerms && { shineTerms: plan.shineTerms }),
@@ -101,8 +107,16 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
           || !animal || String(animal.animal_id) !== target.animal_id
           || prior?.animals.some(value => String(value.animal_inst_id) === String(row.target_id)))
           unknown('放养回执与新增动物或目标栏舍不匹配，请核对结果');
-        if (target.shine_cub_item_id && animal.mutation?.mutation_type !== 2)
-          unknown('新入栏动物的闪耀状态未确认，请核对栏舍与幼崽库存');
+        if (target.shine_cub_item_id && animal.mutation?.mutation_type !== 2) {
+          // 幼年期可暂时返回 0。仅接受空位中的新幼崽，下面还会逐笔核对闪耀幼崽实扣。
+          const baby = animal.mutation?.mutation_type === 0 && animal.stage === 1
+            && animal.slot_index > 0 && Number(animal.grow_ready_at_ms) > now
+            && String(model.cubAnimal(target.shine_cub_item_id)?.id) === target.animal_id
+            && current.animals.length === prior.animals.length + plan.count
+            && !prior.animals.some(old => old.slot_index === animal.slot_index)
+            && current.animals.filter(other => other.slot_index === animal.slot_index).length === 1;
+          if (!baby) unknown('新入栏动物的闪耀状态未确认，请核对栏舍与幼崽库存');
+        }
         if (target.giant_cub_item_id && animal.mutation?.mutation_type !== 1)
           unknown('新增动物的巨大化状态未确认，请核对栏舍与幼崽库存');
       }

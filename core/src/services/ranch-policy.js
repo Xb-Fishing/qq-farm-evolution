@@ -324,7 +324,11 @@ function fixedBuy(policy, state, usage) {
 }
 
 function chooseStock(policy, state, type, usage) {
-  if (policy.shineRaise && type === 1 && shine.inspect(policy, state, 'place').selected) return { reason: 'shine_priority' };
+  if (policy.shineRaise && type === 1) {
+    const priority = shine.inspect(policy, state, 'place');
+    if (priority.selected) return { reason: 'shine_priority' };
+    if (priority.reason === 'shine_shelf') return priority;
+  }
   const useLiveBudget = liveStock(policy);
   const need = cubNeed(policy, state, type, useLiveBudget);
   if (need.reason) return { reason: need.reason };
