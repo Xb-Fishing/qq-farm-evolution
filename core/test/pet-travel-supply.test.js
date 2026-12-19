@@ -379,3 +379,25 @@ test('malformed diaries are not an empty success and a dog mismatch never attach
   assert.equal(page.entries[0].receipts, undefined);
   assert.equal(page.otherReceipts?.length, 1);
 });
+
+test('automatic invitation top-ups respect the gold list and manual supply stays independent', async t => {
+  for (const buyFoodIds of [[], [8010021]]) {
+    const f = shortage(t);
+    await f.configure({ ...joinOnly, buyFoodIds });
+    const offer = (await f.api.friends()).incoming[0];
+    assert.equal(request(offer).foodId, 8010011);
+    await f.tick();
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.record().spent, 0);
+  }
+});
+
+test('clearing the friend filter preserves a separate empty automatic purchase list', async t => {
+  const f = shortage(t);
+  await f.configure({ ...joinOnly, joinList: [], buyFoodIds: [] });
+  await f.configure({ ...joinOnly, joinList: null });
+  assert.equal(f.record().policy.joinList, null);
+  assert.deepEqual(f.record().policy.buyFoodIds, []);
+  await f.tick();
+  assert.deepEqual(f.writes, []);
+});

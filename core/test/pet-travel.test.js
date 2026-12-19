@@ -42,6 +42,7 @@ function setup(t) {
       throw Object.assign(new Error('not released'), { isServerBusinessError: true, serverErrorCode: 1000026 });
     if (method === 'GetTravelInfo') {
       if (f.readError) throw new Error('delayed');
+      f.beforeTravelRead?.();
       return { data: structuredClone(f.data) };
     }
     if (method === 'GetDogInfo') return { current: f.guard, dogs: [{ id: 90001 }] };
@@ -61,7 +62,7 @@ function setup(t) {
       f.data.serial = 3;
       f.data.trip.start = f.now;
       f.data.trip.end = f.now + 14000;
-      f.data.inventory[0].count -= input.food.count;
+      f.data.inventory.find(row => row.id === input.food.id).count -= input.food.count;
       if (f.timeout) throw new Error('timeout');
     }
     if (method === 'ClaimInitialItem') {
@@ -462,6 +463,141 @@ test('missing or malformed luggage and duplicated live offers cannot trigger a g
   f.data.supplies.push({ ...f.data.supplies[0], price: 9000 });
   await f.api.tick(() => true);
   assert.equal(f.writes.length, 0);
+});
+
+test('a separate same-food product cannot shadow the audited gold offer or change its manual order', async t => {
+  const f = setup(t);
+  f.data.supplies.unshift({ ...f.data.supplies[0], goods: '30002', unlocked: false, price: '1' });
+  f.data.supplies[1] = { food: '8010011', goods: '30001', unlocked: true, amount: '1', price: '10000',
+    discountStarts: '-62135596800', discountEnds: '-62135596800', discount: '0' };
+  const readFood = async () => (await f.api.panel()).travel.foods.find(row => row.id === 8010011);
+  assert.deepEqual((await readFood()).order, { goods: 30001, price: 10000, remaining: 99 });
+  assert.equal((await readFood()).goldSupply, true);
+  const { travel } = await f.api.panel();
+  f.data.supplies[1].price = '9000';
+  const buy = { action: 'buy', foodId: 8010011, count: 1, cost: 10000 };
+  await assert.rejects(f.api.action({ ...buy, stamp: travel.stamp }), /变化/);
+  assert.deepEqual(f.writes, []);
+  f.response = () => {
+    f.data.inventory[0].count++;
+    return { received: [{ id: 8010011, count: 1 }], paid: [{ id: 1001, count: 9000 }] };
+  };
+  await f.act({ ...buy, cost: 9000 });
+  assert.deepEqual(f.writes, [['BuyGoods', { goods: 30001, quantity: 1 }]]);
+  f.data.supplies[1].food = 8010021;
+  assert.equal((await readFood()).order, null);
+});
+
+test('invalid discount metadata cannot silently turn into a usable original-price quote', t => {
+  const f = setup(t);
+  const original = f.data.supplies[0];
+  const quote = fields => {
+    f.data.supplies = [{ ...original, ...fields }];
+    return snapshot(f.data, f.now, f.guard).foods[0].order;
+  };
+  for (const fields of [
+    { discountStarts: '-62135596800' },
+    { discountStarts: '-62135596800', discountEnds: '-62135596800000' },
+    { discountStarts: '-1', discountEnds: f.now + 600, discount: 50 },
+    { discountStarts: 'bad', discountEnds: f.now + 600, discount: 50 },
+    { discountStarts: f.now, discountEnds: (f.now + 600) * 1000, discount: 50 },
+    { discountStarts: f.now + 600, discountEnds: f.now + 300, discount: 50 },
+    { discountStarts: f.now + 20, discountEnds: f.now + 600, discount: 50 },
+    { discountEnds: f.now - 1, discount: 50 },
+    { discountEnds: f.now + 600, discount: 'not-a-price' },
+    { ends: 'bad' }, { ends: null }, { bought: false }, { limit: '' }, { amount: true }, { price: ' 5000' },
+  ]) assert.equal(quote(fields), null, JSON.stringify(fields));
+  assert.equal(quote({ discountStarts: -62135596800000, discountEnds: '-62135596800000' }).price, 10000);
+  assert.equal(quote({ discountEnds: f.now + 300, discount: '5000' }).price, 5000);
+  assert.equal(quote({ discountStarts: (f.now + 300) * 1000, discountEnds: (f.now + 600) * 1000, discount: 50 }).price, 10000);
+  assert.equal(quote({ discountStarts: (f.now - 300) * 1000, discountEnds: (f.now + 600) * 1000, discount: 50 }).price, 50);
+});
+
+test('smart tick selects ordered high-tier stock, skipping locked, depleted and expired preferences', async t => {
+  const f = setup(t);
+  activityActions(t);
+  f.data.inventory.push({ id: 8010034, count: 2 }, { id: 8010024, count: 1, expire_time: f.now - 1 },
+    { id: 8010014, count: 2, is_locked: true });
+  f.data.supplies.push({ food: 8010024, goods: 30006, unlocked: true }, { food: 8010044, goods: 30014, unlocked: false });
+  f.data.inventory.push({ id: 8010044, count: 2 });
+  f.GetMap = { cities: [{ city: 4010302, visits: 99 }] };
+  f.GetCardBook = { cards: [{ id: 140103011 }, { id: 140103012 }, { id: 1700010 }, { id: 1700011 }, { id: 1700012 }] };
+  const priority = [8010014, 8010024, 8010044, 8010054, 8010034, 8010011];
+  await f.configure({ smart: true, dailyGold: 0, foodPriority: priority, buyFoodIds: [] });
+  assert.equal((await f.make().tick(() => true)).travel.stage, 'traveling');
+  assert.equal(f.writes[0][0], 'PlaceItem');
+  assert.equal(f.writes[0][1].food.id, 8010034);
+});
+
+test('smart tick uses only allowed gold offers after all usable stock runs out', async t => {
+  const f = setup(t);
+  activityActions(t);
+  f.data.inventory = [];
+  f.data.supplies.push({ food: 8010021, goods: 30005, price: 10000, unlocked: true });
+  const { policy, revision } = await f.api.panel();
+  await f.api.configure({ policy: { ...policy, smart: true, buyFoodIds: [] }, revision, acceptGold: true });
+  const tick = () => f.make().tick(() => true);
+  await tick();
+  assert.deepEqual(f.writes, []);
+  await assert.rejects(f.configure({ buyFoodIds: [8010021] }), /补购/);
+  const restricted = await f.api.panel();
+  await f.api.configure({ revision: restricted.revision, policy: { ...restricted.policy, buyFoodIds: [8010021] }, acceptGold: true });
+  f.gold = 9999;
+  await tick();
+  f.gold = 10000;
+  f.data.supplies[1].ends = f.now + 20;
+  await tick();
+  assert.deepEqual(f.writes, []);
+  delete f.data.supplies[1].ends;
+  let reads = 0;
+  f.beforeTravelRead = () => {
+    if (++reads === 2) f.data.supplies[1].ends = f.now + 20;
+  };
+  const changed = await tick();
+  assert.equal(changed.changed, true);
+  assert.deepEqual(f.writes, []);
+  delete f.beforeTravelRead;
+  delete f.data.supplies[1].ends;
+  f.response = () => { throw new Error('receipt unavailable'); };
+  assert.equal((await tick()).spent, 10000);
+  await tick();
+  assert.deepEqual(f.writes, [['BuyGoods', { goods: 30005, quantity: 1 }]]);
+});
+
+test('unavailable priorities fall back to map selection and never override non-smart departure', async t => {
+  const f = setup(t);
+  f.data.inventory.push({ id: 8010034, count: 1 });
+  f.GetMap = { cities: [{ city: 4010101, visits: 99 }] };
+  await f.configure({ smart: true, dailyGold: 0, foodPriority: [8010054], buyFoodIds: [] });
+  assert.equal((await f.api.panel()).travel.plan.foodId, 8010034);
+  await f.configure({ smart: false, autoDepart: true, foodPriority: [8010034], foodId: 8010011 });
+  await f.api.tick(() => true);
+  assert.equal(f.writes[0][0], 'PlaceItem');
+  assert.equal(f.writes[0][1].food.id, 8010011);
+});
+
+test('food settings validate IDs, keep omitted legacy fields and isolate revisions by account', async t => {
+  const f = setup(t);
+  const first = await f.api.panel();
+  for (const change of [
+    { foodPriority: [42] }, { foodPriority: [8010011, 8010011] }, { foodPriority: ['8010011'] }, { foodPriority: null },
+    { buyFoodIds: [8010014] }, { buyFoodIds: [8010011, 8010011] }, { buyFoodIds: [8010011.5] }, { buyFoodIds: null },
+  ]) await assert.rejects(f.configure(change), /检查/);
+  await assert.rejects(f.configure({ dailyGold: 61000 }), /上限/);
+  const stored = await f.configure({ foodPriority: [8010014, 8010011], buyFoodIds: [] });
+  await assert.rejects(f.api.configure({ ...first }), /变化/);
+  const { foodPriority, buyFoodIds, ...legacy } = stored.policy;
+  const saved = await f.make().configure({ revision: stored.revision, policy: legacy });
+  assert.deepEqual(saved.policy.foodPriority, foodPriority);
+  assert.deepEqual(saved.policy.buyFoodIds, buyFoodIds);
+  assert.equal(await f.make().tick(() => true), null);
+  f.owner = 'b';
+  const second = await f.make().panel();
+  assert.equal(second.policy.buyFoodIds, undefined);
+  assert.equal(second.policy.foodPriority, undefined);
+  await assert.rejects(f.api.configure({ ...saved }), /变化/);
+  f.owner = 'a';
+  assert.deepEqual((await f.make().panel()).policy.buyFoodIds, []);
 });
 
 test('a missing refill, launch or settlement does not disable smart travel forever, and the review turn never resends', async t => {

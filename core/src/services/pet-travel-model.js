@@ -27,6 +27,28 @@ const time = value => {
 };
 const text = (value, max = 60) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const dogName = id => breeds[id]?.[0] || getItemById(id)?.name || '宠物犬';
+const noDiscount = new Set(['-62135596800', '-62135596800000']);
+const milliseconds = n => n >= 1_000_000_000_000;
+const supplySeconds = n => milliseconds(n) ? n / 1000 : n;
+
+function supplyPrice(offer, now) {
+  const base = uint(offer.price);
+  const discount = uint(offer.discount === undefined ? 0 : offer.discount);
+  const expires = uint(offer.ends === undefined ? 0 : offer.ends);
+  if (!base || discount === null || expires === null || (expires && supplySeconds(expires) <= now + 60)) return null;
+  const rawStart = offer.discountStarts;
+  const rawEnd = offer.discountEnds;
+  if (['number', 'string'].includes(typeof rawStart) && ['number', 'string'].includes(typeof rawEnd)
+    && noDiscount.has(String(rawStart)) && String(rawStart) === String(rawEnd)) return base;
+  const start = uint(rawStart === undefined ? 0 : rawStart);
+  const end = uint(rawEnd === undefined ? 0 : rawEnd);
+  if (start === 0 && end === 0) return discount === 0 ? base : null;
+  if (start === null || !end || !discount || discount > base || start >= end
+    || (start && milliseconds(start) !== milliseconds(end)) || supplySeconds(end) <= now + 60) return null;
+  const begins = supplySeconds(start);
+  if (begins > now) return begins > now + 60 ? base : null;
+  return discount;
+}
 
 function items(rows) {
   if (!Array.isArray(rows)) return [];
@@ -95,28 +117,13 @@ function supplyFor(rows, id, goods, now) {
   const isOpen = row => row.unlocked === true || uint(row.unlocked) === 1;
   const unlocked = offer ? isOpen(offer) : sameFood.every(isOpen);
   const unavailable = { unlocked, order: null };
-  if (!offer || !unlocked || uint(offer.amount ?? 1) !== 1) return unavailable;
-  const limit = uint(offer.limit ?? 0);
-  const bought = uint(offer.bought ?? 0);
-  const ends = uint(offer.ends ?? 0);
-  // A pair of .NET DateTime.MinValue markers denotes a missing promotion.
-  // Keep malformed or inconsistent fields out of the purchase decision.
-  const start = offer.discountStarts ?? 0;
-  const end = offer.discountEnds ?? 0;
-  const noPromotion = [-62135596800, '-62135596800', -62135596800000, '-62135596800000'].includes(start)
-    && start === end;
-  const from = noPromotion ? 0 : uint(start);
-  const until = noPromotion ? 0 : uint(end);
-  if ([limit, bought, ends, from, until].includes(null)) return unavailable;
-  const discountStart = time(from);
-  const discountEnd = time(until);
+  if (!offer || !unlocked || uint(offer.amount === undefined ? 1 : offer.amount) !== 1) return unavailable;
+  const limit = uint(offer.limit === undefined ? 0 : offer.limit);
+  const bought = uint(offer.bought === undefined ? 0 : offer.bought);
+  if ([limit, bought].includes(null)) return unavailable;
+  const price = supplyPrice(offer, now);
   const remaining = limit ? limit - bought : 99;
-  if (!isInt(remaining, 1) || (ends && time(ends) <= now + 60)
-    || (discountStart && discountStart >= discountEnd)
-    || (discountStart > now && discountStart <= now + 60)
-    || (discountEnd > now && discountEnd <= now + 60)) return unavailable;
-  const discounted = discountEnd > now && discountStart <= now;
-  const price = uint(discounted ? offer.discount : offer.price);
+  if (!isInt(remaining, 1)) return unavailable;
   if (!isInt(price, 1, 10000)) return unavailable;
   return { unlocked, order: { goods, price, remaining } };
 }
@@ -158,7 +165,7 @@ function snapshot(data, now, guard) {
   if (new Set(dogs.map(d => d.id)).size !== dogs.length) throw new Error('游历宠物名单异常');
   const stock = id => countInventory(data.inventory, id, now);
   const provisions = foods.map(([id, name, city, goods]) => ({
-    id, name, count: stock(id), city, destination: cities[city], ...supplyFor(data.supplies ?? [], id, goods, now),
+    id, name, count: stock(id), city, destination: cities[city], goldSupply: !!goods, ...supplyFor(data.supplies ?? [], id, goods, now),
   }));
   const letters = (data.letters || []).map(row => ({
     key: fingerprint([String(row.uid), String(row.id), time(row.created), Number(row.dog), time(row.start)]),

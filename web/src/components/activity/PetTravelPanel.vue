@@ -15,7 +15,8 @@ import { useGamePanel } from '@/composables/useGamePanel'
 import { formatDuration } from '@/utils/duration'
 
 interface Supply { id: number, name: string, count: number }
-interface Food extends Supply { destination: string, unlocked: boolean, order?: { goods: number, price: number, remaining: number } }
+interface FoodCatalogEntry { id: number, name: string, goldSupply: boolean }
+interface Food extends Supply, FoodCatalogEntry { destination: string, unlocked: boolean, order?: { goods: number, price: number, remaining: number } | null }
 interface Dog { id: number, name: string, skill: string, state: 'idle' | 'rest' | 'guard' | 'away' | 'unknown', rest: number }
 interface Reward { name: string, count: string }
 interface DiaryReceipt { ref: string, kind: 'letter' | 'settle', at: number, rewards: Reward[] }
@@ -83,6 +84,8 @@ type ExtraPolicy = typeof extras
 interface Policy extends ExtraPolicy {
   inviteList?: string[] | null
   joinList?: string[] | null
+  foodPriority?: number[]
+  buyFoodIds?: number[]
   smart: boolean
   dailyGold: number
   autoClaim: boolean
@@ -103,6 +106,7 @@ interface Panel {
   revision: string
   policy: Policy
   travel?: Travel
+  foodCatalog?: FoodCatalogEntry[]
   message?: string
   notice?: string
   unavailable?: boolean
@@ -111,6 +115,8 @@ interface Panel {
 }
 const { data, busy, error, message, request } = useGamePanel<Panel>(props.accountId, '/api/activity/pet-travel')
 const state = computed(() => data.value?.travel)
+const foodCatalog = computed(() => state.value?.foods ?? data.value?.foodCatalog ?? [])
+const goldFoods = computed(() => foodCatalog.value.filter(row => row.goldSupply))
 const tabs = [
   { key: 'trip', label: '行程与行囊', icon: 'i-carbon-map' },
   { key: 'party', label: '好友同游', icon: 'i-carbon-user-multiple' },
@@ -172,6 +178,43 @@ function moveDog(index: number, step: -1 | 0 | 1) {
   if (step && id !== undefined)
     draft.splice(index + step, 0, id)
   policy.value.dogPriority = draft
+}
+
+function foodNames(ids: number[], separator = '、') {
+  return ids.map(id => foodCatalog.value.find(row => row.id === id)?.name ?? String(id)).join(separator)
+}
+function stockStatus(id: number) {
+  const row = state.value?.foods.find(food => food.id === id)
+  return !row ? '库存待核对' : !row.unlocked ? '未解锁' : !row.count ? '缺货' : `库存 ${row.count} 份`
+}
+function addFood(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const id = Number(select.value)
+  const priority = policy.value.foodPriority ?? []
+  if (id && !priority.includes(id))
+    policy.value.foodPriority = [...priority, id]
+  select.value = ''
+}
+function moveFood(index: number, offset: number) {
+  const list = [...(policy.value.foodPriority ?? [])]
+  const id = list[index]
+  const next = index + offset
+  if (id !== undefined && next >= 0 && next < list.length) {
+    list.splice(index, 1)
+    list.splice(next, 0, id)
+    policy.value.foodPriority = list
+  }
+}
+function toggleGoldFood(id: number) {
+  const selected = policy.value.buyFoodIds ?? goldFoods.value.map(row => row.id)
+  policy.value.buyFoodIds = selected.includes(id) ? selected.filter(food => food !== id) : [...selected, id]
+}
+function goldText(selected: Policy) {
+  const names = selected.buyFoodIds === undefined
+    ? foodNames(goldFoods.value.map(row => row.id)) || '按行囊的有效金币报价'
+    : foodNames(selected.buyFoodIds) || '空名单'
+  const stockOnly = selected.dailyGold === 0 || selected.buyFoodIds?.length === 0
+  return `每天最多花费 ${amount(selected.dailyGold)} 金币。允许补购：${names}。${stockOnly ? '仅用现有库存，不补购。' : '没有可用现货时才补购。'}`
 }
 
 const party = ref<TravelPartyState | null>(null)
@@ -309,9 +352,10 @@ function socialText(value: Policy) {
     .map(row => `${row.label}仅限所选 ${value[row.key]?.length} 位好友。`)
     .join('')
   const cost = value.dailyFragments ? `每天最多使用 ${amount(value.dailyFragments)} 枚碎片解锁缺卡。` : ''
-  const supply = joinBudget(value) && value.dailyGold
-    ? `只为有效邀请补足同一种食物，每天最多花费 ${amount(value.dailyGold)} 金币。没有合适邀请就留在家里。`
-    : value.smart && value.dailyGold ? '同游缺粮时可在已确认的金币上限内补足同一种食物。' : '同游只使用库存。'
+  const permitted = value.buyFoodIds?.length !== 0 && value.dailyGold > 0
+  const supply = joinBudget(value) && permitted
+    ? `只为有效邀请补足同一种食物。${goldText(value)}没有合适邀请就留在家里。`
+    : value.smart && permitted ? '同游缺粮时可在已确认的金币上限内补足同一种食物。' : '同游只使用库存。'
   const join = value.autoJoin ? `接受邀请会消耗行囊并直接出发。${supply}` : ''
   return enabled.length ? `将启用${enabled.join('、')}。${limits}${join}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
 }
@@ -397,6 +441,8 @@ async function refresh(resetPolicy = false) {
 async function showTab(key: Tab) {
   if (busy.value || requestReview.value)
     return
+  if (key === 'policy' && tab.value !== 'policy' && data.value)
+    policy.value = { ...extras, ...data.value.policy }
   tab.value = key
   if (key === 'party' || key === 'book') {
     book.value = null
@@ -438,7 +484,7 @@ function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
   }
 }
 function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000, draft?: Policy) {
-  if (!data.value || busy.value)
+  if (!data.value || busy.value || requestReview.value)
     return
   const selected = enabled ? { ...extras, ...(draft || data.value.policy) } : { ...data.value.policy, ...extras }
   if (!checkBudget(selected))
@@ -448,7 +494,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
     acceptFragments: enabled && selected.dailyFragments > 0,
     policy: { ...selected, smart: enabled, dailyGold: cap, autoClaim: enabled, autoRewards: false, autoDepart: enabled },
     revision: data.value.revision,
-    acceptGold: enabled && cap > 0,
+    acceptGold: enabled && (cap > 0 || needsGoldConfirmation(selected, data.value.policy)),
   }
   if (enabled && (!Number.isInteger(cap) || cap < 0 || cap > 1000000)) {
     error.value = '请填写 0 至 100 万之间的整数'
@@ -459,7 +505,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
       return
     requestReview.value = {
       title: '开启智能托管',
-      text: `将使用已有食物和玩具自动出发、收信、结算并领取免费奖励。保留守卫犬。${cap ? `食物不足时，每天最多花费 ${amount(cap)} 金币补给。` : '仅用现有库存，不补购。'}${socialText({ ...selected, smart: true, dailyGold: cap })}`,
+      text: `将自动出发、收信、结算并领取免费奖励。保留守卫犬。库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}`,
       path: '/policy',
       body,
     }
@@ -473,6 +519,10 @@ function changeSmart(enabled = false) {
   policy.value.autoClaim = enabled
   policy.value.autoDepart = enabled
 }
+function needsGoldConfirmation(selected: Policy, previous: Policy) {
+  return selected.dailyGold > previous.dailyGold
+    || (previous.buyFoodIds !== undefined && selected.buyFoodIds?.some(id => !previous.buyFoodIds?.includes(id)) === true)
+}
 function reviewPolicy() {
   if (!data.value || stale.value || busy.value || requestReview.value)
     return
@@ -482,13 +532,16 @@ function reviewPolicy() {
     setSmart(true, policy.value.dailyGold, policy.value)
     return
   }
-  const extra = socialText(policy.value)
+  const social = socialText(policy.value)
+  const acceptGold = needsGoldConfirmation(policy.value, data.value.policy)
+  const showsJoinCost = joinBudget(policy.value) && policy.value.dailyGold > 0 && policy.value.buyFoodIds?.length !== 0
+  const extra = social + (acceptGold && !showsJoinCost ? goldText(policy.value) : '')
   const body = {
     policy: { ...policy.value },
     revision: data.value.revision,
-    acceptSocial: !!extra,
+    acceptSocial: !!social,
     acceptFragments: policy.value.dailyFragments > 0,
-    acceptGold: joinBudget(policy.value) && policy.value.dailyGold > 0,
+    acceptGold: acceptGold || (joinBudget(policy.value) && policy.value.dailyGold > 0),
   }
   if (extra && !policy.value.autoDepart) {
     requestReview.value = { path: '/policy', title: '确认游历托管设置', body, text: extra }
@@ -633,7 +686,7 @@ defineExpose({ refresh, busy })
           <p class="travel-hint mt-1">
             {{ data.policy.smart ? `本日已占用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
             <template v-if="data.policy.smart">
-              · {{ data.policy.dailyGold ? `今日自动补给剩余 ${amount(goldRemaining)} 金币` : '仅使用已有行囊' }}
+              · {{ data.policy.dailyGold && data.policy.buyFoodIds?.length !== 0 ? `今日自动补给剩余 ${amount(goldRemaining)} 金币` : '仅使用已有行囊' }}
             </template>
             · 不花钻石
           </p>
@@ -954,7 +1007,50 @@ defineExpose({ refresh, busy })
             </div>
           </div>
         </div>
-        <div v-else class="flex flex-wrap gap-x-8 gap-y-3">
+        <div v-if="policy.smart && foodCatalog.length" class="grid gap-4 md:grid-cols-2">
+          <div class="space-y-2">
+            <label>添加库存优先食物
+              <select aria-label="添加库存优先食物" @change="addFood">
+                <option value="">请选择食物</option>
+                <option v-for="row in foodCatalog.filter(food => !policy.foodPriority?.includes(food.id))" :key="row.id" :value="row.id">
+                  {{ row.name }} · {{ stockStatus(row.id) }}
+                </option>
+              </select>
+            </label>
+            <ol class="space-y-2">
+              <li v-for="(id, index) in policy.foodPriority" :key="id" class="flex flex-wrap items-center gap-2 text-sm">
+                <span>{{ index + 1 }}. {{ foodNames([id]) }} · {{ stockStatus(id) }}</span>
+                <BaseButton :disabled="index === 0" :aria-label="`上移${foodNames([id])}`" @click="moveFood(index, -1)">
+                  上移
+                </BaseButton>
+                <BaseButton :disabled="index === (policy.foodPriority?.length ?? 0) - 1" :aria-label="`下移${foodNames([id])}`" @click="moveFood(index, 1)">
+                  下移
+                </BaseButton>
+                <BaseButton :aria-label="`移除${foodNames([id])}`" @click="policy.foodPriority = policy.foodPriority?.filter(item => item !== id)">
+                  移除
+                </BaseButton>
+              </li>
+            </ol>
+            <p class="travel-hint">
+              按顺序使用可用现货，优先项都用不了时按地图和图册选择。
+            </p>
+          </div>
+        </div>
+        <fieldset v-if="policy.smart || joinBudget(policy)" class="space-y-2">
+          <legend>允许金币补购的食物</legend>
+          <label v-for="row in goldFoods" :key="row.id" class="flex items-center gap-2">
+            <input type="checkbox" :aria-label="`补购${row.name}`" :checked="policy.buyFoodIds?.includes(row.id) ?? true" @change="toggleGoldFood(row.id)">
+            {{ row.name }} · {{ stockStatus(row.id) }}
+            <span v-if="state && !state.foods.find(food => food.id === row.id)?.order" class="travel-hint">· 暂无有效报价</span>
+          </label>
+          <BaseButton v-if="policy.buyFoodIds?.length !== 0" @click="policy.buyFoodIds = []">
+            仅用库存
+          </BaseButton>
+          <p class="travel-hint">
+            自动补购只选勾选的食物，同游也遵守此名单。空名单仅用库存，不影响手动购买。
+          </p>
+        </fieldset>
+        <div v-if="!policy.smart" class="flex flex-wrap gap-x-8 gap-y-3">
           <BaseSwitch v-model="policy.autoRewards" label="自动领取图册奖励与已解锁的纪行奖励" />
           <BaseSwitch v-model="policy.autoClaim" label="自动领取初始行囊、来信与归家奖励" />
           <BaseSwitch v-model="policy.autoDepart" label="自动出发" />
@@ -1041,7 +1137,7 @@ defineExpose({ refresh, busy })
               <span class="travel-hint">填 0 仅用库存 · 与智能托管共用当日额度，已占用 {{ amount(data.spent) }} 金币</span>
             </label>
             <p class="travel-hint">
-              先匹配库存够用的邀请。{{ policy.buyJoinFood && policy.dailyGold ? '库存不足时，从已解锁的食物中选一种，只买本次缺少的份数。' : '库存不足时不购买。' }}没有合适邀请就留在家里。
+              先匹配库存够用的邀请。{{ policy.buyJoinFood && policy.dailyGold && policy.buyFoodIds?.length !== 0 ? '库存不足时，从补购名单中选一种已解锁的食物，只买本次缺少的份数。' : '库存不足时不购买。' }}没有合适邀请就留在家里。
             </p>
           </div>
           <p class="travel-hint">

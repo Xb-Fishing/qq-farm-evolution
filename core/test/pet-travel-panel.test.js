@@ -217,6 +217,89 @@ test('smart spending needs confirmation and free-only settings survive refresh w
   assert.equal(api.calls.post.at(-1).body.acceptGold, false);
 });
 
+test('mounted travel settings edit inventory order and gold choices locally, confirm once and reload by account', async t => {
+  const api = apiMock();
+  const one = panel();
+  Object.assign(one.policy, { dailyGold: 12000, foodPriority: [8010011], buyFoodIds: [] });
+  Object.assign(one.travel.foods[0], { goldSupply: true });
+  one.travel.foods.push(
+    { id: 8010021, name: '红薯干', count: 0, unlocked: true, goldSupply: true },
+    { id: 8010014, name: '麻婆豆腐', count: 2, unlocked: false, goldSupply: false },
+  );
+  const two = structuredClone(one);
+  two.policy.foodPriority = [8010021];
+  two.policy.buyFoodIds = [8010011];
+  two.revision = 'account-two';
+  api.setGet((_url, config) => response(structuredClone(config.headers['x-account-id'] === 'one' ? one : two)));
+  api.setPost((_url, body) => {
+    one.policy = JSON.parse(JSON.stringify(body.policy));
+    one.revision = 'saved';
+    return response({ policy: one.policy, revision: one.revision, spent: 0 });
+  });
+  const { root, account, press } = mount(t, api);
+  const byLabel = label => findAll(root, node => node.props?.['aria-label'] === label)[0];
+  const addFood = async id => {
+    const select = byLabel('添加库存优先食物');
+    assert.ok(select, 'mounted stock priority selector');
+    select.props.onChange({ target: { value: String(id) } });
+    await flush();
+  };
+  const pressLabel = async label => {
+    const control = byLabel(label);
+    assert.ok(control && !control.props.disabled, label);
+    click(control);
+    await flush();
+  };
+  await flush();
+  await press('开启智能托管');
+  assert.match(textOf(root), /12,000.*空名单.*仅用现有库存/);
+  await press('取消');
+  await press('托管设置');
+  const toggle = findAll(root, node => node.tag === 'label' && textOf(node).includes('智能托管游历'))[0];
+  findAll(toggle, node => node.tag === 'input')[0].props['onUpdate:modelValue'](true);
+  await flush();
+  await addFood(8010021);
+  await addFood(8010014);
+  await pressLabel('上移麻婆豆腐');
+  await pressLabel('下移宠物香肠');
+  await pressLabel('移除宠物香肠');
+  assert.match(textOf(root), /麻婆豆腐 · 未解锁/);
+  assert.match(textOf(root), /红薯干 · 缺货/);
+  assert.equal(byLabel('补购麻婆豆腐'), undefined);
+  assert.equal(byLabel('补购红薯干').props.checked, false);
+  byLabel('补购红薯干').props.onChange();
+  await flush();
+  await press('保存游历设置');
+  assert.match(textOf(root), /麻婆豆腐 → 红薯干.*12,000.*允许补购：红薯干/);
+  await press('取消');
+  assert.deepEqual(api.calls.post, []);
+  await press('保存游历设置');
+  const confirm = button(root, '确定');
+  click(confirm);
+  click(confirm);
+  await flush();
+  assert.equal(api.calls.post.length, 1);
+  assert.equal(api.calls.post[0].accountId, 'one');
+  assert.equal(api.calls.post[0].body.revision, 'first');
+  assert.equal(api.calls.post[0].body.acceptGold, true);
+  assert.deepEqual(api.calls.post[0].body.policy.foodPriority, [8010014, 8010021]);
+  assert.deepEqual(api.calls.post[0].body.policy.buyFoodIds, [8010021]);
+  await press('行程与行囊');
+  await press('托管设置');
+  assert.equal(byLabel('补购红薯干').props.checked, true);
+  assert.match(textOf(root), /1\. 麻婆豆腐/);
+  await press('刷新行程');
+  await press('仅用库存');
+  await press('保存游历设置');
+  assert.match(textOf(root), /空名单.*仅用现有库存/);
+  account.value = 'two';
+  await flush();
+  assert.equal(button(root, '确定'), undefined);
+  await press('开启智能托管');
+  assert.match(textOf(root), /库存优先级：红薯干.*允许补购：宠物香肠/);
+  assert.equal(api.calls.post.length, 1);
+});
+
 test('a user choice of no toy survives refresh and is respected by departure confirmation', async t => {
   const api = apiMock();
   api.setGet(() => response(panel()));

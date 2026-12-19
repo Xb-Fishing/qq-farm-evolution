@@ -18,6 +18,11 @@ const { quantity } = require('./pet-travel-season');
 
 const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false,
   dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1 };
+const foodCatalog = model.foods.map(([id, name, , goods]) => ({ id, name, goldSupply: !!goods }));
+const foodLists = ['foodPriority', 'buyFoodIds'];
+const validFoodList = (list, goldOnly) => list === undefined || (Array.isArray(list)
+  && list.length <= foodCatalog.length && new Set(list).size === list.length
+  && [...list].every(id => foodCatalog.some(food => food.id === id && (!goldOnly || food.goldSupply))));
 const dayOf = access.day;
 const validPriority = ids => ids === undefined || (Array.isArray(ids) && ids.length <= 32
   && ids.every(id => isInt(id, 1)) && new Set(ids).size === ids.length);
@@ -25,6 +30,7 @@ const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 
   && validPriority(p.dogPriority)
   && (p.autoRewards === undefined || typeof p.autoRewards === 'boolean')
   && typeof p.autoDepart === 'boolean' && typeof p.autoClaim === 'boolean' && isInt(p.dogId)
+  && validFoodList(p.foodPriority, false) && validFoodList(p.buyFoodIds, true)
   && (p.foodId === 0 || model.foods.some(([id]) => id === p.foodId))
   && (p.toyId === 0 || model.toys.some(([id]) => id === p.toyId)) && isInt(p.count, 1, 9);
 const hasAutomation = p => access.active(p) || p.smart || p.autoClaim || p.autoDepart || p.autoRewards === true;
@@ -173,10 +179,13 @@ function configure(ctx, request) {
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
   policy.dogPriority = [...(input.dogPriority ?? record.policy.dogPriority ?? [])];
-  for (const key of access.lists) {
-    if (input[key] !== undefined || record.policy[key] !== undefined)
-      policy[key] = input[key] === undefined ? record.policy[key] : input[key];
+  for (const key of [...access.lists, ...foodLists]) {
+    const list = input[key] === undefined ? record.policy[key] : input[key];
+    if (list !== undefined) policy[key] = Array.isArray(list) ? [...list] : list;
   }
+  const previous = record.policy;
+  const expanded = previous.buyFoodIds && policy.buyFoodIds?.some(id => !previous.buyFoodIds.includes(id));
+  if ((expanded || newBudget) && request.acceptGold !== true) throw new Error('请确认金币补购名单和每日上限');
   policy.autoRewards = input.autoRewards === true;
   if (policy.smart) Object.assign(policy, { autoClaim: true, autoDepart: true });
   delete record.inviteAfter;
@@ -282,7 +291,7 @@ function createPetTravel(deps = {}) {
         const notice = hasAutomation(record.policy)
           ? '该账号暂未开放游历，将每 30 分钟自动检查，开放后按已保存设置执行。'
           : '该账号暂未开放游历。可以预先设置托管，开放前不会消耗道具或金币。';
-        return { ...settings(ctx), unavailable: true, notice,
+        return { ...settings(ctx), foodCatalog, unavailable: true, notice,
           ...(command === 'action' && { failed: true, message: '当前账号尚未开放游历，本次未提交' }) };
       }
       if (command === 'action') throw new Error('无法核对当前行程，本次未提交');

@@ -101,10 +101,15 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
   if (!panel.guardKnown) return wait('稍后核对守卫犬，保留当前守卫');
   if (!panel.canStart) return wait('正在核对上一趟行程与行囊');
   if (!panel.dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
+  const applyPolicy = !manual && record.policy.smart;
+  const buyFoodIds = manual ? undefined : record.policy.buyFoodIds;
   const options = panel.foods.filter(row => row.unlocked && row.count >= count);
   if (!options.length) {
     const cost = food => (count - food.count) * food.order.price;
-    const cheap = panel.foods.filter(row => row.order && row.unlocked && row.order.remaining >= count - row.count);
+    if (buyFoodIds?.length === 0) return wait('补购名单为空，仅使用已有库存');
+    const cheap = panel.foods.filter(row => row.order && row.unlocked && row.order.remaining >= count - row.count
+      && (!buyFoodIds || buyFoodIds.includes(row.id)));
+    if (!cheap.length && buyFoodIds) return wait('名单中的金币食物暂不可购');
     if (!cheap.length) return wait('食物不足，等待金币商品上架或限购恢复');
     if (!panel.canBuy || record.replenishment) return wait('正在核对补给，暂不重复下单');
     const affordable = manual ? cheap : cheap.filter(row => cost(row) <= record.policy.dailyGold - record.spent);
@@ -125,12 +130,14 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
       reason: forJoin ? `本次同游需 ${count} 份${food.name}，用 ${cost(food)} 金币补足 ${count - food.count} 份`
         : `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
   }
-  const { food, route, missing, visits } = preferredFood(options, progress);
+  const preferred = applyPolicy && record.policy.foodPriority?.map(id => options.find(food => food.id === id)).find(Boolean);
+  const { food, route, missing, visits } = preferredFood(preferred ? [preferred] : options, progress);
   const toy = chooseToy(panel.toys, route, progress);
   const dog = chooseDog(panel.dogs, toy, panel.level, record.lastDog, record.policy.dogPriority);
   const secret = toy?.id === 70110000;
   const city = secret ? cities[hidden] : food.destination;
-  const goal = secret ? '用绣花探索秘密地点'
+  const goal = preferred ? '按库存优先级选食物'
+    : secret ? '用绣花探索秘密地点'
     : progress?.visits && !visits ? `优先探索尚未到访的${city}`
       : progress?.album?.known && missing ? `${city}还缺 ${missing} 张相关明信片` : `用现有食物探索${city}`;
   return { action: 'start', city, dogId: dog.id, foodId: food.id, toyId: toy?.id || 0, count,
