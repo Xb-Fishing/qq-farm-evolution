@@ -43,11 +43,13 @@ function invalidateWalletNotify(event) {
   if (!sequence || !event?.type?.includes('ItemNotify')) return;
   try {
     const { types } = require('../utils/proto');
-    for (const change of types.ItemNotify.decode(event.body).items || []) {
+    const changes = types.ItemNotify.decode(event.body).items || [];
+    for (const change of changes) {
       const id = Number(change.item?.id);
       if (id === 1004 || id === 1005)
         observations.set(id === 1004 ? 'diamond' : 'goldBean', { serial: ++sequence, amount: '' });
     }
+    return changes;
   } catch { /* The host owns decoding and applying notifications to the wallet. */ }
 }
 function walletOrigin(network) {

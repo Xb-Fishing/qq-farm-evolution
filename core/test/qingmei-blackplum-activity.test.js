@@ -1044,3 +1044,93 @@ test('补给锁绑定同一账号、同一天和托管修订，实际子活动�
   assert.equal(pass.ready(), false);
   assert.deepEqual(f.writes, []);
 });
+
+test('播种截止与真实种植判断一致，成熟边界截断短缓存且不改动报价', async t => {
+  const f = await fixture(t);
+  const farm = require('../src/services/farming-orchestrator');
+  const store = require('../src/models/store');
+  const nextAt = f.now + 5;
+  t.mock.method(farm, 'getCropProgress', () => ({ count: 1, nextAt }));
+  t.mock.method(store, 'isAutomationOn', () => true);
+  f.writeJournal({ policy: { revision: 1, plant: true } });
+  const { guide } = await panel();
+  assert.equal(guide.serverNow, f.now);
+  assert.equal(guide.stopSeedAt, 1798128000);
+  assert.equal(guide.closeAt, 1798214400);
+  assert.equal(guide.lastSowBefore, 1798170899);
+  const reads = f.bagReads;
+  f.now += 4;
+  await panel();
+  assert.equal(f.bagReads, reads);
+  f.now++;
+  await panel();
+  assert.equal(f.bagReads, reads + 1);
+  f.now = guide.lastSowBefore - 1;
+  assert.equal((await panel()).guide.sow, true);
+  assert.equal(qingmei.plantingDecision().ready(), true);
+  f.now++;
+  assert.equal((await panel()).guide.sow, false);
+  assert.equal(qingmei.plantingDecision().ready(), false);
+  assert.deepEqual(f.writes, []);
+});
+
+test('空库存时按成熟时间唤醒，种子通知只清面板，果实正增量仅提前一次授权巡查', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  f.items = [];
+  const nextAt = f.now + 91;
+  t.mock.method(require('../src/services/farming-orchestrator'), 'getCropProgress', () => ({ count: 1, nextAt }));
+  t.mock.method(require('../src/models/store'), 'isAutomationOn', () => true);
+  await save(f, { claim: false, plant: false, brew: true, share: false, rounds: 2, fruitLimit: 20, fruitReserve: 0 });
+  await step();
+  assert.equal(qingmei.nextAt() - Date.now(), 94000);
+  await panel();
+  const reads = f.bagReads;
+  const change = (id, delta) => qingmei.onBagDelta([{ item: { id, count: 20 }, delta }]);
+  change(40016, 50);
+  await panel();
+  assert.equal(f.bagReads, reads);
+  change(20017, 24);
+  await panel();
+  assert.equal(f.bagReads, reads + 1);
+  change(40017, -2);
+  change(40017, 0);
+  assert.equal(qingmei.nextAt() - Date.now(), 94000);
+  change(40017, 20);
+  assert.equal(qingmei.nextAt() - Date.now(), 3000);
+  assert.deepEqual(f.writes, []);
+  await step(() => false);
+  assert.equal(qingmei.nextAt() - Date.now(), 15000);
+  change(40017, 20);
+  assert.equal(qingmei.nextAt() - Date.now(), 15000);
+  await step();
+  assert.deepEqual(f.writes, []);
+  f.items = [{ uid: '3009', id: 40017, count: '8' }];
+  change(40017, 20);
+  await step();
+  assert.deepEqual(f.writes, [14]);
+  assert.equal(f.readJournal().autoFruitUsed, 8);
+});
+
+test('换线、撤销托管或变更账号会丢弃上一批果实通知的调度资格', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  f.items = [];
+  await save(f, { brew: true, fruitLimit: 20, fruitReserve: 0 });
+  const signal = () => qingmei.onBagDelta([{ item: { id: 40017 }, delta: 20 }]);
+  for (const key of ['gid', 'socket']) {
+    await step();
+    const current = f[key], until = qingmei.nextAt();
+    f[key] = key === 'socket' ? {} : '43';
+    signal();
+    f[key] = current;
+    signal();
+    assert.equal(qingmei.nextAt(), until);
+  }
+  await step();
+  await save(f, { brew: false });
+  await step();
+  signal();
+  assert.equal(qingmei.nextAt(), Infinity);
+  assert.deepEqual(f.writes, []);
+});

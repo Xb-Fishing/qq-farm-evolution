@@ -988,3 +988,27 @@ test('补给与手动订单共享互斥，声明落盘失败和相同拒单均�
   await assert.rejects(h.supply.replenish(h.context), /activity persistence/);
   assert.equal(h.writes().length, 0);
 });
+
+test('账号工作进程复用背包通知解码，向酿造传递实际增量，钱包失效照常执行', async () => {
+  const f = fixture();
+  const worker = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
+  const source = worker.slice(worker.indexOf('function onWalletNotify('), worker.indexOf('function onOwnLandsPanelChanged('));
+  const seen = [];
+  const push = vm.runInNewContext(source + '\nonWalletNotify', {
+    require: name => name === '../services/bag-reader' ? f.reader : name === '../services/qingmei-activity'
+      ? { onBagDelta: rows => seen.push(rows.map(row => [Number(row.item.id), Number(row.delta)])) } : null,
+  });
+  f.state.bag = [{ id: '1005', count: '49' }];
+  await f.reader.getBag();
+  assert.equal(f.reader.observedGoldBean(), '49');
+  const body = proto.types.ItemNotify.encode({ items: [
+    { item: { id: 40017, count: '123' }, delta: '8' }, { item: { id: 1005, count: '50' }, delta: '1' },
+  ] }).finish();
+  push({ type: 'OtherNotify', body });
+  push({ type: 'gamepb.itempb.ItemNotify', body: Buffer.from([255]) });
+  assert.equal(seen.length, 0);
+  push({ type: 'gamepb.itempb.ItemNotify', body });
+  assert.deepEqual(seen, [[[40017, 8], [1005, 1]]]);
+  assert.equal(f.reader.observedGoldBean(), '');
+  assert.equal(f.writes().length, 0);
+});

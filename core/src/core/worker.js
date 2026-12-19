@@ -1607,7 +1607,9 @@ function onReconnectFailed(info) {
 }
 
 function onWalletNotify(event) {
-    if (event?.type?.includes('ItemNotify')) require('../services/bag-reader').invalidateWalletNotify(event);
+    if (!event?.type?.includes('ItemNotify')) return;
+    const changes = require('../services/bag-reader').invalidateWalletNotify(event);
+    if (changes?.length) require('../services/qingmei-activity').onBagDelta(changes);
 }
 
 function onOwnLandsPanelChanged(lands) {

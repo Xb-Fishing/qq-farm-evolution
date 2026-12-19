@@ -13,12 +13,16 @@ const error = ref('')
 const notice = ref('')
 const defaults = { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 }
 const includeShare = ref(false)
+const settingsError = ref('')
+const editing = ref(false)
 type SeedPack = { currencyId: number, goodsId: number, name: string, max: number, spent: number }
 const supplyCurrency = ref(0)
 const supplyLimit = ref(0)
 const settings = ref({ ...defaults, fruitLimit: '', fruitReserve: '' })
 watch(data, (state) => {
   includeShare.value = false
+  settingsError.value = ''
+  editing.value = false
   const policy = state?.policy
   supplyCurrency.value = state?.seedSupply?.currencyId || 0
   supplyLimit.value = state?.seedSupply?.limit || 0
@@ -56,6 +60,7 @@ const changedSupply = computed(() => pickedPack.value && limits.value.includes(s
 
 function selectPack(p: SeedPack) {
   if (!canSupply.value || p.max <= p.spent) return
+  editing.value = true
   supplyCurrency.value = p.currencyId
   supplyLimit.value = p.currencyId === supply.value.currencyId && supply.value.limit > p.spent
     ? supply.value.limit : p.spent + 60
@@ -184,6 +189,59 @@ const fieldLabel = computed(() => {
   })
   return '在田 ' + field.count + ' 株 · 最早 ' + at + ' 成熟（北京）'
 })
+const period = computed(() => {
+  const guide = data.value?.guide
+  if (!guide || ![guide.stopSeedAt, guide.lastSowBefore, guide.closeAt].every(Number.isSafeInteger)
+    || !(guide.stopSeedAt > 0 && guide.stopSeedAt < guide.lastSowBefore && guide.lastSowBefore < guide.closeAt
+      && guide.closeAt < 4102444800)) return null
+  const beijing = (sec: number) => new Date((sec + 28800) * 1000).toISOString().slice(5, 16).replace('-', '/').replace('T', ' ')
+  return {
+    seeds: beijing(guide.stopSeedAt),
+    lastSow: beijing(guide.lastSowBefore - 1),
+    end: beijing(guide.closeAt - 1),
+    hours: guide.baseSeconds / 3600,
+  }
+})
+
+// An expected harvest is a hint to re-read inventory once. A user can keep
+// editing an unsaved budget or considering a quote across that transition.
+let lastBoundaryRead = 0
+watch(() => props.accountId, () => { lastBoundaryRead = 0 }, { flush: 'sync' })
+watch(data, (state, _, onCleanup) => {
+  const guide = state?.guide
+  if (!Number.isSafeInteger(guide?.serverNow) || state.quote) return
+  const harvest = guide.autoHarvest && guide.field?.count ? guide.field.nextAt : 0
+  const at = [harvest, guide.sow ? guide.lastSowBefore : 0]
+    .filter(n => Number.isSafeInteger(n) && n > guide.serverNow && n - guide.serverNow <= 86400 && n !== lastBoundaryRead)
+    .sort((a, b) => a - b)[0]
+  if (!at) return
+  const turn = generation
+  let due = false
+  const safe = () => alive && turn === generation && state === data.value && !loading.value && !busy.value
+    && !editing.value && !error.value && (typeof document === 'undefined' || !document.hidden)
+  const readOnce = () => {
+    if (!due || !safe()) return
+    due = false
+    lastBoundaryRead = at
+    void load().then((next) => {
+      if (next && safe()) data.value = next
+    }).catch(() => {
+      if (safe()) error.value = '到点后未能读取最新库存，请刷新。'
+    })
+  }
+  const timer = setTimeout(() => {
+    due = true
+    readOnce()
+  }, (at - guide.serverNow + (at === harvest ? 5 : 1)) * 1000)
+  const stop = watch([loading, busy], readOnce)
+  if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', readOnce)
+  onCleanup(() => {
+    clearTimeout(timer)
+    stop()
+    if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', readOnce)
+  })
+})
+
 const suggested = computed(() => {
   const state = data.value
   const guide = state?.guide
@@ -240,20 +298,21 @@ function savePolicy() {
   if (!data.value?.policy) return
   const old = data.value.policy
   const { fruitLimit, fruitReserve, ...options } = settings.value
+  settingsError.value = ''
   const fields = { fruitLimit, fruitReserve }
   const amounts: { fruitLimit?: number, fruitReserve?: number } = {}
   for (const field of ['fruitLimit', 'fruitReserve'] as const) {
     const raw = fields[field]
     if (raw === '' && old[field] == null) continue
     if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
-      error.value = '黑布林上限和留存须为非负整数'
+      settingsError.value = '黑布林上限和留存须为非负整数'
       return
     }
     amounts[field] = Number(raw)
   }
   const policy = { ...options, ...amounts }
   if (policy.brew && !old.brew && (policy.fruitLimit == null || policy.fruitReserve == null)) {
-    error.value = '开启自动酿造须填写本期上限和最少留存'
+    settingsError.value = '开启自动酿造须填写本期上限和最少留存'
     return
   }
   const plant = policy.plant && !old.plant
@@ -319,7 +378,7 @@ defineExpose({ refresh })
       </p>
     </div>
 
-    <div class="space-y-4 p-4 sm:p-6">
+    <div class="space-y-4 p-4 sm:p-6" @input="editing = true" @change="editing = true">
       <div v-if="data?.policy" class="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-violet-500/10 p-4">
         <div class="min-w-0">
           <strong class="inline-flex items-center gap-2 text-sm"><span class="i-carbon-compass text-lg text-violet-500" /> {{ data.next }}</strong>
@@ -459,41 +518,70 @@ defineExpose({ refresh })
         </fieldset>
       </details>
 
-      <details v-if="data?.policy">
-        <summary class="flex min-h-11 cursor-pointer items-center justify-between text-sm font-semibold">自定义托管与轮次 <span class="i-carbon-chevron-down" /></summary>
-        <fieldset class="grid gap-3 rounded-lg border border-violet-200 p-4 text-sm dark:border-violet-900" :disabled="loading || busy">
-        <legend class="px-2 font-semibold">本期托管</legend>
-        <label class="flex min-h-10 items-center gap-2"><input v-model="settings.plant" type="checkbox"> 自动巡田时优先在空地播种黑布林</label>
-        <label class="flex min-h-10 items-center gap-2"><input v-model="settings.claim" type="checkbox" :disabled="data.dailySeed.closed"> 每日领取黑布林种子</label>
-        <label class="flex min-h-10 items-center gap-2"><input v-model="settings.brew" type="checkbox"> 按授权数量自动投入黑布林并继续酿造</label>
-        <label class="flex min-h-10 items-center gap-2"><input v-model="settings.share" type="checkbox"> 达到目标或酿造结束后，自动上报分享并出售</label>
-        <label class="flex flex-wrap items-center gap-2">本期累计投入上限
-          <input v-model="settings.fruitLimit" type="text" inputmode="numeric" class="w-28 rounded border bg-transparent p-2">
-        </label>
-        <label class="flex flex-wrap items-center gap-2">最少留存
-          <input v-model="settings.fruitReserve" type="text" inputmode="numeric" class="w-28 rounded border bg-transparent p-2">
-        </label>
-        <p>本期自动已用 {{ data.fruitUsage?.used ?? '未知' }} 个 · 待核 {{ data.fruitUsage?.pending ?? '未知' }} 个</p>
-        <p v-if="data.policy.brew && (data.policy.fruitLimit == null || data.policy.fruitReserve == null)" class="text-amber-600">
-          自动投入已暂停。填写并保存本期上限和最少留存后可恢复，已开始的酿造仍按授权继续。
-        </p>
-        <label class="flex flex-wrap items-center gap-2">目标轮次
-          <select v-model.number="settings.rounds" class="rounded border bg-transparent p-2">
-            <option v-for="n in 3" :key="n" :value="n">第 {{ n }} 轮</option>
-          </select>
-        </label>
-        <p class="text-xs text-gray-500">播种与收获沿用农场自动化开关，保留四格作物、限种地块和牧草优先级。关闭分享出售后会保留报价，等你手动处理。托管不会购买种子。</p>
-        <div class="flex flex-wrap items-center gap-3">
-          <BaseButton variant="primary" :loading="busy" :disabled="loading || busy" @click="savePolicy">保存托管设置</BaseButton>
-          <BaseButton
-            v-if="!data.pending && !data.policy.brew && !data.policy.share && !settings.brew && !settings.share && (data.policy.fruitLimit != null || data.policy.fruitReserve != null)"
-            variant="secondary" :disabled="busy || loading" @click="clearLimits"
-          >
-            清除用量设置
-          </BaseButton>
-          <span>{{ data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share ? '已启用' : '已关闭' }}</span>
+      <details v-if="period" class="rounded-xl border border-violet-200/70 px-3 dark:border-violet-900">
+        <summary class="flex min-h-12 cursor-pointer items-center justify-between gap-2 text-sm font-semibold">
+          <span class="flex items-center gap-2"><span class="i-carbon-calendar text-lg text-violet-500" />本期时间</span>
+          <span class="flex items-center gap-2 text-xs font-normal opacity-80">北京时间<span class="i-carbon-chevron-down" /></span>
+        </summary>
+        <div class="space-y-3 pb-3">
+          <dl class="plum-times grid gap-2 text-sm sm:grid-cols-3">
+            <div><dt>停止发种</dt><dd>{{ period.seeds }}</dd></div>
+            <div><dt>最晚自动播种</dt><dd>{{ period.lastSow }}</dd></div>
+            <div><dt>最后酿造时间</dt><dd>{{ period.end }}</dd></div>
+          </dl>
+          <p class="text-xs leading-relaxed opacity-80">
+            按基础生长 {{ period.hours }} 小时并预留 5 分钟计算播种时间。活动结束时仍在酿造的金豆豆由游戏通过邮件补发，可在「游戏更新与邮箱」查看收件状态。
+          </p>
         </div>
-        <p v-if="data.lastResult">最近一次成功操作 · {{ data.lastResult.message }}</p>
+      </details>
+
+      <details v-if="data?.policy" class="rounded-xl border border-violet-200/70 px-3 dark:border-violet-900">
+        <summary class="flex min-h-12 cursor-pointer items-center justify-between gap-2 text-sm font-semibold">
+          <span class="flex items-center gap-2"><span class="i-carbon-settings-adjust text-lg text-violet-500" />自定义托管与轮次</span>
+          <span class="i-carbon-chevron-down" />
+        </summary>
+        <fieldset class="grid min-w-0 gap-3 pb-3 text-sm" :disabled="loading || busy">
+          <legend class="sr-only">本期托管</legend>
+          <div class="grid gap-x-4 sm:grid-cols-2">
+            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.claim" type="checkbox" :disabled="data.dailySeed.closed"> 每日领取黑布林种子</label>
+            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.plant" type="checkbox"> 自动巡田时优先在空地播种黑布林</label>
+            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.brew" type="checkbox"> 按授权数量自动投入黑布林并继续酿造</label>
+            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.share" type="checkbox"> 达到目标或酿造结束后，自动上报分享并出售</label>
+          </div>
+          <div class="plum-limits rounded-xl bg-violet-500/5 p-3" @input="settingsError = ''">
+            <label>本期累计投入上限
+              <input v-model="settings.fruitLimit" type="text" inputmode="numeric" autocomplete="off" placeholder="填写数量" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+            </label>
+            <label>最少留存
+              <input v-model="settings.fruitReserve" type="text" inputmode="numeric" autocomplete="off" placeholder="填写数量" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+            </label>
+            <label>目标轮次
+              <select v-model.number="settings.rounds" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+                <option v-for="n in 3" :key="n" :value="n">第 {{ n }} 轮</option>
+              </select>
+            </label>
+          </div>
+          <p v-if="settingsError" role="alert" class="text-sm text-red-700 dark:text-red-300">{{ settingsError }}</p>
+          <p class="text-xs tabular-nums">本期自动已用 {{ data.fruitUsage?.used ?? '未知' }} 个<span v-if="data.fruitUsage?.pending !== 0"> · 待核 {{ data.fruitUsage?.pending ?? '未知' }} 个</span></p>
+          <p v-if="data.policy.brew && (data.policy.fruitLimit == null || data.policy.fruitReserve == null)" class="text-amber-600">
+            自动投入已暂停。填写并保存本期上限和最少留存后可恢复，已开始的酿造仍按授权继续。
+          </p>
+          <p class="text-xs leading-relaxed opacity-75">播种与收获沿用农场开关，四格作物、限种地块和牧草优先。关闭分享出售后保留报价，供手动处理。</p>
+          <p v-if="activePack" class="text-xs leading-relaxed text-violet-700 dark:text-violet-300">
+            已授权使用{{ activePack.name }}补种。停止每日领种或空地播种会一并关闭补给。
+          </p>
+          <p v-else class="text-xs leading-relaxed opacity-75">只有单独授权缺种补给后，巡田才会购买黑布林种子。</p>
+          <div class="flex flex-wrap items-center gap-3">
+            <BaseButton variant="primary" :loading="busy" :disabled="loading || busy" @click="savePolicy">保存托管设置</BaseButton>
+            <BaseButton
+              v-if="!data.pending && !data.policy.brew && !data.policy.share && !settings.brew && !settings.share && (data.policy.fruitLimit != null || data.policy.fruitReserve != null)"
+              variant="secondary" :disabled="busy || loading" @click="clearLimits"
+            >
+              清除用量设置
+            </BaseButton>
+            <span>{{ data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share ? '已启用' : '已关闭' }}</span>
+          </div>
+          <p v-if="data.lastResult">最近一次成功操作 · {{ data.lastResult.message }}</p>
         </fieldset>
       </details>
 
@@ -511,5 +599,21 @@ defineExpose({ refresh })
 }
 .plum-stats > div { padding: .85rem; border: 1px solid rgb(148 163 184 / 22%); border-radius: .9rem; overflow-wrap: anywhere; }
 .plum-stats span { font-size: 1rem; font-variant-numeric: tabular-nums; }
-#qingmei input { width: 1.1rem; height: 1.1rem; flex-shrink: 0; accent-color: #7c3aed; }
+#qingmei input[type="checkbox"] { width: 1.1rem; height: 1.1rem; flex-shrink: 0; accent-color: #7c3aed; }
+.plum-times > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; padding: .65rem .8rem; border-radius: .75rem; background: rgb(139 92 246 / 7%); }
+.plum-times dt { font-size: .75rem; opacity: .8; }
+.plum-times dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+.plum-limits { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.plum-limits label { display: grid; min-width: 0; gap: .4rem; font-size: .8rem; font-weight: 500; }
+.plum-limits input, .plum-limits select {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: .55rem .75rem;
+  border-width: 1px;
+  border-radius: .6rem;
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+.plum-limits :is(input, select):focus-visible { outline: 2px solid #8b5cf6; outline-offset: 2px; }
 </style>

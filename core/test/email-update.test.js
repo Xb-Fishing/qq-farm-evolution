@@ -120,3 +120,49 @@ test('a reward mail is opened before claiming; failed opening cannot dispatch a 
   assert.equal((await h.service.checkAndClaimEmails()).claimed, 1);
   assert.deepEqual(h.state.calls.slice(-5).map(row => row.method), ['GetEmailList','ReadEmail','BatchClaimEmail','GetEmailList','GetEmailList']);
 });
+
+test('季末补发走普通邮箱，任务今日已完成后仍复查，收到金豆豆的邮件只认领一次', async t => {
+  const h = harness(t, { getItemById: id => ({ name: Number(id) === 1005 ? '金豆豆' : '其他道具' }) });
+  const worker = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
+  const a = worker.indexOf('function onTimer_daily_routine_interval(');
+  const b = worker.indexOf('async function onTimer_own_harvest_guard(', a);
+  assert.ok(a > 0 && b > a);
+  const context = {
+    Date: { now: () => h.state.now }, loginReady: true, friendSyncPaused: false,
+    process: { env: h.env }, pauseRemainMsNow: () => 0, DAILY_ROUTINE_RETRY_MS: 900000,
+    lastDailyRunDate: '2026-12-26', getLocalDateKey: () => '2026-12-26',
+    hasPendingDailyRoutine: () => false, checkAndClaimEmails: h.service.checkAndClaimEmails,
+  };
+  const tick = require('node:vm').runInNewContext(worker.slice(a, b) + '\nonTimer_daily_routine_interval', context);
+  h.state.now = 1798214400000;
+  context.lastDailyAttemptAt = h.state.now;
+  await h.service.checkAndClaimEmails();
+  assert.equal(h.service.getEmailDailyState().doneToday, true);
+  h.add(1, 'seasonal-compensation');
+  h.state.hook = async (method, box) => {
+    if (method !== 'BatchClaimEmail') return;
+    assert.equal(box, 1);
+    h.state.boxes[1][0].claimed = true;
+    return { body: h.encode('BatchClaimEmailReply', { items: [{ id: 1005, count: 43 }] }) };
+  };
+  const preview = await h.service.getEmailSnapshot();
+  assert.equal(preview.boxes[1].claimable, 1);
+  h.state.now += 899999;
+  await tick();
+  assert.equal(h.count('BatchClaimEmail'), 0);
+  h.state.now++;
+  context.pauseRemainMsNow = () => 30000;
+  await tick();
+  assert.equal(h.count('BatchClaimEmail'), 0);
+  context.pauseRemainMsNow = () => 0;
+  const result = await tick();
+  assert.equal(result.claimed, 1);
+  assert.equal(result.rewardItems, 1);
+  assert.equal(result.unknown, false);
+  assert.equal((await h.service.getEmailSnapshot()).boxes[1].claimable, 0);
+  h.state.now += 900000;
+  await tick();
+  assert.equal(h.count('BatchClaimEmail'), 1);
+  assert.equal(h.count('ClaimEmail'), 0);
+  assert.equal(h.state.logs.filter(args => String(args[1]).includes('金豆豆')).length, 1);
+});
