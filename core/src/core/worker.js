@@ -2068,7 +2068,7 @@ async function handleApiCall(msg) {
             }
             case 'claimQingmeiDailySeed': {
                 const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.claimQingmeiDailySeed();
+                result = await qingmei.claimQingmeiDailySeed(args[0]);
                 break;
             }
             case 'startQingmeiBrew': {
@@ -2078,12 +2078,12 @@ async function handleApiCall(msg) {
             }
             case 'continueQingmeiBrew': {
                 const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.continueQingmeiBrew();
+                result = await qingmei.continueQingmeiBrew(args[0]);
                 break;
             }
             case 'settleQingmeiBrew': {
                 const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.settleQingmeiBrew();
+                result = await qingmei.settleQingmeiBrew(args[0]);
                 break;
             }
             case 'getOfficialAnnouncements': {

@@ -93,7 +93,8 @@ function outstanding(guard, snapshot, raw) {
 function blocks(holds, owner, plan) {
   return Object.values(holds || {}).some(guard => guard.owner === owner
     && ((guard.action === 'taskSale' && guard.keys.includes(plan.taskSale?.id))
-      || guard.currencies?.some(id => plan.costItems.some(item => item.id === id))
+      || !(guard.action === 'buy' && guard.currencyReleased === true && plan.action === 'buy')
+         && guard.currencies?.some(id => plan.costItems.some(item => item.id === id))
       || guard.action === plan.action && targets(plan).some(key => guard.keys.includes(key))));
 }
 

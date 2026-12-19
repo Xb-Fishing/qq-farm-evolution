@@ -196,6 +196,9 @@ async function performLoad() {
     }
     resolved.ActivityGetGroupRequest = newRoot.lookupType('gamepb.activitypb.GetGroupRequest');
     resolved.ActivityGetGroupReply = newRoot.lookupType('gamepb.activitypb.GetGroupReply');
+    resolved.BlackPlumRequest = newRoot.lookupType('gamepb.activitypb.BlackPlumRequest');
+    resolved.BlackPlumReply = newRoot.lookupType('gamepb.activitypb.BlackPlumReply');
+    resolved.BlackPlumShareRequest = newRoot.lookupType('gamepb.sharepb.BlackPlumShareRequest');
     resolved.ActivityOperateRequest = newRoot.lookupType('gamepb.activitypb.OperateRequest');
     resolved.ActivityOperateReply = newRoot.lookupType('gamepb.activitypb.OperateReply');
     // 萌宠成长日记（S3）操作协议，来自官方小程序 1.14.0.1 编码器（参考仓库只读对照移植）

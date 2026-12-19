@@ -1359,7 +1359,7 @@ async function reportQingmeiShareForDouble() {
   }
 
   const reportRequest = types.ReportShareRequest.encode(
-    types.ReportShareRequest.create({ field_1: 11 })
+    types.ReportShareRequest.create({ shared: true })
   ).finish();
   const { body: reportBody } = await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', reportRequest);
   const reportResult = types.ReportShareReply.decode(reportBody);

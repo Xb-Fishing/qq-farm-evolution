@@ -14,14 +14,6 @@
  */
 
 const { types } = require('../utils/proto');
-const { sendMsgAsync, getUserState, isConnected } = require('../utils/network');
-const { toNum } = require('../utils/utils');
-const { getBag, getBagItems } = require('./bag-reader');
-const { getItemById, getItemImageById } = require('../config/gameConfig');
-const { createModuleLogger } = require('./logger');
-
-const activityLogger = createModuleLogger('qingmei');
-
 const QINGMEI_GROUP_ACTIVITY_ID = 2026121700;
 const QINGMEI_DAILY_ACTIVITY_ID = 2026121701;
 const QINGMEI_BREW_ACTIVITY_ID = 2026121702;
@@ -42,272 +34,236 @@ const QINGMEI_DAILY_ALREADY_CLAIMED_CODE = 1034014;
 const QINGMEI_ACTIVITY_BEGIN_SEC = 1797573600;
 const QINGMEI_ACTIVITY_END_SEC = 1798214399;
 
-// 服务端 2026-12-18 抓包确认：领取成功/重复领取（1034014）都代表今日已领取，
-// 但部分账号再次查询日种子活动时 claimed 仍为 false。这里按账号 + 当天记住
-// 已领取，换号或跨天自动失效。
-const claimedSeedDays = new Map();
+const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const network = require('../utils/network');
+const clock = require('../utils/utils');
+const bag = require('./bag-reader');
+const { getDataFile } = require('../config/runtime-paths');
+const { writeJsonFileAtomic } = require('./json-db');
+const QINGMEI_SEED_END_SEC = QINGMEI_ACTIVITY_END_SEC + 1 - 86400;
+const day = () => Math.floor((clock.getServerTimeSec() + 28800) / 86400);
+const active = () => clock.getServerTimeSec() >= QINGMEI_ACTIVITY_BEGIN_SEC
+  && clock.getServerTimeSec() <= QINGMEI_ACTIVITY_END_SEC;
+const positive = n => Number.isSafeInteger(Number(n)) && Number(n) > 0;
+const previews = new Map();
+let writing = false;
 
-function localDateKey() {
-  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+function session() {
+  const gid = String(network.getUserState()?.gid);
+  if (!network.isConnected() || !/^[1-9]\d*$/.test(gid)) throw new Error('请先连接游戏账号');
+  return { gid, socket: network.getWs(), day: day(), file: getDataFile('black-plum-202612-' + gid + '.json') };
 }
 
-function seedClaimDayKey() {
-  const gid = String(getUserState()?.gid || '0');
-  return `${gid}:${localDateKey()}`;
+function check(ctx) {
+  if (!active() || !network.isConnected() || ctx.socket !== network.getWs()
+      || ctx.gid !== String(network.getUserState()?.gid) || ctx.day !== day())
+    throw new Error('活动时间或账号已变化，请刷新');
 }
 
-function markSeedClaimedToday() {
-  claimedSeedDays.set(seedClaimDayKey(), localDateKey());
+function readJournal(ctx) {
+  if (!fs.existsSync(ctx.file)) return {};
+  const saved = JSON.parse(fs.readFileSync(ctx.file, 'utf8'));
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('无法读取酿造记录');
+  return saved;
 }
 
-function isSeedClaimedToday() {
-  return claimedSeedDays.get(seedClaimDayKey()) === localDateKey();
+async function operate(ctx, id, cmd, extra = {}) {
+  check(ctx);
+  if (id === QINGMEI_DAILY_ACTIVITY_ID && clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC)
+    throw new Error('本期领种已截止');
+  const bytes = types.BlackPlumRequest.encode({ id, cmd, ...extra }).finish();
+  const result = await network.sendMsgAsync('gamepb.activitypb.ActivityService', 'Operate', bytes);
+  check(ctx);
+  const reply = types.BlackPlumReply.decode(result.body);
+  if ((Number(reply.id) && Number(reply.id) !== id) || (reply.cmd && reply.cmd !== cmd))
+    throw new Error('活动回执与请求不匹配');
+  return reply;
 }
 
-function assertActivityConnection(action) {
-  if (!isConnected()) {
-    throw new Error(`${action || '琼酿换万金操作'}失败: 连接已断开，请等待自动重连后重试`);
+function validNode(node, id) {
+  const info = node?.activity;
+  if (!info || ![id, QINGMEI_GROUP_ACTIVITY_ID].includes(Number(info.id))) return false;
+  const now = clock.getServerTimeSec();
+  return (!Number(info.start_time) || now >= Number(info.start_time))
+    && (!Number(info.end_time) || now <= Number(info.end_time));
+}
+
+function ingredient(entry) {
+  const uid = String(entry?.uid);
+  const count = String(entry?.count);
+  if (!/^[1-9]\d{0,18}$/.test(uid) || BigInt(uid) > 9223372036854775807n
+      || (typeof entry.uid === 'number' && !Number.isSafeInteger(entry.uid))
+      || !/^[1-9]\d*$/.test(count) || !positive(count)) throw new Error('黑布林批次或数量无效');
+  return { uid, count };
+}
+
+function picks(entries) {
+  if (!Array.isArray(entries) || !entries.length) throw new Error('至少选择一组黑布林');
+  const items = entries.map(ingredient);
+  if (new Set(items.map(item => item.uid)).size !== items.length) throw new Error('黑布林批次重复');
+  return items;
+}
+
+async function read(ctx) {
+  const { group } = await operate(ctx, QINGMEI_BREW_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
+  if (!validNode(group, QINGMEI_BREW_ACTIVITY_ID)) return null;
+  const brew = group.qingmei_brew_data;
+  const currentRound = Number(brew?.current_round || 0);
+  const maxRounds = Number(brew?.max_rounds || 0);
+  const started = positive(brew?.base_gold);
+  const usable = !!brew && positive(maxRounds) && Number.isSafeInteger(currentRound)
+    && currentRound >= 0 && currentRound <= maxRounds
+    && (!Number(brew.reward_item_id) || Number(brew.reward_item_id) === QINGMEI_REWARD_ITEM_ID)
+    && (!brew.ingredient_item_ids.length || brew.ingredient_item_ids.every(id => Number(id) === QINGMEI_ITEM_ID));
+  const closed = clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC;
+  let daily;
+  if (!closed) {
+    try {
+      const result = await operate(ctx, QINGMEI_DAILY_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
+      if (validNode(result.group, QINGMEI_DAILY_ACTIVITY_ID)) daily = result.group.qingmei_daily_seed;
+    } catch { check(ctx); }
   }
-}
-
-function itemDto(itemId, count, fallbackName = '') {
-  const info = getItemById(itemId);
+  const grant = daily?.grant;
+  const known = Number(grant?.grant_id) === QINGMEI_DAILY_GRANT_ID
+    && Number(grant.item?.id) === QINGMEI_SEED_ITEM_ID && Number(grant.item.count) === QINGMEI_DAILY_SEED_COUNT;
+  let ingredients = [], balance = null, rewardBalance = null;
+  try {
+    const items = bag.getBagItems(await bag.getBag());
+    const fruit = items.filter(i => Number(i.id) === QINGMEI_ITEM_ID && Number(i.count) !== 0);
+    ingredients = fruit.length ? picks(fruit).sort((a, b) => a.uid.localeCompare(b.uid)) : [];
+    rewardBalance = items.filter(i => Number(i.id) === QINGMEI_REWARD_ITEM_ID)
+      .reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
+    balance = ingredients.reduce((sum, item) => sum + BigInt(item.count), 0n).toString();
+  } catch { ingredients = []; }
+  check(ctx);
+  const journal = readJournal(ctx);
+  const claimed = daily?.claimed === true || journal.claimedDay === ctx.day;
+  const pending = journal.brew;
+  // A missing response never authorizes another write. Only a new server state releases the hold.
+  if (usable && pending && ((pending.action === 'start' && started)
+      || (pending.action === 'continue' && (currentRound > pending.round || brew.finished))
+      || (pending.action === 'settle' && !started && currentRound === 0))) {
+    delete journal.brew;
+    writeJsonFileAtomic(ctx.file, journal);
+  }
+  const quoteTotals = (brew?.quote_totals || []).map(String);
+  const quote = group.qingmei_quote;
+  const canBrew = usable && !journal.brew;
   return {
-    itemId,
-    itemCount: toNum(count),
-    count: String(toNum(count)),
-    itemName: info?.name || fallbackName || '',
-    image: getItemImageById(itemId) || '',
-  };
-}
-
-const SEED_FALLBACK_NAME = '黑布林种子';
-const INGREDIENT_FALLBACK_NAME = '黑布林';
-
-function qingmeiIngredients(bagReply) {
-  return getBagItems(bagReply)
-    .filter((item) => toNum(item?.id) === QINGMEI_ITEM_ID && toNum(item?.count) > 0)
-    .map((item) => {
-      const uid = String(item?.uid ?? item?.uid ?? '');
-      const count = toNum(item?.count);
-      return {
-        ...itemDto(QINGMEI_ITEM_ID, count, INGREDIENT_FALLBACK_NAME),
-        uid,
-        itemId: QINGMEI_ITEM_ID,
-        count: String(count),
-        itemCount: count,
-      };
-    })
-    .sort((a, b) => Number(BigInt(a.uid || 0) - BigInt(b.uid || 0)));
-}
-
-function bagItemBalance(bagReply, itemId) {
-  return getBagItems(bagReply)
-    .filter((item) => toNum(item?.id) === itemId)
-    .reduce((sum, item) => sum + BigInt(toNum(item?.count) || 0), 0n)
-    .toString();
-}
-
-async function operateQingmei(activityId, operateType, extra = {}) {
-  assertActivityConnection('琼酿换万金操作');
-  const payload = { id: activityId, cmd: operateType, ...extra };
-  const request = types.ActivityOperateRequest.encode(types.ActivityOperateRequest.create(payload)).finish();
-  const { body } = await sendMsgAsync('gamepb.activitypb.ActivityService', 'Operate', request);
-  return types.ActivityOperateReply.decode(body);
-}
-
-function qingmeiQuoteDto(quote) {
-  if (!quote) return null;
-  return {
-    round: toNum(quote?.round),
-    unitPrice: String(toNum(quote?.unit_price)),
-    totalGold: String(toNum(quote?.total_gold)),
-    doubled: !!quote?.doubled,
-  };
-}
-
-function qingmeiDto(reply, ingredients = null, rewardBalance = null, dailySeedOverride = null) {
-  const node = reply?.group || {};
-  const activity = node?.activity || {};
-  const brew = node?.qingmei_brew_data || {};
-  const quote = node?.qingmei_quote || reply?.qingmei_quote || null;
-  const dailySeed = dailySeedOverride || node?.qingmei_daily_seed || null;
-  const currentRound = toNum(brew.current_round);
-  const started = toNum(brew.base_gold) > 0;
-  const maxRounds = Math.max(1, toNum(brew.max_rounds) || 3);
-  const quotePrices = (Array.isArray(brew.quote_prices) ? brew.quote_prices : []).map((v) => String(v));
-  const quoteTotals = (Array.isArray(brew.quote_totals) ? brew.quote_totals : []).map((v) => String(v));
-  const rules = String(activity?.payload || '');
-  // 每日种子领取状态只认日种子活动 2026121701 的 qingmei_daily_seed.claimed，
-  // 再加本进程当日已领取记忆兜底（部分账号查询回包 claimed 仍是 false）。
-  const dailySeedClaimed = !!dailySeed?.claimed || isSeedClaimedToday();
-  const rewardItemId = toNum(brew.reward_item_id) === 0 ? QINGMEI_REWARD_ITEM_ID : toNum(brew.reward_item_id);
-  const balance = ingredients === null ? null : ingredients.reduce((sum, item) => sum + BigInt(item.count), 0n).toString();
-  return {
-    activityId: String(toNum(activity?.id) || QINGMEI_BREW_ACTIVITY_ID),
-    dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID),
-    name: activity?.title || '琼酿换万金',
-    startTime: String(toNum(activity?.start_time)),
-    endTime: String(toNum(activity?.end_time)),
-    rules,
-    ingredient: itemDto(QINGMEI_ITEM_ID, balance || 0, INGREDIENT_FALLBACK_NAME),
-    ingredients: ingredients || [],
-    balance,
-    balanceKnown: ingredients !== null,
-    baseGold: String(toNum(brew.base_gold)),
-    basePrice: String(toNum(brew.base_price)),
-    rewardItem: itemDto(rewardItemId, 0),
-    rewardBalance: rewardBalance === null ? null : rewardBalance,
-    rewardBalanceKnown: rewardBalance !== null,
-    currentRound,
-    started,
-    maxRounds,
-    finished: !!brew.finished,
-    quotePrices,
-    quoteTotals,
-    quote: qingmeiQuoteDto(quote),
-    dailySeed: {
-      claimed: dailySeedClaimed,
-      grantId: dailySeed ? String(toNum(dailySeed?.grant?.grant_id) || QINGMEI_DAILY_GRANT_ID) : String(QINGMEI_DAILY_GRANT_ID),
-      reward: itemDto(QINGMEI_SEED_ITEM_ID, QINGMEI_DAILY_SEED_COUNT, SEED_FALLBACK_NAME),
-    },
+    active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
+    dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance,
+    currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
+    quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,
+    dailySeed: { claimed, known, closed, reward: { itemId: QINGMEI_SEED_ITEM_ID, itemCount: QINGMEI_DAILY_SEED_COUNT } },
+    pending: !!journal.brew || (!claimed && journal.claimDay === ctx.day),
     actions: {
-      claimSeed: { enabled: !dailySeedClaimed, available: !dailySeedClaimed },
-      start: { enabled: ingredients === null || ingredients.length > 0, available: ingredients === null || ingredients.length > 0 },
-      continue: { enabled: currentRound < maxRounds && !brew.finished && toNum(brew.base_gold) > 0, available: currentRound < maxRounds && !brew.finished && toNum(brew.base_gold) > 0 },
-      settle: { enabled: quoteTotals.length > 0 || !!brew.finished, available: quoteTotals.length > 0 || !!brew.finished },
+      claimSeed: { enabled: !closed && known && !claimed && journal.claimDay !== ctx.day },
+      start: { enabled: canBrew && !started && !brew.finished && currentRound === 0 && ingredients.length > 0 },
+      continue: { enabled: canBrew && started && !brew.finished && currentRound < maxRounds },
+      settle: { enabled: canBrew && started && currentRound > 0 && (quoteTotals.some(positive) || positive(quote?.total_gold)) },
     },
-    active: Math.floor(Date.now() / 1000) >= QINGMEI_ACTIVITY_BEGIN_SEC && Math.floor(Date.now() / 1000) <= QINGMEI_ACTIVITY_END_SEC,
   };
 }
 
 async function getQingmeiActivity() {
-  const reply = await operateQingmei(QINGMEI_BREW_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
-  const node = reply?.group || {};
-  if (!node?.activity || toNum(node.activity.id) === 0) return null;
-  let dailySeed = node?.qingmei_daily_seed || null;
-  if (!dailySeed) {
-    try {
-      const dailyReply = await operateQingmei(QINGMEI_DAILY_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
-      dailySeed = dailyReply?.group?.qingmei_daily_seed || null;
-    } catch { /* 日种子查询失败时按未领取展示；手动点击仍由服务端 1034014 兜底校验。 */ }
-  }
-  let ingredients = null;
-  let rewardBalance = null;
-  try {
-    const bagReply = await getBag();
-    ingredients = qingmeiIngredients(bagReply);
-    rewardBalance = bagItemBalance(bagReply, QINGMEI_REWARD_ITEM_ID);
-  } catch { /* 背包读取失败时按未知展示 */ }
-  return qingmeiDto(reply, ingredients, rewardBalance, dailySeed);
+  if (!active()) return null;
+  const ctx = session();
+  const snapshot = await read(ctx);
+  if (!snapshot) return null;
+  const stamp = randomUUID();
+  if (previews.size >= 16) previews.delete(previews.keys().next().value);
+  previews.set(stamp, { ctx, at: Date.now(), state: JSON.stringify(snapshot) });
+  return { ...snapshot, stamp };
 }
 
-async function claimQingmeiDailySeed() {
-  let reply = null;
-  let alreadyClaimed = false;
+async function execute(action, input) {
+  const preview = previews.get(input?.stamp);
+  if (writing || !preview || input.confirm !== true) throw new Error('请刷新活动，并确认本次操作');
+  const { ctx } = preview;
+  check(ctx);
+  writing = true;
   try {
-    reply = await operateQingmei(QINGMEI_DAILY_ACTIVITY_ID, QINGMEI_CLAIM_SEED_OPERATE_TYPE, {
-      qingmei_claim_params: { grant_id: QINGMEI_DAILY_GRANT_ID },
-    });
-  } catch (error) {
-    const code = toNum(error?.serverErrorCode);
-    const message = String(error?.message || '');
-    if (code === QINGMEI_DAILY_ALREADY_CLAIMED_CODE || message.includes(String(QINGMEI_DAILY_ALREADY_CLAIMED_CODE))) {
-      alreadyClaimed = true;
+    const state = await read(ctx);
+    if (!state?.actions[action].enabled || preview.state !== JSON.stringify(state)
+        || Date.now() - preview.at > 120000 || Date.now() < preview.at) throw new Error('活动状态已变化，请刷新');
+    const journal = readJournal(ctx);
+    const claim = action === 'claimSeed';
+    let params, cmd;
+    if (claim) {
+      cmd = QINGMEI_CLAIM_SEED_OPERATE_TYPE;
+      params = { qingmei_claim_params: { grant_id: QINGMEI_DAILY_GRANT_ID } };
+    } else if (action === 'start') {
+      const items = picks(input.ingredients).map(({ uid, count }) => {
+        const stock = state.ingredients.find(item => item.uid === uid);
+        if (!stock || BigInt(count) > BigInt(stock.count)) throw new Error('黑布林库存不足或批次已变化');
+        return { id: uid, count };
+      });
+      cmd = QINGMEI_START_BREW_OPERATE_TYPE;
+      params = { qingmei_wine_start: { items } };
+    } else if (action === 'continue') {
+      cmd = QINGMEI_CONTINUE_BREW_OPERATE_TYPE;
+      params = { qingmei_wine_brew: {} };
     } else {
-      throw error;
+      if (input.share !== true) throw new Error('请单独确认分享出售');
+      cmd = QINGMEI_SETTLE_BREW_OPERATE_TYPE;
+      params = { qingmei_wine_sell: { multiple: QINGMEI_SETTLEMENT_MODE } };
     }
-  }
-  markSeedClaimedToday();
-  const rewards = (Array.isArray(reply?.rewards) ? reply.rewards : []).map((item) => itemDto(toNum(item?.id), toNum(item?.count)));
-  activityLogger.info(alreadyClaimed ? '琼酿换万金：今日黑布林种子已领取' : '琼酿换万金：黑布林种子领取成功', {
-    event: 'qingmei_seed_claim', rewards: rewards.length, alreadyClaimed,
-  });
-  return {
-    rewards,
-    message: alreadyClaimed ? '今日黑布林种子已经领取，无需重复领取' : '黑布林种子领取成功',
-    snapshot: await getQingmeiActivity().catch(() => null),
-  };
+    check(ctx);
+    previews.clear();
+    if (claim) journal.claimDay = ctx.day;
+    else journal.brew = { action, round: state.currentRound };
+    writeJsonFileAtomic(ctx.file, journal);
+    let reply, already = false;
+    try {
+      if (action === 'settle') {
+        const request = types.BlackPlumShareRequest.encode({ field_1: QINGMEI_SHARE_SOURCE, field_4: QINGMEI_SHARE_SCENE }).finish();
+        const share = await network.sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', request);
+        check(ctx);
+        types.ReportShareReply.decode(share.body);
+      }
+      reply = await operate(ctx, claim ? QINGMEI_DAILY_ACTIVITY_ID : QINGMEI_BREW_ACTIVITY_ID, cmd, params);
+    } catch (err) {
+      if (claim && err.isServerBusinessError && Number(err.serverErrorCode) === QINGMEI_DAILY_ALREADY_CLAIMED_CODE) {
+        already = true;
+      } else {
+        if (err.isServerBusinessError || err.isLocalRequestRejection) {
+          if (claim) delete journal.claimDay;
+          else delete journal.brew;
+          writeJsonFileAtomic(ctx.file, journal);
+        }
+        throw err;
+      }
+    }
+    let message;
+    if (claim && (already || reply.rewards.some(i => Number(i.id) === QINGMEI_SEED_ITEM_ID && Number(i.count) === QINGMEI_DAILY_SEED_COUNT))) {
+      journal.claimedDay = ctx.day;
+      writeJsonFileAtomic(ctx.file, journal);
+      message = already ? '今日黑布林种子已经领取' : '已领取 24 个黑布林种子';
+    }
+    if (action === 'start' && positive(reply.qingmei_brew_started?.base_gold)) message = '已开始酿造紫琼酿';
+    const quote = reply?.qingmei_quote;
+    if (action === 'continue' && Number(quote?.round) === state.currentRound + 1 && positive(quote.total_gold))
+      message = '第 ' + quote.round + ' 轮报价为 ' + quote.total_gold + ' 金豆豆';
+    const sale = reply?.qingmei_settlement;
+    if (action === 'settle' && Number(sale?.settlement_mode) === QINGMEI_SETTLEMENT_MODE && positive(sale.total_gold)
+        && Number(sale.reward?.id) === QINGMEI_REWARD_ITEM_ID && String(sale.reward.count) === String(sale.total_gold))
+      message = '分享出售成功，获得 ' + sale.total_gold + ' 金豆豆';
+    if (!message) throw new Error('缺少匹配的活动回执，已禁止重复提交，请刷新核对');
+    check(ctx);
+    const snapshot = await getQingmeiActivity().catch(() => null);
+    check(ctx);
+    return { message, snapshot };
+  } finally { writing = false; }
 }
 
-function parseQingmeiBrewInput(input) {
-  const entries = Array.isArray(input) ? input : (Array.isArray(input?.ingredients) ? input.ingredients : null);
-  if (!entries || entries.length === 0) throw new Error('至少选择一组黑布林');
-  const seen = new Set();
-  return entries.map((entry) => {
-    const uid = String(entry?.uid ?? '').trim();
-    const count = toNum(entry?.count);
-    if (!uid || !/^\d+$/.test(uid)) throw new Error('黑布林 UID 无效');
-    if (seen.has(uid)) throw new Error(`黑布林 UID ${uid} 重复`);
-    seen.add(uid);
-    if (!Number.isFinite(count) || count <= 0) throw new Error('黑布林数量无效');
-    return { uid, count };
-  });
-}
-
-async function startQingmeiBrew(input) {
-  const ingredients = parseQingmeiBrewInput(input);
-  const reply = await operateQingmei(QINGMEI_BREW_ACTIVITY_ID, QINGMEI_START_BREW_OPERATE_TYPE, {
-    qingmei_wine_start: { items: ingredients.map((item) => ({ id: item.uid, count: item.count })) },
-  });
-  const totalCount = ingredients.reduce((sum, item) => sum + BigInt(item.count), 0n).toString();
-  const dto = qingmeiDto(reply);
-  activityLogger.info('琼酿换万金：开始酿造', { event: 'qingmei_brew_start', totalCount, ingredients: ingredients.length });
-  return {
-    activity: dto,
-    message: `已投入 ${totalCount} 个黑布林开始酿造紫琼酿`,
-    snapshot: await getQingmeiActivity().catch(() => null),
-  };
-}
-
-async function continueQingmeiBrew() {
-  const reply = await operateQingmei(QINGMEI_BREW_ACTIVITY_ID, QINGMEI_CONTINUE_BREW_OPERATE_TYPE, { qingmei_wine_brew: {} });
-  const quote = qingmeiQuoteDto(reply?.qingmei_quote);
-  activityLogger.info('琼酿换万金：继续酿造', { event: 'qingmei_brew_continue', round: quote?.round });
-  return {
-    quote,
-    message: quote
-      ? `第 ${quote.round} 轮报价：${quote.totalGold} 金豆豆${quote.doubled ? '（暴击）' : ''}`
-      : '酿造进度已更新',
-    snapshot: await getQingmeiActivity().catch(() => null),
-  };
-}
-
-async function reportQingmeiShare() {
-  const request = types.ReportShareRequest.encode(types.ReportShareRequest.create({
-    field_1: QINGMEI_SHARE_SOURCE,
-    field_4: QINGMEI_SHARE_SCENE,
-  })).finish();
-  await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', request);
-}
-
-async function settleQingmeiBrew() {
-  await reportQingmeiShare();
-  const reply = await operateQingmei(QINGMEI_BREW_ACTIVITY_ID, QINGMEI_SETTLE_BREW_OPERATE_TYPE, {
-    qingmei_wine_sell: { multiple: QINGMEI_SETTLEMENT_MODE },
-  });
-  const settlement = reply?.qingmei_settlement || null;
-  const settlementReward = settlement?.reward
-    ? [itemDto(toNum(settlement.reward?.id), toNum(settlement.reward?.count))]
-    : [];
-  const rewards = settlementReward.length > 0
-    ? settlementReward
-    : (Array.isArray(reply?.rewards) ? reply.rewards : []).map((item) => itemDto(toNum(item?.id), toNum(item?.count)));
-  const totalGold = settlement ? String(toNum(settlement.total_gold)) : '0';
-  activityLogger.info('琼酿换万金：出售结算', { event: 'qingmei_brew_settle', totalGold });
-  return {
-    rewards,
-    settlement: settlement
-      ? { mode: toNum(settlement.settlement_mode), totalGold }
-      : { mode: QINGMEI_SETTLEMENT_MODE, totalGold: '0' },
-    message: settlement
-      ? `分享出售成功（1.5倍），获得 ${totalGold} 金豆豆`
-      : '紫琼酿已按分享奖励出售（1.5倍）',
-    snapshot: await getQingmeiActivity().catch(() => null),
-  };
-}
+const claimQingmeiDailySeed = input => execute('claimSeed', input);
+const startQingmeiBrew = input => execute('start', input);
+const continueQingmeiBrew = input => execute('continue', input);
+const settleQingmeiBrew = input => execute('settle', input);
 
 module.exports = {
+  QINGMEI_SEED_END_SEC,
   QINGMEI_GROUP_ACTIVITY_ID,
   QINGMEI_DAILY_ACTIVITY_ID,
   QINGMEI_BREW_ACTIVITY_ID,

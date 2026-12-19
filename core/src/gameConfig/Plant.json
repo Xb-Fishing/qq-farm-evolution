@@ -11842,7 +11842,7 @@
     "grow_phases": "种子:8640;发芽:8640;小叶子:8640;大叶子:8640;初熟:8640;成熟:0;",
     "exp": 1440,
     "special_fruit": null,
-    "size": null,
+    "size": 1,
     "offsetPosition": {
       "x": 0,
       "y": 0

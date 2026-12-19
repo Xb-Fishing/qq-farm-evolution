@@ -4785,7 +4785,7 @@ test('牧场罐头补罐回执丢失后同时核对原批次和桶增量，不�
   assert.equal(f.writes, 1);
 });
 
-test('stale buy dedup hold is retired after TTL while recent ones still protect the currency', async () => {
+test('three days relax only the currency lock and missing timestamps start at first observation', async () => {
   const f = fixture();
   await quoteBuy(f);
   const stored = JSON.parse(fs.readFileSync(f.file, 'utf8'));
@@ -4798,7 +4798,31 @@ test('stale buy dedup hold is retired after TTL while recent ones still protect 
   fs.writeFileSync(f.file, JSON.stringify(stored));
   await f.service.getState();
   const after = JSON.parse(fs.readFileSync(f.file, 'utf8'));
-  assert.equal(after.autoOperationHolds.stale, undefined, 'expired buy hold must be retired');
+  const { stale, fresh, noTime } = after.autoOperationHolds;
+  const { blocks } = require('../src/services/ranch-own-operation-review');
+  const buy = id => ({ action: 'buy', costItems: [{ id: '1007' }], expectedRewards: [{ id }] });
+  assert.equal(blocks({ stale }, '42', buy('60001')), true);
+  assert.equal(blocks({ stale }, '42', buy('60002')), false);
+  assert.equal(blocks({ fresh }, '42', buy('60002')), true);
+  assert.equal(noTime.at, now);
+  await f.make().getState();
+  assert.equal(JSON.parse(fs.readFileSync(f.file)).autoOperationHolds.noTime.at, now);
+  f.products.push({ id: '60001', uid: '444', count: '3' });
+  await f.service.getState();
+  assert.equal(JSON.parse(fs.readFileSync(f.file)).autoOperationHolds.stale, undefined);
   assert.ok(after.autoOperationHolds.fresh, 'recent buy hold must remain');
   assert.ok(after.autoOperationHolds.noTime, 'legacy hold without timestamp must remain');
+});
+
+test('unknown buy hold is not cleared by four days alone', async () => {
+  const f = fixture();
+  await quoteBuy(f);
+  const stored = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  stored.autoOperationHolds = {
+    pending: { owner: '42', action: 'buy', keys: ['60001'], limits: { 60001: '3' }, currencies: ['1007'], at: f.time() - 4 * 86400000 },
+  };
+  fs.writeFileSync(f.file, JSON.stringify(stored));
+  await f.service.getState();
+  const after = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  assert.ok(after.autoOperationHolds.pending, 'no delivery evidence for 60001');
 });

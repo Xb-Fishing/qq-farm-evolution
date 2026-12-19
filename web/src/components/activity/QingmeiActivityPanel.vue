@@ -20,6 +20,8 @@ const total = computed(() => ingredients.value.reduce((sum: number, item: any) =
 
 watch(() => props.accountId, () => {
   ++generation
+  busy.value = false
+  loading.value = false
   data.value = null
   error.value = ''
   notice.value = ''
@@ -44,47 +46,58 @@ async function load(): Promise<any> {
 async function refresh() {
   if (!props.accountId || loading.value || busy.value)
     return
+  const turn = generation
   loading.value = true
   error.value = ''
   try {
     const next = await load()
-    if (next) data.value = next
+    if (turn === generation && alive) data.value = next
   }
   catch (cause: any) {
+    if (turn !== generation || !alive) return
+    data.value = null
     error.value = cause?.response?.data?.error || cause?.message || '读取失败'
   }
-  finally { loading.value = false }
+  finally { if (turn === generation) loading.value = false }
 }
 
 async function act(path: string, body: Record<string, unknown>, label: string) {
-  if (!props.accountId || busy.value)
+  if (!props.accountId || busy.value || loading.value || !data.value?.stamp)
     return
+  const turn = generation
   busy.value = true
   error.value = ''
   notice.value = ''
   try {
-    const response = await api.post(`/api/activity/qingmei${path}`, body, {
-      ...panelTransport(props.accountId, () => alive),
+    const response = await api.post(`/api/activity/qingmei${path}`, { ...body, confirm: true, stamp: data.value.stamp }, {
+      ...panelTransport(props.accountId, () => alive && turn === generation),
       timeout: 60000,
     })
+    if (turn !== generation || !alive) return
     if (response.data?.ok !== true)
       throw new Error(response.data?.error || '操作失败')
     notice.value = response.data?.data?.message || label
-    await refresh()
+    data.value = response.data.data?.snapshot ?? await load()
   }
   catch (cause: any) {
+    if (turn !== generation || !alive) return
+    data.value = null
     error.value = cause?.response?.data?.error || cause?.message || '操作失败'
   }
-  finally { busy.value = false }
+  finally { if (turn === generation) busy.value = false }
 }
 
 function claimSeed() { void act('/daily-seed/claim', {}, '已领取今日黑布林种子') }
 function startBrew() {
-  if (total.value <= 0) return
+  if (total.value <= 0 || !window.confirm(`投入全部 ${total.value} 个黑布林开始酿造？`)) return
   void act('/brew/start', { ingredients: ingredients.value.map((item: any) => ({ uid: item.uid, count: item.count })) }, '已开始酿造')
 }
 function continueBrew() { void act('/brew/continue', {}, '已继续酿造') }
-function settleBrew() { void act('/brew/settle', {}, '已出售') }
+function settleBrew() {
+  if (window.confirm('确认向游戏上报分享并出售本轮紫琼酿？'))
+    void act('/brew/settle', { share: true }, '已出售')
+}
+defineExpose({ refresh })
 </script>
 
 <template>
@@ -94,12 +107,14 @@ function settleBrew() { void act('/brew/settle', {}, '已出售') }
         {{ data?.name || '琼酿换万金' }}
       </h2>
       <p class="mt-0.5 text-sm text-white/85">
-        每日领取黑布林种子，种植黑布林酿造紫琼酿，分享出售可得 1.5 倍金豆豆
+        12 月 25 日起停止领种，当天仍可酿造和分享出售。时间按北京时间计算。
       </p>
     </div>
 
     <div class="space-y-4 p-5">
       <div v-if="error" class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{{ error }}</div>
+      <div v-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
+      <div v-if="data && !data.dailySeed.closed && !data.dailySeed.known && !claimed" class="text-sm">暂未读到发种记录，请刷新。</div>
       <div v-if="notice" class="rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ notice }}</div>
 
       <div class="flex flex-wrap items-center gap-4">
@@ -107,8 +122,8 @@ function settleBrew() { void act('/brew/settle', {}, '已出售') }
           今日黑布林种子：<span class="font-semibold">× {{ data?.dailySeed?.reward?.itemCount ?? 24 }}</span>
           <span v-if="claimed" class="ml-2 text-emerald-600">已领取</span>
         </div>
-        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || claimed || !data" @click="claimSeed">
-          {{ claimed ? '今日已领取' : '领取今日黑布林种子' }}
+        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.claimSeed?.enabled" @click="claimSeed">
+          {{ data?.dailySeed?.closed ? '领种已结束' : claimed ? '今日已领取' : '领取今日黑布林种子' }}
         </BaseButton>
         <BaseButton variant="secondary" :loading="loading" :disabled="loading || busy" @click="refresh">
           刷新
@@ -123,7 +138,7 @@ function settleBrew() { void act('/brew/settle', {}, '已出售') }
       </div>
 
       <div class="flex flex-wrap gap-3">
-        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || total <= 0" @click="startBrew">
+        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.start?.enabled" @click="startBrew">
           全部投入 · 开始酿造（{{ total }}）
         </BaseButton>
         <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.continue?.enabled" @click="continueBrew">

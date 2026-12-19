@@ -13,7 +13,13 @@ const accountStore = useAccountStore()
 const activityStore = useActivityStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const travelPanel = ref<InstanceType<typeof PetTravelPanel> | null>(null)
+const plumPanel = ref<InstanceType<typeof QingmeiActivityPanel> | null>(null)
+const inSeason = () => Date.now() >= 1797573600000 && Date.now() < 1798214400000
+const plumSeason = ref(inSeason())
+const timer = window.setInterval(() => { plumSeason.value = inSeason() }, 1000)
+onBeforeUnmount(() => window.clearInterval(timer))
 function refreshActivities() {
+  void plumPanel.value?.refresh()
   void travelPanel.value?.refresh()
 }
 onBeforeUnmount(() => activityStore.cancelActivityReads())
@@ -34,11 +40,11 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
     <template v-else>
       <nav class="activity-nav" aria-label="活动快速导航">
         <a href="#pet-travel"><span class="i-fas-paw mr-1.5 text-amber-600" />宠物游历</a>
-        <a href="#qingmei">琼酿换万金（黑布林）</a>
+        <a v-if="plumSeason" href="#qingmei">琼酿换万金（黑布林）</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
       <PetTravelPanel :key="`travel-${currentAccountId}`" ref="travelPanel" :account-id="String(currentAccountId)" />
-      <QingmeiActivityPanel :key="`qingmei-${currentAccountId}`" :account-id="String(currentAccountId)" />
+      <QingmeiActivityPanel v-if="plumSeason" ref="plumPanel" :key="`qingmei-${currentAccountId}`" :account-id="String(currentAccountId)" />
       <GameUpdatePanel :key="`update-${currentAccountId}`" :open-guard-dog="$route?.query.panel === 'dog'" :account-id="String(currentAccountId || '')" />
       <FestivalSignInPanel :key="`festival-${currentAccountId}`" :account-id="String(currentAccountId)" />
     </template>

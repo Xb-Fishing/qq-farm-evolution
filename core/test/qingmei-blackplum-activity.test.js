@@ -40,6 +40,7 @@ test('已补黑布林种子 20017 / 果实 40017 的本地物品与植物索引'
   assert.equal(gameConfig.getItemById(40017)?.name, '黑布林');
   assert.equal(gameConfig.getPlantBySeedId(20017)?.name, '黑布林');
   assert.equal(gameConfig.getPlantBySeedId(20017)?.fruit?.id, 40017);
+  assert.equal(gameConfig.getPlantBySeedId(20017).size, 1);
   assert.ok(gameConfig.getSeedImageBySeedId(20017));
   assert.ok(gameConfig.getItemImageById(40017));
   assert.equal(gameConfig.isSeedItem(20017), true);
@@ -50,7 +51,7 @@ test('已补黑布林种子 20017 / 果实 40017 的本地物品与植物索引'
 test('activitypb 新活动协议消息可编码/解码', async () => {
   const proto = require('../src/utils/proto');
   await proto.loadProto();
-  const reply = proto.types.ActivityOperateReply;
+  const reply = proto.types.BlackPlumReply;
   const encoded = reply.encode(reply.create({
     id: 2026121702,
     cmd: 7,
@@ -72,12 +73,191 @@ test('activitypb 新活动协议消息可编码/解码', async () => {
   assert.equal(Number(nodeReply.group.qingmei_brew_data.reward_item_id), 1005);
 });
 
-test('sharepb.ReportShareRequest 支持 field_1 / field_4', async () => {
+test('sharepb.BlackPlumShareRequest 支持 field_1 / field_4', async () => {
   const proto = require('../src/utils/proto');
   await proto.loadProto();
-  const t = proto.types.ReportShareRequest;
+  const t = proto.types.BlackPlumShareRequest;
   const buf = t.encode(t.create({ field_1: 32, field_4: 216 })).finish();
   const d = t.decode(buf);
   assert.equal(d.field_1, 32);
   assert.equal(d.field_4, 216);
+});
+
+test('黑布林协议与原每日分享、历史活动隔离', async () => {
+  const proto = require('../src/utils/proto');
+  await proto.loadProto();
+  const { ReportShareRequest, ActivityOperateRequest, BlackPlumShareRequest } = proto.types;
+  assert.deepEqual([...ReportShareRequest.encode({ shared: true }).finish()], [8, 1]);
+  assert.deepEqual([...BlackPlumShareRequest.encode({ field_1: 32, field_4: 216 }).finish()], [8, 32, 32, 216, 1]);
+  const old = ActivityOperateRequest.encode({ qingmei_claim_params: { type: 9 } }).finish();
+  assert.equal(ActivityOperateRequest.decode(old).qingmei_claim_params.type, 9);
+});
+
+async function fixture(t) {
+  const proto = require('../src/utils/proto');
+  await proto.loadProto();
+  const network = require('../src/utils/network');
+  const bag = require('../src/services/bag-reader');
+  const clock = require('../src/utils/utils');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'plum-test-'));
+  const old = process.env.FARM_DATA_DIR;
+  process.env.FARM_DATA_DIR = dir;
+  t.after(() => {
+    if (old === undefined) delete process.env.FARM_DATA_DIR;
+    else process.env.FARM_DATA_DIR = old;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const f = { now: 1797573600, gid: '42', socket: {}, writes: [], reads: [], reports: 0,
+    brew: { current_round: 0, max_rounds: 3, reward_item_id: 1005, base_gold: 0 },
+    grant: { grant_id: 5, item: { id: 20017, count: 24 } },
+    items: [{ uid: '9007199254740999', id: 40017, count: '300' }] };
+  t.mock.method(clock, 'getServerTimeSec', () => f.now);
+  t.mock.method(network, 'getUserState', () => ({ gid: f.gid }));
+  t.mock.method(network, 'getWs', () => f.socket);
+  t.mock.method(network, 'isConnected', () => true);
+  t.mock.method(bag, 'getBag', async () => {
+    if (f.bagError) throw new Error('offline');
+    return { items: f.items };
+  });
+  t.mock.method(network, 'sendMsgAsync', async (service, method, bytes) => {
+    const { BlackPlumRequest, BlackPlumReply, BlackPlumShareRequest } = proto.types;
+    if (method === 'ReportShare') {
+      const share = BlackPlumShareRequest.decode(bytes);
+      assert.deepEqual([share.field_1, share.field_4], [32, 216]);
+      f.reports++;
+      if (f.swap) f.socket = {};
+      return { body: Buffer.alloc(0) };
+    }
+    assert.equal(method, 'Operate');
+    const req = BlackPlumRequest.decode(bytes);
+    const id = Number(req.id), cmd = Number(req.cmd);
+    const reply = { id, cmd };
+    if (cmd === 7) {
+      f.reads.push(id);
+      reply.group = { activity: { id: f.wrongId || id } };
+      if (id === 2026121702) reply.group.qingmei_brew_data = f.brew;
+      else if (f.dailyError) throw new Error('offline');
+      else reply.group.qingmei_daily_seed = { claimed: false, grant: f.grant };
+    } else {
+      f.writes.push(cmd);
+      if (f.fail) throw f.fail;
+      if (!f.empty) {
+        if (cmd === 4) {
+          assert.equal(Number(req.qingmei_claim_params.grant_id), 5);
+          reply.rewards = [f.grant.item];
+        } else if (cmd === 14) {
+          assert.equal(String(req.qingmei_wine_start.items[0].id), f.items[0].uid);
+          f.brew.base_gold = 300;
+          reply.qingmei_brew_started = { base_gold: 300 };
+        } else if (cmd === 15) {
+          const round = ++f.brew.current_round;
+          f.brew.quote_totals = [980];
+          reply.qingmei_quote = { round, total_gold: 980 };
+        } else if (cmd === 16) {
+          assert.equal(req.qingmei_wine_sell.multiple, 2);
+          Object.assign(f.brew, { current_round: 0, base_gold: 0, quote_totals: [] });
+          reply.qingmei_settlement = { settlement_mode: 2, total_gold: 1470, reward: { id: 1005, count: 1470 } };
+        }
+      }
+    }
+    return { body: BlackPlumReply.encode(reply).finish() };
+  });
+  f.input = async () => ({ stamp: (await qingmei.getQingmeiActivity()).stamp, confirm: true });
+  return f;
+}
+
+test('真实编解码覆盖领种、64 位批次、三轮报价和明确授权后的分享结算', async t => {
+  const f = await fixture(t);
+  const claim = await qingmei.claimQingmeiDailySeed(await f.input());
+  assert.equal(claim.snapshot.dailySeed.claimed, true);
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()));
+  const input = { ...await f.input(), ingredients: f.items };
+  const first = qingmei.startQingmeiBrew(input);
+  await assert.rejects(qingmei.startQingmeiBrew(input));
+  assert.equal((await first).snapshot.actions.start.enabled, false);
+  for (let i = 1; i <= 3; i++)
+    assert.equal((await qingmei.continueQingmeiBrew(await f.input())).snapshot.currentRound, i);
+  await assert.rejects(qingmei.continueQingmeiBrew(await f.input()));
+  await assert.rejects(qingmei.settleQingmeiBrew(await f.input()));
+  assert.equal(f.reports, 0);
+  const result = await qingmei.settleQingmeiBrew({ ...await f.input(), share: true });
+  assert.match(result.message, /1470/);
+  assert.equal(f.reports, 1);
+  assert.deepEqual(f.writes, [4, 14, 15, 15, 15, 16]);
+});
+
+test('北京时间首秒、末日停止发种、末秒仍可酿造、结束后不再读写', async t => {
+  const f = await fixture(t);
+  f.now--;
+  assert.equal(await qingmei.getQingmeiActivity(), null);
+  assert.deepEqual(f.reads, []);
+  f.now++;
+  assert.equal((await qingmei.getQingmeiActivity()).actions.claimSeed.enabled, true);
+  f.now = Date.parse('2026-12-25T00:00:00+08:00') / 1000 - 1;
+  const input = await f.input();
+  f.now++;
+  await assert.rejects(qingmei.claimQingmeiDailySeed(input));
+  f.reads = [];
+  const lastDay = await qingmei.getQingmeiActivity();
+  assert.equal(lastDay.actions.claimSeed.enabled, false);
+  assert.deepEqual(f.reads, [2026121702]);
+  f.now = 1798214399;
+  assert.equal((await qingmei.getQingmeiActivity()).actions.start.enabled, true);
+  f.now++;
+  assert.equal(await qingmei.getQingmeiActivity(), null);
+  assert.deepEqual(f.writes, []);
+});
+
+test('缺少日奖励、错期、未知背包、数量异常、账号与库存变化均不发送', async t => {
+  const f = await fixture(t);
+  f.dailyError = f.bagError = true;
+  const state = await qingmei.getQingmeiActivity();
+  assert.equal(state.actions.claimSeed.enabled, false);
+  assert.equal(state.actions.start.enabled, false);
+  f.dailyError = f.bagError = false;
+  f.grant.item.id = 20018;
+  assert.equal((await qingmei.getQingmeiActivity()).actions.claimSeed.enabled, false);
+  f.wrongId = 2026080101;
+  assert.equal(await qingmei.getQingmeiActivity(), null);
+  f.wrongId = null;
+  const item = f.items[0];
+  const input = await f.input();
+  for (const list of [[item, item], [{ ...item, uid: '01' }], [{ ...item, uid: '12' }], ...[0, -1, 301, 0.5, '1e2', 'NaN'].map(count => [{ ...item, count }])])
+    await assert.rejects(qingmei.startQingmeiBrew({ ...input, ingredients: list }));
+  item.count = '299';
+  await assert.rejects(qingmei.startQingmeiBrew({ ...input, ingredients: [item] }));
+  f.gid = '43';
+  await assert.rejects(qingmei.startQingmeiBrew({ ...input, ingredients: [item] }));
+  assert.deepEqual(f.writes, []);
+});
+
+test('缺回执不报成功，重新加载服务也不重发，直到查到新进度', async t => {
+  const f = await fixture(t);
+  f.empty = true;
+  await assert.rejects(qingmei.startQingmeiBrew({ ...await f.input(), ingredients: f.items }), /回执/);
+  const key = require.resolve('../src/services/qingmei-activity');
+  delete require.cache[key];
+  const fresh = require(key);
+  const state = await fresh.getQingmeiActivity();
+  assert.equal(state.actions.start.enabled, false);
+  await assert.rejects(fresh.startQingmeiBrew({ stamp: state.stamp, confirm: true, ingredients: f.items }));
+  f.brew.base_gold = 300;
+  assert.equal((await fresh.getQingmeiActivity()).actions.continue.enabled, true);
+  assert.deepEqual(f.writes, [14]);
+});
+
+test('只认业务错误码 1034014，跨日重置，分享时换连接不发出售', async t => {
+  const f = await fixture(t);
+  f.fail = { serverErrorCode: 1034014, isServerBusinessError: true };
+  assert.equal((await qingmei.claimQingmeiDailySeed(await f.input())).snapshot.dailySeed.claimed, true);
+  f.now += 86400;
+  assert.equal((await qingmei.getQingmeiActivity()).actions.claimSeed.enabled, true);
+  f.fail = new Error('1034014');
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()));
+  assert.equal((await qingmei.getQingmeiActivity()).dailySeed.claimed, false);
+  Object.assign(f.brew, { current_round: 1, base_gold: 10, quote_totals: [12] });
+  f.swap = true;
+  await assert.rejects(qingmei.settleQingmeiBrew({ ...await f.input(), share: true }));
+  assert.equal(f.reports, 1);
+  assert.deepEqual(f.writes, [4, 4]);
 });

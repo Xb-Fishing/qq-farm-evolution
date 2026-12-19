@@ -299,10 +299,10 @@ function createDataProvider(deps) {
         getActivityDiscoveryList: (ref) => callWorkerApi(resolveAccountId(ref), 'getActivityDiscoveryList'),
         // 琼酿换万金（黑布林）活动（2026-12-18 新一期）
         getQingmeiActivity: (ref) => callWorkerApi(resolveAccountId(ref), 'getQingmeiActivity', { _timeoutMs: 30000 }),
-        claimQingmeiDailySeed: (ref) => callWorkerApi(resolveAccountId(ref), 'claimQingmeiDailySeed', { _timeoutMs: 30000 }),
+        claimQingmeiDailySeed: (ref, input) => callWorkerApi(resolveAccountId(ref), 'claimQingmeiDailySeed', input, { _timeoutMs: 30000 }),
         startQingmeiBrew: (ref, input) => callWorkerApi(resolveAccountId(ref), 'startQingmeiBrew', input, { _timeoutMs: 30000 }),
-        continueQingmeiBrew: (ref) => callWorkerApi(resolveAccountId(ref), 'continueQingmeiBrew', { _timeoutMs: 30000 }),
-        settleQingmeiBrew: (ref) => callWorkerApi(resolveAccountId(ref), 'settleQingmeiBrew', { _timeoutMs: 45000 }),
+        continueQingmeiBrew: (ref, input) => callWorkerApi(resolveAccountId(ref), 'continueQingmeiBrew', input, { _timeoutMs: 30000 }),
+        settleQingmeiBrew: (ref, input) => callWorkerApi(resolveAccountId(ref), 'settleQingmeiBrew', input, { _timeoutMs: 45000 }),
         getOfficialAnnouncements: (ref) => callWorkerApi(resolveAccountId(ref), 'getOfficialAnnouncements'),
         // 只读双箱邮件快照与一次有界更新证据采集（Worker 侧 60s 缓存共享）
         getEmailSnapshot: (ref, options) => callWorkerApi(resolveAccountId(ref), 'getEmailSnapshot', options || {}, { _timeoutMs: 30000 }),
