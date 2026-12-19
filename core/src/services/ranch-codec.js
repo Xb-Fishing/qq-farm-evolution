@@ -323,6 +323,9 @@ message ItemRanchProduct {
     int32 tier = 4;
     int64 price_rate = 5;
     int64 base_point = 6;
+    OrnamentGlow glow = 7;
+    int32 shine_weight = 8;
+    int64 shine_item = 9;
 }
 message ItemEntry {
     int64 id = 1;

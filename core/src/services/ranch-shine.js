@@ -41,12 +41,15 @@ const byCub = id => breeds.find(row => row.itemId === String(id));
 const effects = ['', '金券收益', '牧场经验', '生长提速', '产物数量', '变异概率'];
 const uid = n => /^[1-9]\d{0,18}$/.test(String(n)) && BigInt(n) <= 9223372036854775807n;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
-const active = raw => raw.cells.facilities.some(f => f.module_type === 10 && String(f.facility_id) === '8001001' && f.state === 1);
+// The building state is omitted on some maps. Level and the live lab quota
+// determine eligibility. Neither an empty slot nor a missing state grants a write.
+const active = level => Number.isInteger(level) && level >= 26;
 
 function quota(info, now) {
   if (!info || ![info.pine_used, info.pine_max, info.coupon_used, info.coupon_max].every(integer)
       || info.pine_max < 1 || info.pine_used > info.pine_max || info.coupon_used > info.coupon_max) return null;
-  const resetAt = Number(info.reset_at);
+  const epoch = Number(info.reset_at);
+  const resetAt = epoch < 100000000000 ? epoch * 1000 : epoch;
   if (!integer(resetAt) || resetAt <= now) return null;
   return { pine: info.pine_max - info.pine_used, pineTotal: info.pine_max, coupons: info.coupon_max - info.coupon_used,
     couponPrice: integer(info.coupon_price) && info.coupon_price > 0 ? info.coupon_price : null, resetAt };
@@ -75,7 +78,7 @@ function exhibit(data) {
 }
 
 function summarize(raw, level, now, balance) {
-  if (!active(raw) || !(level >= 26)) return { unlocked: false };
+  if (!active(level)) return { unlocked: false };
   const remaining = raw.lab?.quotas?.length === 1 ? quota(raw.lab.quotas[0], now) : null;
   const display = exhibit(raw.exhibit);
   const funds = id => BigInt(balance(raw.bag, id, now).available);

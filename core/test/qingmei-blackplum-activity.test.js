@@ -153,7 +153,8 @@ async function fixture(t) {
       if (!f.empty) {
         if (cmd === 4) {
           assert.equal(Number(req.qingmei_claim_params.grant_id), 5);
-          reply.rewards = [f.grant.item];
+          if (f.childOnly) f.claimed = true;
+          else reply.rewards = [f.grant.item];
         } else if (cmd === 14) {
           assert.equal(String(req.qingmei_wine_start.items[0].id), f.items[0].uid);
           f.brew.base_gold = 300;
@@ -365,4 +366,21 @@ test('托管缺回执时重读也不重发，撤销授权后无额外写入', as
   await save(f, { brew: false });
   await step();
   assert.deepEqual(f.writes, [14]);
+});
+
+test('领种仅返回子活动已领也能核实到账并清空背包缓存，空回包本身不足为证', async t => {
+  const f = await fixture(t);
+  const invalidated = t.mock.method(require('../src/services/warehouse'), 'invalidatePanelBagCache', () => {});
+  f.childOnly = true;
+  const result = await qingmei.claimQingmeiDailySeed(await f.input());
+  assert.equal(result.snapshot.dailySeed.claimed, true);
+  assert.equal(result.snapshot.actions.claimSeed.enabled, false);
+  assert.equal(invalidated.mock.callCount(), 1);
+  f.now += 86400;
+  f.claimed = false;
+  f.empty = true;
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /回执/);
+  assert.equal((await qingmei.getQingmeiActivity()).pending, true);
+  assert.equal(invalidated.mock.callCount(), 1);
+  assert.deepEqual(f.writes, [4, 4]);
 });

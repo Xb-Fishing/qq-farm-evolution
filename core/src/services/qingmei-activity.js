@@ -86,7 +86,7 @@ function setQingmeiPolicy(input) {
 }
 
 function plantingDecision() {
-  if (!active() || !network.isConnected?.()) return null;
+  if (!active() || !network.isConnected?.() || !/^[1-9]\d*$/.test(String(network.getUserState?.()?.gid))) return null;
   const ctx = session();
   const saved = policyOf(readJournal(ctx));
   if (!saved.plant) return null;
@@ -185,6 +185,12 @@ async function readDailyGrant(ctx) {
   return children[0].qingmei_daily_seed;
 }
 
+function expectedGrant(daily) {
+  const grant = daily?.grant;
+  return Number(grant?.grant_id) === QINGMEI_DAILY_GRANT_ID
+    && Number(grant.item?.id) === QINGMEI_SEED_ITEM_ID && Number(grant.item.count) === QINGMEI_DAILY_SEED_COUNT;
+}
+
 async function read(ctx) {
   const startedAt = generation;
   const { group } = await operate(ctx, QINGMEI_BREW_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
@@ -204,9 +210,7 @@ async function read(ctx) {
       daily = await readDailyGrant(ctx);
     } catch { check(ctx); }
   }
-  const grant = daily?.grant;
-  const known = Number(grant?.grant_id) === QINGMEI_DAILY_GRANT_ID
-    && Number(grant.item?.id) === QINGMEI_SEED_ITEM_ID && Number(grant.item.count) === QINGMEI_DAILY_SEED_COUNT;
+  const known = expectedGrant(daily);
   let ingredients = [], balance = null, rewardBalance = null;
   try {
     const items = bag.getBagItems(await bag.getBag());
@@ -343,7 +347,16 @@ async function execute(action, input, permit = () => true) {
       }
     }
     let message;
-    if (claim && (already || reply.rewards.some(i => Number(i.id) === QINGMEI_SEED_ITEM_ID && Number(i.count) === QINGMEI_DAILY_SEED_COUNT))) {
+    let received = claim && !already && reply.rewards.some(i =>
+      Number(i.id) === QINGMEI_SEED_ITEM_ID && Number(i.count) === QINGMEI_DAILY_SEED_COUNT);
+    // Some successful claims only change the daily child. Re-read the same day's
+    // exact grant instead of replaying a write or treating an empty reply as success.
+    if (claim && !already && !received && !reply.rewards.length) {
+      const currentGrant = await readDailyGrant(ctx);
+      check(ctx);
+      received = currentGrant?.claimed === true && expectedGrant(currentGrant);
+    }
+    if (claim && (already || received)) {
       journal.claimedDay = ctx.day;
       writeJsonFileAtomic(ctx.file, journal);
       message = already ? '今日黑布林种子已经领取' : '已领取 24 个黑布林种子';
@@ -358,6 +371,8 @@ async function execute(action, input, permit = () => true) {
       message = '分享出售成功，获得 ' + sale.total_gold + ' 金豆豆';
     if (!message) throw new Error('缺少匹配的活动回执，已禁止重复提交，请刷新核对');
     check(ctx);
+    // The presentation cache can still contain the pre-claim bag for a minute.
+    require('./warehouse').invalidatePanelBagCache();
     if (!already) {
       const at = Date.now();
       journal.lastResult = { action, message, at };

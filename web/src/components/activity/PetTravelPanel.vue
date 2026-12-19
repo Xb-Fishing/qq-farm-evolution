@@ -48,6 +48,7 @@ interface Travel {
   end: number
   now: number
   stamp: string
+  supplyStamp?: string
   level: number
   exp: string
   travelingName: string
@@ -494,7 +495,7 @@ function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
     requestReview.value = {
       title: '购买游历食物',
       text: `手动使用 ${amount(cost)} 金币购买 ${food.value.name} × ${count.value} 并放入行囊。${purchaseLimit(food.value.order.remaining)}。手动购买独立于每日自动补给额度。`,
-      body: { ...base, cost },
+      body: { ...base, stamp: trip.supplyStamp || trip.stamp, cost },
       path: '/action',
     }
   }

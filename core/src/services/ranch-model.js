@@ -327,6 +327,8 @@ function normalizeState(raw, nowMs = Date.now()) {
 }
 
 function salePrices(item) {
+    const product = item.detail?.ranch_product;
+    if (product?.glow || Number(product?.shine_item) > 0) return [];
     if (!isRanchProduct(items.get(String(item.id))) || item.is_locked || item.locked
         || item.show?.sell_cond?.length || item.show?.cond_sells?.length || !item.show?.sells?.length
         || !/^\d+$/.test(String(item.uid)) || BigInt(item.uid) <= 0n || BigInt(item.count) <= 0n) return [];

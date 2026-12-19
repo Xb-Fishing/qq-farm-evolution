@@ -95,6 +95,8 @@ test('剩余松果次数、额度与点券授权在报价和写入前独立复�
   assert.equal(result(await f.api.execute(offer.id)).outcome, 'confirmed');
   assert.equal(f.bag[1002], 20);
   f.closed = true;
+  assert.equal(result(await f.api.getState('shine')).shine.remaining.coupons, 2);
+  f.bag[1102] = 0;
   assert.equal(result(await f.api.getState('shine')).shine.unlocked, false);
 });
 

@@ -571,7 +571,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     const raw = { cells, bag };
     if (['shine', 'lab', 'exhibit'].includes(view)) {
       raw.shineView = true;
-      if (require('./ranch-shine').active(raw)) {
+      if (require('./ranch-shine').active(model.normalizeState(raw, now()).level)) {
         if (view !== 'exhibit') raw.lab = await rpc('lab');
         if (view !== 'lab') raw.exhibit = await rpc('exhibit', { kind: 1 });
       }

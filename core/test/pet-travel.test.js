@@ -778,3 +778,20 @@ test('保护回执按正确协议编解码，部署仅发送目标宠物编号',
   });
   assert.equal(response.dog, '90002');
 });
+
+test('宠物名单重排不影响确认，金币订单只接受本账号未变的库存和报价', async t => {
+  const f = setup(t);
+  const old = (await f.api.panel()).travel;
+  f.data.trip.owned.reverse();
+  const current = (await f.api.panel()).travel;
+  assert.equal(old.stamp, current.stamp);
+  const buy = { action: 'buy', foodId: 8010011, count: 1, cost: 10000, stamp: current.supplyStamp };
+  f.guard = 90002;
+  assert.notEqual((await f.api.panel()).travel.stamp, current.stamp);
+  assert.equal((await f.api.action(buy)).travel.foods[0].count, 4);
+  await assert.rejects(f.api.action(buy), /变化/);
+  const next = { ...buy, stamp: (await f.api.panel()).travel.supplyStamp };
+  f.data.supplies[0].price = 8000;
+  await assert.rejects(f.api.action(next), /变化/);
+  assert.equal(f.writes.length, 1);
+});

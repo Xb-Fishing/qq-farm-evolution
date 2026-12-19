@@ -69,11 +69,15 @@ function view(ctx, state, gold) {
   }));
   const held = record.holds;
   const stamp = fingerprint([ctx.owner, record.seq, ctx.revision(), state.stage, state.start, state.end,
-    record.progress.pass, record.progress.album, state.tripProof.key, state.tripProof.partners,
-    state.dogs, state.foods, state.toys, state.starter, letterKey, settlementKey]);
+    record.progress.pass, record.progress.album, state.tripProof.key, [...state.tripProof.partners].sort(),
+    [...state.dogs].sort((a, b) => a.id - b.id), state.foods, state.toys, state.starter, letterKey, settlementKey]);
+  // Buying supplies is independent of rotating guards, letters and city lists.
+  // Bind the confirmation to this account, session, day, inventory and quote.
+  const supplyStamp = fingerprint(['supply', ctx.owner, ctx.revision(), record.seq, dayOf(ctx.now()),
+    state.foods, state.starter, held.buy, held.start, held.initial, !!record.replenishment]);
   const awaitingSupply = !!held.buy || Object.hasOwn(record, 'replenishment');
   const canStart = !state.starter && !record.guardChange && !held.start && !held.settle && !held.initial && state.stage === 'home' && state.guardKnown;
-  const result = { ...safe, letters, stamp, canStart,
+  const result = { ...safe, letters, stamp, supplyStamp, canStart,
     canBuy: !state.starter && !awaitingSupply && !held.start && !held.initial,
     awaitingSupply,
     canSettle: !held.settle && state.stage === 'settle' && settlementKey !== record.stoppedTrip?.key && settlementKey !== record.settled,
@@ -340,7 +344,8 @@ function createPetTravel(deps = {}) {
     if (command === 'panel' || (auto && resolved)) return payload();
     let panel = view(ctx, state, gold);
     let input = auto ? chooseAuto(record, panel) : request;
-    if (!auto && (!input || input.stamp !== panel.stamp)) throw Object.assign(new Error('行程、行囊或账号已变化，请刷新后重新确认'), { code: 'TRAVEL_STALE' });
+    const confirmedSupply = input?.action === 'buy' && input.partner === undefined && input.stamp === panel.supplyStamp;
+    if (!auto && !confirmedSupply && (!input || input.stamp !== panel.stamp)) throw Object.assign(new Error('行程、行囊或账号已变化，请刷新后重新确认'), { code: 'TRAVEL_STALE' });
     if (input?.action === 'guard') {
       const { state: after, ...result } = await guards.deploy(ctx, state, input.dogId, auto, () => fetchState(ctx, true));
       state = after;
