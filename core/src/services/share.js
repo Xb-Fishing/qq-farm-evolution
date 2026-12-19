@@ -114,7 +114,7 @@ async function checkCanShare() {
 
 async function reportShare() {
   const request = types.ReportShareRequest.encode(
-    types.ReportShareRequest.create({ shared: true })
+    types.ReportShareRequest.create({ field_1: 1 })
   ).finish();
   const { body } = await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', request);
   // RPC transport success has already been checked. The reply has no bool

@@ -5,6 +5,7 @@ import ActivityHeader from '@/components/activity/ActivityHeader.vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
 import PetTravelPanel from '@/components/activity/PetTravelPanel.vue'
+import QingmeiActivityPanel from '@/components/activity/QingmeiActivityPanel.vue'
 import { useAccountStore } from '@/stores/account'
 import { useActivityStore } from '@/stores/activity'
 
@@ -33,9 +34,11 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
     <template v-else>
       <nav class="activity-nav" aria-label="活动快速导航">
         <a href="#pet-travel"><span class="i-fas-paw mr-1.5 text-amber-600" />宠物游历</a>
+        <a href="#qingmei">琼酿换万金（黑布林）</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
       <PetTravelPanel :key="`travel-${currentAccountId}`" ref="travelPanel" :account-id="String(currentAccountId)" />
+      <QingmeiActivityPanel :key="`qingmei-${currentAccountId}`" :account-id="String(currentAccountId)" />
       <GameUpdatePanel :key="`update-${currentAccountId}`" :open-guard-dog="$route?.query.panel === 'dog'" :account-id="String(currentAccountId || '')" />
       <FestivalSignInPanel :key="`festival-${currentAccountId}`" :account-id="String(currentAccountId)" />
     </template>
