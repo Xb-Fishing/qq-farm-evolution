@@ -11,9 +11,12 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
-const settings = ref({ revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 })
+const defaults = { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 }
+const settings = ref({ ...defaults, fruitLimit: '', fruitReserve: '' })
 watch(data, (state) => {
-  settings.value = state?.policy ? { ...state.policy } : { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 }
+  const policy = state?.policy
+  settings.value = { ...defaults, ...policy, rounds: policy?.rounds ?? defaults.rounds,
+    fruitLimit: String(policy?.fruitLimit ?? ''), fruitReserve: String(policy?.fruitReserve ?? '') }
 }, { flush: 'sync' })
 let generation = 0
 let alive = true
@@ -72,6 +75,7 @@ async function act(path: string, body: Record<string, unknown>, label: string) {
   busy.value = true
   error.value = ''
   notice.value = ''
+  let confirmed = false
   try {
     const response = await api.post(`/api/activity/qingmei${path}`, { ...body, confirm: true, stamp: data.value.stamp }, {
       ...panelTransport(props.accountId, () => alive && turn === generation),
@@ -80,36 +84,53 @@ async function act(path: string, body: Record<string, unknown>, label: string) {
     if (turn !== generation || !alive) return
     if (response.data?.ok !== true)
       throw new Error(response.data?.error || '操作失败')
+    confirmed = true
     notice.value = response.data?.data?.message || label
-    data.value = response.data.data?.snapshot ?? await load()
+    const snapshot = response.data?.data?.snapshot ?? await load()
+    if (turn !== generation || !alive) return
+    data.value = snapshot
   }
   catch (cause: any) {
     if (turn !== generation || !alive) return
     data.value = null
-    error.value = cause?.response?.data?.error || cause?.message || '操作失败'
+    const detail = cause?.response?.data?.error || cause?.message
+    error.value = confirmed ? '状态刷新失败，请刷新。' : detail || '操作失败'
   }
   finally { if (turn === generation) busy.value = false }
 }
 
-function managedPolicy() {
-  if (!data.value?.policy || loading.value || busy.value) return
-  if (!window.confirm('本账号本期将每日领种，在已启用的农场巡查中优先用空地播种黑布林，投入全部未锁定果实，酿造至最后一轮并向游戏上报分享出售。不会购买种子。确认开启？')) return
-  const policy = { revision: data.value.policy.revision, claim: !data.value.dailySeed.closed, plant: true, brew: true, share: true, rounds: 3 }
-  void act('/policy', { policy, plant: true, useStock: true, share: true }, '已开启本期托管')
-}
 function disablePolicy() {
   if (!data.value?.policy) return
-  const policy = { ...data.value.policy, claim: false, plant: false, brew: false, share: false }
+  const policy = { revision: data.value.policy.revision, claim: false, plant: false, brew: false, share: false }
   void act('/policy', { policy }, '已停止本期托管')
 }
 function savePolicy() {
   if (!data.value?.policy) return
-  const policy = { ...settings.value }
-  const plant = policy.plant && !data.value.policy.plant
+  const old = data.value.policy
+  const { fruitLimit, fruitReserve, ...options } = settings.value
+  const fields = { fruitLimit, fruitReserve }
+  const amounts: { fruitLimit?: number, fruitReserve?: number } = {}
+  for (const field of ['fruitLimit', 'fruitReserve'] as const) {
+    const raw = fields[field]
+    if (raw === '' && old[field] == null) continue
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+      error.value = '黑布林上限和留存须为非负整数'
+      return
+    }
+    amounts[field] = Number(raw)
+  }
+  const policy = { ...options, ...amounts }
+  if (policy.brew && !old.brew && (policy.fruitLimit == null || policy.fruitReserve == null)) {
+    error.value = '开启自动酿造须填写本期上限和最少留存'
+    return
+  }
+  const plant = policy.plant && !old.plant
   if (plant && !window.confirm('允许已启用的自动巡田优先在空地播种已有黑布林种子？')) return
-  const useStock = policy.brew && !data.value.policy.brew
-  const share = policy.share && !data.value.policy.share
-  if (useStock && !window.confirm('允许本期托管自动投入全部未锁定黑布林，并继续酿造至所选轮次？')) return
+  const useStock = (policy.fruitLimit != null && (old.fruitLimit == null || policy.fruitLimit > old.fruitLimit))
+    || (policy.fruitReserve != null && (old.fruitReserve == null || policy.fruitReserve < old.fruitReserve))
+    || (policy.brew && (!old.brew || old.rounds == null || policy.rounds > old.rounds))
+  const share = policy.share && !old.share
+  if (useStock && !window.confirm(`确认本期酿造授权？累计投入上限 ${policy.fruitLimit ?? '未设置'}，最少留存 ${policy.fruitReserve ?? '未设置'}，目标第 ${policy.rounds} 轮。`)) return
   if (share && !window.confirm('允许本期托管达到目标后向游戏上报分享并出售？')) return
   void act('/policy', { policy, plant, useStock, share }, '已保存托管设置')
 }
@@ -160,7 +181,6 @@ defineExpose({ refresh })
           <p class="mt-1 text-xs leading-relaxed opacity-75">领种 → 空地播种 → 收获酿造 → 分享出售</p>
         </div>
         <BaseButton v-if="data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share" variant="secondary" :disabled="loading || busy" @click="disablePolicy">停止本期托管</BaseButton>
-        <BaseButton v-else variant="primary" :disabled="loading || busy" @click="managedPolicy">一键托管全程</BaseButton>
       </div>
       <div v-if="error" class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{{ error }}</div>
       <div v-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
@@ -210,8 +230,18 @@ defineExpose({ refresh })
         <legend class="px-2 font-semibold">本期托管</legend>
         <label class="flex min-h-10 items-center gap-2"><input v-model="settings.plant" type="checkbox"> 自动巡田时优先在空地播种黑布林</label>
         <label class="flex min-h-10 items-center gap-2"><input v-model="settings.claim" type="checkbox" :disabled="data.dailySeed.closed"> 每日领取黑布林种子</label>
-        <label class="flex min-h-10 items-center gap-2"><input v-model="settings.brew" type="checkbox"> 投入全部未锁定黑布林并继续酿造</label>
+        <label class="flex min-h-10 items-center gap-2"><input v-model="settings.brew" type="checkbox"> 按授权数量自动投入黑布林并继续酿造</label>
         <label class="flex min-h-10 items-center gap-2"><input v-model="settings.share" type="checkbox"> 达到目标或酿造结束后，自动上报分享并出售</label>
+        <label class="flex flex-wrap items-center gap-2">本期累计投入上限
+          <input v-model="settings.fruitLimit" type="text" inputmode="numeric" class="w-28 rounded border bg-transparent p-2">
+        </label>
+        <label class="flex flex-wrap items-center gap-2">最少留存
+          <input v-model="settings.fruitReserve" type="text" inputmode="numeric" class="w-28 rounded border bg-transparent p-2">
+        </label>
+        <p>本期自动已用 {{ data.fruitUsage?.used ?? '未知' }} 个 · 待核 {{ data.fruitUsage?.pending ?? '未知' }} 个</p>
+        <p v-if="data.policy.brew && (data.policy.fruitLimit == null || data.policy.fruitReserve == null)" class="text-amber-600">
+          自动投入已暂停。填写并保存本期上限和最少留存后可恢复，已开始的酿造仍按授权继续。
+        </p>
         <label class="flex flex-wrap items-center gap-2">目标轮次
           <select v-model.number="settings.rounds" class="rounded border bg-transparent p-2">
             <option v-for="n in 3" :key="n" :value="n">第 {{ n }} 轮</option>

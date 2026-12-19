@@ -11,9 +11,53 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const activityService = require('../src/services/activity');
-const { normalizeBearActivity, normalizeDiscoveryActivity, BEAR_GUIDE_MANUAL_ACTIONS } = activityService;
-const { OPERATIONS } = require('../src/services/pet-diary-operate');
+const { normalizeDiscoveryActivity } = activityService;
+const { normalizeBearActivity, BEAR_GUIDE_MANUAL_ACTIONS } = require('./fixtures/retired-s3/season-bear-activity');
+const { OPERATIONS } = require('./fixtures/retired-s3/pet-diary-operate');
 const { getItemById, getPlantBySeedId, isSeedItem } = require('../src/config/gameConfig');
+
+test('S3 专属生产模块、面板、路由、Provider 和 Worker 入口缺席，扫描 ID 保留', async () => {
+  const { registerAdminActivityRoutes } = require('../src/controllers/admin-activity-routes');
+  const { createDataProvider } = require('../src/runtime/data-provider');
+  const { runInNewContext } = require('node:vm');
+  const resolve = file => path.join(__dirname, '..', '..', file);
+  for (const file of ['core/src/services/pet-diary-operate.js', 'core/src/services/season-bear-activity.js',
+    'web/src/components/activity/BearActivityPanel.vue']) assert.equal(fs.existsSync(resolve(file)), false, file);
+  const ids = Object.fromEntries(Object.entries(activityService).filter(([key]) => key.startsWith('BEAR_')));
+  assert.deepEqual(ids, {
+    BEAR_ACTIVITY_ID: 2026090100, BEAR_PLAY_ACTIVITY_ID: 2026090101,
+    BEAR_RECORD_ACTIVITY_ID: 2026090102, BEAR_SHOP_ACTIVITY_ID: 2026090103, BEAR_SEEDS_ACTIVITY_ID: 2026090102,
+  });
+  for (const name of ['normalizeBearActivity', 'getBearObservedItemIds', 'summarizeBearClaimEligibility', 'operatePetDiary'])
+    assert.equal(activityService[name], undefined, name);
+  const routes = new Set();
+  const unexpected = () => assert.fail('退役入口不应转发或加载服务');
+  const provider = createDataProvider({ callWorkerApi: unexpected });
+  const register = url => routes.add(url);
+  registerAdminActivityRoutes({ app: { get: register, post: register }, provider });
+  for (const url of ['/api/activity/bear', '/api/activity/pet-diary/operate']) assert.equal(routes.has(url), false, url);
+  assert.ok(routes.has('/api/activity/official-announcements'));
+  assert.equal(typeof activityService.getActivityDiscoveryList, 'function');
+  assert.equal(typeof activityService.getActivityGroupSnapshot, 'function');
+  const page = fs.readFileSync(resolve('web/src/views/Activity.vue'), 'utf8');
+  assert.doesNotMatch(page, /BearActivityPanel|pet-diary\/operate/);
+
+  const worker = fs.readFileSync(resolve('core/src/core/worker.js'), 'utf8');
+  assert.doesNotMatch(worker, /require\(['"][^'"]*(?:pet-diary-operate|season-bear-activity)['"]\)/);
+  const begin = worker.indexOf('async function handleApiCall(');
+  const end = worker.indexOf('// ==================== 每日礼包总览', begin);
+  assert.ok(begin >= 0 && end > begin);
+  const responses = [];
+  const handle = runInNewContext(worker.slice(begin, end) + '\nhandleApiCall', {
+    BAG_PANEL_ENTRY_METHODS: new Set(), FRIEND_PANEL_ENTRY_METHODS: new Set(),
+    sendToMaster: message => responses.push(message), require: unexpected,
+  });
+  for (const method of ['getBearActivity', 'operatePetDiary']) {
+    assert.equal(provider[method], undefined, method);
+    await handle({ id: method, method, args: [] });
+    assert.equal(responses.at(-1).error, 'Unknown method');
+  }
+});
 
 function snapshot() {
   return JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/season-bear.json'), 'utf8'));

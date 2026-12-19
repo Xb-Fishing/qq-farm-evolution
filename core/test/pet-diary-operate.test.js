@@ -44,7 +44,7 @@ test('pet-diary proto 注册并支持操作编码往返', async () => {
 
 test("runManualPetDiaryAction 前置校验与操作白名单（轮换退役：入口零网络）", async () => {
  let calls=0; const read=async()=>{calls++; throw new Error('unexpected read');};
- const mod=require('../src/services/pet-diary-operate');
+ const mod=require('./fixtures/retired-s3/pet-diary-operate');
  for (const action of ['feed','draw','claimDog','claimCompensation','claimStories','claimSeeds','exchange','unknown']) await assert.rejects(mod.runManualPetDiaryAction(action, {}, { getBag: read, getBagItems: read }), /下架|未开放/);
  assert.equal(calls,0);
 });
@@ -60,14 +60,14 @@ test("runManualPetDiaryAction 前置校验与操作白名单（轮换退役：�
 
 test("各操作前置校验拒绝携带 business 标记与固定 code，前置拒绝零编码零写请求（轮换退役：入口零网络）", async () => {
  let calls=0; const read=async()=>{calls++; throw new Error('unexpected read');};
- const mod=require('../src/services/pet-diary-operate');
+ const mod=require('./fixtures/retired-s3/pet-diary-operate');
  for (const action of ['feed','draw','claimDog','claimCompensation','claimStories','claimSeeds','exchange','unknown']) await assert.rejects(mod.runManualPetDiaryAction(action, {}, { getBag: read, getBagItems: read }), /下架|未开放/);
  assert.equal(calls,0);
 });
 
 test("写请求已发送后响应不匹配：失败保留、写请求恰好一次、无自动重试（轮换退役：入口零网络）", async () => {
  let calls=0; const read=async()=>{calls++; throw new Error('unexpected read');};
- const mod=require('../src/services/pet-diary-operate');
+ const mod=require('./fixtures/retired-s3/pet-diary-operate');
  for (const action of ['feed','draw','claimDog','claimCompensation','claimStories','claimSeeds','exchange','unknown']) await assert.rejects(mod.runManualPetDiaryAction(action, {}, { getBag: read, getBagItems: read }), /下架|未开放/);
  assert.equal(calls,0);
 });

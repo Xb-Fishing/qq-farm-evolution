@@ -1,5 +1,5 @@
-const { toNum } = require('../utils/utils');
-const { getItemById, getItemImageById, registerRuntimeItem } = require('../config/gameConfig');
+const { toNum } = require('../../../src/utils/utils');
+const { getItemById, getItemImageById, registerRuntimeItem } = require('../../../src/config/gameConfig');
 
 const BEAR_ACTIVITY_ID = 2026090100;
 const BEAR_PLAY_ACTIVITY_ID = 2026090101;

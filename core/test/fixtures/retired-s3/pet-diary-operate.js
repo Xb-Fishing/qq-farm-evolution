@@ -16,9 +16,9 @@
  *   等第一轮线上样本积累后再评估。
  */
 
-const { toNum, toLong, log } = require('../utils/utils');
-const { sendMsgAsync } = require('../utils/network');
-const { types } = require('../utils/proto');
+const { toNum, toLong, log } = require('../../../src/utils/utils');
+const sendMsgAsync = () => { throw new Error('退役 S3 历史夹具禁止网络请求'); };
+const { types } = require('../../../src/utils/proto');
 
 const PET_DIARY_GROUP_ID = 2026090100;
 const PET_DIARY_PLAY_ID = 2026090101;

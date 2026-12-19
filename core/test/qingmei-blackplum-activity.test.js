@@ -107,7 +107,7 @@ async function fixture(t) {
     else process.env.FARM_DATA_DIR = old;
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const f = { now: 1797573600, gid: '42', socket: {}, writes: [], reads: [], reports: 0,
+  const f = { now: 1797573600, gid: '42', socket: {}, writes: [], starts: [], reads: [], reports: 0,
     brew: { current_round: 0, max_rounds: 3, reward_item_id: 1005, base_gold: 0 },
     grant: { grant_id: 5, item: { id: 20017, count: 24 } },
     items: [{ uid: '9007199254740999', id: 40017, count: '300' }] };
@@ -116,6 +116,7 @@ async function fixture(t) {
   t.mock.method(network, 'getWs', () => f.socket);
   t.mock.method(network, 'isConnected', () => true);
   t.mock.method(bag, 'getBag', async () => {
+    f.beforeBag?.();
     if (f.bagError) throw new Error('offline');
     return { items: f.items };
   });
@@ -149,6 +150,10 @@ async function fixture(t) {
       reply.group.qingmei_brew_data = f.brew;
     } else {
       f.writes.push(cmd);
+      if (cmd === 14) {
+        f.starts.push(req.qingmei_wine_start.items.map(item => [String(item.id), Number(item.count)]));
+        await f.beforeStart?.();
+      }
       if (f.fail) throw f.fail;
       if (!f.empty) {
         if (cmd === 4) {
@@ -156,7 +161,6 @@ async function fixture(t) {
           if (f.childOnly) f.claimed = true;
           else reply.rewards = [f.grant.item];
         } else if (cmd === 14) {
-          assert.equal(String(req.qingmei_wine_start.items[0].id), f.items[0].uid);
           f.brew.base_gold = 300;
           reply.qingmei_brew_started = { base_gold: 300 };
         } else if (cmd === 15) {
@@ -172,6 +176,8 @@ async function fixture(t) {
     }
     return { body: BlackPlumReply.encode(reply).finish() };
   });
+  f.readJournal = () => JSON.parse(fs.readFileSync(path.join(dir, 'black-plum-202612-' + f.gid + '.json')));
+  f.writeJournal = value => fs.writeFileSync(path.join(dir, 'black-plum-202612-' + f.gid + '.json'), JSON.stringify(value));
   f.input = async () => ({ stamp: (await qingmei.getQingmeiActivity()).stamp, confirm: true });
   return f;
 }
@@ -295,15 +301,15 @@ test('日种子资格只使用本期活动组唯一的当日子项，拒绝错�
 async function save(f, options, svc = qingmei) {
   const state = await svc.getQingmeiActivity();
   return svc.setQingmeiPolicy({ stamp: state.stamp, confirm: true, useStock: true, share: true,
-    policy: { ...state.policy, ...options } });
+    policy: { ...Object.fromEntries(Object.entries(state.policy).filter(([, value]) => value !== null)), ...options } });
 }
-function steps(t, svc = qingmei) {
+function steps(t, svc = qingmei, patrol = svc.patrol) {
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   return async (current = () => true) => {
     const at = svc.nextAt();
     if (Number.isFinite(at)) now = Math.max(now, at + 1);
-    return svc.patrol(current);
+    return patrol(current);
   };
 }
 
@@ -311,10 +317,11 @@ test('托管分项授权，领取、投料、目标报价、分享出售按新�
   const f = await fixture(t);
   const step = steps(t);
   const state = await qingmei.getQingmeiActivity();
-  const request = { stamp: state.stamp, confirm: true, policy: { ...state.policy, brew: true, share: true } };
+  const budget = { fruitLimit: 100, fruitReserve: 50 };
+  const request = { stamp: state.stamp, confirm: true, policy: { ...state.policy, ...budget, brew: true, share: true } };
   assert.throws(() => qingmei.setQingmeiPolicy(request), /单独确认/);
   assert.throws(() => qingmei.setQingmeiPolicy({ ...request, useStock: true }), /单独确认/);
-  await save(f, { claim: true, brew: true, share: true, rounds: 2 });
+  await save(f, { claim: true, brew: true, share: true, rounds: 2, ...budget });
   assert.throws(() => qingmei.setQingmeiPolicy({ ...request, useStock: true, share: true }));
   await step(() => false);
   assert.deepEqual(f.writes, []);
@@ -345,7 +352,7 @@ test('托管可单独领种，跨重启生效，不跨账号，未授权分享�
   f.gid = '43';
   assert.equal((await fresh.getQingmeiActivity()).policy.claim, false);
   f.gid = '42';
-  await save(f, { brew: true, rounds: 1 }, fresh);
+  await save(f, { brew: true, rounds: 1, fruitLimit: 100, fruitReserve: 50 }, fresh);
   await step();
   await step();
   await step();
@@ -355,7 +362,7 @@ test('托管可单独领种，跨重启生效，不跨账号，未授权分享�
 
 test('托管缺回执时重读也不重发，撤销授权后无额外写入', async t => {
   const f = await fixture(t);
-  await save(f, { brew: true });
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
   const step = steps(t);
   f.empty = true;
   await step();
@@ -366,6 +373,237 @@ test('托管缺回执时重读也不重发，撤销授权后无额外写入', as
   await save(f, { brew: false });
   await step();
   assert.deepEqual(f.writes, [14]);
+});
+
+test('自动投料按本期上限编码，库存充足时只发 100，出售后不重置额度', async t => {
+  const f = await fixture(t);
+  const worker = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
+  const timerStart = worker.indexOf('async function onTimer_shop_travel(');
+  const timerEnd = worker.indexOf('function startRanchAutomationTimer', timerStart);
+  const apiStart = worker.indexOf('async function handleApiCall(');
+  const apiEnd = worker.indexOf('// ==================== 每日礼包总览', apiStart);
+  let response, scheduled = 0;
+  const ws = { readyState: 1 };
+  const { handle, tick } = require('node:vm').runInNewContext(
+    worker.slice(timerStart, timerEnd) + worker.slice(apiStart, apiEnd) + '\n({ handle: handleApiCall, tick: onTimer_shop_travel })',
+    {
+      FRIEND_PANEL_ENTRY_METHODS: new Set(), BAG_PANEL_ENTRY_METHODS: new Set(),
+      getWs: () => ws, isRunning: true, loginReady: true, unifiedSchedulerRunning: true, unifiedTickActive: false,
+      scheduleUnifiedNextTick: () => { scheduled++; }, sendToMaster: message => { response = message; },
+      getAutomation: () => ({ friend: false }), canRunRanchAutomation: () => true,
+      farmTaskRunning: false, stealTaskRunning: false, isFarmSummaryReadActive: () => false,
+      require: spec => {
+        if (spec === '../services/qingmei-activity') return qingmei;
+        if (spec === '../services/shop-travel-actions') return { tick: async () => {} };
+        throw new Error('unexpected worker dependency: ' + spec);
+      },
+    });
+  await handle({ method: 'setQingmeiPolicy', args: [{ ...await f.input(), useStock: true, share: true,
+    policy: { revision: 0, claim: false, plant: false, brew: true, share: true, rounds: 1, fruitLimit: 100, fruitReserve: 50 } }] });
+  assert.equal(response.error, null);
+  assert.equal(scheduled, 1);
+  const step = steps(t, qingmei, tick);
+  await step();
+  assert.deepEqual(f.starts, [[['9007199254740999', 100]]]);
+  await step();
+  await step();
+  await step();
+  assert.deepEqual(f.writes, [14, 15, 16]);
+  assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 100, pending: 0 });
+});
+
+test('自动投料排除锁定库存，按批次切分并留存，手动投料维持独立用量', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  f.items = [
+    { uid: '12', id: 40017, count: '70' },
+    { uid: '11', id: 40017, count: '60' },
+    { uid: '13', id: 40017, count: '500', locked: true },
+  ];
+  await save(f, { brew: true, fruitLimit: 300, fruitReserve: 50 });
+  await step();
+  assert.deepEqual(f.starts, [[['11', 60], ['12', 20]]]);
+  f.brew.base_gold = 0;
+  f.items[0].count = '50';
+  f.items[1].count = '0';
+  await step();
+  assert.deepEqual(f.writes, [14]);
+  await qingmei.startQingmeiBrew({ ...await f.input(), automatic: true,
+    ingredients: [{ uid: '12', count: '30' }] });
+  assert.deepEqual(f.starts.at(-1), [['12', 30]]);
+  assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 80, pending: 0 });
+  f.brew.base_gold = 0;
+  f.items[0].count = '300';
+  await step();
+  assert.deepEqual(f.starts.at(-1), [['12', 220]]);
+  assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 300, pending: 0 });
+});
+
+test('旧 brew 设置只暂停新批次，原授权续酿仍可用，局部保存保留范围', async t => {
+  const f = await fixture(t);
+  f.writeJournal({ policy: { brew: true, plant: true, rounds: 2, revision: 1 } });
+  const key = require.resolve('../src/services/qingmei-activity');
+  delete require.cache[key];
+  const fresh = require(key);
+  const step = steps(t, fresh);
+  await step();
+  assert.deepEqual(f.writes, [], '旧授权不能消耗现有库存');
+  f.brew.base_gold = 300;
+  await step();
+  assert.deepEqual(f.writes, [15]);
+  const legacy = await fresh.getQingmeiActivity();
+  const echoed = fresh.setQingmeiPolicy({ stamp: legacy.stamp, confirm: true,
+    policy: { ...legacy.policy, claim: true } });
+  assert.deepEqual([echoed.policy.claim, echoed.policy.fruitLimit, echoed.policy.fruitReserve], [true, null, null]);
+  await save(f, { fruitLimit: 100, fruitReserve: 50 }, fresh);
+  const state = await fresh.getQingmeiActivity();
+  const request = { stamp: state.stamp, confirm: true };
+  const update = policy => fresh.setQingmeiPolicy({ ...request, policy: { revision: state.policy.revision, ...policy } });
+  assert.throws(() => update({ fruitLimit: 101 }), /单独确认/);
+  assert.throws(() => update({ fruitReserve: 49 }), /单独确认/);
+  assert.throws(() => update({ rounds: 3 }), /单独确认/);
+  for (const bad of [-1, 1.5, '100', null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => update({ fruitLimit: bad }), /非负安全整数/);
+    assert.throws(() => update({ fruitReserve: bad }), /非负安全整数/);
+  }
+  const { policy } = update({ claim: true });
+  assert.deepEqual([policy.fruitLimit, policy.fruitReserve, policy.plant, policy.rounds], [100, 50, true, 2]);
+});
+
+test('相互冲突的拒绝与未知标记不能释放自动投料预留', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  f.fail = Object.assign(new Error('结果仍未知'), { isLocalRequestRejection: true, unknown: true });
+  await step();
+  f.fail = null;
+  await step();
+  assert.deepEqual(f.writes, [14]);
+  assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 0, pending: 100 });
+});
+
+test('损坏的既存酿造声明保留防重，独立的领种仍可执行', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  for (const brew of [null, false, 0, '', { action: 'start', round: false }]) {
+    f.writeJournal({ ...f.readJournal(), brew });
+    const state = await qingmei.getQingmeiActivity();
+    assert.equal(state.actions.start.enabled, false);
+    assert.equal(state.pending, true);
+    assert.equal(state.fruitUsage.pending, null);
+    await step();
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.readJournal().brew, brew);
+  }
+  await save(f, { claim: true });
+  await step();
+  assert.deepEqual(f.writes, [4]);
+  assert.deepEqual(f.readJournal().brew, { action: 'start', round: false });
+});
+
+test('自动声明在发送前持久化，明确未发和业务拒绝分别释放额度', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  const observed = [];
+  f.beforeStart = () => observed.push(f.readJournal().brew);
+  for (const metadata of [{ isLocalRequestRejection: true }, { isServerBusinessError: true, serverErrorCode: 1000050 },
+    { isLocalRequestRejection: true, isGovernedRejection: true, governedReason: 'budget_total' },
+    { code: 'LOCAL_BUSINESS_PAUSED' }]) {
+    f.fail = Object.assign(new Error('明确拒绝'), metadata);
+    await step();
+    assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 0, pending: 0 });
+  }
+  assert.equal(observed.length, 4);
+  for (const row of observed) assert.deepEqual([row.action, row.autoFruit], ['start', 100]);
+  assert.equal(Object.hasOwn(f.readJournal(), 'brew'), false);
+  f.fail = null;
+  await step();
+  assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 100, pending: 0 });
+});
+
+test('自动回执未知跨午夜重启持续防重，降额和停用重开保留本期用量', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  f.fail = Object.assign(new Error('发送后超时'), { code: 'LOCAL_REQUEST_TIMEOUT' });
+  await step();
+  assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 0, pending: 100 });
+  f.now += 86400;
+  const key = require.resolve('../src/services/qingmei-activity');
+  delete require.cache[key];
+  const fresh = require(key);
+  const afterRestart = steps(t, fresh);
+  await save(f, { brew: false, fruitLimit: 50 }, fresh);
+  await save(f, { brew: true }, fresh);
+  await afterRestart();
+  assert.deepEqual(f.writes, [14]);
+  f.brew.base_gold = 300;
+  for (let n = 0; n < 2; n++)
+    assert.deepEqual((await fresh.getQingmeiActivity()).fruitUsage, { used: 100, pending: 0 });
+  f.brew.base_gold = 0;
+  await afterRestart();
+  assert.deepEqual(f.writes, [14]);
+});
+
+test('并发面板读取先确认，迟到写回执不恢复已核声明或重复记账', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  let sent, release;
+  const requestStarted = new Promise(resolve => { sent = resolve; });
+  f.beforeStart = () => new Promise(resolve => { release = resolve; sent(); });
+  const inFlight = step();
+  await requestStarted;
+  try {
+    assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 0, pending: 100 });
+    f.brew.base_gold = 300;
+    const reads = await Promise.allSettled([qingmei.getQingmeiActivity(), qingmei.getQingmeiActivity()]);
+    const confirmed = reads.filter(result => result.status === 'fulfilled');
+    assert.equal(confirmed.length, 1);
+    assert.deepEqual(confirmed[0].value.fruitUsage, { used: 100, pending: 0 });
+    assert.match(reads.find(result => result.status === 'rejected').reason.message, /活动记录已变化/);
+  } finally {
+    release();
+    await inFlight;
+  }
+  const result = await inFlight;
+  assert.deepEqual(result.snapshot.fruitUsage, { used: 100, pending: 0 });
+  assert.equal(f.readJournal().brew, undefined);
+});
+
+test('自动托管遇到未知库存、损坏账本、临发库存变化与截止时间均不发包', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  f.bagError = true;
+  await step();
+  f.bagError = false;
+  const journal = f.readJournal();
+  f.writeJournal({ ...journal, autoFruitUsed: '0' });
+  await step();
+  f.writeJournal({ ...journal, policy: { ...journal.policy, fruitReserve: 2.5 } });
+  await step();
+  f.writeJournal({ ...journal, policy: { ...journal.policy, rounds: -1 } });
+  await step();
+  f.writeJournal({ ...journal, autoFruitUsed: Number.MAX_SAFE_INTEGER, brew: { action: 'start', round: 0, autoFruit: 50 } });
+  f.brew.base_gold = 1;
+  await step();
+  assert.equal(f.readJournal().brew?.autoFruit, 50, '累计溢出不能解除已登记的预留');
+  assert.equal((await qingmei.getQingmeiActivity()).fruitUsage?.pending, 50);
+  f.brew.base_gold = 0;
+  f.writeJournal(journal);
+  let bagReads = 0;
+  f.beforeBag = () => { if (++bagReads === 2) f.items[0].count = '50'; };
+  await step();
+  assert.equal(bagReads, 2);
+  f.items[0].count = '300';
+  bagReads = 0;
+  f.beforeBag = () => { if (++bagReads === 2) f.now = qingmei.QINGMEI_ACTIVITY_END_SEC + 1; };
+  await step();
+  assert.equal(bagReads, 2);
+  assert.deepEqual(f.writes, []);
 });
 
 test('领种仅返回子活动已领也能核实到账并清空背包缓存，空回包本身不足为证', async t => {

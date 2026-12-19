@@ -7,7 +7,7 @@
  */
 const { createActivityReadCache, ACTIVITY_UPSTREAM_CACHE_MS } = require('../../../src/controllers/activity-read-cache');
 
-const { OPERATIONS } = require('../../../src/services/pet-diary-operate');
+const { OPERATIONS } = require('./pet-diary-operate');
 
 // 手动模式开放的操作白名单（夺宝/好友交互暂不开放）
 const MANUAL_ACTIONS = new Set(Object.keys(OPERATIONS));

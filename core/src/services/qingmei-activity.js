@@ -41,11 +41,13 @@ const clock = require('../utils/utils');
 const bag = require('./bag-reader');
 const { getDataFile } = require('../config/runtime-paths');
 const { writeJsonFileAtomic } = require('./json-db');
+const { classifyWriteFailure } = require('./operation-error-meta');
 const QINGMEI_SEED_END_SEC = QINGMEI_ACTIVITY_END_SEC + 1 - 86400;
 const day = () => Math.floor((clock.getServerTimeSec() + 28800) / 86400);
 const active = () => clock.getServerTimeSec() >= QINGMEI_ACTIVITY_BEGIN_SEC
   && clock.getServerTimeSec() <= QINGMEI_ACTIVITY_END_SEC;
 const positive = n => Number.isSafeInteger(Number(n)) && Number(n) > 0;
+const quantity = n => Number.isSafeInteger(n) && n >= 0;
 const previews = new Map();
 let writing = false;
 let generation = 0;
@@ -53,13 +55,16 @@ let nextCheck = Date.now() + 4000;
 
 function policyOf(journal) {
   const saved = journal.policy;
+  const rounds = saved?.rounds;
   return {
     revision: Number.isSafeInteger(saved?.revision) ? saved.revision : 0,
     claim: saved?.claim === true,
     plant: saved?.plant === true,
     brew: saved?.brew === true,
     share: saved?.share === true,
-    rounds: [1, 2, 3].includes(saved?.rounds) ? saved.rounds : 3,
+    rounds: rounds === undefined ? 3 : [1, 2, 3].includes(rounds) ? rounds : null,
+    fruitLimit: quantity(saved?.fruitLimit) ? saved.fruitLimit : null,
+    fruitReserve: quantity(saved?.fruitReserve) ? saved.fruitReserve : null,
   };
 }
 
@@ -73,11 +78,31 @@ function setQingmeiPolicy(input) {
   const old = policyOf(journal);
   const value = input.policy;
   if (old.revision !== value?.revision || JSON.parse(preview.state).policy.revision !== old.revision
-    || ![1, 2, 3].includes(value.rounds) || ![value.claim, value.plant ?? false, value.brew, value.share].every(v => typeof v === 'boolean'))
+      || old.revision >= Number.MAX_SAFE_INTEGER)
     throw new Error('托管设置已变化，请刷新');
-  if ((value.plant && !old.plant && input.plant !== true) || (value.brew && !old.brew && input.useStock !== true) || (value.share && !old.share && input.share !== true))
-    throw new Error('请单独确认投入库存和分享出售的授权');
-  journal.policy = { revision: old.revision + 1, claim: value.claim, plant: value.plant === true, brew: value.brew, share: value.share, rounds: value.rounds };
+  const { fruitLimit, fruitReserve } = old;
+  const next = { ...old, revision: old.revision + 1 };
+  for (const field of ['claim', 'plant', 'brew', 'share', 'rounds']) {
+    if (!Object.hasOwn(value, field)) continue;
+    if (field === 'rounds' ? ![1, 2, 3].includes(value[field]) : typeof value[field] !== 'boolean')
+      throw new Error('托管选项或轮次无效');
+    next[field] = value[field];
+  }
+  for (const field of ['fruitLimit', 'fruitReserve']) {
+    if (!Object.hasOwn(value, field)) continue;
+    if (value[field] === null && old[field] === null) continue;
+    if (!quantity(value[field])) throw new Error('黑布林上限和留存须为非负安全整数');
+    next[field] = value[field];
+  }
+  if (next.brew && !old.brew && (next.fruitLimit === null || next.fruitReserve === null))
+    throw new Error('开启自动酿造须填写本期上限和最少留存');
+  const expands = (next.fruitLimit !== null && (fruitLimit === null || next.fruitLimit > fruitLimit))
+    || (next.fruitReserve !== null && (fruitReserve === null || next.fruitReserve < fruitReserve))
+    || (next.brew && (!old.brew || (next.rounds !== null && (old.rounds === null || next.rounds > old.rounds))));
+  if ((next.plant && !old.plant && input.plant !== true) || (expands && input.useStock !== true)
+      || (next.share && !old.share && input.share !== true))
+    throw new Error('请单独确认播种、酿造和分享出售的授权');
+  journal.policy = next;
   writeJsonFileAtomic(ctx.file, journal);
   generation++;
   previews.clear();
@@ -108,11 +133,47 @@ function chooseNext(state) {
   if (!state) return null;
   const { policy, actions } = state;
   if (policy.claim && actions.claimSeed.enabled) return 'claimSeed';
+  if (policy.rounds === null) return null;
   if (actions.settle.enabled && policy.share
       && (state.currentRound >= policy.rounds || !actions.continue.enabled)) return 'settle';
   if (actions.continue.enabled && policy.brew && state.currentRound < policy.rounds) return 'continue';
-  if (actions.start.enabled && policy.brew) return 'start';
+  if (actions.start.enabled && policy.brew && autoAllowance(state) > 0) return 'start';
   return null;
+}
+
+const validBrewIntent = value => value && ['start', 'continue', 'settle'].includes(value.action) && quantity(value.round);
+
+function fruitUsage(journal) {
+  const used = Object.hasOwn(journal, 'autoFruitUsed') ? journal.autoFruitUsed : 0;
+  let pending = 0;
+  if (Object.hasOwn(journal, 'brew')) {
+    const intent = journal.brew;
+    if (!validBrewIntent(intent)) pending = null;
+    else if (Object.hasOwn(intent, 'autoFruit')) {
+      pending = intent.action === 'start' && quantity(intent.autoFruit) && intent.autoFruit > 0 ? intent.autoFruit : null;
+    }
+  }
+  return { used: quantity(used) ? used : null, pending };
+}
+
+function autoAllowance({ policy, fruitUsage: { used, pending }, balance }) {
+  const { fruitLimit, fruitReserve } = policy;
+  if ([fruitLimit, fruitReserve, used, pending, balance].includes(null)
+      || used >= fruitLimit || pending >= fruitLimit - used) return 0;
+  const stock = BigInt(balance) - BigInt(fruitReserve);
+  const quota = fruitLimit - used - pending;
+  return stock <= 0n ? 0 : stock < BigInt(quota) ? Number(stock) : quota;
+}
+
+function autoIngredients(state, allowance) {
+  const items = [];
+  for (const { uid, count } of state.ingredients) {
+    if (!allowance) break;
+    const take = Math.min(Number(count), allowance);
+    items.push({ uid, count: String(take) });
+    allowance -= take;
+  }
+  return items;
 }
 
 function session() {
@@ -135,10 +196,16 @@ function readJournal(ctx) {
 }
 
 async function operate(ctx, id, cmd, extra = {}) {
-  check(ctx);
-  if (id === QINGMEI_DAILY_ACTIVITY_ID && clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC)
-    throw new Error('本期领种已截止');
-  const bytes = types.BlackPlumRequest.encode({ id, cmd, ...extra }).finish();
+  let bytes;
+  try {
+    check(ctx);
+    if (id === QINGMEI_DAILY_ACTIVITY_ID && clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC)
+      throw new Error('本期领种已截止');
+    bytes = types.BlackPlumRequest.encode({ id, cmd, ...extra }).finish();
+  } catch (error) {
+    error.isLocalRequestRejection = true;
+    throw error;
+  }
   const result = await network.sendMsgAsync('gamepb.activitypb.ActivityService', 'Operate', bytes);
   check(ctx);
   const reply = types.BlackPlumReply.decode(result.body);
@@ -198,8 +265,9 @@ async function read(ctx) {
   const brew = group.qingmei_brew_data;
   const currentRound = Number(brew?.current_round || 0);
   const maxRounds = Number(brew?.max_rounds || 0);
-  const started = positive(brew?.base_gold);
-  const usable = !!brew && positive(maxRounds) && Number.isSafeInteger(currentRound)
+  const baseGold = Number(brew?.base_gold ?? 0);
+  const started = baseGold > 0;
+  const usable = !!brew && quantity(baseGold) && positive(maxRounds) && Number.isSafeInteger(currentRound)
     && currentRound >= 0 && currentRound <= maxRounds
     && (!Number(brew.reward_item_id) || Number(brew.reward_item_id) === QINGMEI_REWARD_ITEM_ID)
     && (!brew.ingredient_item_ids.length || brew.ingredient_item_ids.every(id => Number(id) === QINGMEI_ITEM_ID));
@@ -217,7 +285,7 @@ async function read(ctx) {
     const seeds = items.filter(i => Number(i.id) === QINGMEI_SEED_ITEM_ID && !i.is_locked && !i.isLocked && !i.locked);
     if (seeds.every(item => /^\d+$/.test(String(item.count))))
       seedBalance = seeds.reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
-    const fruit = items.filter(i => Number(i.id) === QINGMEI_ITEM_ID && Number(i.count) !== 0
+    const fruit = items.filter(i => Number(i.id) === QINGMEI_ITEM_ID && String(i.count) !== '0'
       && !i.is_locked && !i.isLocked && !i.locked);
     ingredients = fruit.length ? picks(fruit).sort((a, b) => a.uid.localeCompare(b.uid)) : [];
     rewardBalance = items.filter(i => Number(i.id) === QINGMEI_REWARD_ITEM_ID)
@@ -230,24 +298,32 @@ async function read(ctx) {
   const claimed = (known && daily.claimed === true) || journal.claimedDay === ctx.day;
   const pending = journal.brew;
   // A missing response never authorizes another write. Only a new server state releases the hold.
-  if (usable && pending && ((pending.action === 'start' && started)
+  if (usable && validBrewIntent(pending) && ((pending.action === 'start' && started)
       || (pending.action === 'continue' && (currentRound > pending.round || brew.finished))
       || (pending.action === 'settle' && !started && currentRound === 0))) {
-    delete journal.brew;
-    if (pending.action === 'settle' || pending.action === 'start') delete journal.shared;
-    writeJsonFileAtomic(ctx.file, journal);
+    const usage = fruitUsage(journal);
+    const reserved = Object.hasOwn(pending, 'autoFruit');
+    if (!reserved || (pending.action === 'start' && usage.used !== null && usage.pending > 0
+        && usage.pending <= Number.MAX_SAFE_INTEGER - usage.used)) {
+      if (reserved) journal.autoFruitUsed = usage.used + usage.pending;
+      delete journal.brew;
+      if (pending.action === 'settle' || pending.action === 'start') delete journal.shared;
+      writeJsonFileAtomic(ctx.file, journal);
+      generation++;
+    }
   }
   const quoteTotals = (brew?.quote_totals || []).map(String);
   const quote = group.qingmei_quote;
-  const canBrew = usable && !journal.brew;
+  const unconfirmedBrew = Object.hasOwn(journal, 'brew');
+  const canBrew = usable && !unconfirmedBrew;
   return {
     active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
     dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance, seedBalance,
-    policy: policyOf(journal), lastResult: journal.lastResult || null,
+    policy: policyOf(journal), fruitUsage: fruitUsage(journal), lastResult: journal.lastResult || null,
     currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
     quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,
     dailySeed: { claimed, known, closed, reward: { itemId: QINGMEI_SEED_ITEM_ID, itemCount: QINGMEI_DAILY_SEED_COUNT } },
-    pending: !!journal.brew || (!claimed && journal.claimDay === ctx.day),
+    pending: unconfirmedBrew || (!claimed && journal.claimDay === ctx.day),
     actions: {
       claimSeed: { enabled: !closed && known && !claimed && journal.claimDay !== ctx.day },
       start: { enabled: canBrew && !started && !brew.finished && currentRound === 0 && ingredients.length > 0 },
@@ -270,11 +346,16 @@ async function getQingmeiActivity() {
   const policy = snapshot.policy;
   let next = reasons[auto];
   if (!next) {
-    if (snapshot.pending) next = '核对上次操作回执';
+    if (snapshot.pending) next = snapshot.fruitUsage.pending === null ? '投料记录异常，请核对本期记录' : '核对上次操作回执';
     else if (snapshot.actions.settle.enabled && !policy.share) next = '已保留报价，可手动出售';
     else if (policy.claim && !snapshot.dailySeed.known && !snapshot.dailySeed.closed) next = '重新核对当天发种资格';
+    else if ((policy.brew || policy.share) && policy.rounds === null) next = '请重新保存目标轮次';
+    else if (policy.brew && (policy.fruitLimit === null || policy.fruitReserve === null)) next = '自动投入已暂停，请保存本期上限和最少留存';
     else if (policy.brew && snapshot.balance === null) next = '重新读取背包';
-    else if (policy.brew && !positive(snapshot.balance)) next = '等待收获黑布林';
+    else if (policy.brew && (snapshot.fruitUsage.used === null || snapshot.fruitUsage.pending === null)) next = '自动投入已暂停，需核对本期用量记录';
+    else if (policy.brew && snapshot.fruitUsage.used >= policy.fruitLimit) next = '已达到本期自动投入上限';
+    else if (policy.brew && snapshot.balance === '0') next = '等待收获黑布林';
+    else if (policy.brew && BigInt(snapshot.balance) <= BigInt(policy.fruitReserve)) next = '等待库存高于最少留存';
     else if (policy.claim && snapshot.dailySeed.claimed && !snapshot.dailySeed.closed) next = '次日巡查时领种';
     else if (policy.plant) next = '巡田时检查可用空地';
     else next = '按需手动操作';
@@ -289,24 +370,28 @@ async function getQingmeiActivity() {
   return { ...snapshot, stamp, next };
 }
 
-async function execute(action, input, permit = () => true) {
+async function execute(action, input, patrolPermit) {
   const preview = previews.get(input?.stamp);
   if (writing || !preview || input.confirm !== true) throw new Error('请刷新活动，并确认本次操作');
   const { ctx } = preview;
+  const permit = patrolPermit || (() => true);
   check(ctx);
   writing = true;
   try {
     const state = await read(ctx);
-    if (!state?.actions[action].enabled || preview.state !== JSON.stringify(state)
+    if (!state?.actions[action].enabled || (patrolPermit && chooseNext(state) !== action)
+        || preview.state !== JSON.stringify(state)
         || Date.now() - preview.at > 120000 || Date.now() < preview.at) throw new Error('活动状态已变化，请刷新');
     const journal = readJournal(ctx);
     const claim = action === 'claimSeed';
+    const autoFruit = action === 'start' && patrolPermit ? autoAllowance(state) : null;
     let params, cmd;
     if (claim) {
       cmd = QINGMEI_CLAIM_SEED_OPERATE_TYPE;
       params = { qingmei_claim_params: { grant_id: QINGMEI_DAILY_GRANT_ID } };
     } else if (action === 'start') {
-      const items = picks(input.ingredients).map(({ uid, count }) => {
+      const selected = autoFruit === null ? input.ingredients : autoIngredients(state, autoFruit);
+      const items = picks(selected).map(({ uid, count }) => {
         const stock = state.ingredients.find(item => item.uid === uid);
         if (!stock || BigInt(count) > BigInt(stock.count)) throw new Error('黑布林库存不足或批次已变化');
         return { id: uid, count };
@@ -325,8 +410,9 @@ async function execute(action, input, permit = () => true) {
     if (!permit()) throw new Error('托管已暂停');
     generation++;
     previews.clear();
+    const token = randomUUID();
     if (claim) journal.claimDay = ctx.day;
-    else journal.brew = { action, round: state.currentRound };
+    else journal.brew = { action, round: state.currentRound, token, ...(autoFruit === null ? {} : { autoFruit }) };
     writeJsonFileAtomic(ctx.file, journal);
     let reply, already = false;
     try {
@@ -335,23 +421,30 @@ async function execute(action, input, permit = () => true) {
         const share = await network.sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', request);
         check(ctx);
         types.ReportShareReply.decode(share.body);
-        journal.shared = true;
-        writeJsonFileAtomic(ctx.file, journal);
-        if (!permit()) {
-          delete journal.brew;
-          writeJsonFileAtomic(ctx.file, journal);
-          throw new Error('托管已暂停');
-        }
+        const latest = readJournal(ctx);
+        if (latest.brew?.token !== token) throw new Error('活动状态已变化，请刷新');
+        latest.shared = true;
+        writeJsonFileAtomic(ctx.file, latest);
       }
+      if (!permit()) throw Object.assign(new Error('托管已暂停'), { isLocalRequestRejection: true });
       reply = await operate(ctx, claim ? QINGMEI_DAILY_ACTIVITY_ID : QINGMEI_BREW_ACTIVITY_ID, cmd, params);
     } catch (err) {
-      if (claim && err.isServerBusinessError && Number(err.serverErrorCode) === QINGMEI_DAILY_ALREADY_CLAIMED_CODE) {
+      const blockedLocally = err?.isSessionAuthorityRejection === true || err?.code === 'LOCAL_BUSINESS_PAUSED';
+      const evidence = blockedLocally && err.outcome === undefined
+        ? { ...err, isLocalRequestRejection: true, outcome: 'not_sent' } : err;
+      const { unsent, rejected } = classifyWriteFailure(evidence);
+      if (claim && rejected === QINGMEI_DAILY_ALREADY_CLAIMED_CODE) {
         already = true;
       } else {
-        if (err.isServerBusinessError || err.isLocalRequestRejection) {
-          if (claim) delete journal.claimDay;
-          else delete journal.brew;
-          writeJsonFileAtomic(ctx.file, journal);
+        if (unsent || rejected) {
+          const latest = readJournal(ctx);
+          if (claim && latest.claimDay === ctx.day) {
+            delete latest.claimDay;
+            writeJsonFileAtomic(ctx.file, latest);
+          } else if (!claim && latest.brew?.token === token) {
+            delete latest.brew;
+            writeJsonFileAtomic(ctx.file, latest);
+          }
         }
         throw err;
       }
@@ -367,8 +460,9 @@ async function execute(action, input, permit = () => true) {
       received = currentGrant?.claimed === true && expectedGrant(currentGrant);
     }
     if (claim && (already || received)) {
-      journal.claimedDay = ctx.day;
-      writeJsonFileAtomic(ctx.file, journal);
+      const latest = readJournal(ctx);
+      latest.claimedDay = ctx.day;
+      writeJsonFileAtomic(ctx.file, latest);
       message = already ? '今日黑布林种子已经领取' : '已领取 24 个黑布林种子';
     }
     if (action === 'start' && positive(reply.qingmei_brew_started?.base_gold)) message = '已开始酿造紫琼酿';
@@ -385,8 +479,9 @@ async function execute(action, input, permit = () => true) {
     require('./warehouse').invalidatePanelBagCache();
     if (!already) {
       const at = Date.now();
-      journal.lastResult = { action, message, at };
-      writeJsonFileAtomic(ctx.file, journal);
+      const latest = readJournal(ctx);
+      latest.lastResult = { action, message, at };
+      writeJsonFileAtomic(ctx.file, latest);
       const event = { claimSeed: 'plum_seed', start: 'plum_start', continue: 'plum_quote', settle: 'plum_sale' }[action];
       try { require('./automation-observability').logActivityAction(event, 1, { id: randomUUID(), at }); }
       catch { /* The confirmed result is already in the local journal. */ }
@@ -423,7 +518,6 @@ async function patrol(current) {
     }
     const result = await execute(action, {
       stamp: state.stamp, confirm: true, share: policy.share,
-      ingredients: policy.brew ? state.ingredients : [],
     }, current);
     nextCheck = later(result.snapshot && chooseNext(result.snapshot) ? 8 : 180);
     return result;

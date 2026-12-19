@@ -15,8 +15,8 @@ const sfcCompiler = require(path.join(WEB_MODULES, 'vue', 'compiler-sfc'));
 const typescript = require(path.join(WEB_MODULES, 'typescript'));
 const vueRouter = require(path.join(WEB_MODULES, 'vue-router'));
 
-const { normalizeBearActivity, BEAR_GUIDE_MANUAL_ACTIONS } = require('../src/services/activity');
-const { OPERATIONS } = require('../src/services/pet-diary-operate');
+const { normalizeBearActivity, BEAR_GUIDE_MANUAL_ACTIONS } = require('./fixtures/retired-s3/season-bear-activity');
+const { OPERATIONS } = require('./fixtures/retired-s3/pet-diary-operate');
 
 function compileSfcModule(absPath) {
   const source = fs.readFileSync(absPath, 'utf8');

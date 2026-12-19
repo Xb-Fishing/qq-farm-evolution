@@ -45,7 +45,7 @@ const CANDIDATE_SOURCES = [
   path.join(repoRoot, 'core', 'src', 'services', 'milk-tea-activity.js'),
   path.join(__dirname, 'fixtures/admin-milk-tea-activity-routes.js'),
   path.join(repoRoot, 'core', 'src', 'services', 'activity.js'),
-  path.join(repoRoot, 'core', 'src', 'services', 'pet-diary-operate.js'),
+  path.join(__dirname, 'fixtures', 'retired-s3', 'pet-diary-operate.js'),
   path.join(repoRoot, 'core', 'src', 'services', 'season-wish-operate.js'),
   path.join(repoRoot, 'core', 'src', 'core', 'worker.js'),
 ];
@@ -1276,7 +1276,7 @@ test('旧 bear/wish/happy-share 公开入口直接调用零网络（S4 轮换退
   const utilsPath = require.resolve('../src/utils/utils');
   const protoPath = require.resolve('../src/utils/proto');
   const activityPath = require.resolve('../src/services/activity');
-  const petDiaryPath = require.resolve('../src/services/pet-diary-operate');
+  const petDiaryPath = require.resolve('./fixtures/retired-s3/pet-diary-operate');
   const seasonWishPath = require.resolve('../src/services/season-wish-operate');
   const previous = [networkPath, utilsPath, protoPath, activityPath, petDiaryPath, seasonWishPath]
     .map(p => [p, require.cache[p]]);
@@ -1290,7 +1290,7 @@ test('旧 bear/wish/happy-share 公开入口直接调用零网络（S4 轮换退
   for (const p of [activityPath, petDiaryPath, seasonWishPath]) delete require.cache[p];
   try {
     const activity = require('../src/services/activity');
-    const petDiary = require('../src/services/pet-diary-operate');
+    const petDiary = require('./fixtures/retired-s3/pet-diary-operate');
     const seasonWish = require('../src/services/season-wish-operate');
     await assert.rejects(petDiary.readPetDiaryGroup(), /下架退役/);
     await assert.rejects(petDiary.operatePetDiary('feed'), /下架退役/);
