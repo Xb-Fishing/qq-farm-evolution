@@ -1771,6 +1771,7 @@ async function handleApiCall(msg) {
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
+        || ['getQingmeiActivity', 'claimQingmeiDailySeed', 'startQingmeiBrew', 'continueQingmeiBrew', 'settleQingmeiBrew'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -2057,6 +2058,32 @@ async function handleApiCall(msg) {
             case 'getActivityDiscoveryList': {
                 const { getActivityDiscoveryList } = require('../services/activity');
                 result = await getActivityDiscoveryList();
+                break;
+            }
+            // 琼酿换万金（黑布林）活动 2026-12-18 新一期：独立服务，不走已退役的 activity.js 写入口。
+            case 'getQingmeiActivity': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.getQingmeiActivity();
+                break;
+            }
+            case 'claimQingmeiDailySeed': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.claimQingmeiDailySeed();
+                break;
+            }
+            case 'startQingmeiBrew': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.startQingmeiBrew(args[0]);
+                break;
+            }
+            case 'continueQingmeiBrew': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.continueQingmeiBrew();
+                break;
+            }
+            case 'settleQingmeiBrew': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.settleQingmeiBrew();
                 break;
             }
             case 'getOfficialAnnouncements': {

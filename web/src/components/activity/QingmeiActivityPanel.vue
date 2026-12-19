@@ -1,121 +1,141 @@
 <script setup lang="ts">
-import type { QingmeiActivity } from '@/stores/activity'
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import { panelTransport } from '@/composables/useGamePanel'
 
-const props = defineProps<{
-  activity?: QingmeiActivity | null
-  loading?: boolean
-  sellLoading?: boolean
-}>()
+const props = defineProps<{ accountId: string }>()
 
-defineEmits<{
-  claim: []
-  sellWine: []
-}>()
+const data = ref<any>(null)
+const loading = ref(false)
+const busy = ref(false)
+const error = ref('')
+const notice = ref('')
+let generation = 0
+let alive = true
 
-const materialCount = computed(() => Number(props.activity?.material?.itemCount || 0))
+const claimed = computed(() => !!data.value?.dailySeed?.claimed)
+const ingredients = computed<any[]>(() => Array.isArray(data.value?.ingredients) ? data.value.ingredients : [])
+const total = computed(() => ingredients.value.reduce((sum: number, item: any) => sum + Number(item?.count || 0), 0))
 
-function formatTime(value?: number) {
-  if (!value)
-    return '-'
-  return new Date(value * 1000).toLocaleString()
+watch(() => props.accountId, () => {
+  ++generation
+  data.value = null
+  error.value = ''
+  notice.value = ''
+  void refresh()
+}, { immediate: true })
+
+onBeforeUnmount(() => { alive = false; ++generation })
+
+async function load(): Promise<any> {
+  const turn = generation
+  const response = await api.get('/api/activity/qingmei', {
+    headers: { 'x-account-id': props.accountId },
+    timeout: 30000,
+  })
+  if (turn !== generation || !alive)
+    return null
+  if (response.data?.ok !== true)
+    throw new Error(response.data?.error || '读取琼酿换万金失败')
+  return response.data.data
 }
+
+async function refresh() {
+  if (!props.accountId || loading.value || busy.value)
+    return
+  loading.value = true
+  error.value = ''
+  try {
+    const next = await load()
+    if (next) data.value = next
+  }
+  catch (cause: any) {
+    error.value = cause?.response?.data?.error || cause?.message || '读取失败'
+  }
+  finally { loading.value = false }
+}
+
+async function act(path: string, body: Record<string, unknown>, label: string) {
+  if (!props.accountId || busy.value)
+    return
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const response = await api.post(`/api/activity/qingmei${path}`, body, {
+      ...panelTransport(props.accountId, () => alive),
+      timeout: 60000,
+    })
+    if (response.data?.ok !== true)
+      throw new Error(response.data?.error || '操作失败')
+    notice.value = response.data?.data?.message || label
+    await refresh()
+  }
+  catch (cause: any) {
+    error.value = cause?.response?.data?.error || cause?.message || '操作失败'
+  }
+  finally { busy.value = false }
+}
+
+function claimSeed() { void act('/daily-seed/claim', {}, '已领取今日黑布林种子') }
+function startBrew() {
+  if (total.value <= 0) return
+  void act('/brew/start', { ingredients: ingredients.value.map((item: any) => ({ uid: item.uid, count: item.count })) }, '已开始酿造')
+}
+function continueBrew() { void act('/brew/continue', {}, '已继续酿造') }
+function settleBrew() { void act('/brew/settle', {}, '已出售') }
 </script>
 
 <template>
-  <section class="overflow-hidden rounded-lg bg-white shadow-sm dark:bg-gray-800">
-    <div class="from-emerald-500 to-lime-500 bg-gradient-to-r px-5 py-4 text-white">
-      <div class="flex items-center gap-3">
-        <div class="i-carbon-fruit-bowl text-3xl" />
-        <div>
-          <h2 class="text-lg font-bold">
-            {{ activity?.title || '青酿换万金' }}
-          </h2>
-          <p class="mt-0.5 text-sm text-white/85">
-            每日领取青梅种子，种植青梅参与限时酿造活动
-          </p>
-        </div>
-      </div>
+  <section id="qingmei" class="overflow-hidden rounded-lg bg-white shadow-sm dark:bg-gray-800">
+    <div class="from-violet-600 to-fuchsia-500 bg-gradient-to-r px-5 py-4 text-white">
+      <h2 class="text-lg font-bold">
+        {{ data?.name || '琼酿换万金' }}
+      </h2>
+      <p class="mt-0.5 text-sm text-white/85">
+        每日领取黑布林种子，种植黑布林酿造紫琼酿，分享出售可得 1.5 倍金豆豆
+      </p>
     </div>
 
-    <div class="p-5">
-      <div v-if="activity?.warning" class="mb-4 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
-        {{ activity.warning }}
-      </div>
+    <div class="space-y-4 p-5">
+      <div v-if="error" class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{{ error }}</div>
+      <div v-if="notice" class="rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ notice }}</div>
 
-      <div class="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-        <div class="flex items-center gap-4">
-          <div class="grid h-24 w-24 shrink-0 place-items-center rounded-xl bg-emerald-50 dark:bg-emerald-900/20">
-            <img
-              v-if="activity?.reward?.image"
-              :src="activity.reward.image"
-              alt="青梅种子"
-              class="h-20 w-20 object-contain"
-            >
-            <div v-else class="i-carbon-sprout text-4xl text-emerald-500" />
-          </div>
-          <div>
-            <div class="text-lg text-gray-900 font-semibold dark:text-gray-100">
-              {{ activity?.reward?.itemName || '青梅种子' }}
-            </div>
-            <div class="mt-1 text-2xl text-emerald-600 font-bold dark:text-emerald-300">
-              × {{ activity?.reward?.itemCount || 24 }}
-            </div>
-            <div class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-              {{ formatTime(activity?.startTime) }} — {{ formatTime(activity?.endTime) }}
-            </div>
-          </div>
+      <div class="flex flex-wrap items-center gap-4">
+        <div class="text-sm text-gray-600 dark:text-gray-300">
+          今日黑布林种子：<span class="font-semibold">× {{ data?.dailySeed?.reward?.itemCount ?? 24 }}</span>
+          <span v-if="claimed" class="ml-2 text-emerald-600">已领取</span>
         </div>
-
-        <BaseButton
-          class="min-w-32"
-          variant="primary"
-          :loading="loading"
-          :disabled="loading || activity?.claimed"
-          @click="$emit('claim')"
-        >
-          {{ activity?.claimed ? '今日已领取' : '领取 24 个' }}
+        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || claimed || !data" @click="claimSeed">
+          {{ claimed ? '今日已领取' : '领取今日黑布林种子' }}
+        </BaseButton>
+        <BaseButton variant="secondary" :loading="loading" :disabled="loading || busy" @click="refresh">
+          刷新
         </BaseButton>
       </div>
 
-      <div class="mt-5 border-t border-gray-100 pt-5 dark:border-gray-700">
-        <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div class="flex items-center gap-4">
-            <div class="grid h-18 w-18 shrink-0 place-items-center rounded-lg bg-lime-50 dark:bg-lime-900/20">
-              <img
-                v-if="activity?.material?.image"
-                :src="activity.material.image"
-                alt="青梅"
-                class="h-14 w-14 object-contain"
-              >
-              <div v-else class="i-carbon-fruit-bowl text-3xl text-lime-600 dark:text-lime-300" />
-            </div>
-            <div>
-              <div class="flex flex-wrap items-center gap-2">
-                <h3 class="text-base text-gray-900 font-semibold dark:text-gray-100">
-                  {{ activity?.wineTitle || '青酿换万金' }}
-                </h3>
-                <span class="rounded bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-200">
-                  精酿
-                </span>
-              </div>
-              <div class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                当前{{ activity?.material?.itemName || '青梅' }} {{ Number(materialCount || 0).toLocaleString() }}
-              </div>
-            </div>
-          </div>
+      <div class="grid gap-2 text-sm text-gray-600 sm:grid-cols-2 dark:text-gray-300">
+        <div>黑布林库存：<span class="font-semibold">{{ data?.balance ?? '—' }}</span></div>
+        <div>金豆豆余额：<span class="font-semibold">{{ data?.rewardBalance ?? '—' }}</span></div>
+        <div>当前轮次：<span class="font-semibold">{{ data?.currentRound ?? 0 }} / {{ data?.maxRounds ?? 3 }}</span></div>
+        <div>底价：<span class="font-semibold">{{ data?.baseGold ?? 0 }}</span> ｜ 最高：<span class="font-semibold">{{ data?.quoteTotals?.[data.quoteTotals.length - 1] ?? 0 }}</span></div>
+      </div>
 
-          <BaseButton
-            class="min-w-44"
-            variant="primary"
-            :loading="sellLoading"
-            :disabled="sellLoading || materialCount <= 0"
-            @click="$emit('sellWine')"
-          >
-            精酿并分享售卖
-          </BaseButton>
-        </div>
+      <div class="flex flex-wrap gap-3">
+        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || total <= 0" @click="startBrew">
+          全部投入 · 开始酿造（{{ total }}）
+        </BaseButton>
+        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.continue?.enabled" @click="continueBrew">
+          继续酿造
+        </BaseButton>
+        <BaseButton variant="primary" :loading="busy" :disabled="busy || loading || !data?.actions?.settle?.enabled" @click="settleBrew">
+          分享出售（1.5 倍）
+        </BaseButton>
+      </div>
+
+      <div v-if="data?.quote" class="text-sm text-gray-500">
+        第 {{ data.quote.round }} 轮报价：{{ data.quote.totalGold }} 金豆豆<span v-if="data.quote.doubled">（暴击）</span>
       </div>
     </div>
   </section>

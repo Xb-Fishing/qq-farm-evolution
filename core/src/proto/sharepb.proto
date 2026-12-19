@@ -14,8 +14,11 @@ message CheckCanShareReply {
 }
 
 // --- 报告分享 ---
+// 每日礼包：field_1=1 / field_4=42；青梅酿（2026-08）：field_1=11 / field_4=215；
+// 琼酿换万金（2026-12）：field_1=32 / field_4=216。
 message ReportShareRequest {
-    bool shared = 1;  // 是否已分享
+    int32 field_1 = 1;
+    int32 field_4 = 4;
 }
 
 message ReportShareReply {

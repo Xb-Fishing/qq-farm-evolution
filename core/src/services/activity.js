@@ -1359,7 +1359,7 @@ async function reportQingmeiShareForDouble() {
   }
 
   const reportRequest = types.ReportShareRequest.encode(
-    types.ReportShareRequest.create({ shared: true })
+    types.ReportShareRequest.create({ field_1: 11 })
   ).finish();
   const { body: reportBody } = await sendMsgAsync('gamepb.sharepb.ShareService', 'ReportShare', reportRequest);
   const reportResult = types.ReportShareReply.decode(reportBody);
@@ -3454,6 +3454,10 @@ module.exports = {
   QINGMEI_ACTIVITY_ID,
   QINGMEI_SEED_CLAIM_ACTIVITY_ID,
   QINGMEI_WINE_ACTIVITY_ID,
+  // 琼酿换万金（黑布林，2026-12-18 新一期）活动组/日种子/主活动 ID（供 activity-update 的 knownActivityIds 识别）
+  QINGMEI_GROUP_ACTIVITY_ID: 2026121700,
+  QINGMEI_DAILY_ACTIVITY_ID: 2026121701,
+  QINGMEI_BREW_ACTIVITY_ID: 2026121702,
   QIXI_ACTIVITY_ID,
   QIXI_BRIDGE_ACTIVITY_ID,
   QIXI_GIFT_ACTIVITY_ID,
