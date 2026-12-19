@@ -197,6 +197,18 @@ function changeGood(id: string) {
   if (selectedGood.value)
     draft.value.currencyId = selectedGood.value.price.id
 }
+function suggestShine() {
+  Object.assign(draft.value, {
+    enabled: true, shineResearch: true, shineRaise: true, shineDisplay: true, harvest: true, produce: true,
+    shinePineLimit: draft.value.shinePineLimit || 1000, shineTicketLimit: draft.value.shineTicketLimit || 6000,
+    shineCouponLimit: 0,
+  })
+}
+const shineLimits = [
+  ['shinePineLimit', '每日松果上限'], ['shineTicketLimit', '每日金券上限'],
+  ['shinePineReserve', '保留松果'], ['shineTicketReserve', '保留金券'],
+  ['shineCouponLimit', '每日额外点券上限'],
+] as const
 function save() {
   const policy = { ...draft.value }
   if (!policy.canEnabled)
@@ -598,6 +610,42 @@ const routineActions = [
           </div>
         </details>
       </div>
+
+      <section v-if="draft.shineResearch !== undefined" class="automation-card" aria-label="闪耀托管">
+        <div class="automation-card-heading automation-market-heading">
+          <strong class="inline-flex items-center gap-2"><span class="i-fas-star text-amber-500" /> 闪耀托管</strong>
+          <BaseButton type="button" variant="secondary" @click="suggestShine">
+            使用不花点券的推荐设置
+          </BaseButton>
+        </div>
+        <p class="automation-note">推荐设置会开启牧场托管、自动生产与收获、培育、放养和装扮。核对额度后保存即可生效。</p>
+        <div class="mt-3 flex flex-wrap gap-3">
+          <label class="automation-control"><input v-model="draft.shineResearch" class="automation-switch" type="checkbox" role="switch"> 自动培育</label>
+          <label class="automation-control"><input v-model="draft.shineRaise" class="automation-switch" type="checkbox" role="switch"> 优先放养闪耀幼崽</label>
+          <label class="automation-control"><input v-model="draft.shineDisplay" class="automation-switch" type="checkbox" role="switch"> 自动放置装扮</label>
+        </div>
+        <div v-if="draft.shineResearch" class="mt-4 grid gap-3 sm:grid-cols-2">
+          <label class="grid gap-1 text-sm">培育目标
+            <select v-model="draft.shineAnimal">
+              <option value="">优先补缺，再选金券消耗少的</option>
+              <option value="60002">鸭 · 1080 金券</option>
+              <option value="60003">鹅 · 2712 金券</option>
+              <option value="60004">兔子 · 4068 金券</option>
+              <option value="60005">火鸡 · 5640 金券</option>
+            </select>
+          </label>
+          <label v-for="[key, name] in shineLimits" :key="key" class="grid gap-1 text-sm">{{ name }}
+            <input v-model.number="draft[key]" type="number" min="0" max="1000000000" step="1" required>
+          </label>
+          <p class="automation-note sm:col-span-2">每次先用 1000 松果和对应的金券。松果次数用完后，只有额外点券上限大于零时才使用点券，绝不补买或用钻石抵扣。</p>
+        </div>
+        <label v-if="draft.shineDisplay" class="mt-4 grid gap-1 text-sm">装扮目标
+          <select v-model.number="draft.shineColor">
+            <option v-for="(effect, i) in ['最高评分', '金券收益', '牧场经验', '生长提速', '产物数量', '变异概率']" :key="i" :value="i">{{ effect }}</option>
+          </select>
+          <span class="automation-note">只填空位，不会替换正在使用的装扮。</span>
+        </label>
+      </section>
 
       <section class="automation-card" aria-label="牧场集市">
         <div class="automation-card-heading automation-market-heading">

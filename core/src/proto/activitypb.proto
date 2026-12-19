@@ -388,6 +388,13 @@ message BlackPlumNode {
     QingmeiBrewData qingmei_brew_data = 108;
     QingmeiQuote qingmei_quote = 114;
 }
+// The daily grant belongs to the period's GetGroup child. Keep its wire
+// format separate from historic activity nodes that also use field 103.
+message BlackPlumGroup {
+    ActivityInfo activity = 1;
+    repeated BlackPlumNode children = 2;
+}
+message BlackPlumGroupReply { BlackPlumGroup group = 1; }
 message BlackPlumReply {
     int64 id = 1;
     int32 cmd = 2;

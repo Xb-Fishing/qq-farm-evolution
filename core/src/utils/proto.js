@@ -130,6 +130,7 @@ async function performLoad() {
     resolved.CheckCanOperateRequest = newRoot.lookupType('gamepb.plantpb.CheckCanOperateRequest');
     resolved.CheckCanOperateReply = newRoot.lookupType('gamepb.plantpb.CheckCanOperateReply');
     resolved.FertilizeRequest = newRoot.lookupType('gamepb.plantpb.FertilizeRequest');
+    resolved.FertilizeBatchReply = newRoot.lookupType('gamepb.plantpb.FertilizeBatchReply');
     resolved.FertilizeReply = newRoot.lookupType('gamepb.plantpb.FertilizeReply');
 
     // 背包/仓库
@@ -197,6 +198,7 @@ async function performLoad() {
     resolved.ActivityGetGroupRequest = newRoot.lookupType('gamepb.activitypb.GetGroupRequest');
     resolved.ActivityGetGroupReply = newRoot.lookupType('gamepb.activitypb.GetGroupReply');
     resolved.BlackPlumRequest = newRoot.lookupType('gamepb.activitypb.BlackPlumRequest');
+    resolved.BlackPlumGroupReply = newRoot.lookupType('gamepb.activitypb.BlackPlumGroupReply');
     resolved.BlackPlumReply = newRoot.lookupType('gamepb.activitypb.BlackPlumReply');
     resolved.BlackPlumShareRequest = newRoot.lookupType('gamepb.sharepb.BlackPlumShareRequest');
     resolved.ActivityOperateRequest = newRoot.lookupType('gamepb.activitypb.OperateRequest');

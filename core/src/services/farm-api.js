@@ -36,7 +36,7 @@ const { sendMsgAsync: nativeSendMsgAsync, getUserState } = require('../utils/net
 const ownQuietPriority = require('./own-quiet-priority');
 const sendMsgAsync = ownQuietPriority.wrapSend(nativeSendMsgAsync);
 const { types, waitForProtoReady } = require('../utils/proto');
-const { toLong, sleep } = require('../utils/utils');
+const { toLong } = require('../utils/utils');
 const Long = require('long');
 
 /**
@@ -235,36 +235,38 @@ async function insecticide(landIds) {
  * @returns {number} 成功施肥次数
  */
 async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
-  let successCount = 0;
-  for (const landId of landIds) {
-    try {
-      await sendFertilizerRequest(landId, fertilizerId);
-      successCount++;
-    } catch {
-      break;
-    }
-    // 多地施肥时加入间隔避免请求过快
-    if (landIds.length > 1) {
-      await sleep(200, 600);
-    }
-  }
-  return successCount;
+  if (!landIds.length) return 0;
+  if (landIds.length > 1) return (await fertilizeBatch(landIds, fertilizerId)).count;
+  try {
+    await sendFertilizerRequest(landIds, fertilizerId);
+    return 1;
+  } catch { return 0; }
 }
 
-function sendFertilizerRequest(landId, fertilizerId) {
+// Do not infer success from the number of submitted ids or count a slave
+// plot twice. A partial receipt is final for this dispatch.
+async function fertilizeBatch(landIds, fertilizerId) {
+  const ids = [...new Set(landIds)];
+  if (!ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
+    || ![NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID].includes(fertilizerId))
+    throw new Error('施肥目标或肥料类型无效');
+  const { body } = await sendFertilizerRequest(ids, fertilizerId);
+  return require('./farm-batch').fertilizerReceipt(body, ids, fertilizerId);
+}
+
+function sendFertilizerRequest(landIds, fertilizerId) {
   const payload = types.FertilizeRequest.encode(types.FertilizeRequest.create({
-    land_ids: [toLong(landId)],
+    land_ids: landIds.map(id => toLong(id)),
     fertilizer_id: toLong(fertilizerId)
   })).finish();
   return sendMsgAsync('gamepb.plantpb.PlantService', 'Fertilize', payload);
 }
 
 async function fertilizeOrganicOnce(landId) {
-  const { body } = await sendFertilizerRequest(landId, ORGANIC_FERTILIZER_ID);
-  return types.FertilizeReply.decode(body);
+  const { body } = await sendFertilizerRequest([landId], ORGANIC_FERTILIZER_ID);
+  return require('./farm-batch').decodeFertilizer(body);
 }
 
-/** 铲除植物 */
 async function removePlant(landIds) {
   const payload = types.RemovePlantRequest.encode(types.RemovePlantRequest.create({
     land_ids: landIds.map(id => toLong(id))
@@ -345,6 +347,7 @@ module.exports = {
   NORMAL_FERTILIZER_ID,
   ORGANIC_FERTILIZER_ID,
   fertilizeOrganicOnce,
+  fertilizeBatch,
   setOperationLimitsCallback,
   getAllLands,
   harvest,

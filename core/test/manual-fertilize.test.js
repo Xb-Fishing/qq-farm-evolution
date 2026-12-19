@@ -508,3 +508,34 @@ test('real normal confirmation and stop share the organic in-flight mutex withou
     assert.ok(!textOf(p.root).includes('催熟成功'));
   } finally { pending.resolve(success()); p.unmount(); }
 });
+
+test('批量施肥仅一次请求，逐地确认部分成功并展示消耗，禁止再逐块重试', async () => {
+  const h = harness();
+  h.state.lands.forEach(l => { l.batchFertilize = true; });
+  h.reply(async (_, input, config) => {
+    const headers = {};
+    const body = JSON.parse(config.transformRequest[0](input, headers));
+    assert.equal(headers['x-account-id'], 'A');
+    assert.deepEqual(body.targets.map(x => x.id), [1, 2]);
+    assert.equal(body.fertilizerType, 'organic');
+    return { data: { ok: true, data: { count: 1, requested: 2, confirmedIds: [2], consumedSec: 300, remainingSec: 0 } } };
+  });
+  await h.run();
+  assert.equal(h.posts.length, 1);
+  assert.deepEqual(h.reads, ['A']);
+  assert.equal(h.store.progress.A.confirmed, 1);
+  assert.match(h.store.progress.A.reason, /消耗 300 秒肥料，剩余 0 秒/);
+});
+test('批量施肥回执重复地块、错目标、超时均不误计成功或降级重发', async () => {
+  for (const ids of [[1, 1], [3, 4], null]) {
+    const h = harness();
+    h.state.lands.forEach(l => { l.batchFertilize = true; });
+    h.reply(async () => {
+      if (!ids) throw new Error('timeout');
+      return { data: { ok: true, data: { count: 2, requested: 2, confirmedIds: ids } } };
+    });
+    await h.run();
+    assert.equal(h.posts.length, 1);
+    assert.equal(h.store.progress.A.confirmed, 0);
+  }
+});

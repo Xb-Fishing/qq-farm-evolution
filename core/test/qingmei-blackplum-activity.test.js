@@ -128,6 +128,16 @@ async function fixture(t) {
       if (f.swap) f.socket = {};
       return { body: Buffer.alloc(0) };
     }
+    if (method === 'GetGroup') {
+      const id = Number(proto.types.ActivityGetGroupRequest.decode(bytes).id);
+      assert.equal(id, 2026121700);
+      f.reads.push(id);
+      if (f.dailyError) throw new Error('offline');
+      const child = { activity: { id: f.child || 2026121701, parent_id: f.parent || id },
+        qingmei_daily_seed: { claimed: !!f.claimed, grant: f.grant } };
+      const group = { activity: { id: f.root || id }, children: f.duplicate ? [child, child] : [child] };
+      return { body: proto.types.BlackPlumGroupReply.encode({ group }).finish() };
+    }
     assert.equal(method, 'Operate');
     const req = BlackPlumRequest.decode(bytes);
     const id = Number(req.id), cmd = Number(req.cmd);
@@ -135,9 +145,8 @@ async function fixture(t) {
     if (cmd === 7) {
       f.reads.push(id);
       reply.group = { activity: { id: f.wrongId || id } };
-      if (id === 2026121702) reply.group.qingmei_brew_data = f.brew;
-      else if (f.dailyError) throw new Error('offline');
-      else reply.group.qingmei_daily_seed = { claimed: false, grant: f.grant };
+      assert.equal(id, 2026121702);
+      reply.group.qingmei_brew_data = f.brew;
     } else {
       f.writes.push(cmd);
       if (f.fail) throw f.fail;
@@ -260,4 +269,100 @@ test('只认业务错误码 1034014，跨日重置，分享时换连接不发出
   await assert.rejects(qingmei.settleQingmeiBrew({ ...await f.input(), share: true }));
   assert.equal(f.reports, 1);
   assert.deepEqual(f.writes, [4, 4]);
+});
+
+test('日种子资格只使用本期活动组唯一的当日子项，拒绝错组、歧义和不符奖励', async t => {
+  const f = await fixture(t);
+  f.claimed = true;
+  const first = await qingmei.getQingmeiActivity();
+  assert.deepEqual(f.reads, [2026121702, 2026121700]);
+  assert.equal(first.dailySeed.claimed, true);
+  for (const key of ['child', 'root', 'parent', 'duplicate']) {
+    f[key] = 42;
+    const result = await qingmei.getQingmeiActivity();
+    assert.equal(result.dailySeed.known, false);
+    assert.equal(result.dailySeed.claimed, false);
+    assert.equal(result.actions.claimSeed.enabled, false);
+    delete f[key];
+  }
+  f.grant.item.count--;
+  assert.equal((await qingmei.getQingmeiActivity()).dailySeed.known, false);
+  f.items[0].is_locked = true;
+  assert.equal((await qingmei.getQingmeiActivity()).actions.start.enabled, false);
+});
+
+async function save(f, options, svc = qingmei) {
+  const state = await svc.getQingmeiActivity();
+  return svc.setQingmeiPolicy({ stamp: state.stamp, confirm: true, useStock: true, share: true,
+    policy: { ...state.policy, ...options } });
+}
+function steps(t, svc = qingmei) {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  return async (current = () => true) => {
+    const at = svc.nextAt();
+    if (Number.isFinite(at)) now = Math.max(now, at + 1);
+    return svc.patrol(current);
+  };
+}
+
+test('托管分项授权，领取、投料、目标报价、分享出售按新状态逐次执行', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  const state = await qingmei.getQingmeiActivity();
+  const request = { stamp: state.stamp, confirm: true, policy: { ...state.policy, brew: true, share: true } };
+  assert.throws(() => qingmei.setQingmeiPolicy(request), /单独确认/);
+  assert.throws(() => qingmei.setQingmeiPolicy({ ...request, useStock: true }), /单独确认/);
+  await save(f, { claim: true, brew: true, share: true, rounds: 2 });
+  assert.throws(() => qingmei.setQingmeiPolicy({ ...request, useStock: true, share: true }));
+  await step(() => false);
+  assert.deepEqual(f.writes, []);
+  for (const [index, cmd] of [4, 14, 15, 15, 16].entries()) {
+    await step();
+    assert.equal(f.writes.length, index + 1);
+    assert.equal(f.writes.at(-1), cmd);
+  }
+  assert.equal(f.reports, 1);
+  assert.match((await qingmei.getQingmeiActivity()).lastResult.message, /1470/);
+  await save(f, { claim: false, brew: false, share: false });
+  f.reads.length = 0;
+  await step();
+  assert.deepEqual(f.reads, []);
+  assert.equal(qingmei.nextAt(), Infinity);
+});
+
+test('托管可单独领种，跨重启生效，不跨账号，未授权分享停在报价', async t => {
+  const f = await fixture(t);
+  await save(f, { claim: true });
+  const key = require.resolve('../src/services/qingmei-activity');
+  delete require.cache[key];
+  const fresh = require(key);
+  const step = steps(t, fresh);
+  await step();
+  await step();
+  assert.deepEqual(f.writes, [4]);
+  f.gid = '43';
+  assert.equal((await fresh.getQingmeiActivity()).policy.claim, false);
+  f.gid = '42';
+  await save(f, { brew: true, rounds: 1 }, fresh);
+  await step();
+  await step();
+  await step();
+  assert.deepEqual(f.writes, [4, 14, 15]);
+  assert.equal(f.reports, 0);
+});
+
+test('托管缺回执时重读也不重发，撤销授权后无额外写入', async t => {
+  const f = await fixture(t);
+  await save(f, { brew: true });
+  const step = steps(t);
+  f.empty = true;
+  await step();
+  await step();
+  assert.deepEqual(f.writes, [14]);
+  f.brew.base_gold = 200;
+  f.empty = false;
+  await save(f, { brew: false });
+  await step();
+  assert.deepEqual(f.writes, [14]);
 });

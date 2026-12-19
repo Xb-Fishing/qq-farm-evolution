@@ -34,8 +34,14 @@ message RareReceipt {
   Rotation rotation = 4;
 }
 
-message GuardDog { int64 id = 1; }
-message Guard { repeated GuardDog dogs = 1; int64 current = 2; }
+message GuardDog { int64 id = 1; int64 owned = 7; }
+message Guard {
+  repeated GuardDog dogs = 1;
+  int64 current = 2;
+  int64 protection = 3;
+  int64 capacity = 4;
+}
+message GuardAssignment { int64 dog = 1; }
 message FoodOrder { int64 goods = 1; int64 quantity = 2; }
 message FoodReceipt {
   repeated corepb.Item received = 2;

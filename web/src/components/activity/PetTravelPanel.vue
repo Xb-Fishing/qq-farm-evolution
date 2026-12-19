@@ -52,6 +52,8 @@ interface Travel {
   exp: string
   travelingName: string
   dogs: Dog[]
+  guard?: { current: number, seconds: number | null, known: boolean, available: number[] }
+  guardMessage?: string
   foods: Food[]
   toys: Supply[]
   companions: string[]
@@ -69,7 +71,7 @@ interface Travel {
   canSettle: boolean
   guardKnown: boolean
 }
-const props = defineProps<{ accountId: string }>()
+const props = defineProps<{ accountId: string, showRoster?: boolean }>()
 const controls = [
   { key: 'autoInvite', label: '自动邀请好友' },
   { key: 'autoJoin', label: '优先接受同游邀请' },
@@ -93,6 +95,7 @@ interface Policy extends ExtraPolicy {
   autoDepart: boolean
   dogId: number
   dogPriority?: number[]
+  rotateGuard?: boolean
   foodId: number
   toyId: number
   count: number
@@ -375,6 +378,19 @@ function oneTouch() {
   Object.assign(policy.value, { autoInvite: true, autoReceive: true, autoGive: true, autoAsk: true })
 }
 
+function guardReview(dog: Dog) {
+  const current = state.value
+  if (!current?.guard?.available.includes(dog.id) || stale.value || requestReview.value) return
+  requestReview.value = {
+    title: '安排' + dog.name + '看家',
+    text: '将直接替换当前守卫。不会消耗背包里的宠物卡或狗粮。',
+    body: { stamp: current.stamp, action: 'guard', dogId: dog.id },
+    path: '/action',
+  }
+}
+function guardPlan(value: Policy) {
+  return value.rotateGuard ? '空闲宠物接班后，原守卫可出游。' : '保留守卫犬。'
+}
 function dogStatus(row: Dog) {
   return row.state === 'rest' && row.rest > now.value ? `休息 ${formatDuration(row.rest - now.value)}` : dogStates[row.state]
 }
@@ -492,7 +508,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
   const body = {
     acceptSocial: enabled,
     acceptFragments: enabled && selected.dailyFragments > 0,
-    policy: { ...selected, smart: enabled, dailyGold: cap, autoClaim: enabled, autoRewards: false, autoDepart: enabled },
+    policy: { ...selected, rotateGuard: enabled && !!selected.rotateGuard, smart: enabled, dailyGold: cap, autoClaim: enabled, autoRewards: false, autoDepart: enabled },
     revision: data.value.revision,
     acceptGold: enabled && (cap > 0 || needsGoldConfirmation(selected, data.value.policy)),
   }
@@ -505,7 +521,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
       return
     requestReview.value = {
       title: '开启智能托管',
-      text: `将自动出发、收信、结算并领取免费奖励。保留守卫犬。库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}`,
+      text: `将自动出发、收信、结算并领取免费奖励。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}`,
       path: '/policy',
       body,
     }
@@ -550,7 +566,7 @@ function reviewPolicy() {
   if (policy.value.autoDepart) {
     const foodName = state.value?.foods.find(row => row.id === policy.value.foodId)?.name || '可用食物'
     const toyName = state.value?.toys.find(row => row.id === policy.value.toyId)?.name
-    requestReview.value = { path: '/policy', title: '保存自动出发设置', body, text: `首次自动领取免费行囊，每次使用 ${foodName} × ${policy.value.count}${toyName ? ` 和 ${toyName} × 1` : ''}。只使用已有物品，缺货时暂停，不会自动购买或撤下守卫犬。${extra}` }
+    requestReview.value = { path: '/policy', title: '保存自动出发设置', body, text: `首次自动领取免费行囊，每次使用 ${foodName} × ${policy.value.count}${toyName ? ` 和 ${toyName} × 1` : ''}。只使用已有物品，缺货时暂停，不会自动购买。${guardPlan(policy.value)}${extra}` }
     return
   }
   void submit('/policy', body)
@@ -673,6 +689,35 @@ defineExpose({ refresh, busy })
       </div>
     </header>
     <div class="px-4 py-4 sm:px-6 sm:py-5">
+      <section v-if="showRoster && state" class="mb-5" aria-label="我的宠物">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 class="flex items-center gap-2 font-bold">
+            <span class="i-fas-paw text-amber-600" /> 我的宠物
+            <span class="rounded-full bg-amber-100 px-2 py-0.5 text-xs text-amber-900">{{ state.dogs.length }} 只</span>
+          </h3>
+          <button type="button" class="inline-flex min-h-11 items-center gap-1 text-sm font-medium text-emerald-700 dark:text-emerald-300" @click="showTab('policy')">
+            {{ data?.policy.rotateGuard ? '自动换岗已开启' : '配置自动换岗' }} <span class="i-carbon-arrow-right" />
+          </button>
+        </div>
+        <div class="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-4">
+          <article v-for="row in state.dogs" :key="row.id" class="pet-slot" :class="{ 'pet-guard': row.state === 'guard' }">
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-1">
+              <span class="pet-mark" :class="row.state === 'guard' ? 'i-carbon-security' : row.state === 'away' ? 'i-carbon-map' : 'i-fas-paw'" />
+              <span class="text-xs font-semibold">{{ dogStatus(row) }}</span>
+            </div>
+            <h4 class="text-base font-bold">{{ row.name }}</h4>
+            <p class="mb-3 mt-1 flex-1 text-xs leading-relaxed opacity-80">{{ row.skill || '日常陪伴' }}</p>
+            <p v-if="row.state === 'guard' && state.guard?.known" class="text-xs">
+              保护剩余 {{ formatDuration(Math.max(0, (state.guard.seconds ?? 0) - Math.max(0, now - state.now))) }}
+            </p>
+            <button v-else-if="state.guard?.available.includes(row.id)" class="pet-switch" type="button" :disabled="busy || stale || state.reviews.includes('守卫换岗')" @click="guardReview(row)">
+              安排看家
+            </button>
+          </article>
+        </div>
+        <p v-if="state.guardMessage" class="travel-hint mt-2">{{ state.guardMessage }}</p>
+        <p v-if="state.guard && !state.guard.known" class="travel-hint mt-2">未读到完整的保护记录，换岗暂停。</p>
+      </section>
       <div v-if="data && (state || data.unavailable || data.policy.smart)" class="smart-trip mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4">
         <div class="min-w-0 flex-1" style="flex-basis: 17rem">
           <h3 class="flex flex-wrap items-center gap-2 text-sm font-bold">
@@ -985,6 +1030,8 @@ defineExpose({ refresh, busy })
             智能托管与同游共用额度，零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
           </p>
         </section>
+        <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="policy.rotateGuard = !!$event" />
+        <p class="travel-hint mb-3">按出游优先顺序安排接班。空闲宠物上岗并核对保护时间后，原守卫才可出游。没有合适的接班宠物时保留当前守卫。</p>
         <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
         <div v-if="policy.smart" class="grid gap-3 md:grid-cols-[minmax(0,1fr)_15rem]">
           <div class="space-y-1">
@@ -992,7 +1039,7 @@ defineExpose({ refresh, busy })
               优先探索新城市，补齐明信片
             </p>
             <p class="travel-hint">
-              结合宠物特长、休息时间和库存安排下一趟。行囊空时先补一份，同游按有效邀请补足缺量。保留守卫犬，自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
+              结合宠物特长、休息时间和库存安排下一趟。行囊空时先补一份，同游按有效邀请补足缺量。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
             </p>
           </div>
           <div class="space-y-2">
@@ -1079,7 +1126,7 @@ defineExpose({ refresh, busy })
           </label>
         </div>
         <p v-if="!policy.smart" class="travel-hint">
-          单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。守卫犬和休息中的宠物会被跳过。指定物品不足时暂停出发，不会自动购买。
+          单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。{{ guardPlan(policy) }}休息中的宠物会被跳过。指定物品不足时暂停出发，不会自动购买。
         </p>
         <section v-if="state?.dogs.length || priority.length" aria-label="出游优先级" class="rounded-2xl bg-slate-50 p-4 text-sm space-y-3 dark:bg-slate-900/50">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1192,6 +1239,23 @@ defineExpose({ refresh, busy })
 </template>
 
 <style scoped>
+.pet-slot {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 1rem;
+  border: 1px solid rgb(148 163 184 / 26%);
+  border-radius: 1.1rem;
+  background: linear-gradient(145deg, rgb(245 158 11 / 8%), transparent);
+}
+.pet-guard { border-color: rgb(16 185 129 / 45%); background: linear-gradient(135deg, rgb(16 185 129 / 16%), rgb(20 184 166 / 5%)); }
+.pet-mark { font-size: 1.5rem; color: #ca8230; }
+.pet-guard .pet-mark { color: #059669; }
+.pet-switch { min-height: 2.75rem; font-size: .82rem; font-weight: 600; border-radius: .75rem; background: rgb(148 163 184 / 13%); }
+.pet-switch:enabled:hover { background: rgb(16 185 129 / 20%); }
+.pet-switch:disabled { opacity: .45; }
+
 .travel {
   scroll-margin-top: 5rem;
   overflow-wrap: anywhere;

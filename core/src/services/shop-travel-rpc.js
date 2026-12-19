@@ -13,6 +13,7 @@ const calls = {
   RefreshShopBuy: [shop, 'RareOrder', 'RareReceipt'],
   BuyGoods: [travel, 'FoodOrder', 'FoodReceipt'],
   GetDogInfo: ['gamepb.dogpb.DogService', 'Empty', 'Guard'],
+  DeployDog: ['gamepb.dogpb.DogService', 'GuardAssignment', 'GuardAssignment'],
   GetTravelInfo: [travel, 'Empty', 'TravelReply'],
   ClaimInitialItem: [travel, 'Empty', 'TravelReply'],
   PlaceItem: [travel, 'Luggage', 'TravelReply'],

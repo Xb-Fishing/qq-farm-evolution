@@ -593,6 +593,7 @@ async function runAutomaticFruitSale(sale, scope) {
     }
     const info = getItemById(Number(id));
     if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
+    if (id === '40017') continue; // Reserved for the seasonal brewing recipe.
     const golden = isGoldenFruitItem(id, info);
     if (golden) {
       if (scope === 'normal' || !info || info.sell_cond) continue;

@@ -2,7 +2,7 @@ const { PlantPhase } = require('../config/config');
 const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay } = require('../utils/utils');
 const { getAutomation } = require('../models/store');
 const { recordOperation } = require('./stats');
-const { getAllLands, fertilize, fertilizeOrganicOnce, NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID } = require('./farm-api');
+const { getAllLands, fertilize, fertilizeBatch, fertilizeOrganicOnce, NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID } = require('./farm-api');
 const { getCurrentPhase } = require('./farm-land-analyzer');
 
 // ─── 常量 ───
@@ -68,27 +68,36 @@ async function fertilizeOrganicLoop(landIds, lands) {
   }).filter(row => row.plant && row.left > 0);
   let successCount = 0;
   while (queue.length) {
-    const { id, plant, left } = queue.shift();
-    let reply;
+    const round = queue.splice(0);
+    let updates, depleted;
     try {
-      reply = await fertilizeOrganicOnce(id);
+      if (round.length === 1) {
+        const reply = await fertilizeOrganicOnce(round[0].id);
+        updates = reply?.land || [];
+        depleted = Object.hasOwn(reply, 'fertilizer') && toNum(reply.fertilizer) <= 0;
+      } else {
+        const receipt = await fertilizeBatch(round.map(row => row.id), ORGANIC_FERTILIZER_ID);
+        updates = receipt.updates;
+        depleted = receipt.remainingSec === 0;
+      }
     } catch { break; }
-    const updated = reply?.land?.filter(land => toNum(land.id) === id);
-    if (updated?.length !== 1) {
-      logWarn('施肥', '有机肥回执未能确认目标地块，暂停本轮施肥', {
-        module: 'farm', event: '常规施肥', result: 'unknown', type: 'organic',
-      });
-      break;
-    }
-    successCount++;
-    if (Object.hasOwn(reply, 'fertilizer') && toNum(reply.fertilizer) <= 0) break;
-    const next = updated[0].plant;
-    const remaining = organicQuota(next);
-    if (left > 1 && remaining > 0 && remaining < left && updated[0].unlocked
-      && toNum(plant.id) > 0 && toNum(next.id) === toNum(plant.id) && toNum(next.season) === toNum(plant.season)) {
-      const phase = getCurrentPhase(next.phases, false, '', next.id);
-      if (phase && ![PlantPhase.UNKNOWN, PlantPhase.MATURE, PlantPhase.DEAD].includes(phase.phase)) {
-        queue.push({ id, plant: next, left: remaining });
+    for (const { id, plant, left } of round) {
+      const updated = updates.filter(land => toNum(land.id) === id);
+      if (updated.length !== 1) {
+        logWarn('施肥', '有机肥回执未能确认该地块，本轮不再重复施肥', {
+          module: 'farm', event: '常规施肥', result: 'unknown', type: 'organic',
+        });
+        continue;
+      }
+      successCount++;
+      const next = updated[0].plant;
+      const remaining = organicQuota(next);
+      if (!depleted && left > 1 && remaining > 0 && remaining < left && updated[0].unlocked
+        && toNum(plant.id) > 0 && toNum(next.id) === toNum(plant.id) && toNum(next.season) === toNum(plant.season)) {
+        const phase = getCurrentPhase(next.phases, false, '', next.id);
+        if (phase && ![PlantPhase.UNKNOWN, PlantPhase.MATURE, PlantPhase.DEAD].includes(phase.phase)) {
+          queue.push({ id, plant: next, left: remaining });
+        }
       }
     }
     if (queue.length) await randomDelay(200, 300);

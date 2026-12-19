@@ -3,7 +3,7 @@
 const policyTools = require('./ranch-policy');
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
-const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
+const AUTOMATION_LABELS = { research: '自动培育闪耀幼崽', displayShine: '自动放置闪耀装扮', harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   exchange: '自动兑换集市商品', addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
   claimMallGift: '自动领取牧场每日礼包',
   feedCan: '自动加速动物', fillCan: '自动补充罐头桶',
@@ -12,6 +12,9 @@ const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', cl
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 const automaticLabel = slot => slot?.cans ? '罐头加速' : slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
 const AUTO_STATUS = {
+  shine_priority: '优先放养已有闪耀幼崽', shine_no_cub: '暂无可放养的闪耀幼崽', shine_full: '等窝舍腾出空位再放养',
+  shine_locked: '牧场 26 级并启用培育所后开放', shine_slots: '装扮位已满或展示数据不可用', shine_no_decor: '暂无匹配的装扮',
+  shine_refresh: '下一轮读取培育次数', shine_quota: '可用次数已用完，等次数刷新', shine_budget: '可用材料或剩余额度不足',
   can_no_target: '指定栏舍和阶段暂无可用此类罐头的动物', can_unavailable: '罐头库存或动物阶段未确认',
   can_limit: '剩余加速额度不足', can_balance: '扣除保留时长后罐头余额不足',
   can_fill_limit: '今日补罐次数已用完', can_inventory: '保留后没有能一次补足缺口的库存罐头',

@@ -137,14 +137,16 @@ require.cache[networkPath] = mockModule(networkPath, {
       const request = types.PlantRequest.decode(payload);
       const item = request.items && request.items[0];
       const seedId = Number(item.seed_id);
-      const landIds = item.land_ids.map(Number);
-      // 先记录真实解码出的种植尝试，再注入失败，断言尝试次数用。
-      state.plantCalls.push({ seedId, landIds: [...landIds] });
-      for (const landId of landIds) {
-        if (state.plantFailLands.has(landId)) {
-          throw new Error(`土地#${landId} 种植失败: fixture plant rejection`);
-        }
+      const landIds = request.items.flatMap(row => row.land_ids.map(Number));
+      // Each decoded footprint consumes exactly one seed.
+      for (const row of request.items) {
+        assert.equal(Number(row.seed_id), seedId);
+        if (request.items.length > 1) assert.equal(row.land_ids.length, 1);
+        state.plantCalls.push({ seedId, landIds: row.land_ids.map(Number) });
       }
+      const firstRejected = landIds.findIndex(id => state.plantFailLands.has(id));
+      if (firstRejected === 0) throw new Error('fixture plant rejection');
+      if (firstRejected > 0) landIds.splice(firstRejected);
       if (state.fourPlot && seedId === TWO_BY_TWO_SEED_ID && landIds.length === 4) {
         state.bag.delete(seedId);
         return { body: types.PlantReply.encode({ land: landIds.map((id, i) => i
@@ -159,7 +161,7 @@ require.cache[networkPath] = mockModule(networkPath, {
       }
       return {
         body: types.PlantReply.encode(types.PlantReply.create({
-          land: landIds.map(id => ({ id, ...(seedId === 20040 && !state.noCropReceipt && { plant: { id: 1020040 } }) })),
+          land: landIds.map(id => ({ id, ...(!state.noCropReceipt && { plant: { id: require('../src/config/gameConfig').getPlantBySeedId(seedId)?.id } }) })),
         })).finish(),
       };
     }
@@ -486,7 +488,7 @@ test('failed listed plant or unknown bag never authorizes a replacement purchase
     else state.bagError = new Error('bag unavailable');
     await service.autoPlantEmptyLands([], [1, 2, 3], fields([6, 6, 1]));
     assert.equal(state.buyCalls.length, 0);
-    assert.deepEqual(planted(), mode === 'reject' ? [[20001, 1]] : []);
+    assert.deepEqual(planted(), mode === 'reject' ? [[20001, 1], [20001, 2]] : []);
   }
 });
 

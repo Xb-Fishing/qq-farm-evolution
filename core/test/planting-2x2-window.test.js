@@ -69,7 +69,15 @@ require.cache[networkPath] = mockModule(networkPath, {
     const { types } = require('../src/utils/proto');
     const request = types.PlantRequest.decode(payload);
     const item = request.items && request.items[0];
-    return plantReplyFor(item.land_ids.map(Number), Number(item.seed_id));
+    if (request.items.length === 1) return plantReplyFor(item.land_ids.map(Number), Number(item.seed_id));
+    const land = [];
+    for (const row of request.items) {
+      const seed = Number(row.seed_id);
+      assert.equal(row.land_ids.length, 1);
+      await plantReplyFor(row.land_ids.map(Number), seed);
+      land.push({ id: Number(row.land_ids[0]), plant: { id: require('../src/config/gameConfig').getPlantBySeedId(seed).id } });
+    }
+    return { body: types.PlantReply.encode({ land }).finish() };
   },
   getUserState: () => ({ accountId: 'fixture-account', level: 200, gold: 1_000_000 }),
   getWsErrorState: () => null,

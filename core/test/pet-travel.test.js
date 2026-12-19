@@ -45,7 +45,7 @@ function setup(t) {
       f.beforeTravelRead?.();
       return { data: structuredClone(f.data) };
     }
-    if (method === 'GetDogInfo') return { current: f.guard, dogs: [{ id: 90001 }] };
+    if (method === 'GetDogInfo') return f.guardInfo?.() || { current: f.guard, dogs: [{ id: 90001 }] };
     if (method === 'GetDiaries' && f.diaryError) throw f.diaryError;
     if (method === 'GetDiaries') return { entries: [{ title: '沿江散步', place: '成都', companion_uid: '12345678',
       companion: '同游', rewards: [{ id: 1103, count: '21' }] }] };
@@ -56,6 +56,10 @@ function setup(t) {
     f.writes.push([method, input]);
     if (f.rejected) throw f.rejected;
     if (f.response) return f.response(method, input);
+    if (method === 'DeployDog') {
+      f.guard = input.dog;
+      return { dog: f.guard };
+    }
     if (method === 'PlaceItem') {
       f.data.trip.roster.push({ dog: input.dog, state: 2 });
       f.data.luggage = input;
@@ -709,4 +713,68 @@ test('a missing free starter receipt never causes a paid fallback and can recove
   assert.equal(current.travel.canInitial, false);
   assert.deepEqual(f.writes.map(row => row[0]), ['ClaimInitialItem', 'ClaimInitialItem']);
   assert.equal(current.spent, 0);
+});
+
+function rotation(t) {
+  const f = setup(t);
+  f.seconds = 1800;
+  f.guardInfo = () => ({ current: f.guard, capacity: 7200, protection: f.seconds,
+    dogs: f.data.trip.owned.map(row => ({ id: row.dog, owned: row.dog === f.unowned ? 0 : 1 })) });
+  return f;
+}
+test('换岗后先核对保护与新守卫，再让原守卫出发，一轮只换一次', async t => {
+  const f = rotation(t);
+  await f.configure({ autoDepart: true, rotateGuard: true, dogPriority: [90001] });
+  const first = await f.api.tick(() => true);
+  assert.equal(first.travel.guard.current, 90002);
+  assert.deepEqual(f.writes, [['DeployDog', { dog: 90002 }]]);
+  f.api = f.make();
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['DeployDog', 90002], ['PlaceItem', 90001]]);
+  assert.equal(f.guard, 90002);
+});
+test('休息、未拥有、原守卫和状态不全的宠物均不能手动换岗', async t => {
+  const f = rotation(t);
+  for (const dogId of [90001, 90003]) await assert.rejects(f.act({ action: 'guard', dogId }));
+  f.unowned = 90002;
+  await assert.rejects(f.act({ action: 'guard', dogId: 90002 }));
+  f.guardInfo = undefined;
+  await assert.rejects(f.act({ action: 'guard', dogId: 90002 }));
+  assert.deepEqual(f.writes, []);
+});
+test('换岗回执丢失跨重启只读对账，不会重复操作或在未确认时出发', async t => {
+  const f = rotation(t);
+  await f.configure({ rotateGuard: true, autoDepart: true, dogPriority: [90001] });
+  f.response = () => { throw new Error('lost'); };
+  const result = await f.api.tick(() => true);
+  assert.equal(result.travel.canStart, false);
+  f.api = f.make();
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 1);
+  f.guard = 90002;
+  f.response = null;
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 1);
+  await f.api.tick(() => true);
+  assert.equal(f.writes.at(-1)[0], 'PlaceItem');
+});
+test('保护异常缩短时取消轮换，实际守卫以回读为准，不撤岗', async t => {
+  const f = rotation(t);
+  await f.configure({ rotateGuard: true });
+  f.response = () => { f.guard = 90002; f.seconds = 0; return { dog: 90002 }; };
+  const result = await f.act({ action: 'guard', dogId: 90002 });
+  assert.equal(result.policy.rotateGuard, false);
+  assert.match(result.message, /保护时长/);
+  assert.equal(result.travel.guard.current, 90002);
+  assert.equal(f.writes.length, 1);
+});
+test('保护回执按正确协议编解码，部署仅发送目标宠物编号', async () => {
+  const { rpc, type } = require('../src/services/shop-travel-rpc');
+  const response = await rpc('DeployDog', { dog: 90002 }, async (service, method, bytes) => {
+    assert.equal(service, 'gamepb.dogpb.DogService');
+    assert.equal(method, 'DeployDog');
+    assert.deepEqual([...bytes], [8, 146, 191, 5]);
+    return { body: type('GuardAssignment').encode({ dog: 90002 }).finish() };
+  });
+  assert.equal(response.dog, '90002');
 });

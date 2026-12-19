@@ -64,7 +64,13 @@ function registerAdminFarmOperationRoutes({
     if (!accountId) return;
 
     try {
-      const landId = requireLandId(req, res);
+      const targets = req.body?.targets;
+      const batch = targets !== undefined;
+      if (batch && (req.body.landId !== undefined || !require('../services/farm-batch').validTargets(targets))) {
+        res.status(400).json({ ok: false, error: "批量施肥目标无效" });
+        return;
+      }
+      const landId = batch ? targets : requireLandId(req, res);
       if (!landId) return;
 
       const fertilizerType = req.body?.fertilizerType === undefined ? 'organic' : req.body.fertilizerType;

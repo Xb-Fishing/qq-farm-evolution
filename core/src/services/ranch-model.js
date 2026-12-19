@@ -1,5 +1,6 @@
 'use strict';
 const market = require('./ranch-market');
+const shine = require('./ranch-shine');
 
 const manual = require('../gameConfig/RanchManual.json');
 function freezeFacts(value) {
@@ -19,7 +20,7 @@ const cubs = new Map(manual.animals.map(row => [String(row.cub_item_id), row]));
 // Giant cubs are selectable inventory, never a substitute SKU for a normal purchase.
 const giantCubs = new Map(manual.animals.filter(row => row.giant_cub_item_id)
     .map(row => [String(row.giant_cub_item_id), row]));
-const cubAnimal = id => cubs.get(String(id)) || giantCubs.get(String(id));
+const cubAnimal = id => cubs.get(String(id)) || giantCubs.get(String(id)) || animals.get(shine.byCub(id)?.animalId);
 const giantCub = id => giantCubs.has(String(id));
 const goods = new Map(manual.goods.map(row => [String(row.id), row]));
 const facilities = new Map(manual.facilities.map(row => [String(row.facility_id), row]));
@@ -114,6 +115,8 @@ function itemDto(item) {
     const id = positiveId(item.id, '物品');
     const config = require('../config/gameConfig');
     const numericId = Number(id);
+    const special = shine.byCub(id);
+    if (special) return { id, count: decimal(item.count, '物品数量'), name: '闪耀' + special.name + '幼崽' };
     const fallback = Number.isSafeInteger(numericId) ? config.getItemById(numericId) : null;
     const image = Number.isSafeInteger(numericId) ? config.getItemImageById(numericId) : '';
     return { id, count: decimal(item.count, '物品数量'), name: items.get(id)?.name || fallback?.name || `物品${id}`, ...(image ? { image } : {}) };
@@ -301,9 +304,10 @@ function normalizeState(raw, nowMs = Date.now()) {
     });
     const physicalItems = new Set(raw.bag.physical_items);
     const inventory = entries.map(item => ({ ...itemDto(item), uid: signedMetadata(item.uid ?? 0, '物品实例标识'), locked: item.is_locked === true || item.locked === true,
-        type: giantCub(item.id) ? 105 : items.get(String(item.id))?.type || 0,
+        type: giantCub(item.id) || shine.byCub(item.id) ? 105 : items.get(String(item.id))?.type || 0,
         animalId: cubAnimal(item.id) ? String(cubAnimal(item.id).id) : null,
         ...(giantCub(item.id) && { giantCub: true }),
+        ...(shine.byCub(item.id) && { shineCub: true }),
         husbandryType: cubAnimal(item.id) ? (cubAnimal(item.id).husbandry_type === '窝' ? 1 : 2) : null,
         sellPrices: (item.show?.sells || []).map(itemDto), canSell: physicalItems.has(item) && salePrices(item).length > 0,
         product: item.item_detail?.ranch_product || null }));
@@ -316,6 +320,7 @@ function normalizeState(raw, nowMs = Date.now()) {
             const wallet = balance(raw.bag, id, raw.market ? nowMs : undefined);
             return { ...itemDto({ id, count: wallet.total }), ...wallet };
         }),
+        ...(raw.shineView && { shine: shine.summarize(raw, level?.level, nowMs, balance) }),
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
         shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
@@ -361,11 +366,13 @@ function selectedFacility(rows, instanceId) {
 
 function planAction(action, input = {}, raw, nowMs = Date.now()) {
     const state = normalizeState(raw, nowMs);
-    const labels = { exchange: '兑换牧场集市商品', buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
+    const labels = { research: '培育闪耀幼崽', displayShine: '放置闪耀装扮', exchange: '兑换牧场集市商品', buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
         claimTasks: '领取牧场任务', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
     if (!labels[action]) fail('INVALID_ARGUMENT', '不支持的牧场操作');
     const plan = { action, label: labels[action], route: action, payload: {}, costItems: [], expectedRewards: [], marker: null, count: 1 };
-    if (action === 'exchange') {
+    if (action === 'research' || action === 'displayShine') {
+        shine.prepare(plan, input, state, itemDto, fail);
+    } else if (action === 'exchange') {
         Object.assign(plan, market.planExchange(state, input, itemDto, fail));
     } else if (action === 'claimMallGift') {
         if (Object.keys(input).length) fail('INVALID_ARGUMENT', '每日礼包无需指定商品或数量');
@@ -391,8 +398,10 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
         if (!config || !ranch || ranch.husbandryType !== (config.husbandry_type === '窝' ? 1 : 2)) fail('RANCH_ANIMAL_MISMATCH', '幼崽与栏舍不匹配');
         if (!Number.isInteger(ranch.capacity) || !Number.isInteger(ranch.count) || ranch.count < 0 || count > ranch.capacity - ranch.count) fail('RANCH_FULL', '栏舍容量不足');
         if (giantCub(itemId)) plan.label = '放养巨大幼崽';
+        if (shine.byCub(itemId)) plan.label = '放养闪耀' + config.name + '幼崽';
         plan.payload = { items: Array.from({ length: count }, () => ({ ranch_inst_id: id, animal_id: String(config.id),
-            ...(giantCub(itemId) && { giant_cub_item_id: itemId }) })) };
+            ...(giantCub(itemId) && { giant_cub_item_id: itemId }),
+            ...(shine.byCub(itemId) && { shine_cub_item_id: itemId }) })) };
         plan.costItems = [itemDto({ id: itemId, count })]; plan.count = count;
         plan.marker = { ranchId: id, animalId: String(config.id), capacity: ranch.capacity, occupied: ranch.count };
     } else if (action === 'addGrass') {

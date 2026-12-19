@@ -1,0 +1,130 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ranch-shine-'));
+process.env.FARM_DATA_DIR = dir;
+test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const codec = require('../src/services/ranch-codec');
+const model = require('../src/services/ranch-model');
+const policy = require('../src/services/ranch-policy');
+const { createRanchService } = require('../src/services/ranch-service');
+const now = 1797724800000;
+const uid = '9007199254741031';
+let serial = 0;
+function setup() {
+  const f = { clock: now, used: 0, paid: 0, slot: 0, bag: { 1007: 9000, 1008: 3000, 1002: 50, 1102: 385600, 67002: 0 }, writes: [], animals: [] };
+  const quota = () => ({ pine_used: f.used, pine_max: 3, coupon_used: f.paid, coupon_max: 3, coupon_price: 30, reset_at: String(now + 86400000) });
+  const display = () => ({ kind: 1, pieces: [{ slot: f.slot, uid, item: '2060002', box: { items: [{ id: '2060002', detail: {
+    animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 2, score: 80, tier: 2 } } }],
+  } }] } }] });
+  const socket = {};
+  const network = {
+    getWs: () => socket, isConnected: () => true, getUserState: () => ({ gid: 42 }),
+    getRanchSceneState: () => ({}),
+    withRanchScene: fn => fn({ assertCurrent() {} }),
+    async sendMsgAsync(service, method, body) {
+      const route = Object.values(codec.ROUTES).find(r => r.method === method && r.service === service);
+      const input = codec.decode(route.request, body);
+      if (route.writing) f.writes.push({ method, input });
+      let result;
+      if (method === 'AllCells') result = { grid_width: 6, grid_height: 6, facilities: [
+        { instance_id: '11', facility_id: 6001002, module_type: 6, state: 1, level: 2, capacity: 4,
+          ranch: { ranch_inst_id: '11', capacity: 4, animal_count: f.animals.length, husbandry_type: 1, animals: f.animals } },
+        { instance_id: '20', facility_id: 8001001, module_type: 10, state: f.closed ? 0 : 1 },
+      ] };
+      else if (method === 'GetBag') result = { global_scene_id: 2,
+        physical_items: [{ id: '67002', count: String(f.bag[67002]) }],
+        virtual_items: Object.entries(f.bag).filter(([id]) => id !== '67002').map(([id, amount]) => ({ id, count: String(amount) })) };
+      else if (method === 'GetLabInfo') result = { quotas: [quota()] };
+      else if (method === 'GetRanchDecorPanel') result = { exhibits: [display()] };
+      else if (method === 'ResearchAnimal') {
+        if (f.used < 3) { f.used++; f.bag[1008] -= 1000; } else { f.paid++; f.bag[1002] -= 30; }
+        f.bag[1007] -= f.badCost ? 1081 : 1080;
+        f.bag[67002]++;
+        result = { quota: quota(), obtained: [{ id: '67002', count: '1' }] };
+      } else if (method === 'PlaceAnimal') {
+        f.bag[67002]--;
+        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', mutation: { mutation_type: 2 } });
+        result = { op_results: [{ kind: 1, target_id: '7', facility_inst_id: '11' }] };
+      } else if (method === 'PlaceDecor') {
+        f.slot = 1;
+        result = { exhibits: [display()] };
+      } else throw Error(method);
+      return { body: codec.encode(route.reply, result) };
+    },
+  };
+  const file = path.join(dir, String(++serial) + '.json');
+  f.make = () => createRanchService({ network, file: () => file, now: () => f.clock, quoteNow: () => f.clock, canAutomate: () => true });
+  f.api = f.make();
+  return f;
+}
+const result = r => { assert.equal(r.ok, true, JSON.stringify(r)); return r.data; };
+const duck = { source: '1008', animalId: '60002' };
+
+test('培育、放养、展示使用独立回执，保留 64 位装扮实例', async () => {
+  const f = setup();
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.remaining.pine, 3);
+  assert.deepEqual(state.shine.animals.map(x => x.tickets), [1080, 2712, 4068, 5640]);
+  assert.equal(state.shine.display.available[0].uid, uid);
+  for (const [action, input] of [['research', duck], ['place', { ranchId: '11', itemId: '67002', count: 1 }], ['displayShine', { uid }]]) {
+    const quote = result(await f.api.prepare(action, input));
+    const receipt = result(await f.api.execute(quote.id));
+    assert.equal(receipt.outcome, 'confirmed', JSON.stringify(receipt));
+    assert.equal(result(await f.api.execute(quote.id)).replayed, true);
+  }
+  assert.deepEqual(f.writes.map(x => x.method), ['ResearchAnimal', 'PlaceAnimal', 'PlaceDecor']);
+  assert.equal(f.writes[1].input.items[0].shine_cub_item_id, '67002');
+  assert.equal(f.writes[2].input.uid, uid);
+  assert.equal(f.bag[1002], 50);
+  assert.equal(result(await f.api.getState('shine')).shine.display.used, 1);
+});
+
+test('剩余松果次数、额度与点券授权在报价和写入前独立复核', async () => {
+  const f = setup();
+  const quote = result(await f.api.prepare('research', duck));
+  f.used = 3;
+  assert.notEqual((await f.api.execute(quote.id)).data?.outcome, 'confirmed');
+  assert.equal((await f.api.prepare('research', { ...duck, source: '1002' })).ok, false);
+  assert.equal(f.writes.length, 0);
+  const offer = result(await f.api.prepare('research', { ...duck, source: '1002', allowCoupons: true }));
+  assert.equal(result(await f.api.execute(offer.id)).outcome, 'confirmed');
+  assert.equal(f.bag[1002], 20);
+  f.closed = true;
+  assert.equal(result(await f.api.getState('shine')).shine.unlocked, false);
+});
+
+test('错误扣款不会被当作培育成功，跨重启相同订单不重发', async () => {
+  const f = setup();
+  f.badCost = true;
+  const quote = result(await f.api.prepare('research', duck));
+  assert.equal(result(await f.api.execute(quote.id)).outcome, 'unknown');
+  assert.equal(result(await f.make().execute(quote.id)).replayed, true);
+  assert.equal(f.writes.length, 1);
+});
+
+test('培育策略先补缺再比价格，额度、保留量、满栏、装扮偏好独立生效', async () => {
+  const f = setup();
+  const p = policy.normalizePolicy({ enabled: true, shineResearch: true, shineRaise: true, shineDisplay: true });
+  const inspect = (state, key, usage = {}) => policy.inspectAction(p, state, policy.SLOTS.findIndex(s => s.key === key), usage).selected;
+  const state = result(await f.api.getState('shine'));
+  assert.equal(inspect(state, 'shineResearch').input.animalId, '60002');
+  assert.equal(inspect(state, 'shineResearch', { 'research:1008': 1000 }), undefined);
+  state.cubs.push({ id: '67002', shineCub: true, husbandryType: 1, count: '1' });
+  assert.equal(inspect(state, 'shineResearch').input.animalId, '60003');
+  p.shineTicketReserve = 8500;
+  assert.equal(inspect(state, 'shineResearch'), undefined);
+  assert.equal(inspect(state, 'shineRaise').input.itemId, '67002');
+  state.facilities[0].ranch.count = 4;
+  assert.equal(inspect(state, 'shineRaise'), undefined);
+  assert.equal(inspect(state, 'shineDisplay').input.uid, uid);
+  p.shineColor = 1;
+  assert.equal(inspect(state, 'shineDisplay'), undefined);
+  f.used = 3;
+  p.shineTicketReserve = 0;
+  assert.equal(inspect(result(await f.api.getState('shine')), 'shineResearch'), undefined);
+});

@@ -33,6 +33,7 @@ function registerAdminGameUpdateRoutes(context) {
     ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
     // 琼酿换万金（黑布林）活动 2026-12-18 新一期
     ['get', '/api/activity/qingmei', 'getQingmeiActivity'],
+    ['post', '/api/activity/qingmei/policy', 'setQingmeiPolicy'],
     ['post', '/api/activity/qingmei/daily-seed/claim', 'claimQingmeiDailySeed'],
     ['post', '/api/activity/qingmei/brew/start', 'startQingmeiBrew'],
     ['post', '/api/activity/qingmei/brew/continue', 'continueQingmeiBrew'],

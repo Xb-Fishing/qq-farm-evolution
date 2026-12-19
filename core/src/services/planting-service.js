@@ -615,6 +615,34 @@ async function plantSeeds(seedId, landIds, options = {}) {
   else if (options.bluePlots?.size)
     ids.sort((a, b) => Number(options.bluePlots.has(b)) - Number(options.bluePlots.has(a)));
   const remainingLandIds = new Set(ids);
+  // One PlantItem describes one footprint. Adjacent independent crops
+  // must never be encoded as the four cells of a single giant crop.
+  if (options.batch && remainingLandIds.size > 1 && maxPlantCount > 1
+    && getPlantSizeBySeedId(seedId) === 1) {
+    const expected = options.expectedPlant || Number(getPlantBySeedId(seedId)?.id);
+    const selected = [...remainingLandIds].filter(id => Number.isSafeInteger(id) && id > 0).slice(0, maxPlantCount);
+    if (!expected || !selected.length || (options.canPlant && !options.canPlant()))
+      return { planted, plantedLandIds, occupiedLandIds: [] };
+    const items = selected.map(id => ({ seed_id: toLong(seedId), land_ids: [toLong(id)] }));
+    try {
+      const payload = types.PlantRequest.encode({ items }).finish();
+      const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Plant', payload);
+      const reply = types.PlantReply.decode(body);
+      for (const id of selected) {
+        const rows = reply.land.filter(land => toNum(land.id) === id);
+        const land = rows[0];
+        if (rows.length !== 1 || toNum(land.plant?.id) !== expected
+          || toNum(land.land_size) > 1 || land.slave_land_ids?.length
+          || (toNum(land.master_land_id) && toNum(land.master_land_id) !== id)) continue;
+        plantedLandIds.push(id);
+      }
+    } catch {
+      logWarn('种植', '批量播种未收到完整回执，本轮不再重复播种');
+    }
+    if (plantedLandIds.length !== selected.length)
+      logWarn('种植', '批量播种仅确认 ' + plantedLandIds.length + '/' + selected.length + ' 个地块，下次读取土地后重新判断');
+    return { planted: plantedLandIds.length, plantedLandIds, occupiedLandIds: [...plantedLandIds] };
+  }
 
   for (const landId of ids) {
     if (!landId || !remainingLandIds.has(landId)) continue;
@@ -758,7 +786,7 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
     if (maxCount <= 0) continue;
 
     const plantOptions = {
-      maxPlantCount: maxCount, stopOnError: true,
+      maxPlantCount: maxCount, stopOnError: true, batch: options.batch === true,
       landRanks: restricted && isListed ? ranks : undefined,
       bluePlots: !restricted && isListed ? bluePlots : undefined,
     };
@@ -1180,7 +1208,7 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = [], option
       logWarn('种植', '牧草储备暂未确认，本轮暂停自种牧草', { module: 'farm', event: '牧草联动', result: 'deferred' });
     }
   }
-  let ordinary = { foraging };
+  let ordinary = { foraging, batch: true };
   if (restricted) {
     const priority = getBagSeedPriority(accountId);
     for (const id of priority) excludedSeeds.add(Number(id));
@@ -1189,7 +1217,7 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = [], option
     try {
       const bagSeeds = await getBagSeeds();
       if (!Array.isArray(bagSeeds)) throw new Error('背包种子列表未确认');
-      ordinary = { rule, priority, bagSeeds, phase: 'other', foraging };
+      ordinary = { rule, priority, bagSeeds, phase: 'other', foraging, batch: true };
       batch = await plantFromBagSeeds(normalEmptyLands, accountId, lands, { ...ordinary, phase: 'listed' });
     } catch (error) {
       logWarn('种植', `限定土地的种子库存未确认，暂停本轮补种: ${error.message}`, {
@@ -1223,6 +1251,38 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = [], option
       logWarn('种植', `牧草联动本轮暂停，保留待核对库存。\n${error.message}`, {
         module: 'farm', event: '牧草联动', result: 'unconfirmed',
       });
+      return result;
+    }
+  }
+
+  // Keep giant reservations, restricted tiers and forage ahead of the event.
+  // Only the automatic field pass may claim otherwise unused single plots.
+  if ((options.automatic || options.ownQuietPriority) && normalEmptyLands.length) {
+    try {
+      const plum = require('./qingmei-activity').plantingDecision();
+      if (plum && !getBagSeedSkip(accountId).map(Number).includes(plum.seed)
+        && !(restricted && ordinary.priority.map(Number).includes(plum.seed))) {
+        ordinary.bagSeeds ??= await getBagSeeds();
+        const stock = ordinary.bagSeeds.find(row => Number(row.seedId) === plum.seed && Number(row.plantSize) === 1);
+        ordinary.bagSeeds = ordinary.bagSeeds.filter(row => Number(row.seedId) !== plum.seed);
+        excludedSeeds.add(plum.seed);
+        if (stock && Number.isSafeInteger(Number(stock.count)) && Number(stock.count) > 0 && plum.ready()) {
+          const requested = Math.min(normalEmptyLands.length, Number(stock.count));
+          const batch = await plantSeeds(plum.seed, normalEmptyLands, { maxPlantCount: requested,
+            expectedPlant: plum.expectedPlant, batch: true, canPlant: plum.ready, stopOnError: true });
+          result.plantedLands.push(...batch.plantedLandIds);
+          result.plantedCount += batch.planted;
+          result.occupiedCount += batch.occupiedLandIds.length;
+          normalEmptyLands = normalEmptyLands.filter(id => !batch.occupiedLandIds.includes(id));
+          if (batch.planted) {
+            log('种植', '已播种黑布林 ' + batch.planted + ' 株', { module: 'farm', event: '种植种子', result: 'ok', count: batch.planted });
+            if (!options.ownQuietPriority) await runFertilizerByConfig(batch.plantedLandIds);
+          }
+          if (batch.planted !== requested || !normalEmptyLands.length) return result;
+        }
+      }
+    } catch {
+      logWarn('种植', '本次未能核对活动种子，暂停补种以免重复消耗');
       return result;
     }
   }
@@ -1493,7 +1553,7 @@ async function plantFromShop(landIds, userState, overrideStrategy, accountId = g
   let plantedLands = [];
   try {
     const { planted, plantedLandIds, occupiedLandIds } =
-      await plantSeeds(finalSeedId, landIds, { maxPlantCount });
+      await plantSeeds(finalSeedId, landIds, { maxPlantCount, batch: true });
     const occupiedCount = occupiedLandIds.length > 0 ? occupiedLandIds.length : planted;
     if (planted > 0) {
       if (plantSize > 1) {
@@ -1502,7 +1562,7 @@ async function plantFromShop(landIds, userState, overrideStrategy, accountId = g
           seedId: finalSeedId, count: planted, occupiedCount
         });
       } else {
-        log('种植', `已在 ${planted} 块地种植 (${landIds.slice(0, planted).join(',')})`, {
+        log('种植', `已在 ${planted} 块地种植 (${plantedLandIds.join(',')})`, {
           module: 'farm', event: '种植种子', result: 'ok',
           seedId: finalSeedId, count: planted
         });

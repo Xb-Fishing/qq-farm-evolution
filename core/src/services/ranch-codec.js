@@ -5,6 +5,7 @@ const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
 const market = require('./ranch-market');
+const shine = require('./ranch-shine');
 
 // A separate protobuf root keeps scene 2 wire definitions separate from the farm codec.
 // Proto3 scalar defaults are explicit: absent booleans decode as false, int64
@@ -121,6 +122,7 @@ message PlaceAnimalItem {
     int64 ranch_inst_id = 1;
     int64 animal_id = 2;
     int64 giant_cub_item_id = 3;
+    int64 shine_cub_item_id = 4;
 }
 message PlaceAnimalRequest {
     repeated PlaceAnimalItem items = 1;
@@ -524,6 +526,7 @@ message BatchClaimTaskRewardReply {
 ${social.SCHEMA}
 ${handbook.SCHEMA}
 ${market.SCHEMA}
+${shine.SCHEMA}
 ${cans.SCHEMA}`;
 const root = protobuf.parse(schema, { keepCase: true }).root;
 root.resolveAll();
@@ -533,6 +536,7 @@ const ROUTES = Object.freeze({
     ...handbook.ROUTES,
     ...cans.ROUTES,
     ...market.ROUTES,
+    ...shine.ROUTES,
     "enterFriend": { service: 'gamepb.visitpb.VisitService', method: 'EnterHomestead', request: 'EnterHomesteadRequest', reply: 'EnterHomesteadReply', writing: false },
     "leaveFriend": { service: 'gamepb.visitpb.VisitService', method: 'LeaveHomestead', request: 'LeaveHomesteadRequest', reply: 'LeaveHomesteadReply', writing: false },
     "friendDetail": { service: 'gamepb.animalpb.AnimalService', method: 'GetRanchDetail', request: 'GetRanchDetailRequest', reply: 'GetRanchDetailReply', writing: false },

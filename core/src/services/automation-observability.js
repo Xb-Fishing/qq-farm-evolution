@@ -30,6 +30,8 @@ const ACTIVITY_ACTIONS = {
   ...require('./pet-travel-events').labels,
   dog_feed: '守卫犬：投喂狗粮',
   solar_claim: '节日签到：领取奖励', solar_answer: '节日答题：答对并领取奖励', solar_season: '季度图鉴：领取奖励',
+  plum_seed: '琼酿换万金：领取黑布林种子', plum_start: '琼酿换万金：投入黑布林',
+  plum_quote: '琼酿换万金：获得报价', plum_sale: '琼酿换万金：分享出售',
   qingmei_seed: '青梅活动：领取种子', qingmei_wine: '青梅活动：售出青梅酿',
   season_passport: '荷风游记：领取奖励', solar_terms: '节令小札：领取奖励', star_record: '观星礼录：领取奖励',
 };

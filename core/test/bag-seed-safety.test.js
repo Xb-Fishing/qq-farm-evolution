@@ -53,14 +53,14 @@ test('bag seed safety through real DTO, planting entry points and Plant codec', 
         assert.equal(service, 'gamepb.plantpb.PlantService');
         assert.equal(method, 'Plant');
         const request = types.PlantRequest.decode(payload);
-        assert.equal(request.items.length, 1);
         const item = request.items[0];
-        const call = { seedId: Number(item.seed_id), landIds: item.land_ids.map(Number) };
+        assert.ok(request.items.every(row => Number(row.seed_id) === Number(item.seed_id) && row.land_ids.length === 1));
+        const call = { seedId: Number(item.seed_id), landIds: request.items.flatMap(row => row.land_ids.map(Number)) };
         state.calls.push(call); // The attempt has already crossed the transport boundary.
         if (state.calls.length === state.failAt) throw new Error(state.error);
         if (state.calls.length === state.malformedAt) return { body: Buffer.from([0x0A, 0xFF]) };
         return { body: types.PlantReply.encode(types.PlantReply.create({
-          land: call.landIds.map(id => ({ id })),
+          land: call.landIds.map(id => ({ id, plant: { id: config.getPlantBySeedId(call.seedId).id } })),
         })).finish() };
       },
     });
@@ -84,6 +84,14 @@ test('bag seed safety through real DTO, planting entry points and Plant codec', 
     const autoPlant = () => planting.autoPlantEmptyLands([], [1, 2, 3],
       [1, 2, 3].map(id => ({ id, unlocked: true })));
 
+    await t.test('independent single crops share a single Plant dispatch and one receipt per footprint', async () => {
+      reset(twoSeeds());
+      const result = await autoPlant();
+      assert.equal(state.calls.length, 1);
+      assert.deepEqual([...state.calls[0].landIds].sort(), [1, 2, 3]);
+      assert.equal(result.plantedCount, 3);
+      assert.equal(state.shopCalls, 0);
+    });
     await t.test('first sent request loses its reply: no next land, seed or shop fallback', async () => {
       reset(twoSeeds(), 1);
       const result = await autoPlant();

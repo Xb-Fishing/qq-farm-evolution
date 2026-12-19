@@ -4,6 +4,7 @@ import api, { getPanelReadDeferral } from '@/api'
 import { useAccountStore } from '@/stores/account'
 
 export interface Land {
+  batchFertilize?: boolean
   id: number
   plantName?: string
   phaseName?: string

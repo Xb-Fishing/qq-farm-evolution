@@ -38,6 +38,13 @@ export const menuRoutes: MenuItem[] = [
     component: () => import('@/views/Friends.vue'),
   },
   {
+    path: 'pets',
+    name: 'pets',
+    label: '宠物',
+    icon: 'i-fas-paw',
+    component: () => import('@/views/Pets.vue'),
+  },
+  {
     path: 'activity',
     name: 'activity',
     label: '活动',

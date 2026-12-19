@@ -160,7 +160,8 @@ function snapshot(data, now, guard) {
     const code = Number(trip.roster.find(row => Number(row.dog) === id)?.state ?? 0);
     const state = id === guard ? 'guard' : code === 2 || code === 1 ? 'away' : code === 3 || code === 4 || rest > now ? 'rest'
       : guard == null || code !== 0 ? 'unknown' : 'idle';
-    return { id, name: dogName(id), skill: breeds[id]?.[1] || '', state, rest };
+    return { id, name: dogName(id), skill: breeds[id]?.[1] || '', state, rest,
+      ...(id === guard && { canLeave: !code && rest <= now && id !== travelingId }) };
   });
   if (new Set(dogs.map(d => d.id)).size !== dogs.length) throw new Error('游历宠物名单异常');
   const stock = id => countInventory(data.inventory, id, now);

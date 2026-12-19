@@ -533,11 +533,11 @@ onUnmounted(() => {
           {{ fertilizerMessage }}
         </p>
         <template v-if="fertilizerProgress">
-          <p>{{ fertilizerProgress.fertilizerType === 'normal' ? '普通肥' : '有机肥' }}：已确认请求 {{ fertilizerProgress.confirmed }} / {{ fertilizerProgress.total }} 次。{{ fertilizerProgress.reason }}</p>
+          <p>{{ fertilizerProgress.fertilizerType === 'normal' ? '普通肥' : '有机肥' }}：{{ fertilizerProgress.batch ? '已确认' : '已确认请求' }} {{ fertilizerProgress.confirmed }} / {{ fertilizerProgress.total }} {{ fertilizerProgress.batch ? '个主地块' : '次' }}。{{ fertilizerProgress.reason }}</p>
           <p v-if="fertilizerProgress.refreshError">
             {{ fertilizerProgress.refreshError }}
           </p>
-          <BaseButton v-if="fertilizerActive" class="min-h-11" variant="secondary" @click="manualFertilize.stop(currentAccountId)">
+          <BaseButton v-if="fertilizerActive && !fertilizerProgress.batch" class="min-h-11" variant="secondary" @click="manualFertilize.stop(currentAccountId)">
             停止后续地块
           </BaseButton>
         </template>
@@ -648,7 +648,9 @@ onUnmounted(() => {
     <ConfirmModal
       :show="!!fertilizerPlan"
       :title="`确认一键施肥（${fertilizerPlan?.fertilizerType === 'normal' ? '普通' : '有机'}）`"
-      :message="`使用${fertilizerPlan?.fertilizerType === 'normal' ? '普通肥' : '有机肥'}，对 ${fertilizerPlan?.targets.length || 0} 个生长主地块每块调用一次，最多 ${fertilizerPlan?.targets.length || 0} 次。实际消耗及成熟变化以游戏结果为准。可停止后续地块；已派发请求需等待结果，不自动重试。`"
+      :message="fertilizerPlan?.batch
+        ? '一次提交 ' + fertilizerPlan.targets.length + ' 个生长主地块。按回执核算用量，部分成功或超时都不会自动重试。'
+        : `使用${fertilizerPlan?.fertilizerType === 'normal' ? '普通肥' : '有机肥'}，对 ${fertilizerPlan?.targets.length || 0} 个生长主地块每块调用一次，最多 ${fertilizerPlan?.targets.length || 0} 次。实际消耗及成熟变化以游戏结果为准。可停止后续地块；已派发请求需等待结果，不自动重试。`"
       @confirm="executeFertilizer"
       @close="cancelFertilizer"
       @cancel="cancelFertilizer"

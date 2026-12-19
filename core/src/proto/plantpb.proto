@@ -248,6 +248,20 @@ message FertilizeRequest {
     int64 fertilizer_id = 2;
 }
 
+message FertilizeDrop {
+    int64 land_id = 1;
+    repeated corepb.Item rewards = 2;
+    repeated corepb.Item costs = 3;
+}
+
+message FertilizeBatchReply {
+    repeated LandInfo land = 1;
+    repeated OperationLimit operation_limits = 2;
+    corepb.Item fertilizer = 3;
+    repeated FertilizeDrop land_op_drops = 4;
+}
+
+// Legacy servers encoded field 3 as a scalar.
 message FertilizeReply {
     repeated LandInfo land = 1;
     repeated OperationLimit operation_limits = 2;

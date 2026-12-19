@@ -45,9 +45,11 @@ async function simulate(t, mode, lands, reply = id => ({ land: [grow(id, 0)] }))
   t.mock.method(require('../src/utils/network'), 'sendMsgAsync', async (_service, method, bytes) => {
     if (method !== 'Fertilize' || sent.length >= 10) throw new Error('unexpected operation');
     const request = proto.types.FertilizeRequest.decode(bytes);
-    const id = Number(request.land_ids[0]);
-    sent.push(id);
-    return { body: proto.types.FertilizeReply.encode(reply(id, sent)).finish() };
+    const batch = request.land_ids.map(Number);
+    sent.push(...batch);
+    const responses = batch.map(id => reply(id, sent));
+    const land = responses.flatMap(item => item.land || []);
+    return { body: proto.types.FertilizeReply.encode({ ...responses.at(-1), land }).finish() };
   });
   const utils = require('../src/utils/utils');
   t.mock.method(utils, 'randomDelay', async () => {});
@@ -105,8 +107,8 @@ test('快成熟普通肥不依赖有机肥余量，复用同一次地块读取',
 
 test('有机肥总余额用尽后停止当前批次，即使还有其他地块', async t => {
   const h = await simulate(t, 'smart_only', [grow(1, 5), grow(2, 3)],
-    id => ({ land: [grow(id, 4)], fertilizer: 0 }));
-  await h.run([]);
-  assert.deepEqual(h.sent, [1]);
+    id => ({ land: id === 1 ? [grow(id, 4)] : [], fertilizer: 0 }));
+  assert.deepEqual(await h.run([]), { normal: 0, organic: 1 });
+  assert.deepEqual(h.sent, [1, 2]);
   assert.equal(h.reads(), 1);
 });

@@ -520,7 +520,7 @@ async function getLandsDetail({ reportDeferral = false } = {}) {
       const qixiDew = getQixiDewStatus(plant);
 
       details.push({
-        id: landId, unlocked: true, status,
+        id: landId, unlocked: true, status, batchFertilize: true,
         plantName: displayName, plantId, displayPlantId, seedId, seedImage, plantImage,
         phase, imagePhase: toNum(currentPhase.image_phase), phaseName, currentSeason, totalSeason,
         matureInSec, matureAtSec: matureTime, totalGrowTime, phaseStartTime, phaseEndTime,

@@ -5,8 +5,8 @@ import api from '@/api'
 
 export type FertilizerType = 'normal' | 'organic'
 export interface FertilizeTarget { id: number, identity: string }
-export interface FertilizePlan { accountId: string, fertilizerType: FertilizerType, targets: FertilizeTarget[] }
-interface Progress { fertilizerType: FertilizerType, active: boolean, confirmed: number, total: number, reason: string, refreshError: string }
+export interface FertilizePlan { accountId: string, fertilizerType: FertilizerType, targets: FertilizeTarget[], batch?: boolean }
+interface Progress { batch?: boolean, fertilizerType: FertilizerType, active: boolean, confirmed: number, total: number, reason: string, refreshError: string }
 interface Context {
   accountId: () => string
   lands: () => Land[]
@@ -46,7 +46,9 @@ export const useManualFertilizeStore = defineStore('manual-fertilize', () => {
     }
   }
   function prepare(accountId: string, lands: Land[], fertilizerType: FertilizerType = 'organic'): FertilizePlan {
-    return { accountId, fertilizerType, targets: fertilizeTargets(lands) }
+    const targets = fertilizeTargets(lands)
+    const batch = targets.length > 0 && targets.every(t => lands.find(land => land?.id === t.id)?.batchFertilize === true)
+    return { accountId, fertilizerType, targets, ...(batch && { batch }) }
   }
   function matches(plan: FertilizePlan, accountId: string, lands: Land[]) {
     return (plan.fertilizerType === 'normal' || plan.fertilizerType === 'organic')
@@ -60,7 +62,7 @@ export const useManualFertilizeStore = defineStore('manual-fertilize', () => {
     }
     const ticket = { cancelled: false }
     tickets.set(id, ticket)
-    progress.value[id] = { fertilizerType: plan.fertilizerType, active: true, confirmed: 0, total: plan.targets.length, reason: '', refreshError: '' }
+    progress.value[id] = { batch: plan.batch, fertilizerType: plan.fertilizerType, active: true, confirmed: 0, total: plan.targets.length, reason: '', refreshError: '' }
     const result = progress.value[id]!
     // UI countdown timers may pause in a background tab. Keep the earliest
     // known absolute deadline as well as accepting fresher, earlier deadlines.
@@ -103,7 +105,45 @@ export const useManualFertilizeStore = defineStore('manual-fertilize', () => {
       return true
     }
     try {
-      for (const [index, target] of plan.targets.entries()) {
+      // An older worker may still be serving a tab during an upgrade.
+      // Never fall back to individual requests after a batch has been sent.
+      if (plan.batch) {
+        const fresh = () => plan.targets.every(canSend)
+        if (!fresh()) return false
+        try {
+          const { data } = await api.post('/api/land/fertilize', { targets: plan.targets, fertilizerType: plan.fertilizerType }, {
+            headers: { 'x-account-id': id },
+            errorFeedback: 'consumer',
+            timeout: 45000,
+            transformRequest: [(body, headers) => {
+              if (!fresh()) throw dispatchCancelled
+              headers['x-account-id'] = id
+              headers['Content-Type'] = 'application/json'
+              return JSON.stringify(body)
+            }],
+          })
+          const reply = data?.data
+          const ids = reply?.confirmedIds
+          if (data?.ok === true && Array.isArray(ids) && reply.count === ids.length
+            && reply.requested === result.total && new Set(ids).size === ids.length
+            && ids.every((land: number) => plan.targets.some(t => t.id === land))) {
+            result.confirmed = ids.length
+            const cost = Number.isSafeInteger(reply.consumedSec) && reply.consumedSec >= 0
+              ? '消耗 ' + reply.consumedSec + ' 秒肥料' : '回执未列明消耗'
+            const left = Number.isSafeInteger(reply.remainingSec) && reply.remainingSec >= 0
+              ? '，剩余 ' + reply.remainingSec + ' 秒' : ''
+            result.reason = cost + left + (ids.length === result.total ? '' : '。其余地块未确认，未重复施肥')
+          }
+          else {
+            result.reason = '回执与地块不匹配，未重复施肥'
+          }
+        }
+        catch (error: any) {
+          if (error !== dispatchCancelled)
+            result.reason = error?.response?.data?.error || '未收到完整回执，未重复施肥'
+        }
+      }
+      else for (const [index, target] of plan.targets.entries()) {
         if (!canSend(target))
           break
         if (index > 0) {

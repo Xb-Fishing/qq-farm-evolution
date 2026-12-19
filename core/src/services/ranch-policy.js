@@ -4,7 +4,10 @@ const market = require('./ranch-market');
 const cans = require('./ranch-task-cans');
 const { BUCKETS } = require('../config/ranch-cans');
 
-const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: true, clean: true, tasks: true,
+const shine = require('./ranch-shine');
+const DEFAULT_POLICY = Object.freeze({ enabled: false, shineResearch: false, shineRaise: false, shineDisplay: false,
+  shinePineLimit: 1000, shineTicketLimit: 6000, shineCouponLimit: 0, shinePineReserve: 0, shineTicketReserve: 0,
+  shineColor: 0, shineAnimal: '', harvest: true, produce: true, clean: true, tasks: true,
   growGrass: false, grassLow: 100, grassTarget: 300, grassMaxPlots: 4, grassSeedDailyGold: 0,
   smartFeed: false, smartFeedThreshold: 0, grassEnabled: false, grassDailyLimit: 0, grassReserve: 0,
   placeEnabled: false, cubId: '', ranchId: '', cubDailyLimit: 0, cubReserve: 0,
@@ -36,6 +39,9 @@ const SLOTS = [
   upgradeSlot,
   { action: 'exchange', key: 'marketEnabled', view: 'market' },
   canSlot,
+  { action: 'place', key: 'shineRaise', shine: true },
+  { action: 'research', key: 'shineResearch', shine: true, view: 'lab' },
+  { action: 'displayShine', key: 'shineDisplay', shine: true, view: 'exhibit' },
 ];
 const upgradeActions = new Set(['upgrade', 'completeUpgrade']);
 const maxUpgradeLevel = Math.max(...model.metadata.facilities.map(row => row.level));
@@ -72,6 +78,7 @@ function fixedConfigured(policy, action) {
 function slotEnabled(policy, slot) {
   if (!slot || (!policy[slot.key] && !(slot.feed && policy.growGrass))) return false;
   const { action } = slot;
+  if (slot.shine) return true;
   if (slot.cans) return Boolean(policy.canRanchId && cans.selectedBuckets(policy).length
     && [1, 2, 3, 4].includes(policy.canStage) && policy.canDailyMinutes > 0 && (!policy.canRefill || policy.canRefillDailyLimit > 0));
   if (action === 'exchange') return (policy.marketAllGoods || policy.marketItemIds.length > 0)
@@ -133,6 +140,10 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
   }
+  if (result.shineColor > 5 || (result.shineAnimal && !shine.breeds.some(x => x.animalId === result.shineAnimal)))
+    throw new Error('请选择可培育的动物和装扮加成');
+  if (result.shineResearch && (!result.shineTicketLimit || (!result.shinePineLimit && !result.shineCouponLimit)))
+    throw new Error('请设置每日金券上限，以及松果或点券上限');
   if (result.canEnabled) {
     const reserveKeys = result.canBucketIds === null ? [{ minutes: 'canReserveMinutes', items: 'canRefillReserve' }]
       : result.canBucketIds.map(id => cans.BUCKET_RESERVES[id]);
@@ -312,6 +323,7 @@ function fixedBuy(policy, state, usage) {
 }
 
 function chooseStock(policy, state, type, usage) {
+  if (policy.shineRaise && type === 1 && shine.inspect(policy, state, 'place').selected) return { reason: 'shine_priority' };
   const useLiveBudget = liveStock(policy);
   const need = cubNeed(policy, state, type, useLiveBudget);
   if (need.reason) return { reason: need.reason };
@@ -434,6 +446,7 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
 function allowance(policy, plan, raw, usage, slot, now) {
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
+  if (currentSlot.shine) return shine.allows(policy, model.normalizeState(raw, now), plan, usage);
   if (currentSlot.cans) {
     const next = cans.planStep(raw, now, policy, usage).plan;
     // A shorter remaining phase may cost less, but the approved target and batch cannot change.
@@ -502,6 +515,7 @@ function allowance(policy, plan, raw, usage, slot, now) {
 function chooseAction(policy, state, slot, usage = {}) {
   if (!slotEnabled(policy, SLOTS[slot])) return null;
   const { action, type, feed } = SLOTS[slot];
+  if (SLOTS[slot].shine) return shine.inspect(policy, state, action, usage).selected || null;
   if (action === 'exchange') return market.inspect(policy, state, usage).selected;
   if (feed) return chooseSmartFeed(policy, state).selected;
   if (type) return chooseStock(policy, state, type, usage).selected;
@@ -553,6 +567,7 @@ function inspectUpgrade({ facilityId, targetLevel }, state) {
 function inspectAction(policy, state, slot, usage) {
   const config = SLOTS[slot];
   if (!slotEnabled(policy, config)) return {};
+  if (config.shine) return shine.inspect(policy, state, config.action, usage);
   if (config.upgrade) {
     const targets = upgradeTargets(policy);
     const start = targets.findIndex(row => row.facilityId === state.nextUpgrade);
