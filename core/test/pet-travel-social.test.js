@@ -740,3 +740,208 @@ test('QQ reuses successful travel roster reads for the matching account without 
   process.env.FARM_ACCOUNT_ID = 'different-roster-fixture';
   assert.deepEqual(friends.getEffectiveKnownQqFriendGids(), []);
 });
+
+test('优先同游按剩余等待时间复查，刷新和重启不延长，超时按原行囊单独出发', async t => {
+  const { createShopTravelActions } = require('../src/services/shop-travel-actions');
+  for (const smart of [false, true]) {
+    const f = setup(t);
+    f.ListReceivedInvites.invites = [];
+    await f.configure({ smart, autoDepart: true, autoJoin: true, joinWaitMinutes: 3, count: 2 });
+    const loop = () => createShopTravelActions({ tick: async () => null }, f.make(), () => {}, () => f.now * 1000);
+    const first = loop();
+    f.now = first.nextAt() / 1000;
+    const start = f.now;
+    await first.tick(() => true);
+    const read = () => f.calls.filter(k => k === 'ListReceivedInvites').length;
+    assert.equal(read(), 1);
+    assert.equal(first.nextAt(), (start + 60) * 1000);
+    assert.equal(f.writes.length, 0);
+    f.now += 10;
+    const panel = await f.api.panel();
+    assert.deepEqual(panel.travel.invitationWait, { until: start + 180, next: start + 60 });
+    assert.equal(read(), 1);
+    const resumed = loop();
+    f.now += 2;
+    await resumed.tick(() => true);
+    assert.equal(read(), 1);
+    for (const elapsed of [60, 120]) {
+      f.now = start + elapsed;
+      await resumed.tick(() => true);
+      assert.equal(read(), elapsed / 60 + 1);
+      assert.equal(resumed.nextAt(), (f.now + 60) * 1000);
+      assert.equal(f.writes.length, 0);
+    }
+    f.now = start + 180;
+    await resumed.tick(() => true);
+    assert.equal(read(), 3);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].method, 'PlaceItem');
+    assert.equal(f.writes[0].input.host, undefined);
+    assert.equal(f.writes[0].input.food.count, smart ? 1 : 2);
+    await f.make().tick(() => true);
+    assert.equal(f.record().joinUntil, undefined);
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('等待中只接指定好友，接受后用已有优先食物，空名单和零分钟不空等', async t => {
+  for (const mode of ['arrival', 'empty', 'now']) {
+    const f = setup(t);
+    const key = require('../src/services/pet-travel-access').contactKey({ owner: f.owner }, company);
+    f.data.inventory.push({ id: 8010014, count: 1 });
+    await f.configure({ smart: true, autoJoin: true, joinList: mode === 'empty' ? [] : [key],
+      foodPriority: [8010014], joinWaitMinutes: mode === 'now' ? 0 : 5 });
+    await f.tick();
+    if (mode === 'arrival') {
+      assert.equal(f.writes.length, 0);
+      f.now += 60;
+      f.ListReceivedInvites.invites.push({ ...invite, gid: company, name: '小松' });
+      await f.make().tick(() => true);
+    }
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.writes[0].input.host, mode === 'arrival' ? company : undefined);
+    assert.equal(f.writes[0].input.food.id, 8010014);
+    assert.equal(f.record().spent, 0);
+  }
+});
+
+test('智能同游空行囊先找邀请，只按邀请份数补购，确认后再核对邀请才出发', async t => {
+  for (const mode of ['received', 'wait', 'forbidden']) {
+    const f = setup(t);
+    f.data.inventory = [];
+    f.data.supplies = [{ food: 8010011, price: 6000, unlocked: true, goods: 30001, limit: 3 }];
+    f.ListReceivedInvites.invites[0].minutes = 720;
+    if (mode === 'wait') f.ListReceivedInvites.invites = [];
+    await f.configure({ smart: true, autoJoin: true, joinWaitMinutes: 3,
+      dailyGold: 18000, buyFoodIds: mode === 'forbidden' ? [] : [8010011] });
+    f.onWrite = (method, input) => {
+      assert.equal(method, 'BuyGoods');
+      f.data.inventory.push({ id: 8010011, count: input.quantity });
+      return { received: [{ id: 8010011, count: input.quantity }], paid: [{ id: 1001, count: 6000 * input.quantity }] };
+    };
+    await f.tick();
+    if (mode === 'forbidden') {
+      assert.equal(f.writes.length, 0);
+      continue;
+    }
+    if (mode === 'wait') {
+      assert.equal(f.writes.length, 0);
+      f.now += 180;
+      await f.tick();
+    }
+    const count = mode === 'wait' ? 1 : 3;
+    assert.deepEqual(f.writes.map(w => w.input), [{ goods: 30001, quantity: count }]);
+    assert.equal(f.record().spent, count * 6000);
+    f.onWrite = null;
+    f.now += 5;
+    await f.make().tick(() => true);
+    assert.equal(f.writes.length, 2);
+    assert.equal(f.writes[1].input.host, mode === 'wait' ? undefined : friend);
+    assert.equal(f.writes[1].input.food.count, count);
+  }
+});
+
+test('静默个人游历按开关和原授权结算、使用库存，绝不发起社交、付费补购或换岗', async t => {
+  for (const mode of ['default', 'solo', 'fixed', 'noFood', 'joinOnly', 'limit']) {
+    const f = setup(t);
+    const smart = mode !== 'fixed' && mode !== 'joinOnly';
+    if (mode === 'noFood') {
+      f.data.inventory = [];
+      f.data.supplies = [{ food: 8010011, price: 5000, unlocked: true, goods: 30001 }];
+    }
+    await f.configure({ smart, autoDepart: mode === 'fixed', quietTravel: mode !== 'default',
+      autoJoin: true, autoInvite: true, rotateGuard: true, autoGive: true, buyJoinFood: true,
+      autoRewards: true, dailyFragments: 99, dailyGold: 60000, joinWaitMinutes: 5 });
+    f.quiet = true;
+    f.calls.length = 0;
+    let current = true;
+    if (mode === 'limit') f.onRead = () => { current = false; };
+    const run = () => f.make().tick(() => current, { quietTrip: true });
+    if (mode === 'limit') await assert.rejects(run(), { code: 'COMMERCE_OWNER' });
+    else await run();
+    if (mode === 'default' || mode === 'joinOnly') assert.deepEqual(f.calls, []);
+    assert(f.calls.every(k => ['GetTravelInfo', 'GetDogInfo', 'PlaceItem'].includes(k)), f.calls.join(','));
+    assert.equal(f.writes.length, ['solo', 'fixed'].includes(mode) ? 1 : 0, mode);
+    assert.equal(f.writes[0]?.input.host, undefined);
+    assert.equal(f.record().spent, 0);
+  }
+});
+
+test('静默结算后唤醒个人行程，不唤醒商店，也不改变日常调度期限', async t => {
+  const { createShopTravelActions } = require('../src/services/shop-travel-actions');
+  const f = setup(t);
+  f.data.pending = { cities: [4010101] };
+  await f.configure({ smart: true, quietTravel: true, autoJoin: true, autoInvite: true });
+  const rare = { tick: async () => assert.fail('不应访问商店') };
+  const loop = createShopTravelActions(rare, f.api, () => {}, () => f.now * 1000);
+  const original = loop.nextAt();
+  f.quiet = true;
+  f.calls.length = 0;
+  f.onWrite = method => {
+    assert.equal(method, 'ClaimSettle');
+    delete f.data.pending;
+    return { claimed: { rewards: [{ items: [{ item: { id: 1001, count: 6 } }] }] } };
+  };
+  f.now = loop.nextQuietAt() / 1000;
+  await loop.tickQuiet(() => true);
+  assert.deepEqual(f.writes.map(w => w.method), ['ClaimSettle']);
+  assert.equal(loop.nextQuietAt(), (f.now + 5) * 1000);
+  f.now += 5;
+  f.onWrite = null;
+  await loop.tickQuiet(() => true);
+  assert.deepEqual(f.writes.map(w => w.method), ['ClaimSettle', 'PlaceItem']);
+  assert(f.calls.every(k => ['GetTravelInfo', 'GetDogInfo', 'ClaimSettle', 'PlaceItem'].includes(k)));
+  assert.equal(loop.nextAt(), original);
+  f.now += 5;
+  await loop.tickQuiet(() => true);
+  assert.equal(f.writes.length, 2);
+  assert(loop.nextQuietAt() > f.now * 1000 + 60000);
+});
+
+test('静默行程遵守北京时间、手动暂停和重点防护，不因重启延长暂停', () => {
+  const { quietDue } = require('../src/services/pet-travel-timing');
+  const hours = { enabled: true, start: '23:00', end: '08:30', idleProtectionEnabled: true };
+  const now = Date.parse('2026-12-20T07:00:00+08:00');
+  assert.equal(quietDue(hours, now, 0, now - 1), now);
+  assert.equal(quietDue(hours, now, now + 120000, now), now + 120000);
+  assert.equal(quietDue({ ...hours, pauseUntil: '2026-12-20T08:00' }, now, 0, now), now + 3600000);
+  assert.equal(quietDue({ ...hours, pauseUntil: '2026-12-20T09:00' }, now, 0, now), Infinity);
+  assert.equal(quietDue(hours, now, 0, Infinity), Infinity);
+  assert.equal(quietDue(hours, now + 5400000, 0, now), Infinity);
+  assert.equal(quietDue({ ...hours, enabled: false }, now, 0, now), Infinity);
+});
+
+test('同游时限只接受 0 至 30 分钟的整数，静默授权不得由文本或数字开启', async t => {
+  const f = setup(t);
+  for (const joinWaitMinutes of [-1, 31, 0.5, '10', true]) await assert.rejects(f.configure({ joinWaitMinutes }), /检查自动游历/);
+  for (const quietTravel of [0, 1, 'true', null]) await assert.rejects(f.configure({ quietTravel }), /检查自动游历/);
+  const policy = (await f.api.panel()).policy;
+  assert.equal(policy.joinWaitMinutes, 0);
+  assert.equal(policy.quietTravel, false);
+  assert.equal(f.writes.length, 0);
+});
+
+test('只接邀请沿用库存食物优先级，好友发出多份邀请不重复下单', async t => {
+  const f = setup(t);
+  f.data.inventory.push({ id: 8010014, count: 2 });
+  f.ListReceivedInvites.invites.push({ ...invite, gid: company, name: '小松', minutes: 720 });
+  await f.configure({ autoJoin: true, foodPriority: [8010011, 8010014], buyJoinFood: true, dailyGold: 20000 });
+  await f.tick();
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].input.food.id, 8010011);
+  assert.equal(f.writes[0].input.host, friend);
+  assert.equal(f.record().spent, 0);
+});
+
+test('只接邀请未收到邀请不单独出发，按限制复查，不因设置中的时长打开额外权限', async t => {
+  const f = setup(t);
+  f.ListReceivedInvites.invites = [];
+  await f.configure({ autoJoin: true, joinWaitMinutes: 3, quietTravel: true });
+  for (let i = 0; i < 4; i++) {
+    await f.make().tick(() => true);
+    assert.equal(f.record().joinUntil, undefined);
+    f.now += 90;
+  }
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.calls.filter(k => k === 'ListReceivedInvites').length, 2);
+});

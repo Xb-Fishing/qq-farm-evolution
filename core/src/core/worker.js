@@ -523,6 +523,24 @@ function onRanchScheduleChanged() {
 function retireRanchInterval() { workerScheduler.clear('ranch_automation'); }
 // Old business capsules require a callback for this exact interval key.
 function retireSweetPotatoInterval() { workerScheduler.clear('sweet_potato_automation'); }
+function quietTravelDue(now, next) {
+    return require('../services/pet-travel-timing').quietDue(getFriendQuietHours(), now, getIdleProtectionUntil(now), next);
+}
+async function runQuietTravel() {
+    const travel = require('../services/shop-travel-actions');
+    const now = Date.now();
+    if (quietTravelDue(now, travel.nextQuietAt?.() ?? Infinity) > now) return;
+    const ws = getWs();
+    await travel.tickQuiet(() => {
+        const at = Date.now();
+        const auto = getAutomation();
+        return unifiedSchedulerRunning && isRunning && loginReady && !friendSyncPaused
+            && ws === getWs() && ws?.readyState === 1 && quietTravelDue(at, at) === at
+            && !farmTaskRunning && !stealTaskRunning && !isFarmSummaryReadActive()
+            && !ownHarvestStrikeRunning && !(auto.farm && auto.harvest && ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS, at));
+    });
+}
+
 async function onTimer_shop_travel() {
     const ws = getWs();
     const current = () => {
@@ -1315,7 +1333,10 @@ function scheduleUnifiedNextTick() {
     if (pauseRemain > 0) {
         markIdleQuietUntil(now + pauseRemain);
         pauseAceReports();
-        workerScheduler.setTimeoutTask('unified_next_tick', pauseRemain, onTimer_unified_next_tick);
+        const nextTrip = getFriendQuietHours().enabled === true
+            ? require('../services/shop-travel-actions').nextQuietAt?.() ?? Infinity : Infinity;
+        const travelDelay = Number.isFinite(nextTrip) ? Math.max(100, quietTravelDue(now, nextTrip) - now) : Infinity;
+        workerScheduler.setTimeoutTask('unified_next_tick', Math.min(pauseRemain, travelDelay), onTimer_unified_next_tick);
         return;
     }
     const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, activityAt, checks.dogAt);
@@ -2696,8 +2717,10 @@ async function onTimer_unified_next_tick() {
     unifiedTickActive = true;
     try {
         await runUnifiedTick(ranchScheduler.offer);
-        if (unifiedSchedulerRunning && loginReady && !friendSyncPaused && nextActivityRewardsAt() <= Date.now())
-            await onTimer_shop_travel();
+        if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
+        if (pauseRemainMsNow() > 0) {
+            if (getFriendQuietHours().enabled === true) await runQuietTravel();
+        } else if (nextActivityRewardsAt() <= Date.now()) await onTimer_shop_travel();
     } finally {
         unifiedTickActive = false;
         scheduleUnifiedNextTick();

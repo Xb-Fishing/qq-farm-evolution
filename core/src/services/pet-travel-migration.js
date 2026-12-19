@@ -42,7 +42,7 @@ function upgrade(r, catalog, validPolicy, defaults) {
     r.policy = { ...defaults, dailyGold: 0, dailyFragments: 0, buyFoodIds: [], joinList: [], inviteList: [] };
     r.policyRecovered = true;
   }
-  numbers(r, ['seq', 'spent', 'legacyGold', 'confirmedGold', 'guardUntil', 'guardReleased']);
+  numbers(r, ['seq', 'spent', 'legacyGold', 'confirmedGold', 'guardUntil', 'guardReleased', 'joinUntil', 'joinAfter']);
   numbers(r.guardChange, ['to', 'from', 'at', 'seconds']);
   if (plain(r.joinRejections)) numbers(r.joinRejections, Object.keys(r.joinRejections));
   for (const key of ['legacyGold', 'confirmedGold']) if (r[key] === null) delete r[key];

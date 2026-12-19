@@ -101,7 +101,7 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
   if (!panel.guardKnown) return wait('稍后核对守卫犬，保留当前守卫');
   if (!panel.canStart) return wait('正在核对上一趟行程与行囊');
   if (!panel.dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
-  const applyPolicy = !manual && record.policy.smart;
+  const applyPolicy = !manual && (record.policy.smart || forJoin);
   const buyFoodIds = manual ? undefined : record.policy.buyFoodIds;
   const options = panel.foods.filter(row => row.unlocked && row.count >= count);
   if (!options.length) {

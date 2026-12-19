@@ -707,3 +707,45 @@ test('diary receipts move from the unmatched list to their trip once across pagi
   assert.doesNotMatch(textOf(root), /来信领奖|日记内容不完整/);
   assert.equal(api.calls.post.length, 0);
 });
+
+test('面板可设置同游等待、静默个人行程，确认前没有请求，状态显示剩余时间', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.policy.smart = data.policy.autoClaim = data.policy.autoDepart = true;
+  data.travel.stage = 'home';
+  data.travel.canStart = true;
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, request) => {
+    data.policy = JSON.parse(JSON.stringify(request.policy));
+    data.revision = 'next';
+    data.travel.invitationWait = { until: data.travel.now + 180, next: data.travel.now + 60 };
+    return response({ policy: request.policy, revision: 'next', spent: 0 });
+  });
+  const { root, press } = mount(t, api);
+  const on = async label => {
+    const wrap = findAll(root, node => node.tag === 'label' && textOf(node).includes(label))[0];
+    const input = findAll(wrap, node => node.tag === 'input')[0];
+    input.props['onUpdate:modelValue'](true);
+    await flush();
+  };
+  await flush();
+  await press('托管设置');
+  await on('优先接受同游邀请');
+  assert.equal(button(root, '5 分钟').props['aria-pressed'], true);
+  await press('3 分钟');
+  assert.equal(button(root, '3 分钟').props['aria-pressed'], true);
+  await on('静默时段继续个人游历');
+  await press('保存游历设置');
+  assert.match(textOf(root), /出发前最多等 3 分钟/);
+  assert.match(textOf(root), /不互动、不换岗、不补购/);
+  assert.equal(api.calls.post.length, 0);
+  await press('确定');
+  assert.equal(api.calls.post.length, 1);
+  assert.equal(data.policy.quietTravel, true);
+  assert.equal(data.policy.joinWaitMinutes, 3);
+  assert.match(textOf(root), /等待同游.*还剩/s);
+  data.travel.dailyQuiet = true;
+  await press('刷新行程');
+  assert.match(textOf(root), /静默时段不检查好友邀请/);
+  assert.equal(api.calls.post.length, 1);
+});

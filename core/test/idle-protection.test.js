@@ -595,3 +595,60 @@ test('friend ranch clock logs one transition to ready even as the due timestamp 
   clock.refresh();
   assert.equal(reports.at(-1).at, knownAt);
 });
+
+test('每日静默中独立唤醒自己的游历，手动暂停、成熟保护和断线优先，原静默期限保留', async () => {
+  const { getDailyQuietRemainMs } = require('../src/utils/pause-until');
+  const hours = { enabled: true, start: '23:00', end: '08:30', pauseUntil: '2026-12-20T07:01' };
+  let now = Date.parse('2026-12-20T07:00:00+08:00');
+  const end = now + 90 * 60000;
+  let scheduled;
+  let next = now + 2000;
+  let harvest = true;
+  let currentSocket = { readyState: 1 };
+  let trips = 0;
+  let quietUntil;
+  const actions = {
+    nextQuietAt: () => next,
+    async tickQuiet(current) {
+      if (!current()) { next = now + 5000; return; }
+      trips++;
+      next = Infinity;
+      currentSocket = { readyState: 1 };
+      assert.equal(current(), false, '同一个账号换连接后停止');
+    },
+  };
+  const ctx = {
+    unifiedSchedulerRunning: true, isRunning: true, loginReady: true, friendSyncPaused: false, unifiedTickActive: false,
+    farmTaskRunning: false, stealTaskRunning: false, ownHarvestStrikeRunning: false, lastPauseAnnounceAt: now,
+    getWs: () => currentSocket, Date: { now: () => now }, getFriendQuietHours: () => hours,
+    getAutomation: () => ({ farm: true, harvest: true }), ownHarvestIsImminent: () => harvest,
+    OWN_HARVEST_RESERVE_MS: 10000, armOwnHarvestGuard() {}, isFarmSummaryReadActive: () => false,
+    nextActivityRewardsAt: () => now - 1000, getIdleProtectionUntil: () => 0,
+    pauseRemainMsNow: () => getDailyQuietRemainMs(hours, now),
+    onTimer_shop_travel: () => assert.fail('常规商店和活动仍应静默'),
+    farmCheckTimes: () => ({ dogAt: Infinity }), nextHelpDispatchAt: () => Infinity,
+    setIdleProtectionUntil() {}, markIdleQuietUntil: value => { quietUntil = value; }, pauseAceReports() {},
+    ranchScheduler: { offer() {}, farmTurnEnded() {} },
+    workerScheduler: { clear() {}, setTimeoutTask: (_key, delay, fn) => { scheduled = { delay, fn }; } },
+    require(name) {
+      if (name === '../services/pet-travel-timing') return require('../src/services/pet-travel-timing');
+      assert.equal(name, '../services/shop-travel-actions');
+      return actions;
+    },
+  };
+  vm.createContext(ctx);
+  const names = ['quietTravelDue', 'runQuietTravel', 'runUnifiedTick', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'];
+  vm.runInContext(names.map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+  ctx.scheduleUnifiedNextTick();
+  assert.equal(scheduled.delay, 60000);
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.equal(trips, 0);
+  assert.equal(scheduled.delay, 5000);
+  harvest = false;
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.equal(trips, 1);
+  assert.equal(quietUntil, end);
+  assert.equal(now + scheduled.delay, end);
+});
