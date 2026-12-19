@@ -1,5 +1,6 @@
 'use strict';
 
+const { isInt } = require('./feature-journal');
 const { items } = require('./pet-travel-model');
 const progress = require('./pet-travel-progress');
 const { saveResult, logPartyStatus } = require('./pet-travel-events');
@@ -11,6 +12,45 @@ const labels = { initial: '初始行囊', letter: '旅途来信', settle: '归�
 
 function stock(state, id) {
   return state.foods.find(row => row.id === id)?.count || 0;
+}
+
+function matchesPurchase(purchase, hold) {
+  return purchase && purchase.food === hold.food && purchase.before === hold.before && purchase.at === hold.at;
+}
+
+function migratePurchase(record) {
+  const purchase = record.replenishment;
+  const hold = record.holds.buy;
+  // Older builds could clear the reservation before retiring the short-lived hold.
+  if (!purchase && hold) {
+    const { food, before, count, at } = hold;
+    record.replenishment = { food, before, count, at };
+    return true;
+  }
+  if (!purchase || typeof purchase !== 'object' || Array.isArray(purchase) || purchase.conflict) return false;
+  // A conflict must survive the hold's expiry, without blocking other operations.
+  if (hold && (!matchesPurchase(purchase, hold) || !isInt(hold.count, 1, 9)
+    || (purchase.count !== undefined && purchase.count !== hold.count))) {
+    purchase.conflict = true;
+    return true;
+  }
+  if (purchase.count !== undefined || (!hold && purchase.automatic !== true)) return false;
+  purchase.count = hold ? hold.count : 1;
+  return true;
+}
+
+function purchaseArrived(state, purchase) {
+  if (!purchase || purchase.conflict || !isInt(purchase.count, 1, 9) || !isInt(purchase.before)
+    || !isInt(purchase.at, 1) || purchase.at > state.now || !isInt(purchase.food, 1))
+    return false;
+  const current = stock(state, purchase.food);
+  if (current - purchase.before >= purchase.count) return true;
+  // A later, confirmed trip carrying the whole threshold also proves that a
+  // receipted order's food became available. Unknown orders require net stock.
+  return purchase.confirmed === true && state.start > purchase.at
+    && state.start <= state.now && state.end > state.start && state.stage === 'traveling' && state.travelingId > 0
+    && state.luggage.some(row => row.id === purchase.food && isInt(Number(row.count), 1, 9)
+      && Number(row.count) - purchase.before >= purchase.count);
 }
 
 function initialStock(state) {
@@ -109,7 +149,8 @@ function checkedReceipt(record, state, key, hold, reply) {
     if (received.length === 1 && paid.length === 1 && received[0].id === hold.food
       && Number(received[0].count) === hold.count && paid[0].id === 1001 && Number(paid[0].count) === hold.cost)
       return { rewards: received, message: `已购入游历食物，消耗 ${hold.cost} 金币`, action: 'travel_buy' };
-    if (stock(state, hold.food) >= hold.before + hold.count)
+    const purchase = record.replenishment;
+    if (matchesPurchase(purchase, hold) && purchase.count === hold.count && purchaseArrived(state, purchase))
       return { message: '行囊食物已增加，未再次购买' };
   }
   return null;
@@ -141,13 +182,9 @@ function reconsider(record, state, name, delay, eligible) {
 // Retire ambiguous attempts after independent reads, preserving the target fence.
 function reconcile(ctx, state, direct) {
   const { record } = ctx;
-  let changed = false;
+  let changed = migratePurchase(record);
   let resolved = false;
   const purchase = record.replenishment;
-  if (purchase && (stock(state, purchase.food) >= purchase.before + (purchase.count || 1) || state.start > purchase.at)) {
-    delete record.replenishment;
-    changed = true;
-  }
   for (const [key, hold] of Object.entries(record.holds)) {
     // Free rewards are reconciled against the exact claim or a fresh source.
     if (progress.isReward(key) || (direct?.purchaseOnly && key !== 'buy')) continue;
@@ -172,6 +209,8 @@ function reconcile(ctx, state, direct) {
       logPartyStatus(hold.source, result.message);
     }
     if (result.action) {
+      if (result.action === 'travel_buy' && matchesPurchase(purchase, hold) && purchase.count === hold.count)
+        purchase.confirmed = true;
       history.remember(record, key, hold, state.now, result.rewards);
       if (key === 'buy' && hold.source === 'auto' && day(hold.at * 1000) === record.day)
         record.confirmedGold = (record.confirmedGold ?? 0) + hold.cost;
@@ -181,6 +220,10 @@ function reconcile(ctx, state, direct) {
     } else changed = true;
     resolved = true;
   }
+  if (purchaseArrived(state, purchase)) {
+    delete record.replenishment;
+    changed = true;
+  }
   if (!direct && !Object.keys(record.holds).some(key => !progress.isReward(key))) {
     const home = state.guardKnown && state.stage === 'home' && !state.starter
       && state.dogs.some(d => d.state === 'idle');
@@ -188,8 +231,6 @@ function reconcile(ctx, state, direct) {
     const checks = [
       reconsider(record, state, 'stoppedInitial', 1800, state.starter && state.stage === 'home'
         && initialStock(state) === record.stoppedInitial?.total),
-      reconsider(record, state, 'replenishment', 86400, record.replenishment?.automatic && home
-        && stock(state, record.replenishment.food) === record.replenishment.before),
       reconsider(record, state, 'stoppedStart', 6 * 3600, home && hasFood),
       reconsider(record, state, 'stoppedTrip', 1800, state.hasSettlement && state.settlementKey === record.stoppedTrip?.key),
     ];

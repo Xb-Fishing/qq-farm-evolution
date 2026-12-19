@@ -600,7 +600,7 @@ test('food settings validate IDs, keep omitted legacy fields and isolate revisio
   assert.deepEqual((await f.make().panel()).policy.buyFoodIds, []);
 });
 
-test('a missing refill, launch or settlement does not disable smart travel forever, and the review turn never resends', async t => {
+test('an unknown refill waits for stock while launch and settlement retain their review cycle', async t => {
   for (const [method, delay] of [['BuyGoods', 86400], ['PlaceItem', 21600], ['ClaimSettle', 1800]]) {
     const f = setup(t);
     const start = f.now;
@@ -615,6 +615,18 @@ test('a missing refill, launch or settlement does not disable smart travel forev
     }
     f.now += 5;
     await f.make().tick(() => true);
+    if (method === 'BuyGoods') {
+      assert.deepEqual(f.writes.map(row => row[0]), [method]);
+      f.now += 2 * delay;
+      const waiting = await f.make().tick(() => true);
+      assert.equal(waiting.travel.canBuy, false);
+      assert.deepEqual(f.writes.map(row => row[0]), [method]);
+      f.data.inventory[0].count = 1;
+      f.response = null;
+      await f.make().tick(() => true);
+      assert.deepEqual(f.writes.map(row => row[0]), [method, 'PlaceItem']);
+      continue;
+    }
     assert.deepEqual(f.writes.map(row => row[0]), [method, method], method);
   }
 });

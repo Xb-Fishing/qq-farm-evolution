@@ -70,10 +70,11 @@ function view(ctx, state, gold) {
   const stamp = fingerprint([ctx.owner, record.seq, ctx.revision(), state.stage, state.start, state.end,
     record.progress.pass, record.progress.album, state.tripProof.key, state.tripProof.partners,
     state.dogs, state.foods, state.toys, state.starter, letterKey, settlementKey]);
-  const canStart = !state.starter && !held.start && !held.buy && !held.settle && !held.initial && state.stage === 'home' && state.guardKnown;
+  const awaitingSupply = !!held.buy || Object.hasOwn(record, 'replenishment');
+  const canStart = !state.starter && !held.start && !held.settle && !held.initial && state.stage === 'home' && state.guardKnown;
   const result = { ...safe, letters, stamp, canStart,
-    canBuy: !state.starter && !held.buy && !held.start && !held.initial && !record.replenishment,
-    awaitingSupply: Boolean(held.buy || record.replenishment),
+    canBuy: !state.starter && !awaitingSupply && !held.start && !held.initial,
+    awaitingSupply,
     canSettle: !held.settle && state.stage === 'settle' && settlementKey !== record.stoppedTrip?.key && settlementKey !== record.settled,
     canClaim: !held.letter && letters.some(row => row.ready),
     canInitial: state.starter && !record.initialChecked && !record.stoppedInitial && !held.initial && !held.start && !held.buy && state.stage === 'home',
@@ -448,7 +449,8 @@ function createPetTravel(deps = {}) {
     if (key === 'buy') {
       if (manualTopUp && (!social.live(ctx, partner) || plan.hold.before + input.count !== partner.count))
         throw new Error('同游邀请已失效或缺量已变化，本次未购买');
-      if (auto && ((!joinPurchase && (!record.policy.smart || input.count !== 1))
+      if (auto && ((record.policy.buyFoodIds && !record.policy.buyFoodIds.includes(input.foodId))
+        || (!joinPurchase && (!record.policy.smart || input.count !== 1))
         || (joinPurchase && !access.canFundJoin(record.policy))
         || (joinPurchase && (!social.live(ctx, partner) || !social.matchesAutoJoin(ctx, partner)
           || plan.hold.before + input.count !== partner.count))
