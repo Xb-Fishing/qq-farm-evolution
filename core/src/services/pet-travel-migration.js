@@ -10,6 +10,9 @@ function decimal(value) {
   const n = Number(value);
   return isInt(n) ? n : value;
 }
+function header(r) {
+  return { version: decimal(r?.version), owner: r?.owner, revision: decimal(r?.revision) };
+}
 function numbers(row, keys) {
   if (plain(row)) for (const key of keys) if (Object.hasOwn(row, key)) row[key] = decimal(row[key]);
 }
@@ -30,13 +33,21 @@ function normalizePolicy(p, catalog) {
   }
 }
 
-function upgrade(r, catalog) {
-  if (!plain(r.policy) || !plain(r.holds) || !plain(r.blocked) || !plain(r.finished)) return null;
-  normalizePolicy(r.policy, catalog);
-  numbers(r, ['seq', 'spent', 'legacyGold', 'confirmedGold']);
+function upgrade(r, catalog, validPolicy, defaults) {
+  if (!plain(r.holds) || !plain(r.blocked) || !plain(r.finished)) return null;
+  if (plain(r.policy)) normalizePolicy(r.policy, catalog);
+  if (!plain(r.policy) || !validPolicy(r.policy)) {
+    // A missing selected dog, toy, or recipient must not become a wildcard.
+    // Keep every receipt and reservation, but require a new explicit opt-in.
+    r.policy = { ...defaults, dailyGold: 0, dailyFragments: 0, buyFoodIds: [], joinList: [], inviteList: [] };
+    r.policyRecovered = true;
+  }
+  numbers(r, ['seq', 'spent', 'legacyGold', 'confirmedGold', 'guardUntil', 'guardReleased']);
+  numbers(r.guardChange, ['to', 'from', 'at', 'seconds']);
+  if (plain(r.joinRejections)) numbers(r.joinRejections, Object.keys(r.joinRejections));
   for (const key of ['legacyGold', 'confirmedGold']) if (r[key] === null) delete r[key];
-  if (r.progress == null) r.progress = { checked: {} };
-  if (plain(r.progress) && r.progress.checked == null) r.progress.checked = {};
+  if (!plain(r.progress)) r.progress = { checked: {} };
+  if (!plain(r.progress.checked)) r.progress.checked = {};
   for (const hold of Object.values(r.holds)) {
     numbers(hold, ['at', 'checks']);
     if (plain(hold) && isInt(hold.at, 1) && hold.checks == null) hold.checks = 0;
@@ -44,10 +55,19 @@ function upgrade(r, catalog) {
       if (Array.isArray(hold?.[key])) hold[key] = [...new Set(hold[key].map(decimal))];
     }
   }
-  if (Array.isArray(r.finished.bonus)) r.finished.bonus = [...new Set(r.finished.bonus.map(decimal))];
+  for (const track of ['album', 'pass', 'bonus']) {
+    if (Array.isArray(r.finished[track])) r.finished[track] = [...new Set(r.finished[track].map(decimal))];
+  }
   if (plain(r.cards) && plain(r.cards.holds)) {
     numbers(r.cards, ['spent']);
-    for (const hold of Object.values(r.cards.holds)) numbers(hold, ['at', 'checkAt']);
+    for (const hold of Object.values(r.cards.holds)) {
+      if (!plain(hold)) continue;
+      numbers(hold, ['at', 'checkAt', 'checks']);
+      if (isInt(hold.at, 1)) {
+        if (hold.checkAt == null) hold.checkAt = hold.at + 30;
+        if (hold.checks == null) hold.checks = 0;
+      }
+    }
   }
   // Diary entries are display-only. Never promote a diary line to a receipt.
   if (!history.valid(r.history)) {
@@ -65,4 +85,4 @@ function upgrade(r, catalog) {
   return r;
 }
 
-module.exports = { upgrade };
+module.exports = { header, upgrade };

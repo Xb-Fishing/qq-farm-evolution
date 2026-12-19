@@ -102,6 +102,7 @@ interface Policy extends ExtraPolicy {
   count: number
 }
 interface Panel {
+  policyRecovered?: boolean
   fragmentsSpent?: number
   spent: number
   confirmedGold?: number | null
@@ -455,6 +456,15 @@ async function refresh(resetPolicy = false) {
     stale.value = true
   }
 }
+const policySection = ref<HTMLElement | null>(null)
+async function reviewRecoveredPolicy() {
+  if (busy.value || stale.value || requestReview.value)
+    return
+  await showTab('policy')
+  await nextTick()
+  policySection.value?.scrollIntoView?.({ block: 'start' })
+  policySection.value?.focus?.({ preventScroll: true })
+}
 const rotationSettings = ref<HTMLElement | null>(null)
 async function openRotationSettings() {
   if (busy.value || requestReview.value)
@@ -699,6 +709,18 @@ defineExpose({ refresh, busy })
       </div>
     </header>
     <div class="px-4 py-4 sm:px-6 sm:py-5">
+      <aside v-if="data?.policyRecovered && !stale" role="status" class="mb-4 flex flex-wrap items-center gap-3 rounded-2xl bg-amber-50 p-4 text-amber-950 dark:bg-amber-900/25 dark:text-amber-100">
+        <span aria-hidden="true" class="i-carbon-document-protected text-2xl" />
+        <div class="min-w-0 flex-1 basis-52">
+          <h3 class="text-sm font-bold">游历记录已恢复，托管已暂停</h3>
+          <p class="mt-1 text-xs leading-relaxed">
+            旧设置有缺项或已失效。已备份原记录，保留已有订单和今日用量。请核对托管选项后保存。
+          </p>
+        </div>
+        <button type="button" class="min-h-10 rounded-xl bg-amber-100 px-3 text-sm font-semibold text-amber-950 hover:bg-amber-200" :disabled="busy" @click="reviewRecoveredPolicy">
+          核对托管设置
+        </button>
+      </aside>
       <section v-if="showRoster && state" class="mb-5" aria-label="我的宠物">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h3 class="flex items-center gap-2 font-bold">
@@ -769,7 +791,7 @@ defineExpose({ refresh, busy })
       <p v-if="state?.unread && Object.values(state.unread).some(Boolean) && tab !== 'policy'" class="travel-hint mb-3">
         橙点表示新内容。查看后仅在本页面隐藏，不会清除游戏内的提示。
       </p>
-      <p v-if="stale || error || data?.notice" role="alert" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/25 dark:text-amber-200">
+      <p v-if="stale || error || data?.notice" role="alert" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800 [overflow-wrap:anywhere] dark:bg-amber-900/25 dark:text-amber-200">
         {{ error || data?.notice || '当前数据可能已变化，请刷新行程再操作。' }}
       </p>
       <p v-else-if="message && awaitingReceipt" role="status" class="mb-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/25 dark:text-amber-200">
@@ -1025,7 +1047,7 @@ defineExpose({ refresh, busy })
         </BaseButton>
       </div>
 
-      <div v-else-if="tab === 'policy' && data" class="space-y-4">
+      <div v-else-if="tab === 'policy' && data" ref="policySection" tabindex="-1" class="scroll-mt-20 space-y-4">
         <section v-if="data.goldDay" class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-950 space-y-1 dark:bg-emerald-900/20 dark:text-emerald-100">
           <h3 class="font-semibold">
             自动补给 · {{ data.goldDay }}（北京时间）

@@ -89,6 +89,22 @@ test('journal read and write refusals render a diagnostic and allow recovery thr
   assert.equal(api.calls.post.length, 1);
 });
 
+test('旧设置无法还原时说明原件和用量已保留，可直接核对设置，提示不会代用户重新授权', async t => {
+  const api = apiMock();
+  api.setGet(() => response({ ...panel(), policyRecovered: true }));
+  const { root, press } = mount(t, api);
+  await flush();
+  assert.match(textOf(root), /游历记录已恢复，托管已暂停/);
+  assert.match(textOf(root), /已备份原记录，保留已有订单和今日用量/);
+  await press('核对托管设置');
+  assert.equal(button(root, '托管设置').props['aria-pressed'], true);
+  assert.equal(api.calls.get.length, 1);
+  assert.equal(api.calls.post.length, 0);
+  api.setGet(() => response(panel()));
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /游历记录已恢复/);
+});
+
 test('late journal diagnostics are ignored after switching account or unmounting travel', async t => {
   const api = apiMock();
   const read = deferred();

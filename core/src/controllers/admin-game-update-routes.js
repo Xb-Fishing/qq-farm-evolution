@@ -84,7 +84,7 @@ function registerAdminGameUpdateRoutes(context) {
       } catch (error) {
         if (access.rejectChanged(res, stale())) return;
         const detail = travelPanelError(error?.travelCode);
-        if (detail) return res.status(detail.status).json({ ok: false, code: error.travelCode, error: detail.message });
+        if (detail) return res.status(detail.status).json({ ok: false, code: detail.code || error.travelCode, error: detail.message });
         return sendProviderError(res, error);
       } finally {
         // A read started while the write was in progress may still have seen pre-write stock.

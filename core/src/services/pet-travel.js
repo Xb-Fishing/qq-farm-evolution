@@ -38,27 +38,50 @@ const hasAutomation = p => p.rotateGuard || access.active(p) || p.smart || p.aut
 const needsTravel = r => hasAutomation(r.policy) || r.guardChange || r.sentInvite?.pending || cardLedger.hasPending(r)
   || Object.keys(r.holds).some(key => !progress.isReward(key));
 
+const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function validLedgerDay(day) {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const time = Date.parse(day + 'T00:00:00Z');
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === day;
+}
+
+// Only these fixed labels can reach the panel. A key in a local file may
+// contain private data and must never become a diagnostic string.
+function journalProblem(r) {
+  if (!validPolicy(r.policy)) return 'POLICY';
+  if (!isInt(r.seq) || !object(r.holds) || !object(r.blocked)
+    || !Object.entries(r.holds).every(([key, hold]) =>
+      Object.hasOwn(labels, key) && isInt(hold?.at, 1) && isInt(hold.checks)
+      && (!progress.isReward(key) || (Array.isArray(hold.ids) && hold.ids.length > 0
+        && hold.ids.every(id => isInt(id, 1)) && new Set(hold.ids).size === hold.ids.length)))) return 'ORDERS';
+  if (!isInt(r.spent) || (!validLedgerDay(r.day) && (r.day !== '' || r.spent !== 0))
+    || (r.confirmedGold !== undefined && !isInt(r.confirmedGold, 0, r.spent))
+    || (r.legacyGold !== undefined && !isInt(r.legacyGold, 0, r.spent - (r.confirmedGold ?? 0)))) return 'GOLD';
+  if (!guards.valid(r)) return 'GUARD';
+  if (!social.validJoinRejections(r.joinRejections)) return 'CONTACTS';
+  if (r.cards !== undefined && (!object(r.cards?.holds) || !Array.isArray(r.cards.history) || !isInt(r.cards.spent)
+    || (r.cards.spent > 0 && (!validLedgerDay(r.cards.day) || r.cards.day !== r.day))
+    || !Object.values(r.cards.holds).every(h => cards.isCard(h?.key) && isInt(h.at, 1) && isInt(h.checkAt, 1))))
+    return 'POSTCARDS';
+  const tiers = ids => Array.isArray(ids) && ids.every(id => isInt(id, 1, 200));
+  if (!object(r.progress?.checked) || !Array.isArray(r.seenLetters)
+    || !Array.isArray(r.finished?.album) || !Array.isArray(r.finished?.pass)
+    || (r.finished.bonus && !tiers(r.finished.bonus))
+    || !['freeIds', 'bonusIds'].every(field => r.holds.pass?.[field] === undefined || tiers(r.holds.pass[field])))
+    return 'REWARDS';
+  if (!history.valid(r.history)) return 'HISTORY';
+  return null;
+}
+
 const schema = {
   bindConnection: true,
   initial: () => ({ policy: { ...defaultPolicy }, seq: 0, lastDog: 0, initialChecked: false, holds: {}, blocked: {},
     day: '', spent: 0, progress: { checked: {} }, seenLetters: [], finished: { album: [], pass: [] } }),
-  migrate: record => require('./pet-travel-migration').upgrade(record, foodCatalog),
-  validate: r => guards.valid(r) && validPolicy(r.policy) && isInt(r.seq) && r.holds && !Array.isArray(r.holds)
-    && history.valid(r.history) && (r.confirmedGold === undefined || isInt(r.confirmedGold, 0, r.spent))
-    && (r.legacyGold === undefined || isInt(r.legacyGold, 0, r.spent - (r.confirmedGold ?? 0)))
-    && social.validJoinRejections(r.joinRejections)
-    && typeof r.day === 'string' && isInt(r.spent) && r.progress?.checked && Array.isArray(r.seenLetters)
-    && Array.isArray(r.finished?.album) && Array.isArray(r.finished?.pass) && r.blocked && typeof r.blocked === 'object'
-    && (!r.finished.bonus || (Array.isArray(r.finished.bonus) && r.finished.bonus.every(id => isInt(id, 1, 200))))
-    && ['freeIds', 'bonusIds'].every(field => r.holds.pass?.[field] === undefined
-      || (Array.isArray(r.holds.pass[field]) && r.holds.pass[field].every(id => isInt(id, 1, 200))))
-    && (r.cards === undefined || (r.cards?.holds && typeof r.cards.holds === 'object'
-      && Array.isArray(r.cards.history) && isInt(r.cards.spent)
-      && Object.values(r.cards.holds).every(h => cards.isCard(h?.key) && isInt(h.at, 1) && isInt(h.checkAt, 1))))
-    && typeof r.holds === 'object' && Object.entries(r.holds).every(([key, hold]) =>
-      Object.hasOwn(labels, key) && isInt(hold?.at, 1) && isInt(hold.checks)
-      && (!progress.isReward(key) || (Array.isArray(hold.ids) && hold.ids.length > 0
-        && hold.ids.every(id => isInt(id, 1)) && new Set(hold.ids).size === hold.ids.length))),
+  normalizeHeader: r => require('./pet-travel-migration').header(r),
+  migrate: r => require('./pet-travel-migration').upgrade(r, foodCatalog, validPolicy, defaultPolicy),
+  diagnose: journalProblem,
+  validate: r => !journalProblem(r),
   active: r => needsTravel(r) || r.pendingEvents?.length,
 };
 
@@ -212,6 +235,7 @@ function configure(ctx, request) {
   delete record.inviteRetry;
   delete record.joinAfter;
   record.cards.nextAt = 0;
+  delete record.policyRecovered;
   ctx.update(request, policy);
 }
 
@@ -220,6 +244,7 @@ function createPetTravel(deps = {}) {
   const gold = deps.gold || (() => walletBalance(1001));
   const settings = ctx => ({ revision: ctx.revision(), policy: { ...defaultPolicy, ...ctx.record.policy }, spent: ctx.record.spent,
     confirmedGold: ctx.record.confirmedGold ?? null, legacyGold: ctx.record.legacyGold ?? 0,
+    policyRecovered: ctx.record.policyRecovered === true,
     goldDay: ctx.record.day, fragmentsSpent: ctx.record.cards.spent });
 
   async function fetchState(ctx, checkGuard) {

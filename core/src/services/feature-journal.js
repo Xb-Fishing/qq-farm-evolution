@@ -71,34 +71,53 @@ function createFeatureJournal(kind, deps = {}) {
   const ownership = deps.ownership || commerce.ownership;
   const now = deps.now || (() => require('../utils/utils').getServerTimeMs());
   const send = deps.rpc || ((...args) => require('./shop-travel-rpc').rpc(...args));
-  const open = (owner, initial, validate, migrate) => {
+  const open = (owner, { initial, validate, migrate, normalizeHeader, diagnose }) => {
     const io = files(kind, owner.account, deps.dir || getDataDir());
     const stored = io.read();
     const record = stored === undefined ? {
       version: 1, owner: owner.account, revision: 0, ...initial(),
     } : stored;
-    const fail = () => { throw Object.assign(new Error('账号操作记录格式错误，已停止自动操作'), { code: 'FEATURE_JOURNAL_INVALID' }); };
-    if (record?.version !== 1 || record.owner !== owner.account || !isInt(record.revision)) fail();
-    if (validate(record)) return { record, save: () => io.write(record) };
-    // Only an account's own known-format journal can be migrated. Keep the
-    // original until the replacement has passed the same strict validation.
-    if (!stored || !migrate || !isInt(record.revision + 1)) fail();
-    const repaired = migrate(structuredClone(record));
-    if (!repaired || repaired.version !== record.version || repaired.owner !== record.owner
-      || repaired.revision !== record.revision || !validate(repaired)) fail();
+    const fail = section => { throw Object.assign(new Error('账号操作记录格式错误，已停止自动操作'),
+      { code: 'FEATURE_JOURNAL_INVALID', ...(diagnose && { section }) }); };
+    const verifyHeader = value => {
+      if (value?.version !== 1) fail('FORMAT');
+      if (value.owner !== owner.account) fail('OWNER');
+      if (!isInt(value.revision)) fail('REVISION');
+    };
+    const save = value => {
+      // Validate what the next worker will actually read, including JSON's
+      // handling of omitted properties. Never replace a valid in-flight hold
+      // with an unreadable result, or send an order without a durable hold.
+      if (diagnose) {
+        const snapshot = JSON.parse(JSON.stringify(value));
+        verifyHeader(snapshot);
+        if (!validate(snapshot)) fail(diagnose(snapshot));
+        io.write(snapshot);
+      } else io.write(value);
+    };
+    const header = normalizeHeader ? normalizeHeader(record) : record;
+    verifyHeader(header);
+    if (record.version === header.version && record.revision === header.revision && validate(record))
+      return { record, save: () => save(record) };
+    // A header conversion can change representation only, never account.
+    if (!stored || !migrate || !isInt(header.revision + 1)) fail('REVISION');
+    const repaired = migrate({ ...structuredClone(record), version: header.version, revision: header.revision });
+    if (!repaired || repaired.version !== header.version || repaired.owner !== record.owner
+      || repaired.revision !== header.revision || !validate(repaired)) fail(diagnose?.(repaired || record));
     repaired.revision++;
-    return { record: repaired, save: () => io.write(repaired), migrate: () => {
+    return { record: repaired, save: () => save(repaired), migrate: () => {
       io.backup(stored);
-      io.write(repaired);
+      save(repaired);
     } };
   };
 
-  return function run({ initial, validate, active, bindConnection, migrate }, task, current) {
+  return function run(schema, task, current) {
+    const { active, bindConnection } = schema;
     const owner = ownership();
     const assertCurrent = () => {
       if (!owner.valid() || (current && !current())) throw Object.assign(new Error('账号连接或运行状态变化，请刷新'), { code: 'COMMERCE_OWNER' });
     };
-    const context = open(owner, initial, validate, migrate);
+    const context = open(owner, schema);
     if (current && !active(context.record)) return Promise.resolve(null);
     return commerce.exclusive(async () => {
       assertCurrent();
