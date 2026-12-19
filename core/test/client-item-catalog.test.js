@@ -58,10 +58,31 @@ test('official catalog gaps are closed while prior item records and invalid seed
   assert.equal(config.getItemById(101407).cond_sells, '1001:1');
 });
 
+const seasonalItems = [
+  [1050, '邀友活动兑换券', 19], [300001, '闪耀礼包', 11],
+  [67002, '闪耀鸭幼崽', 105], [67003, '闪耀鹅幼崽', 105],
+  [67004, '闪耀兔子幼崽', 105], [67005, '闪耀火鸡幼崽', 105],
+];
+
+test('activity credits, shine cubs and gift have distinct local icons and stay out of bag transactions', () => {
+  const icons = new Set();
+  for (const [id, name, type] of seasonalItems) {
+    const item = config.getItemById(id);
+    assert.deepEqual([item?.name, item?.type, item?.auto_sell, item?.catalogOnly], [name, type, false, true]);
+    const image = config.getItemImageById(id);
+    assert.equal(image, '/activity/event-icons/' + id + '.svg');
+    const svg = fs.readFileSync(path.join(base, 'event_icons', id + '.svg'), 'utf8');
+    assert.match(svg, /viewBox="0 0 64 64"/);
+    assert.doesNotMatch(svg, /script|foreignObject|href|url\(|v-if|v-else|:transform=/i);
+    icons.add(svg);
+  }
+  assert.equal(icons.size, seasonalItems.length);
+});
+
 test('real Bag codec displays every catalog addition without enabling transactions', async t => {
   await loadProto();
   const socket = { readyState: 1 };
-  const stacks = audit.addedItemIds.map((id, i) => ({ id, uid: 50000 + i, count: 1 }));
+  const stacks = [...audit.addedItemIds, ...seasonalItems.map(([id]) => id)].map((id, i) => ({ id, uid: 50000 + i, count: 1 }));
   const calls = [];
   const modulePaths = ['../src/utils/network', '../src/models/store', '../src/services/warehouse'].map(require.resolve);
   const saved = modulePaths.map(file => [file, require.cache[file]]);
@@ -106,6 +127,8 @@ test('real Bag codec displays every catalog addition without enabling transactio
     { itemId: unknown.id, kind: 'unclassified_item' },
   ]);
   await assert.rejects(warehouse.sellItems([{ id: 60001, count: 1 }]), { code: 'BAG_ITEM_CATALOG_ONLY' });
+  await assert.rejects(warehouse.useItem(300001, 1, 123), { code: 'BAG_ITEM_CATALOG_ONLY' });
+  await assert.rejects(warehouse.sellItems([{ id: 67002, count: 1 }]), { code: 'BAG_ITEM_CATALOG_ONLY' });
   await assert.rejects(warehouse.useItem(5004, 1, 123), { code: 'BAG_ITEM_CATALOG_ONLY' });
   await assert.rejects(warehouse.batchUseItems([{ itemId: 101403, count: 1, uid: 123 }]), { code: 'BAG_ITEM_CATALOG_ONLY' });
   await warehouse.sellAllFruits();

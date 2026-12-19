@@ -670,5 +670,11 @@
   {"id": 70110001, "name": "茶杯", "auto_sell": false},
   {"id": 70110003, "name": "小铜锅", "auto_sell": false},
   {"id": 70110004, "name": "麻将", "auto_sell": false},
-  {"id": 70110008, "name": "火把", "auto_sell": false}
+  {"id": 70110008, "name": "火把", "auto_sell": false},
+  {"id": 1050, "name": "邀友活动兑换券", "type": 19, "image": "/activity/event-icons/1050.svg", "auto_sell": false, "catalogOnly": true},
+  {"id": 300001, "name": "闪耀礼包", "type": 11, "image": "/activity/event-icons/300001.svg", "auto_sell": false, "catalogOnly": true},
+  {"id": 67002, "name": "闪耀鸭幼崽", "type": 105, "image": "/activity/event-icons/67002.svg", "auto_sell": false, "catalogOnly": true},
+  {"id": 67003, "name": "闪耀鹅幼崽", "type": 105, "image": "/activity/event-icons/67003.svg", "auto_sell": false, "catalogOnly": true},
+  {"id": 67004, "name": "闪耀兔子幼崽", "type": 105, "image": "/activity/event-icons/67004.svg", "auto_sell": false, "catalogOnly": true},
+  {"id": 67005, "name": "闪耀火鸡幼崽", "type": 105, "image": "/activity/event-icons/67005.svg", "auto_sell": false, "catalogOnly": true}
 ]

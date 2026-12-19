@@ -1,0 +1,11 @@
+<svg width="64" height="64" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="16" fill="#f7e4ff" />
+  <g stroke="#603959" stroke-width="1.9" stroke-linejoin="round">
+    <path d="M32 23C1 25 16 0 26 12L32 22C39 -1 62 16 43 22Z" fill="#ffbd4b" />
+    <path d="M14 28H50V50Q50 54 46 54H18Q14 54 14 50Z" fill="#be85ec" />
+    <rect x="10" y="22" width="44" height="11" rx="3" fill="#ffadcf" />
+    <path d="M27 22H37V54H27Z" fill="#ffe598" />
+    <path d="M32 28L35 36L43 39L35 42L32 50L29 42L21 39L29 36Z" fill="#fff4bd" />
+  </g>
+  <path d="M10 6L11.6 10.4L16 12L11.6 13.6L10 18L8.4 13.6L4 12L8.4 10.4Z" fill="#fff" />
+</svg>

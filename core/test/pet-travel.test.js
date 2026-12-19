@@ -795,3 +795,45 @@ test('宠物名单重排不影响确认，金币订单只接受本账号未变�
   await assert.rejects(f.api.action(next), /变化/);
   assert.equal(f.writes.length, 1);
 });
+
+test('solo arrival without cities settles once with a packed event, including on restart', async t => {
+  const f = setup(t);
+  const codec = type('TravelReply');
+  const bytes = codec.encode(codec.fromObject({ data: { ...f.data, trip: { ...f.data.trip, roster: [] },
+    serial: '9007199254740993', settlement: { diaries: [3] } } })).finish();
+  const { data } = await rpc('GetTravelInfo', {}, async () => ({ body: bytes }));
+  assert.deepEqual(data.settlement.diaries, [3]);
+  f.data = data;
+  await f.configure({ autoClaim: true });
+  const initial = (await f.api.panel()).travel;
+  assert.equal(initial.canSettle, true);
+  assert.equal(initial.canStart, false);
+  assert.equal(initial.stops.length, 0);
+  assert.doesNotMatch(JSON.stringify(initial), /9007199254740993|"diaries"/);
+  f.response = () => ({ claimed: { rewards: [{ items: [{ item: { id: 1103, count: 4 } }] }] } });
+  assert.equal((await f.api.tick(() => true)).travel.recent.rewards[0].count, '4');
+  f.now += 120;
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(([method]) => method), ['ClaimSettle']);
+});
+
+test('travel events cannot override a completed trip, an active dog or an incomplete departure clock', t => {
+  const { data, now } = setup(t);
+  data.trip.roster = [];
+  for (const source of [{ pending: { events: [3] } }, { settlement: { diaries: [3] } }]) {
+    const sample = { ...data, ...source, serial: '8' };
+    const read = (fields = {}, trip = {}) => snapshot({ ...sample, ...fields, trip: { ...sample.trip, ...trip } }, now, 0);
+    assert.equal(read().stage, 'settle');
+    for (const serial of [undefined, null, 0, '0', '-1', '8x'])
+      assert.notEqual(read({ serial }).stage, 'settle');
+    assert.equal(read({ settlement: { ...source.settlement, marker: [101] } }).stage, 'home');
+    for (const end of [0, now - 10, now + 1])
+      assert.equal(read({}, { roster: [{ dog: 90002, state: 2 }], end }).stage, 'traveling');
+    for (const end of [now - 1, now - 2])
+      assert.equal(read({}, { start: now - 1, end }).stage, 'traveling');
+    assert.equal(read({}, { roster: [{ dog: 90002, state: 1 }] }).stage, 'preparing');
+    assert.equal(read({}, { start: now - 20, end: now - 2 }).stage, 'settle');
+  }
+  for (const diaries of [[], [1], [3, 4], [12, 34]])
+    assert.notEqual(snapshot({ ...data, serial: 4, settlement: { diaries } }, now, 0).stage, 'settle');
+});

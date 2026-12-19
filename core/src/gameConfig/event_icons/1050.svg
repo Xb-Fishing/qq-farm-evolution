@@ -1,0 +1,10 @@
+<svg width="64" height="64" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="16" fill="#cff4e5" />
+  <g stroke="#245849" stroke-width="2" stroke-linejoin="round" transform="rotate(-14 32 32)">
+    <path d="M8 17H56V27A5 5 0 0 0 56 37V47H8V37A5 5 0 0 0 8 27Z" fill="#54d3b1" />
+    <path d="M39 18V46" stroke-dasharray="4 3" />
+    <path d="M24 22L27 28L34 29L29 34L30 41L24 38L18 41L19 34L14 29L21 28Z" fill="#ffe580" />
+    <path d="M45 25V39M49 25V39" stroke-width="1.5" />
+  </g>
+  <path d="M10 6L11.6 10.4L16 12L11.6 13.6L10 18L8.4 13.6L4 12L8.4 10.4Z" fill="#fff" />
+</svg>

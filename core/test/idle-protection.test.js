@@ -240,7 +240,7 @@ test('farm and help rearming cannot postpone the shared unknown-maturity discove
   assert.equal(ctx.nextStealRunAt, now + 350000);
 });
 
-test('the scheduler dispatches the farm and ranch clocks separately and shares help opportunities while only farm help observes the farm XP cap', async () => {
+test('the scheduler dispatches the farm and ranch clocks separately and shares help opportunities while only farm help observes the farm XP cap', async t => {
   let now = Date.UTC(2026, 11, 10, 14);
   const start = now;
   const calls = [];
@@ -450,6 +450,25 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   ctx.nextHelpRunAt = 0;
   const restored = ctx.sharedCheckTimes(now, scheduler);
   assert.deepEqual([restored.farmAt, restored.helpAt], [now, now], 'missing warm clocks recover on the next turn');
+
+  await t.test('one-second patrols keep ranch production, cleaning and a friend maturity on separate turns', async () => {
+    Object.assign(ctx.CONFIG, { farmCheckIntervalMin: 1000, farmCheckIntervalMax: 1000,
+      helpCheckIntervalMin: 1000, helpCheckIntervalMax: 1000 });
+    ctx.nextFarmRunAt = ctx.nextHelpRunAt = ctx.nextStealRunAt = now + 1000;
+    ctx.armStealWake = (_time, checked) => { if (checked) ctx.nextStealRunAt = now + 1000; };
+    friendMaturity = now + 4000;
+    const until = now + 8500;
+    ctx.onRanchScheduleChanged();
+    ctx.scheduleUnifiedNextTick();
+    for (let n = 0; n < 60; n++) {
+      const [key, task] = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (task.at > until) break;
+      await fire(key, task.at);
+    }
+    assert.equal(calls.filter(x => x === 'ranch-steal').length, 1);
+    for (const lane of ['farm', 'help', 'steal', 'ranch-farm', 'ranch-help'])
+      assert.equal(calls.filter(x => x === lane).length, 8, lane);
+  });
 });
 
 test('queued push fast-lane rechecks protection before harvest, with normal behavior restored afterward', async () => {

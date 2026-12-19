@@ -299,6 +299,11 @@ test('摆放凭据同时核对旧装扮、新展示位、品种、色系与原�
   const display = exhibit => shine.summarize({ exhibit, cells: { facilities: [{
     instance_id: '11', module_type: 10, facility_id: '8001001', state: 1,
   }] } }, 26, now, () => ({ available: '0' }));
+  const unsorted = view(piece(0, '4', 10), old, piece(0, '3', 95), piece(0, '2', 95));
+  const ranked = display(unsorted);
+  assert.deepEqual(ranked.display.entries.map(row => row.score), [10, 75, 95, 95]);
+  assert.deepEqual(ranked.display.available.map(row => row.uid), ['2', '3', '4']);
+  assert.equal(shine.inspect({ shineColor: 2 }, { shine: ranked }, 'displayShine').selected.input.uid, '2');
   const plan = { action: 'displayShine' };
   const fail = () => { throw new Error('invalid placement'); };
   shine.prepare(plan, { uid }, { shine: display(view(old, picked)) }, null, fail);

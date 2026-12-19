@@ -155,7 +155,14 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   const winterFruits = new Set([46038, 1046038, 46084, 1046084]);
   for (const [id, name] of displayItems)
     assert.deepEqual(items.filter(row => row.id === id), [{ id, name, auto_sell: false }]);
-  const originalItems = items.filter(x => !displayItems.has(x.id) && ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
+  // Exact labels, images, types and transaction boundaries are covered by client-item-catalog.
+  const seasonalCatalog = new Set([1050, 300001, 67002, 67003, 67004, 67005]);
+  for (const id of seasonalCatalog) {
+    const rows = items.filter(row => row.id === id);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['auto_sell', 'catalogOnly', 'id', 'image', 'name', 'type']);
+  }
+  const originalItems = items.filter(x => !seasonalCatalog.has(x.id) && !displayItems.has(x.id) && ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
     && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id) && !ranchInventoryItems.has(x.id)
     && !futureCalendarSeeds.has(x.id) && !winterFruits.has(x.id) && !sweetPotatoItems.has(x.id))
     .map(x => x.id !== 210048 ? x : { ...x, evidence: x.evidence.replace(

@@ -1,0 +1,13 @@
+<svg width="64" height="64" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="16" fill="#ccf1ed" />
+  <ellipse cx="32" cy="53" rx="19" ry="4" fill="#443120" opacity=".10" />
+  <g stroke="#544331" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 34Q20 41 30 34Q22 10 39 10Q51 10 48 22L41 26Q41 32 46 38Q51 52 30 53Q11 53 8 34Z" fill="#fffdf7" />
+    <path d="M18 40Q20 49 33 44Q35 37 24 40" fill="#fff9e5" />
+    <g transform="translate(1,-8)">
+      <path d="M45 28Q48 27 54 31Q57 35 45 34Z" fill="#ff9439" />
+      <path d="M39 27v1" stroke-width="3.5" />
+    </g>
+  </g>
+  <path d="M10 6L11.6 10.4L16 12L11.6 13.6L10 18L8.4 13.6L4 12L8.4 10.4Z" fill="#fff" />
+</svg>

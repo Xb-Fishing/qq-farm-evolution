@@ -311,6 +311,29 @@ const shineStock = computed(() => {
     collectFirst: coops.some((row: any) => row.ranch.capacity > row.ranch.count && !free(row)),
   }
 })
+// Shelf slots are local to one facility. A second coop can reuse the same number.
+const shineShelves = computed(() => {
+  const result = new Map<string, string>()
+  for (const animal of shineStock.value.raised) {
+    if (!Number.isInteger(animal.slot) || !animal.ranchId)
+      continue
+    const coop = facilities.value.find((row: any) => row.id === animal.ranchId)
+    const shelf = coop?.ranch?.shelves?.find((row: any) => row.slot === animal.slot && row.canCollect)
+    if (!shelf)
+      continue
+    const detail = (shelf.products || []).filter((item: any) => Number(item.count) > 0)
+      .map((item: any) => item.name + ' × ' + item.count).join('、')
+    result.set(animal.ranchId + '-' + animal.slot, detail || '可收取')
+  }
+  return result
+})
+const shinePick = computed(() => {
+  const display = shine.value?.display
+  if (!display || !(display.used < display.limit))
+    return null
+  const color = ranch.automation?.policy?.shineColor
+  return display.available?.find((row: any) => row.known && !row.slot && row.uid && (!color || row.color === color))
+})
 const shineStep = computed(() => {
   const { raised, cub, coop, collectFirst } = shineStock.value
   const mature = raised.filter((row: any) => row.canHarvest)
@@ -322,8 +345,11 @@ const shineStep = computed(() => {
     return { action: 'produce', input: { targets: targets(ready) }, text: '开始生产 × ' + ready.length }
   if (cub && coop)
     return { action: 'place', input: { itemId: cub.id, ranchId: coop.id, count: 1 }, text: '放养' + cub.name + ' × 1' }
-  if (cub && collectFirst && harvests.value)
+  if ((shineShelves.value.size || (cub && collectFirst)) && harvests.value)
     return { action: 'harvest', input: { all: true }, text: '收获全部动物与货架 × ' + harvests.value }
+  const pick = shinePick.value
+  if (pick)
+    return { action: 'displayShine', input: { uid: pick.uid }, text: '放置' + pick.name + ' · ' + pick.score + ' 分' }
   return null
 })
 const shineAdvice = computed(() => {
@@ -333,16 +359,26 @@ const shineAdvice = computed(() => {
     return '闪耀动物已成熟，收获后可查看新增装扮。'
   if (raised.some((row: any) => row.canProduce))
     return '闪耀动物可以生产，开启自动生产后按就绪状态执行。'
+  if (shineShelves.value.size && !(cubs && room)) {
+    const others = harvests.value - shineShelves.value.size
+    return '闪耀动物的货架有产物。' + (others > 0 ? '整场收获还会收取其他 ' + others + ' 个目标。' : '收取货架产物后，动物会继续留在窝舍。')
+  }
   if (raised.some((row: any) => row.grassBlocked))
     return '闪耀动物缺草，补充牧草后才能继续成长。'
   if (cubs && !room && collectFirst)
     return '空位还有货架产物。先收取产物，自动放养会保留已有幼崽。'
   if (cubs)
     return room ? '窝舍有空位，优先放养库存里的闪耀幼崽。' : '窝舍已满。收获成熟动物后即可放养已有幼崽。'
+  if (shinePick.value)
+    return '推荐' + shinePick.value.name + '，可提升' + shinePick.value.effect + '。按设定目标优先选高分装扮，只填空位。'
   if (display?.available?.length && display.used < display.limit)
-    return '下方有可放置的装扮，按颜色和成色选择牧场加成。'
+    return '暂无符合托管目标的装扮。可在下方手动放置其他装扮。'
+  if (raised.some((row: any) => row.stage === 3))
+    return '闪耀动物已进入生产期。自动收获可收取货架产物和成熟动物。'
   if (raised.length)
     return '闪耀动物正在成长。开启自动生产与收获后可按阶段处理。'
+  if (display?.used)
+    return '已放置 ' + display.used + ' 件闪耀装扮。下方可查看加成和放置时间。'
   return '在培育所获得幼崽，放入窝舍养至成熟。收获后可放置装扮。'
 })
 function shinePhase(animal: any) {
@@ -361,7 +397,6 @@ function shinePhase(animal: any) {
 function placedLabel(at: number) {
   return new Date(at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
-const shinePalette: Record<string, string> = { 60002: '#ffeaad', 60003: '#ccf1ed', 60004: '#fee1e2', 60005: '#ffe1c5' }
 const resetLabel = computed(() => {
   const at = shine.value?.remaining?.resetAt
   return at ? new Date(at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''
@@ -736,6 +771,14 @@ defineExpose({ refresh })
             <li v-for="animal in shineStock.raised" :key="animal.ranchId + '-' + animal.id" class="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-white/75 px-2.5 py-2 text-xs dark:bg-slate-900/55">
               <span class="inline-flex items-center gap-1 font-semibold"><span class="i-carbon-star-filled text-amber-500" />{{ animal.name }}</span>
               <span class="tabular-nums">{{ shinePhase(animal) }}</span>
+              <div v-if="animal.stage === 3 || shineShelves.has(animal.ranchId + '-' + animal.slot)" class="w-full flex flex-wrap items-center justify-between gap-1.5 tabular-nums">
+                <span v-if="animal.stage === 3 && animal.maxProduceCount && animal.produceCount != null" class="opacity-80">
+                  生产 {{ animal.produceCount }}/{{ animal.maxProduceCount }}
+                </span>
+                <span v-if="shineShelves.has(animal.ranchId + '-' + animal.slot)" class="rounded-md bg-teal-500/10 px-2 py-1 font-medium text-teal-800 dark:text-teal-200">
+                  货架可收 · {{ shineShelves.get(animal.ranchId + '-' + animal.slot) }}
+                </span>
+              </div>
             </li>
           </ul>
           <BaseButton v-if="shineStep" class="mt-3 w-full sm:w-auto" variant="primary" :disabled="ranch.blocked || !!ranch.quote" @click="ranch.prepare(shineStep.action, shineStep.input)">
@@ -748,34 +791,7 @@ defineExpose({ refresh })
         <div v-if="shine?.remaining" class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <article v-for="row in shine.animals" :key="row.itemId" class="flex min-w-0 flex-col gap-3 rounded-2xl border border-slate-400/20 bg-white p-4 shadow-sm dark:bg-slate-800">
             <div class="flex flex-1 items-center gap-3">
-              <svg viewBox="0 0 64 64" aria-hidden="true" class="h-14 w-14 shrink-0 rounded-2xl" :style="{ backgroundColor: shinePalette[row.animalId] }">
-                <ellipse cx="32" cy="53" rx="19" ry="4" fill="#443120" opacity=".10" />
-                <g stroke="#544331" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <g v-if="row.animalId === '60004'">
-                    <path d="M22 28Q10 4 20 6Q27 6 30 24Q36 2 44 6Q50 9 40 28C54 41 44 53 31 53C15 53 10 39 22 28Z" fill="#fffaf4" />
-                    <path d="M20 13L24 22M41 13L37 22" stroke="#f9a3a1" stroke-width="3.5" />
-                    <path d="M29 41q2 4 5 0Z" fill="#ed9979" />
-                    <path d="M24 37v1m15-1v1" stroke-width="3.5" />
-                  </g>
-                  <g v-else-if="row.animalId === '60005'">
-                    <path d="M24 47Q3 39 11 28Q8 15 22 18Q33 5 41 18Q56 16 54 30Q59 41 41 48Z" fill="#c97547" />
-                    <path d="M11 28L32 42L54 30M22 18L32 42L41 18" stroke="#814731" />
-                    <path d="M25 35C21 21 39 19 38 32C54 47 41 54 31 54C17 54 16 43 25 35Z" fill="#92604d" />
-                    <circle cx="34" cy="31" r="1.2" />
-                    <path d="M34 36L42 32L45 37Z" fill="#ffc84d" />
-                    <ellipse cx="37" cy="40" rx="2" ry="4" fill="#ff7254" />
-                  </g>
-                  <g v-else>
-                    <path v-if="row.animalId === '60003'" d="M8 34Q20 41 30 34Q22 10 39 10Q51 10 48 22L41 26Q41 32 46 38Q51 52 30 53Q11 53 8 34Z" fill="#fffdf7" />
-                    <path v-else d="M9 32L20 35Q20 16 35 16Q50 16 47 32L43 36Q53 53 29 53Q9 52 9 32Z" fill="#ffcc4d" />
-                    <path d="M18 40Q20 49 33 44Q35 37 24 40" fill="#fff9e5" />
-                    <g :transform="row.animalId === '60003' ? 'translate(1,-8)' : undefined">
-                      <path d="M45 28Q48 27 54 31Q57 35 45 34Z" fill="#ff9439" />
-                      <path d="M39 27v1" stroke-width="3.5" />
-                    </g>
-                  </g>
-                </g>
-              </svg>
+              <img v-if="row.image" :src="row.image" alt="" class="h-14 w-14 shrink-0 rounded-2xl">
               <div class="min-w-0">
                 <h4 class="font-semibold">闪耀{{ row.name }}幼崽</h4>
                 <p class="mt-1 text-xs leading-relaxed tabular-nums">{{ row.source ? (row.source === '1008' ? '松果' : '点券') + ' × ' + row.price + ' · 金券 × ' + row.tickets : '本轮无可用次数' }}</p>
@@ -800,8 +816,10 @@ defineExpose({ refresh })
           </div>
           <p v-if="!shine.display.entries.length" class="mt-3 text-sm opacity-75">收获闪耀动物后，装扮会出现在这里。</p>
           <div v-for="entry in shine.display.entries" :key="entry.uid || entry.slot" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
+            <img v-if="entry.image" :src="entry.image" alt="" class="h-11 w-11 shrink-0 rounded-xl">
             <div class="min-w-0 flex-1 basis-36">
               <strong>{{ entry.name }}</strong>
+              <span v-if="shinePick && entry.uid === shinePick.uid" class="ml-1 rounded-md bg-teal-500/10 px-1.5 py-0.5 text-xs font-semibold text-teal-800 dark:text-teal-200">推荐</span>
               <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
               <p class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
             </div>

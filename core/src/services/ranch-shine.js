@@ -40,6 +40,7 @@ const breeds = [
   ['60002', '67002', '鸭', 1080], ['60003', '67003', '鹅', 2712],
   ['60004', '67004', '兔子', 4068], ['60005', '67005', '火鸡', 5640],
 ].map(([animalId, itemId, name, tickets]) => ({ animalId, itemId, name, tickets }));
+const cubImage = breed => breed ? require('../config/gameConfig').getItemImageById(breed.itemId) : '';
 const byCub = id => breeds.find(row => row.itemId === String(id));
 const effects = ['', '金券收益', '牧场经验', '生长提速', '产物数量', '变异概率'];
 const colors = ['', '黄金', '紫晶', '蓝晶', '白晶', '黑晶'];
@@ -93,11 +94,15 @@ function exhibit(data) {
       && row.box.items.length === 1 && row.box.items[0].detail.animals.length === 1
       && effects[color?.id] && integer(color.score) && integer(color.tier));
     entries.push({ uid: uid(row.uid) ? String(row.uid) : '', itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
-      animalId: breed?.animalId || '', placedAt: placedTime(row),
+      animalId: breed?.animalId || '', image: cubImage(breed), placedAt: placedTime(row),
       colorName: colors[color?.id] || '', tierName: tiers[color?.tier] || '',
       effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known });
   }
-  return { entries, available: entries.filter(row => !row.slot && row.known), used: slots.size, limit: 3,
+  // The panel and automation must select from the same ordered set, without
+  // moving occupied slots or reordering the inventory as shown to the user.
+  const available = entries.filter(row => !row.slot && row.known)
+    .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid));
+  return { entries, available, used: slots.size, limit: 3,
     effects: panel.effects.filter(row => effects[row.color] && row.count > 0)
       .map(row => ({ name: effects[row.color], value: row.value, count: row.count })) };
 }
@@ -131,7 +136,7 @@ function summarize(raw, level, now, balance) {
       missing.push({ name: source === '1008' ? '松果' : '点券', count: Number(BigInt(price) - materials) });
     if (source && tickets < BigInt(row.tickets))
       missing.push({ name: '金券', count: Number(BigInt(row.tickets) - tickets) });
-    return { ...row, source, price: source ? price : null, missing, affordable: !!source && !missing.length };
+    return { ...row, image: cubImage(row), source, price: source ? price : null, missing, affordable: !!source && !missing.length };
   });
   return { unlocked: true, remaining, display, animals, gifts: balance(raw.bag, '300001', now).available };
 }
@@ -301,8 +306,7 @@ function inspect(policy, state, action, usage = {}) {
   if (action === 'displayShine') {
     const display = data.display;
     if (!display || display.used >= display.limit) return { reason: 'shine_slots' };
-    const best = display.available.filter(x => !policy.shineColor || x.color === policy.shineColor)
-      .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid))[0];
+    const best = display.available.find(x => !policy.shineColor || x.color === policy.shineColor);
     return best ? selected({ uid: best.uid }) : { reason: 'shine_no_decor' };
   }
   if (!data.remaining || data.remaining.resetAt <= state.serverTime + 2500) return { reason: 'shine_refresh' };
