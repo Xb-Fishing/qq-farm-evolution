@@ -42,6 +42,7 @@ export interface ShopDecorationItem {
   canBuy?: boolean
 }
 export interface ShopMallItem {
+  activity?: 'blackPlum'
   goodsId: number
   name: string
   price: any

@@ -287,3 +287,37 @@ test('闪耀来源只绑定同一账号、窝舍、实例、位置与生长周�
   shine.observePlacements(data, { animals: [] }, '10');
   assert.equal(data.shinePlacements, undefined);
 });
+
+test('摆放凭据同时核对旧装扮、新展示位、品种、色系与原背包实例', () => {
+  const shine = require('../src/services/ranch-shine');
+  const piece = (slot, id, score = 80) => ({ slot, uid: id, item: '2060002',
+    placed_at_ms: String(slot ? now / 1000 : 0), box: { items: [{ id: '2060002', detail: {
+      animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 2, score, tier: 2 } } }],
+    } }] } });
+  const view = (...pieces) => ({ exhibits: [{ kind: 3, pieces, effects: [] }] });
+  const old = piece(2, '0', 75), picked = piece(0, uid), placed = piece(3, '0');
+  const display = exhibit => shine.summarize({ exhibit, cells: { facilities: [{
+    instance_id: '11', module_type: 10, facility_id: '8001001', state: 1,
+  }] } }, 26, now, () => ({ available: '0' }));
+  const plan = { action: 'displayShine' };
+  const fail = () => { throw new Error('invalid placement'); };
+  shine.prepare(plan, { uid }, { shine: display(view(old, picked)) }, null, fail);
+  const verify = (ack, after = view(old, placed)) => shine.verify(plan, ack, { exhibit: after }, now, null, fail);
+  const saved = display(view(old, placed)).display.entries[1];
+  assert.equal(saved.placedAt, now);
+  assert.equal(saved.colorName, '紫晶');
+  assert.equal(saved.tierName, '流光');
+  assert.equal(plan.shineTerms.target.placedAt, null);
+  for (const receipt of [{ pieces: [placed] }, view(old, placed), { pieces: [placed], ...view(old, placed) }])
+    assert.deepEqual(verify(receipt), []);
+  const changed = piece(3, '0');
+  changed.box.items[0].detail.animals[0].breed = '60003';
+  for (const ack of [{}, { pieces: [piece(3, '333')] }, { pieces: [placed, placed] },
+    { pieces: [placed], ...view(old, piece(3, '0', 5)) },
+    { pieces: [piece(2, uid)], ...view(old, placed) }, { pieces: [changed], ...view(old, changed) },
+    { pieces: [changed], ...view(old, placed) }])
+    assert.throws(() => verify(ack), /invalid placement/);
+  for (const after of [view(old, placed, picked), view(old, changed), view(placed), view(piece(2, '0', 90), placed),
+    view(piece(1, '0', 75), placed), view(old, piece(3, '111')), view(old, piece(3, '0', 5))])
+    assert.throws(() => verify(view(old, placed), after), /invalid placement/);
+});

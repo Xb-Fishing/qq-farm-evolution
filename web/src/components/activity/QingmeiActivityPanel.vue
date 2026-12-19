@@ -25,7 +25,12 @@ let alive = true
 
 const claimed = computed(() => !!data.value?.dailySeed?.claimed)
 const ingredients = computed<any[]>(() => Array.isArray(data.value?.ingredients) ? data.value.ingredients : [])
-const total = computed(() => ingredients.value.reduce((sum: number, item: any) => sum + Number(item?.count || 0), 0))
+function quantityOf(items: any[]) {
+  return items.reduce((sum: bigint, row: any) => sum + (/^[1-9]\d*$/.test(row?.count) ? BigInt(row.count) : 0n), 0n)
+}
+const total = computed(() => quantityOf(ingredients.value))
+const protectedCount = computed(() => quantityOf(ingredients.value.filter(x => x.priceFactor === null)))
+const bonusCount = computed(() => quantityOf(ingredients.value.filter(x => x.priceFactor > 1)))
 
 watch(() => props.accountId, () => {
   ++generation
@@ -145,7 +150,7 @@ function enableSuggested() {
   const { actions, policy } = plan
   const sale = policy.share ? '到达目标后向游戏上报分享并出售（1.5 倍）' : '保留报价，手动出售'
   if (!window.confirm(actions + '。可使用已有和后续收获的未锁定黑布林，本期累计投入上限 '
-    + policy.fruitLimit + ' 个，最少留存 ' + policy.fruitReserve + ' 个，目标第 ' + policy.rounds + ' 轮。' + sale + '。不购买种子。'))
+    + policy.fruitLimit + ' 个，优先投入售价加成高的批次，最少留存 ' + policy.fruitReserve + ' 个，目标第 ' + policy.rounds + ' 轮。' + sale + '。不购买种子。'))
     return
   void act('/policy', { policy, plant: policy.plant, useStock: true, share: policy.share }, '已启用推荐托管')
 }
@@ -159,6 +164,13 @@ function disablePolicy() {
   const policy = { revision: data.value.policy.revision, claim: false, plant: false, brew: false, share: false }
   void act('/policy', { policy }, '已停止本期托管')
 }
+function clearLimits() {
+  const current = data.value?.policy
+  if (!current || current.brew || current.share || data.value.pending) return
+  if (window.confirm('清除已保存的投入上限和留存数量？本期已用数量将保留。'))
+    void act('/policy', { policy: { revision: current.revision }, clearLimits: true }, '已清除用量设置')
+}
+
 function savePolicy() {
   if (!data.value?.policy) return
   const old = data.value.policy
@@ -191,7 +203,8 @@ function savePolicy() {
 }
 function claimSeed() { void act('/daily-seed/claim', {}, '已领取今日黑布林种子') }
 function startBrew() {
-  if (total.value <= 0 || !window.confirm(`投入全部 ${total.value} 个黑布林开始酿造？`)) return
+  const warning = protectedCount.value ? '其中含托管保留的特殊变异 ' + protectedCount.value + ' 个。' : ''
+  if (total.value <= 0n || !window.confirm(`投入全部 ${total.value} 个黑布林开始酿造？` + warning)) return
   void act('/brew/start', { ingredients: ingredients.value.map((item: any) => ({ uid: item.uid, count: item.count })) }, '已开始酿造')
 }
 function continueBrew() { void act('/brew/continue', {}, '已继续酿造') }
@@ -273,6 +286,9 @@ defineExpose({ refresh })
         <div class="mr-auto text-sm text-gray-600 dark:text-gray-300">
           每日种子 <span class="font-semibold">× {{ data?.dailySeed?.reward?.itemCount ?? 24 }}</span>
           <p v-if="data?.seedBalance != null" class="mt-1 text-xs">可用 {{ data.seedBalance }} 颗</p>
+          <RouterLink v-if="data && !data.dailySeed.closed && data.guide?.sow && !busy && !loading" to="/shop?tab=mall&amp;zone=black-plum" class="mt-1 inline-flex min-h-10 items-center gap-1 text-sm font-medium text-violet-700 hover:underline dark:text-violet-300">
+            查看限购礼包 <span class="i-carbon-arrow-up-right" aria-hidden="true" />
+          </RouterLink>
         </div>
         <BaseButton :variant="claimed ? 'secondary' : 'primary'" :loading="busy" :disabled="busy || loading || !data?.actions?.claimSeed?.enabled" @click="claimSeed">
           {{ data?.dailySeed?.closed ? '领种已结束' : claimed ? '今日已领取' : '领取今日黑布林种子' }}
@@ -287,6 +303,14 @@ defineExpose({ refresh })
         <div>金豆豆余额：<span class="font-semibold">{{ data?.rewardBalance ?? '—' }}</span></div>
         <div>当前轮次：<span class="font-semibold">{{ data?.currentRound ?? 0 }} / {{ data?.maxRounds ?? 3 }}</span></div>
         <div>底价：<span class="font-semibold">{{ data?.baseGold ?? 0 }}</span> ｜ 最高：<span class="font-semibold">{{ data?.quoteTotals?.[data.quoteTotals.length - 1] ?? 0 }}</span></div>
+      </div>
+
+      <div v-if="data?.actions?.start?.enabled && (data.nextFruit || protectedCount || bonusCount)" class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl bg-violet-50 px-4 py-3 text-sm text-violet-950 dark:bg-violet-950/40 dark:text-violet-100">
+        <strong v-if="data.nextFruit" class="inline-flex items-center gap-1.5">
+          <span class="i-carbon-batch-job text-base" aria-hidden="true" /> 托管下次投入 {{ data.nextFruit }} 个
+        </strong>
+        <span v-if="bonusCount">售价加成 {{ bonusCount }} 个 · 托管优先投入高倍率批次</span>
+        <span v-if="protectedCount">特殊变异 {{ protectedCount }} 个 · 已排除在托管外</span>
       </div>
 
       <div v-if="data?.actions?.start?.enabled || data?.actions?.continue?.enabled || data?.actions?.settle?.enabled" class="flex flex-wrap gap-3">
@@ -338,6 +362,12 @@ defineExpose({ refresh })
         <p class="text-xs text-gray-500">播种与收获沿用农场自动化开关，保留四格作物、限种地块和牧草优先级。关闭分享出售后会保留报价，等你手动处理。托管不会购买种子。</p>
         <div class="flex flex-wrap items-center gap-3">
           <BaseButton variant="primary" :loading="busy" :disabled="loading || busy" @click="savePolicy">保存托管设置</BaseButton>
+          <BaseButton
+            v-if="!data.pending && !data.policy.brew && !data.policy.share && !settings.brew && !settings.share && (data.policy.fruitLimit != null || data.policy.fruitReserve != null)"
+            variant="secondary" :disabled="busy || loading" @click="clearLimits"
+          >
+            清除用量设置
+          </BaseButton>
           <span>{{ data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share ? '已启用' : '已关闭' }}</span>
         </div>
         <p v-if="data.lastResult">最近一次成功操作 · {{ data.lastResult.message }}</p>

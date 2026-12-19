@@ -130,6 +130,13 @@ function compileSfcModule(absPath, resolve) {
     }
     throw new Error(`测试加载器无法解析依赖: ${spec} (from ${absPath})`);
   }, mod, mod.exports);
+  // Mirror the router's app-level link registration for isolated SFCs.
+  if (descriptor.template?.content.includes('<RouterLink')) {
+    const component = mod.exports.default;
+    component.components = { ...component.components, RouterLink: {
+      props: ['to'], setup(props, { slots }) { return () => vue.h('a', { href: props.to }, slots.default?.()); },
+    } };
+  }
   return mod.exports.default;
 }
 

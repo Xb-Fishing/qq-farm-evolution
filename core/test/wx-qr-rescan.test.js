@@ -627,6 +627,13 @@ test('游戏版本切换不修改微信扫码链接或回调，注册会话与 C
     assert.ok(!address.href.includes(runtime.CONFIG.clientVersion));
     if (pathname === '/connect/qrconnect') {
       assert.equal(address.hostname, 'open.weixin.qq.com');
+      // A valid QR for another application would still render and poll.
+      assert.deepEqual([...searchParams.keys()].sort(), [
+        'appid', 'fast_login', 'redirect_uri', 'response_type', 'scope', 'self_redirect', 'state',
+      ]);
+      assert.equal(searchParams.get('appid'), 'wxd44977328b36e647');
+      assert.equal(searchParams.get('fast_login'), '1');
+      assert.equal(searchParams.get('self_redirect'), 'true');
       const callback = new URL(searchParams.get('redirect_uri'));
       assert.equal(callback.protocol, 'https:');
       assert.equal(callback.hostname, 'yybadaccess.3g.qq.com');

@@ -17,7 +17,8 @@ const { types } = require('../utils/proto');
 const QINGMEI_GROUP_ACTIVITY_ID = 2026121700;
 const QINGMEI_DAILY_ACTIVITY_ID = 2026121701;
 const QINGMEI_BREW_ACTIVITY_ID = 2026121702;
-const QINGMEI_SEED_ITEM_ID = 20017;
+const { QINGMEI_SEED_ITEM_ID, QINGMEI_ACTIVITY_BEGIN_SEC, QINGMEI_ACTIVITY_END_SEC,
+  QINGMEI_SEED_END_SEC } = require('./black-plum-season');
 const QINGMEI_ITEM_ID = 40017;
 const QINGMEI_REWARD_ITEM_ID = 1005;
 const QINGMEI_DAILY_GRANT_ID = 5;
@@ -31,8 +32,6 @@ const QINGMEI_SHARE_SOURCE = 32;
 const QINGMEI_SHARE_SCENE = 216;
 const QINGMEI_SETTLEMENT_MODE = 2;
 const QINGMEI_DAILY_ALREADY_CLAIMED_CODE = 1034014;
-const QINGMEI_ACTIVITY_BEGIN_SEC = 1797573600;
-const QINGMEI_ACTIVITY_END_SEC = 1798214399;
 
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
@@ -42,7 +41,6 @@ const bag = require('./bag-reader');
 const { getDataFile } = require('../config/runtime-paths');
 const { writeJsonFileAtomic } = require('./json-db');
 const { classifyWriteFailure } = require('./operation-error-meta');
-const QINGMEI_SEED_END_SEC = QINGMEI_ACTIVITY_END_SEC + 1 - 86400;
 const day = () => Math.floor((clock.getServerTimeSec() + 28800) / 86400);
 const active = () => clock.getServerTimeSec() >= QINGMEI_ACTIVITY_BEGIN_SEC
   && clock.getServerTimeSec() <= QINGMEI_ACTIVITY_END_SEC;
@@ -82,6 +80,12 @@ function setQingmeiPolicy(input) {
     throw new Error('托管设置已变化，请刷新');
   const { fruitLimit, fruitReserve } = old;
   const next = { ...old, revision: old.revision + 1 };
+  if (input.clearLimits === true) {
+    if (old.brew || old.share || Object.hasOwn(journal, 'brew') || Object.keys(value).some(key => key !== 'revision'))
+      throw new Error('请先停止酿造与出售并核对上一笔投料，再单独清除用量设置');
+    next.fruitLimit = null;
+    next.fruitReserve = null;
+  }
   for (const field of ['claim', 'plant', 'brew', 'share', 'rounds']) {
     if (!Object.hasOwn(value, field)) continue;
     if (field === 'rounds' ? ![1, 2, 3].includes(value[field]) : typeof value[field] !== 'boolean')
@@ -107,7 +111,7 @@ function setQingmeiPolicy(input) {
   generation++;
   previews.clear();
   nextCheck = Date.now() + 2000;
-  return { message: '已保存本期琼酿托管设置', policy: journal.policy };
+  return { message: input.clearLimits === true ? '已清除用量设置，本期消耗记录已保留' : '已保存本期琼酿托管设置', policy: journal.policy };
 }
 
 function plantingDecision() {
@@ -156,25 +160,7 @@ function fruitUsage(journal) {
   return { used: quantity(used) ? used : null, pending };
 }
 
-function autoAllowance({ policy, fruitUsage: { used, pending }, balance }) {
-  const { fruitLimit, fruitReserve } = policy;
-  if ([fruitLimit, fruitReserve, used, pending, balance].includes(null)
-      || used >= fruitLimit || pending >= fruitLimit - used) return 0;
-  const stock = BigInt(balance) - BigInt(fruitReserve);
-  const quota = fruitLimit - used - pending;
-  return stock <= 0n ? 0 : stock < BigInt(quota) ? Number(stock) : quota;
-}
-
-function autoIngredients(state, allowance) {
-  const items = [];
-  for (const { uid, count } of state.ingredients) {
-    if (!allowance) break;
-    const take = Math.min(Number(count), allowance);
-    items.push({ uid, count: String(take) });
-    allowance -= take;
-  }
-  return items;
-}
+const { order, autoAllowance, autoIngredients } = require('./black-plum-batches');
 
 function session() {
   const gid = String(network.getUserState()?.gid);
@@ -287,7 +273,7 @@ async function read(ctx) {
       seedBalance = seeds.reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
     const fruit = items.filter(i => Number(i.id) === QINGMEI_ITEM_ID && String(i.count) !== '0'
       && !i.is_locked && !i.isLocked && !i.locked);
-    ingredients = fruit.length ? picks(fruit).sort((a, b) => a.uid.localeCompare(b.uid)) : [];
+    ingredients = fruit.length ? order(picks(fruit), fruit) : [];
     rewardBalance = items.filter(i => Number(i.id) === QINGMEI_REWARD_ITEM_ID)
       .reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
     balance = ingredients.reduce((sum, item) => sum + BigInt(item.count), 0n).toString();
@@ -378,6 +364,8 @@ async function getQingmeiActivity() {
     else if (policy.brew && (snapshot.fruitUsage.used === null || snapshot.fruitUsage.pending === null)) next = '自动投入已暂停，需核对本期用量记录';
     else if (policy.brew && snapshot.fruitUsage.used >= policy.fruitLimit) next = '已达到本期自动投入上限';
     else if (policy.brew && snapshot.balance === '0') next = '等待收获黑布林';
+    else if (policy.brew && snapshot.ingredients.every(item => !item.priceFactor))
+      next = '已保留特殊变异批次，等待可自动投入的黑布林';
     else if (policy.brew && BigInt(snapshot.balance) <= BigInt(policy.fruitReserve)) next = '等待库存高于最少留存';
     else if (policy.claim && snapshot.dailySeed.claimed && !snapshot.dailySeed.closed) next = '次日巡查时领种';
     else if (policy.plant) next = '巡田时检查可用空地';
@@ -395,7 +383,8 @@ async function getQingmeiActivity() {
       && (!policy.claim || snapshot.dailySeed.closed)) next = '新播种已赶不上本期酿造';
   if (guide?.field?.count && next === '按需手动操作')
     next = guide.autoHarvest ? '成熟后自动收获黑布林' : '黑布林成熟后可收获';
-  return { ...snapshot, stamp, next, guide };
+  const nextFruit = auto === 'start' ? autoAllowance(snapshot) : 0;
+  return { ...snapshot, stamp, next, guide, nextFruit };
 }
 
 async function execute(action, input, patrolPermit) {

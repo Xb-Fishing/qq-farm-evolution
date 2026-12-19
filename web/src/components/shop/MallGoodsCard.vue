@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { exactText } from '@/utils/commerce-quantity'
 
@@ -10,6 +10,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'buy', item: any): void
 }>()
+const failedImage = ref('')
 const collected = computed(() => props.item.claimState === 'claimed' || (props.item.isFree && props.item.soldOut))
 const free = computed(() => props.item.isFree && props.item.price?.free !== false)
 const label = computed(() => {
@@ -32,7 +33,7 @@ const label = computed(() => {
   >
     <div class="flex items-center gap-3">
       <div class="flex shrink-0 items-center justify-center rounded-xl bg-gray-50 p-1 dark:bg-gray-900">
-        <img v-if="item.images?.[0]" :src="item.images[0]" alt="" class="h-12 w-12 object-contain">
+        <img v-if="item.images?.[0] && failedImage !== item.images[0]" :src="item.images[0]" alt="" class="h-12 w-12 object-contain" @error="failedImage = item.images[0]">
         <div v-else class="i-carbon-gift h-10 w-10 text-emerald-600" aria-hidden="true" />
       </div>
       <div class="min-w-0 flex-1">

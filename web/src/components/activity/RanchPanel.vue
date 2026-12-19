@@ -358,6 +358,9 @@ function shinePhase(animal: any) {
   const clock = new Date(Number(next[0])).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Shanghai' })
   return stage(animal) + ' · ' + clock + ' ' + next[1]
 }
+function placedLabel(at: number) {
+  return new Date(at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
 const shinePalette: Record<string, string> = { 60002: '#ffeaad', 60003: '#ccf1ed', 60004: '#fee1e2', 60005: '#ffe1c5' }
 const resetLabel = computed(() => {
   const at = shine.value?.remaining?.resetAt
@@ -786,9 +789,10 @@ defineExpose({ refresh })
             </BaseButton>
           </article>
         </div>
-        <p v-if="shine?.gifts && shine.gifts !== '0'" class="flex items-center gap-2 rounded-xl bg-amber-400/10 p-3 text-sm font-semibold">
-          <span class="i-fas-gift text-amber-500" aria-hidden="true" /> 背包内的闪耀礼包 × {{ shine.gifts }}
-        </p>
+        <div v-if="shine?.gifts != null && (shine.gifts !== '0' || shine.display?.used)" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-400/10 px-4 py-3 text-sm">
+          <strong class="inline-flex min-w-0 items-center gap-2"><span class="i-fas-gift shrink-0 text-amber-500" aria-hidden="true" /> 背包内的闪耀礼包 × {{ shine.gifts }}</strong>
+          <span class="text-xs opacity-75">仅统计已到账且可用的礼包</span>
+        </div>
         <section v-if="shine?.display" class="rounded-2xl border border-slate-400/25 p-4">
           <h4 class="flex items-center gap-2 font-semibold">闪耀装扮 <span class="text-sm opacity-70">{{ shine.display.used }} / {{ shine.display.limit }}</span></h4>
           <div v-if="shine.display.effects.length" class="mt-2 flex flex-wrap gap-2">
@@ -796,8 +800,15 @@ defineExpose({ refresh })
           </div>
           <p v-if="!shine.display.entries.length" class="mt-3 text-sm opacity-75">收获闪耀动物后，装扮会出现在这里。</p>
           <div v-for="entry in shine.display.entries" :key="entry.uid || entry.slot" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
-            <span>{{ entry.name }} · {{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</span>
-            <strong v-if="entry.slot" class="text-teal-600">已放置 · {{ entry.slot }} 号位</strong>
+            <div class="min-w-0 flex-1 basis-36">
+              <strong>{{ entry.name }}</strong>
+              <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
+              <p class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
+            </div>
+            <div v-if="entry.slot" class="text-right">
+              <strong class="text-teal-700 dark:text-teal-300">已放置 · {{ entry.slot }} 号位</strong>
+              <p v-if="entry.placedAt" class="mt-1 text-xs opacity-75">{{ placedLabel(entry.placedAt) }}（北京）</p>
+            </div>
             <BaseButton v-else variant="secondary" :disabled="!entry.known || ranch.blocked || !!ranch.quote || shine.display.used >= shine.display.limit" @click="ranch.prepare('displayShine', { uid: entry.uid })">
               放置装扮
             </BaseButton>

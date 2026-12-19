@@ -32,7 +32,7 @@ async function mount(t) {
   bind('账号 A');
   await h.flush();
   return {
-    api, bind, unmount, prompts, confirm: value => { confirm = value; },
+    root, api, bind, unmount, prompts, confirm: value => { confirm = value; },
     text: () => h.textOf(root),
     click(label) {
       const button = h.buttonsOf(root).find(node => h.textOf(node).trim() === label);
@@ -218,4 +218,46 @@ test('琼酿快捷方案切号清空分享授权，缺预算或有未决投料�
   assert.equal(accountId, '账号 B');
   assert.deepEqual(body.policy, { revision: 2, claim: true });
   assert.ok(!body.share && !body.useStock && !body.plant);
+});
+
+test('活动里的特惠入口只在可以播种时出现，显示托管和手动全部投入的区别', async t => {
+  const f = await mount(t);
+  const state = guided('账号 A', {
+    nextFruit: 18, balance: '20', actions: { start: { enabled: true } },
+    ingredients: [{ uid: '11', count: '18', priceFactor: 4 }, { uid: '12', count: '2', priceFactor: null }],
+  });
+  f.api.setGet(async () => response(state));
+  f.click('刷新');
+  await h.flush();
+  const links = () => h.findAll(f.root, node => node.tag === 'a' && h.textOf(node).includes('查看限购礼包'));
+  assert.deepEqual(links().map(x => x.props.href), ['/shop?tab=mall&zone=black-plum']);
+  assert.match(f.text(), /托管下次投入 18 个/);
+  f.confirm(false);
+  f.click('全部投入 · 开始酿造（20）');
+  assert.match(f.prompts.at(-1), /全部 20 个.*特殊变异 2 个/);
+  state.guide.sow = false;
+  f.click('刷新');
+  await h.flush();
+  assert.equal(links().length, 0);
+  assert.equal(f.api.calls.post.length, 0);
+});
+
+test('已停止的酿造只清除用量配置，不重开托管，取消不写入', async t => {
+  const f = await mount(t);
+  const state = guided('账号 A', { policy: { revision: 3, fruitLimit: 10, fruitReserve: 3, brew: false, share: false } });
+  f.api.setGet(async () => response(state));
+  f.click('刷新');
+  await h.flush();
+  f.confirm(false);
+  f.click('清除用量设置');
+  assert.equal(f.api.calls.post.length, 0);
+  f.confirm(true);
+  f.api.setPost(async () => response({ snapshot: guided('账号 A') }));
+  f.click('清除用量设置');
+  await h.flush();
+  assert.equal(f.api.calls.post.length, 1);
+  const { url, body } = f.api.calls.post[0];
+  assert.equal(url, '/api/activity/qingmei/policy');
+  assert.equal(body.clearLimits, true);
+  assert.deepEqual(body.policy, { revision: 3 });
 });

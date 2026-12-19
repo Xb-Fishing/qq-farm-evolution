@@ -722,3 +722,88 @@ test('手动种子面板合并道具店的牧草并在同一分区复价，保�
     assert.equal(f.writes().length, mode === 'confirmed' || mode.startsWith('wrong') ? 1 : 0);
   }
 });
+
+function plumBundle(id, bought = 0) {
+  const coupon = id === 10007;
+  return { goods_id: id, product_type: 1, enabled: true, is_limited: true, end_time: 1798127999,
+    price: itemBytes(coupon ? 1002 : 1004, 60), item_ids: [itemBytes(20017, 12)],
+    limit: Buffer.from([8, coupon ? 1 : 4, 16, bought, 24, coupon ? 1 : 6]) };
+}
+
+test('本期限购种子只来自特惠，点券与钻石用各自钱包，确认时按原分区和份数复核', async () => {
+  const { classifyMallGoods } = require('../src/controllers/admin-mall-routes');
+  for (const id of [10007, 10008]) {
+    const f = fixture();
+    const coupon = id === 10007;
+    f.state.goods = plumBundle(id, coupon ? 0 : 4);
+    f.state.featured = [f.state.goods];
+    f.state.list = [plumBundle(id, coupon ? 1 : 6)];
+    const data = await f.mall.getMallCatalogForPanel();
+    assert.equal(data.zones.packages.length + data.zones.unknown.length, 0);
+    assert.equal(data.zones.featured.length, 1);
+    const row = data.zones.featured[0];
+    assert.equal(row.zone, classifyMallGoods(id).zone);
+    assert.equal(row.activity, 'blackPlum');
+    assert.equal(row.limit.remainingDec, coupon ? '1' : '2');
+    assert.equal(row.price.currencyId, coupon ? 1002 : 1004);
+    assert.equal(row.items[0].countDec, '12');
+    assert.equal(f.writes().length, 0);
+    const request = { ...f.mallRequest(), count: row.limit.remainingDec };
+    const cash = coupon ? 'coupon' : 'diamond';
+    f.state.wallet[cash] = coupon ? '59' : '119';
+    await assert.rejects(f.manual.guardedMallPurchase(request));
+    f.state.wallet[cash] = '120';
+    await assert.rejects(f.manual.guardedMallPurchase({ ...request, count: '3' }));
+    assert.equal(f.writes().length, 0);
+    f.state.reply = req => ({ goods_id: req.goods_id, count: 1, reward_items: [itemBytes(20017, coupon ? 12 : 24)] });
+    await f.manual.guardedMallPurchase(request);
+    await f.manual.guardedMallPurchase(request);
+    assert.equal(f.writes().length, 1);
+    assert.equal(String(proto.types.PurchaseRequest.decode(f.writes()[0].body).goods_id), String(id));
+    const reads = f.state.sends.filter(x => x.method === 'GetMallListBySlotType');
+    assert.ok(reads.slice(1).every(x => proto.types.GetMallListBySlotTypeRequest.decode(x.body).slot_type === 5));
+  }
+});
+
+test('黑布林活动礼包跨期、下架、分区错误、付费条件变化或库存返回异常都不发购买', async () => {
+  const f = fixture();
+  f.state.goods = plumBundle(10007);
+  const request = { ...f.mallRequest(), count: '1' };
+  assert.deepEqual((await f.mall.getMallCatalogForPanel()).zones.featured, []);
+  const goods = plumBundle(10007);
+  for (const change of [null, { end_time: 0 }, { end_time: 1798214399 }, { product_type: 0 },
+    { price: itemBytes(1004, 60) }, { price: itemBytes(1002, 61) }, { limit: Buffer.from([8, 4, 24, 1]) },
+    { is_free: true }, { item_ids: [itemBytes(20017, 1)] }, { item_ids: [itemBytes(20016, 12)] },
+    { limit: Buffer.from([8, 1, 16, 1, 24, 1]) }, { price: Buffer.alloc(0) }, { limit: Buffer.alloc(0) }]) {
+    f.state.featured = change ? [{ ...goods, ...change }] : [];
+    await assert.rejects(f.manual.guardedMallPurchase(request));
+  }
+  assert.equal(f.writes().length, 0);
+  for (const sec of [1797573599, 1798128000]) {
+    const old = fixture(sec * 1000);
+    old.state.goods = goods;
+    old.state.featured = [goods];
+    await assert.rejects(old.manual.guardedMallPurchase({ ...old.mallRequest(), count: '1' }));
+    assert.equal(old.writes().length, 0);
+  }
+});
+
+test('发疯大葱特惠独立按周限购，不混入种子，不因读取而购买或互动', async () => {
+  const f = fixture();
+  f.state.list = [];
+  f.state.goods = { goods_id: 10006, product_type: 1, enabled: true, is_limited: true,
+    price: itemBytes(1004, 6), item_ids: [itemBytes(6012, 1)], limit: Buffer.from([8, 2, 16, 49, 24, 50]) };
+  f.state.featured = [f.state.goods];
+  const row = (await f.mall.getMallCatalogForPanel()).zones.featured[0];
+  assert.equal(row.limit.remainingDec, '1');
+  assert.equal(row.activity, undefined);
+  assert.equal(row.invalidReason, null);
+  assert.equal(row.price.amountDec, '6');
+  const request = { ...f.mallRequest(), count: '1' };
+  f.state.featured = [{ ...f.state.goods, price: itemBytes(1004, 60) }];
+  await assert.rejects(f.manual.guardedMallPurchase(request));
+  assert.equal(f.writes().length, 0);
+  f.state.featured = [f.state.goods];
+  await f.manual.guardedMallPurchase(request);
+  assert.equal(f.writes().length, 1);
+});

@@ -385,7 +385,7 @@ function findFertilizerMallGoods(goodsList, type = 'organic') {
 let cachedCatalog = null;
 function loadMallCatalog() {
   if (cachedCatalog) return cachedCatalog;
-  cachedCatalog = require('../gameConfig/MallCatalog.json');
+  cachedCatalog = require('./mall-featured').extendCatalog(require('../gameConfig/MallCatalog.json'));
   return cachedCatalog;
 }
 
@@ -541,6 +541,7 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
       && (productType === null || productType > 0) && !liveGoods.is_owned && (!startTime || nowSeconds >= startTime),
     invalidReason,
   };
+  require('./mall-featured').checkOffer(entry, [liveEnd, stops]);
   entry.quote = buildMallQuote(entry);
   entry.quoteFingerprint = mallQuoteFingerprint(entry.quote);
   return entry;

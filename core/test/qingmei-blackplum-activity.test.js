@@ -669,3 +669,64 @@ test('托管建议按本期免费种子基础产量给出上限，保留设置�
   assert.equal(finalDay.dailySeed.closed, true);
   assert.equal(f.writes.length, 0);
 });
+
+test('限额投料优先选售价变异，数量变异不重复折算，保留锁定和未识别批次', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  f.items = [
+    { uid: '1', id: 40017, count: '4', mutant_types: [2, 14] },
+    { uid: '2', id: 40017, count: '4', mutant_types: [3] },
+    { uid: '3', id: 40017, count: '4', mutant_types: [1, 3] },
+    { uid: '4', id: 40017, count: '3', mutant_types: [12] },
+    { uid: '5', id: 40017, count: '1', mutant_types: [15, 12], locked: true },
+    { uid: '6', id: 40017, count: '2', mutant_types: [8888] },
+    { uid: '7', id: 40017, count: '1', mutant_types: [3, 3] },
+    { uid: '8', id: 40017, count: '1', mutant_types: [18] },
+  ];
+  await save(f, { brew: true, fruitLimit: 10, fruitReserve: 11 });
+  const view = await qingmei.getQingmeiActivity();
+  assert.deepEqual(view.ingredients.map(x => x.priceFactor), [6, 4, 2, 1, null, null, null]);
+  assert.equal(view.nextFruit, 8);
+  await step();
+  assert.deepEqual(f.starts, [[['3', 4], ['4', 3], ['2', 1]]]);
+  assert.equal((await qingmei.getQingmeiActivity()).fruitUsage.used, 8);
+});
+
+test('仅余特殊变异时不自动消费，仍可领种，批次属性变化后旧酿造确认失效', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  f.items[0].mutant_types = [15];
+  await save(f, { claim: true, brew: true, fruitLimit: 300, fruitReserve: 0 });
+  const old = await f.input();
+  f.items[0].mutant_types = [18];
+  await assert.rejects(qingmei.startQingmeiBrew({ ...old, ingredients: f.items }));
+  await step();
+  await step();
+  assert.deepEqual(f.writes, [4]);
+  const state = await qingmei.getQingmeiActivity();
+  assert.equal(state.nextFruit, 0);
+  assert.match(state.next, /保留特殊变异/);
+});
+
+test('单独清除已停用的酿造用量设置，保留本期累计，不恢复消耗权限', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  const clear = async (patch = {}) => {
+    const view = await qingmei.getQingmeiActivity();
+    return qingmei.setQingmeiPolicy({ stamp: view.stamp, confirm: true, clearLimits: true,
+      policy: { revision: view.policy.revision, ...patch } });
+  };
+  await save(f, { brew: true, fruitLimit: 10, fruitReserve: 50 });
+  await assert.rejects(clear(), /单独清除/);
+  await step();
+  await save(f, { brew: false });
+  await assert.rejects(clear({ brew: true }), /单独清除/);
+  await assert.rejects(clear({ fruitLimit: 30 }), /单独清除/);
+  const { policy } = await clear();
+  assert.deepEqual([policy.brew, policy.share, policy.fruitLimit, policy.fruitReserve], [false, false, null, null]);
+  assert.equal((await qingmei.getQingmeiActivity()).fruitUsage.used, 10);
+  f.brew.base_gold = 0;
+  await save(f, { brew: true, fruitLimit: 10, fruitReserve: 0 });
+  await step();
+  assert.deepEqual(f.starts, [[['9007199254740999', 10]]]);
+});

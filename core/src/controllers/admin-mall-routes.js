@@ -2,7 +2,7 @@ const { getItemById, getItemImageById } = require("../config/gameConfig");
 const { toNum } = require("../utils/utils");
 // 官方静态分类目录（本轮 CDN 已解表生成；只作分类/佐证，不制造可买库存）
 const { claimBlockedReason } = require('../services/mall-orders');
-const mallCatalog = require("../gameConfig/MallCatalog.json");
+const mallCatalog = require("../services/mall-featured").extendCatalog(require("../gameConfig/MallCatalog.json"));
 
 // 展示用既有商品图（原 MALL_GOODS_META；价格硬编码覆盖已移除——
 // 面板一律展示服务端当前价格/免费/限购/已购，购买前由守护 fresh 复核）。

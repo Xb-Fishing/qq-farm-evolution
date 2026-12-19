@@ -18,7 +18,7 @@ message OrnamentAnimal { int64 product = 1; int64 breed = 2; OrnamentGlow glow =
 message OrnamentDetail { repeated OrnamentAnimal animals = 2; }
 message OrnamentProduct { int64 id = 1; int64 uid = 6; OrnamentDetail detail = 11; }
 message OrnamentBox { repeated OrnamentProduct items = 1; }
-message Ornament { int32 slot = 3; int64 uid = 4; int64 item = 5; OrnamentBox box = 10; }
+message Ornament { int32 slot = 3; int64 uid = 4; int64 item = 5; int64 placed_at_ms = 6; OrnamentBox box = 10; }
 message OrnamentEffect { int32 color = 1; int32 count = 3; int32 value = 7; }
 message Exhibit { int32 kind = 1; repeated Ornament pieces = 2; repeated OrnamentEffect effects = 3; }
 message ExhibitQuery { int32 kind = 2; }
@@ -42,6 +42,8 @@ const breeds = [
 ].map(([animalId, itemId, name, tickets]) => ({ animalId, itemId, name, tickets }));
 const byCub = id => breeds.find(row => row.itemId === String(id));
 const effects = ['', '金券收益', '牧场经验', '生长提速', '产物数量', '变异概率'];
+const colors = ['', '黄金', '紫晶', '蓝晶', '白晶', '黑晶'];
+const tiers = ['', '微光', '流光', '耀光', '璀璨', '极曜'];
 const uid = n => /^[1-9]\d{0,18}$/.test(String(n)) && BigInt(n) <= 9223372036854775807n;
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 // Qualifying by level is enough to read the quota. Spending also requires
@@ -64,6 +66,13 @@ function quota(info, now) {
     couponPrice: integer(info.coupon_price) && info.coupon_price > 0 ? info.coupon_price : null, resetAt };
 }
 
+function placedTime(row) {
+  const stamp = Number(row.placed_at_ms);
+  if (!row.slot || !integer(stamp)) return null;
+  const ms = stamp < 1e11 ? stamp * 1000 : stamp;
+  return ms >= Date.UTC(2026, 11, 17, 16) && ms < Date.UTC(2100, 0, 1) ? ms : null;
+}
+
 function exhibit(data) {
   // The request selects the decor tab (1), which serves the shine panel (3).
   const panels = data?.exhibits?.filter(x => x.kind === 3);
@@ -77,9 +86,15 @@ function exhibit(data) {
     if (row.slot) slots.add(row.slot);
     const animal = row.box?.items?.[0]?.detail?.animals?.[0];
     const color = animal?.glow?.color;
-    const breed = byCub(animal?.cub) || breeds.find(b => b.animalId === String(animal?.breed));
-    const known = !!(breed && effects[color?.id] && integer(color.score) && integer(color.tier));
+    const cub = byCub(animal?.cub);
+    const species = breeds.find(b => b.animalId === String(animal?.breed));
+    const breed = cub || species;
+    const known = !!(breed && uid(row.item) && !(cub && species && cub !== species)
+      && row.box.items.length === 1 && row.box.items[0].detail.animals.length === 1
+      && effects[color?.id] && integer(color.score) && integer(color.tier));
     entries.push({ uid: uid(row.uid) ? String(row.uid) : '', itemId: String(row.item), slot: row.slot, name: breed ? '闪耀' + breed.name : '闪耀动物',
+      animalId: breed?.animalId || '', placedAt: placedTime(row),
+      colorName: colors[color?.id] || '', tierName: tiers[color?.tier] || '',
       effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known });
   }
   return { entries, available: entries.filter(row => !row.slot && row.known), used: slots.size, limit: 3,
@@ -203,7 +218,8 @@ function prepare(plan, input, state, itemDto, fail) {
     if (!target || panel.used >= panel.limit) fail('RANCH_STATE_CHANGED', '此装扮不可用或展示位已满');
     plan.label = '放置' + target.name + ' · ' + target.effect;
     plan.payload = { uid: target.uid, kind: 1 };
-    plan.shineTerms = { target, used: panel.used, occupied: panel.entries.filter(x => x.slot).map(x => x.slot).sort() };
+    const previous = panel.entries.filter(x => x.slot).sort((a, b) => a.slot - b.slot);
+    plan.shineTerms = { target, used: panel.used, previous };
   }
 }
 
@@ -227,16 +243,35 @@ function verify(plan, reply, after, now, sameItems, unknown) {
   }
   const panel = exhibit(after.exhibit);
   const target = plan.shineTerms.target;
-  // Placed decorations can lose their bag uid. In that case require a
-  // newly occupied slot, the exact item, colour and score, and removal of the uid.
-  const matches = row => row.slot > 0 && !plan.shineTerms.occupied.includes(row.slot)
-    && row.itemId === target.itemId && (!row.uid || row.uid === target.uid)
-    && row.color === target.color && row.score === target.score && row.tier === target.tier;
+  // Some placed items lose their bag uid. The other placements and the new slot
+  // must still agree across the original choice, the receipt and the fresh panel.
+  const previous = plan.shineTerms.previous;
+  const sameDecor = (a, b) => a && b && a.itemId === b.itemId && a.animalId === b.animalId
+    && a.color === b.color && a.score === b.score && a.tier === b.tier;
+  const matches = row => row.known && row.slot > 0 && !previous.some(old => old.slot === row.slot)
+    && sameDecor(row, target) && (!row.uid || row.uid === target.uid);
+  if (!target?.known || !Array.isArray(previous)) unknown('请按最新展示信息核对装扮');
   const placed = panel?.entries.filter(matches);
-  if (placed?.length !== 1 || panel.used !== plan.shineTerms.used + 1 || panel.available.some(row => row.uid === target.uid)
-    || !(reply.pieces?.some(row => String(row.uid) === target.uid && row.slot === placed[0].slot)
-      || exhibit(reply)?.entries.some(row => matches(row) && row.slot === placed[0].slot)))
+  if (placed?.length !== 1 || panel.used !== plan.shineTerms.used + 1
+    || panel.entries.some(row => !row.slot && row.uid === target.uid)
+    || previous.some(old => !panel.entries.some(row => row.slot === old.slot && sameDecor(row, old))))
     unknown('装扮位置和实例尚未全部匹配');
+  const slot = placed[0].slot;
+  const pieces = reply.pieces || [];
+  const updated = reply.exhibits?.length ? exhibit(reply) : null;
+  const panelMatches = updated && updated.entries.some(row => row.slot === slot && matches(row))
+    && !updated.entries.some(row => !row.slot && row.uid === target.uid);
+  const receipts = pieces.filter(row => row.slot === slot);
+  const piece = receipts.length === 1 && receipts[0];
+  const pieceMatches = piece && piece.slot === slot && (!uid(piece.uid) || String(piece.uid) === target.uid)
+    && (!uid(piece.item) || String(piece.item) === target.itemId);
+  const completePiece = pieceMatches && exhibit({ exhibits: [{ kind: 3, pieces: [piece], effects: [] }] })?.entries[0];
+  if ((reply.exhibits?.length && !panelMatches) || (pieces.length && !pieceMatches)
+    || pieces.some(row => row.slot !== slot && (!previous.some(old => old.slot === row.slot
+      && (!uid(row.item) || String(row.item) === old.itemId)) || String(row.uid) === target.uid))
+    || (piece?.box?.items?.length && (!completePiece?.known || !matches(completePiece)))
+    || !(panelMatches || (pieceMatches && (String(piece.uid) === target.uid || (completePiece && matches(completePiece))))))
+    unknown('装扮回执和最新展示位不一致');
   return [];
 }
 

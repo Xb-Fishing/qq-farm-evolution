@@ -32,7 +32,7 @@ function setup(kind = 'shop', options = {}) {
     // component transition lifecycle without DOM-specific animation hooks.
     if (spec === 'vue') return { ...vue, Transition: vue.BaseTransition };
     if (spec === 'pinia') return pinia;
-    if (spec === 'vue-router') return { useRoute: () => ({ query: {} }), useRouter: () => ({ push() {} }) };
+    if (spec === 'vue-router') return { useRoute: () => ({ query: options.query || {} }), useRouter: () => ({ push() {} }) };
     if (spec === '@/api') return { __esModule: true, default: api.instance };
     if (spec === '@/stores/account') return { useAccountStore };
     if (spec === '@/stores/status') return { useStatusStore };
@@ -200,4 +200,26 @@ test('the live featured section exposes the gold bean collection pack and confir
   assert.match(textOf(f.root), /600 金豆豆/);
   click(button(f.root, '取消')); await flush();
   assert.equal(f.api.calls.post.length, 0);
+});
+
+test('从琼酿入口只显示当前活动礼包，关闭购买弹窗不下单，可返回活动', async () => {
+  const f = setup('shop', { query: { tab: 'mall', zone: 'black-plum' } });
+  f.state.featured = [
+    { ...f.state.goods, goodsId: 10007, zone: 'featured', activity: 'blackPlum', name: '黑布林点券礼包',
+      price: { currencyId: 1002, amountDec: '60' }, currencyName: '点券', currencyBalance: '130',
+      items: [{ id: 20017, name: '黑布林种子', countDec: '12' }] },
+    { ...f.state.goods, goodsId: 10006, zone: 'featured', name: '发疯大葱' },
+  ];
+  await flush(); await f.shop.fetchMall('synthetic-a'); await flush();
+  assert.match(textOf(f.root), /黑布林点券礼包/);
+  assert.doesNotMatch(textOf(f.root), /发疯大葱/);
+  assert.equal(findAll(f.root, node => node.tag === 'a' && node.props.href === '/activity#qingmei').length, 1);
+  click(button(f.root, '选择购买数量')); await flush();
+  assert.match(textOf(f.root), /60 点券/);
+  click(button(f.root, '取消')); await flush();
+  assert.equal(f.api.calls.post.length, 0);
+  f.state.featured = [];
+  await f.shop.fetchMall('synthetic-a'); await flush();
+  assert.match(textOf(f.root), /当前没有符合本期规则/);
+  assert.equal(button(f.root, '选择购买数量'), undefined);
 });
