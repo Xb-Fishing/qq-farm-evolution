@@ -122,7 +122,8 @@ function registerAdminFarmResourceRoutes({
       return;
 
     try {
-      const lands = await provider.getLands(accountId);
+      const lands = req.query?.cachedOnly === '1'
+        ? await provider.getLands(accountId, true) : await provider.getLands(accountId);
       res.json({ ok: true, data: lands });
     }
     catch (error) {

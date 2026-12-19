@@ -86,6 +86,48 @@ watch(lands, () => {
   }
 }, { deep: true, flush: 'sync' })
 const farmLoaded = ref(false)
+const checkedDeadlines = new Map<number, number>()
+let lastDeadlineRead = 0
+const nextHarvest = computed(() => {
+  const plots = lands.value.filter(land => land.status === 'growing' && !land.occupiedByMaster && land.matureInSec > 0)
+  if (!plots.length)
+    return null
+  const seconds = Math.min(...plots.map(land => land.matureInSec))
+  const batch = plots.filter(land => land.matureInSec === seconds)
+  const crops = [...new Set(batch.map(land => land.plantName || '作物'))]
+  const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(part => String(part).padStart(2, '0')).join(':')
+  return { time, count: batch.length, name: crops.length > 1 ? crops[0] + '等' + crops.length + '种' : crops[0] }
+})
+
+function checkMaturity(now: number) {
+  const id = currentAccountId.value
+  if (!id || !pageAlive || document.hidden || !currentAccount.value?.running || loading.value || actionsBusy.value
+    || confirmVisible.value || fertilizerPlan.value || now - lastDeadlineRead < 3000)
+    return
+  const due = new Set<number>()
+  for (const plot of lands.value) {
+    const deadline = Number(plot.matureAtSec)
+    if (plot.status !== 'growing' || plot.occupiedByMaster || !plot.localMaturityMs || !deadline)
+      continue
+    const attempts = checkedDeadlines.get(deadline) || 0
+    if (attempts < 2 && now - plot.localMaturityMs >= (attempts ? 9000 : 2500))
+      due.add(deadline)
+  }
+  if (!due.size)
+    return
+  // Only read snapshots the worker already holds. One retry covers a slow
+  // replant. A deliberately unharvested crop must not start a polling loop.
+  for (const at of due)
+    checkedDeadlines.set(at, (checkedDeadlines.get(at) || 0) + 1)
+  for (const at of checkedDeadlines.keys()) {
+    if (checkedDeadlines.size <= 64)
+      break
+    checkedDeadlines.delete(at)
+  }
+  lastDeadlineRead = now
+  void farmStore.fetchLands(id, 'consumer', true).catch(() => false)
+}
 const selectedLandId = ref<number | null>(null)
 const farmCanvas = ref<HTMLCanvasElement | null>(null)
 const farmViewport = ref<HTMLElement | null>(null)
@@ -220,11 +262,11 @@ function handleLandRemove(land: any) {
 }
 
 const operations = [
-  { type: 'harvest', label: '收获', icon: 'i-carbon-wheat', color: 'bg-blue-600 hover:bg-blue-700' },
-  { type: 'clear', label: '一键务农', icon: 'i-carbon-clean', color: 'bg-teal-600 hover:bg-teal-700' },
-  { type: 'plant', label: '种植', icon: 'i-carbon-sprout', color: 'bg-green-600 hover:bg-green-700' },
-  { type: 'upgrade', label: '升级土地', icon: 'i-carbon-upgrade', color: 'bg-purple-600 hover:bg-purple-700' },
-  { type: 'all', label: '一键全收', icon: 'i-carbon-flash', color: 'bg-orange-600 hover:bg-orange-700' },
+  { type: 'harvest', label: '收获', icon: 'i-carbon-wheat', color: 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 dark:text-emerald-200 dark:bg-emerald-900/40 dark:hover:bg-emerald-900/70' },
+  { type: 'clear', label: '一键务农', icon: 'i-carbon-clean', color: 'text-teal-800 bg-teal-50 hover:bg-teal-100 dark:text-teal-200 dark:bg-teal-900/40 dark:hover:bg-teal-900/70' },
+  { type: 'plant', label: '种植', icon: 'i-carbon-sprout', color: 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100 dark:text-emerald-200 dark:bg-emerald-900/40 dark:hover:bg-emerald-900/70' },
+  { type: 'upgrade', label: '升级土地', icon: 'i-carbon-upgrade', color: 'text-indigo-800 bg-indigo-50 hover:bg-indigo-100 dark:text-indigo-200 dark:bg-indigo-900/40 dark:hover:bg-indigo-900/70' },
+  { type: 'all', label: '一键全收', icon: 'i-carbon-flash', color: 'text-amber-800 bg-amber-50 hover:bg-amber-100 dark:text-amber-200 dark:bg-amber-900/40 dark:hover:bg-amber-900/70' },
 ]
 
 async function refresh() {
@@ -437,6 +479,8 @@ watch(selectedLandId, () => {
 watch(currentAccountId, (newId, oldId) => {
   if (oldId !== undefined && newId !== oldId) {
     farmLoaded.value = false
+    checkedDeadlines.clear()
+    lastDeadlineRead = 0
     farmStore.clearFarmData()
     statusStore.clearAccountScopedData()
     selectedLandId.value = null
@@ -454,11 +498,16 @@ watch(confirmVisible, (visible) => {
 })
 
 const { pause, resume } = useIntervalFn(() => {
-  if (lands.value) {
-    lands.value = lands.value.map((l: any) =>
-      l.matureInSec > 0 ? { ...l, matureInSec: l.matureInSec - 1 } : l,
-    )
+  const now = Date.now()
+  if (lands.value.some(land => land.matureInSec > 0)) {
+    lands.value = lands.value.map((land) => {
+      if (!(land.matureInSec > 0))
+        return land
+      const seconds = land.localMaturityMs ? Math.ceil((land.localMaturityMs - now) / 1000) : land.matureInSec - 1
+      return { ...land, matureInSec: Math.max(0, Math.min(seconds, land.matureInSec)) }
+    })
   }
+  checkMaturity(now)
 }, 1000)
 
 const { pause: pauseRefresh, resume: resumeRefresh } = useIntervalFn(refresh, 60000)
@@ -493,36 +542,36 @@ onUnmounted(() => {
   >
     <div class="rounded-lg bg-white shadow dark:bg-gray-800">
       <!-- Header with Title and Actions -->
-      <div class="flex flex-col items-stretch justify-between gap-3 border-b border-gray-100 p-4 sm:flex-row sm:items-center dark:border-gray-700">
-        <h3 class="flex items-center gap-2 text-lg font-bold">
+      <div class="farm-toolbar border-b border-gray-100 p-3 sm:p-4 dark:border-gray-700">
+        <h3 class="mb-3 flex items-center gap-2 text-lg font-bold">
           <div class="i-carbon-grid text-xl" />
           土地详情
         </h3>
-        <div class="grid grid-cols-3 gap-2 sm:flex sm:flex-wrap">
-          <BaseButton :disabled="actionsBusy" class="col-span-3 min-h-11" @click="prepareFertilizer($event, 'normal')">
+        <div class="farm-tools grid gap-2">
+          <button type="button" :disabled="actionsBusy" class="fertilize-button bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-700 dark:hover:bg-blue-600" @click="prepareFertilizer($event, 'normal')">
             一键施肥（普通）
-          </BaseButton>
-          <BaseButton :disabled="actionsBusy" class="col-span-3 min-h-11" @click="prepareFertilizer($event, 'organic')">
+          </button>
+          <button type="button" :disabled="actionsBusy" class="fertilize-button bg-blue-600 text-white hover:bg-blue-700 dark:bg-blue-700 dark:hover:bg-blue-600" @click="prepareFertilizer($event, 'organic')">
             一键施肥（有机）
-          </BaseButton>
+          </button>
           <button
             v-for="op in operations"
             :key="op.type"
-            class="flex items-center justify-center gap-1.5 rounded px-3 py-2 text-sm text-white transition disabled:cursor-not-allowed disabled:opacity-50"
+            :aria-label="op.label"
             :class="op.color"
             :disabled="actionsBusy"
             @click="handleOperate(op.type)"
           >
-            <div :class="op.icon" />
+            <div :class="op.icon" aria-hidden="true" />
             <span class="hidden sm:inline">{{ op.label }}</span>
             <span class="sm:hidden">{{ op.type === 'clear' ? '务农' : op.label.replace('一键', '') }}</span>
           </button>
           <button
-            class="flex items-center justify-center gap-1.5 rounded bg-red-600 px-3 py-2 text-sm text-white transition disabled:cursor-not-allowed hover:bg-red-700 disabled:opacity-50"
+            class="border border-red-200 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/60"
             :disabled="actionsBusy"
             @click="handleRemoveAllPlants"
           >
-            <div class="i-carbon-trash-can" />
+            <div class="i-carbon-trash-can hidden sm:block" aria-hidden="true" />
             一键铲除
           </button>
         </div>
@@ -563,7 +612,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Summary -->
-      <div class="grid grid-cols-4 gap-2 border-b border-gray-100 bg-gray-50 p-3 text-xs sm:flex sm:flex-wrap sm:gap-4 dark:border-gray-700 dark:bg-gray-900/50 sm:p-4 sm:text-sm">
+      <div class="grid grid-cols-2 gap-2 border-b border-gray-100 bg-gray-50 p-3 text-xs min-[480px]:grid-cols-4 sm:flex sm:flex-wrap sm:gap-4 dark:border-gray-700 dark:bg-gray-900/50 sm:p-4 sm:text-sm">
         <div class="flex items-center gap-1.5 rounded-full bg-orange-100 px-3 py-1 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400">
           <div class="i-carbon-clean" />
           <span class="font-medium">可收: {{ summary?.harvestable || 0 }}</span>
@@ -580,6 +629,18 @@ onUnmounted(() => {
           <div class="i-carbon-warning" />
           <span class="font-medium">枯萎: {{ summary?.dead || 0 }}</span>
         </div>
+      </div>
+
+      <div v-if="nextHarvest" class="mx-3 mt-3 flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-emerald-900 ring-1 ring-emerald-200/70 sm:mx-4 sm:gap-3 dark:bg-emerald-950/40 dark:text-emerald-100 dark:ring-emerald-700/50">
+        <span class="i-carbon-time shrink-0 text-xl text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+        <div class="min-w-0 flex-1 text-xs sm:flex sm:items-center sm:gap-2 sm:text-sm">
+          <span class="block shrink-0 font-semibold">下一批成熟</span>
+          <div class="flex min-w-0 items-center gap-1 opacity-80">
+            <span class="truncate">{{ nextHarvest.name }}</span>
+            <span class="shrink-0">· {{ nextHarvest.count }} 块</span>
+          </div>
+        </div>
+        <span class="shrink-0 font-mono text-lg font-semibold tabular-nums" role="timer">{{ nextHarvest.time }}</span>
       </div>
 
       <!-- Grid -->
@@ -668,6 +729,55 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.farm-toolbar {
+  container-type: inline-size;
+}
+
+.farm-tools {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.farm-tools button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  grid-column: span 2;
+  min-height: 44px;
+  padding: 0 2px;
+  gap: 4px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.15s;
+}
+
+.farm-tools button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.farm-tools .fertilize-button {
+  grid-column: span 3;
+}
+
+@container (min-width: 520px) {
+  .farm-tools {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .farm-tools button,
+  .farm-tools .fertilize-button {
+    grid-column: auto;
+    font-size: 14px;
+  }
+}
+
+@container (min-width: 920px) {
+  .farm-tools {
+    grid-template-columns: repeat(2, minmax(130px, 1.45fr)) repeat(6, minmax(0, 1fr));
+  }
+}
+
 .farm-land-viewport {
   container-type: inline-size;
   overflow: hidden;

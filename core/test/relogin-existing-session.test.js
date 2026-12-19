@@ -134,6 +134,7 @@ test('code refresh refuses paused accounts and discards a late code after the bi
   const deps = {
     'node-fetch': async () => { throw new Error('unexpected external request'); },
     '../services/scheduler': { createScheduler: () => ({ clear() {} }) },
+    '../services/stats': { getTodayKey: require('../src/services/stats').getTodayKey },
     '../services/wx-login-adapter': { getFarmCode: async () => {
       calls.push('code');
       if (returnFreshCode) return { Success: true, Data: { code: 'synthetic-current-code' } };

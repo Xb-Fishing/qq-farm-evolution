@@ -383,157 +383,160 @@ function getQixiDewStatus(plant) {
   };
 }
 
-async function getLandsDetail({ reportDeferral = false } = {}) {
-  try {
-    const landsReply = await getAllLands();
-    const result = { lands: [], summary: {} };
-    if (!landsReply.lands) return result;
-    const serverTime = getServerTimeSec();
-    const details = [];
-    const landMap = buildLandMap(landsReply.lands);
+function describeLands(landsReply) {
+  const result = { lands: [], summary: {} };
+  if (!landsReply.lands) return result;
+  const serverTime = getServerTimeSec();
+  const details = [];
+  const landMap = buildLandMap(landsReply.lands);
 
-    for (const land of landsReply.lands) {
-      const landId = toNum(land.id);
-      const level = toNum(land.level);
-      const maxLevel = toNum(land.max_level);
-      const landsLevel = toNum(land.lands_level);
-      const landSize = toNum(land.land_size);
-      const landType = getLandTypeByLevel(level);
-      const landTypeName = getLandTypeNameByLevel(level);
-      const couldUnlock = !!land.could_unlock;
-      const couldUpgrade = !!land.could_upgrade;
+  for (const land of landsReply.lands) {
+    const landId = toNum(land.id);
+    const level = toNum(land.level);
+    const maxLevel = toNum(land.max_level);
+    const landsLevel = toNum(land.lands_level);
+    const landSize = toNum(land.land_size);
+    const landType = getLandTypeByLevel(level);
+    const landTypeName = getLandTypeNameByLevel(level);
+    const couldUnlock = !!land.could_unlock;
+    const couldUpgrade = !!land.could_upgrade;
 
-      const { sourceLand, occupiedByMaster, masterLandId, occupiedLandIds } =
-        getDisplayLandContext(land, landMap);
+    const { sourceLand, occupiedByMaster, masterLandId, occupiedLandIds } =
+      getDisplayLandContext(land, landMap);
 
-      // 合种作物只展示主土地；从属土地的信息已经合并到主土地卡片。
-      if (occupiedByMaster) continue;
+    // 合种作物只展示主土地；从属土地的信息已经合并到主土地卡片。
+    if (occupiedByMaster) continue;
 
-      // 未解锁
-      if (!land.unlocked) {
-        details.push({
-          id: landId, unlocked: false, status: 'locked',
-          plantName: '', phaseName: '',
-          level, maxLevel, landsLevel, landSize, landType, landTypeName,
-          couldUnlock, couldUpgrade,
-          currentSeason: 0, totalSeason: 0,
-          occupiedByMaster: false, masterLandId: 0,
-          occupiedLandIds: [], plantSize: 1
-        });
-        continue;
-      }
-
-      const plant = sourceLand && sourceLand.plant;
-
-      // 空地
-      if (!plant || !plant.phases || plant.phases.length === 0) {
-        details.push({
-          id: landId, unlocked: true, status: 'empty',
-          plantName: '', phaseName: '空地',
-          level, maxLevel, landsLevel, landSize, landType, landTypeName,
-          couldUnlock, couldUpgrade,
-          currentSeason: 0, totalSeason: 0,
-          occupiedByMaster, masterLandId, occupiedLandIds, plantSize: 1
-        });
-        continue;
-      }
-
-      const rawPlantId = toNum(plant.id);
-      const plantConfig = getPlantByIdOrSeedId(rawPlantId);
-      const plantId = toNum(plantConfig?.id) || rawPlantId;
-      const currentPhase = getCurrentPhase(plant.phases, false, '', plantId);
-      if (!currentPhase) {
-        details.push({
-          id: landId, unlocked: true, status: 'empty',
-          plantName: '', phaseName: '',
-          level, maxLevel, landsLevel, landSize, landType, landTypeName,
-          couldUnlock, couldUpgrade,
-          currentSeason: 0, totalSeason: 0,
-          occupiedByMaster, masterLandId, occupiedLandIds, plantSize: 1
-        });
-        continue;
-      }
-
-      const phase = toNum(currentPhase.phase);
-      const mutantConfigIds = plant.mutant_config_ids || [];
-      const displayPlantId = getMutantDisplayPlantId(plantId, mutantConfigIds);
-      const runtimeItemName = String(getItemById(rawPlantId)?.name || '')
-        .replace(/种子$/, '')
-        .trim();
-      const displayName = getKnownPlantName(displayPlantId)
-        || getKnownPlantName(plantId)
-        || String(plant.name || '').trim()
-        || runtimeItemName
-        || getPlantName(plantId);
-      const plantInfo = plantConfig;
-      const seedId = toNum(plantInfo?.seed_id)
-        || toNum(plant.seed_id)
-        || (isSeedItem(rawPlantId) ? rawPlantId : 0);
-      const seedImage = seedId > 0 ? getSeedImageBySeedId(seedId) : '';
-      const occupiedPlantSize = occupiedLandIds.length > 1
-        ? Math.round(Math.sqrt(occupiedLandIds.length))
-        : 1;
-      const plantSize = Math.max(
-        1,
-        toNum(plantInfo && plantInfo.size) || 1,
-        occupiedPlantSize
-      );
-      const plantImage = getMutantPlantImageByPhase(plantId, mutantConfigIds, toNum(currentPhase.image_phase));
-      const totalSeason = Math.max(1, toNum(plantInfo && plantInfo.seasons) || 1);
-      const rawSeason = toNum(plant.season);
-      const currentSeason = rawSeason > 0 ? Math.min(rawSeason, totalSeason) : 1;
-      const phaseName = currentPhase.phaseName || PHASE_NAMES[phase] || '';
-
-      // 计算剩余成熟时间
-      const maturePhaseData = Array.isArray(plant.phases)
-        ? plant.phases
-          .filter(p => p && toTimeSec(p.begin_time) > 0)
-          .sort((left, right) => toTimeSec(right.begin_time) - toTimeSec(left.begin_time))[0]
-        : null;
-      const matureTime = maturePhaseData ? toTimeSec(maturePhaseData.begin_time) : 0;
-      const matureInSec = matureTime > serverTime ? matureTime - serverTime : 0;
-      const totalGrowTime = getPlantGrowTime(plantId);
-      const phaseStartTime = toTimeSec(currentPhase.begin_time);
-      const nextPhaseData = Array.isArray(plant.phases)
-        ? plant.phases
-          .filter(item => item && toTimeSec(item.begin_time) > phaseStartTime)
-          .sort((left, right) => toTimeSec(left.begin_time) - toTimeSec(right.begin_time))[0]
-        : null;
-      const phaseEndTime = nextPhaseData ? toTimeSec(nextPhaseData.begin_time) : 0;
-
-      // 确定状态
-      let status = 'growing';
-      if (phase === PlantPhase.MATURE) status = 'harvestable';
-      else if (phase === PlantPhase.DEAD) status = 'dead';
-      else if (phase === PlantPhase.UNKNOWN || !plant.phases.length) status = 'empty';
-
-      // 是否需要浇水/除草/除虫
-      const needWater = toNum(plant.dry_num) > 0 ||
-        (toTimeSec(currentPhase.dry_time) > 0 && toTimeSec(currentPhase.dry_time) <= serverTime);
-      const needWeed = (plant.weed_owners && plant.weed_owners.length > 0) ||
-        (toTimeSec(currentPhase.weeds_time) > 0 && toTimeSec(currentPhase.weeds_time) <= serverTime);
-      const needBug = (plant.insect_owners && plant.insect_owners.length > 0) ||
-        (toTimeSec(currentPhase.insect_time) > 0 && toTimeSec(currentPhase.insect_time) <= serverTime);
-
-      // 变异效果
-      const mutantEffects = getMutantEffectsByIds(mutantConfigIds);
-      const qixiDew = getQixiDewStatus(plant);
-
+    // 未解锁
+    if (!land.unlocked) {
       details.push({
-        id: landId, unlocked: true, status, batchFertilize: true,
-        plantName: displayName, plantId, displayPlantId, seedId, seedImage, plantImage,
-        phase, imagePhase: toNum(currentPhase.image_phase), phaseName, currentSeason, totalSeason,
-        matureInSec, matureAtSec: matureTime, totalGrowTime, phaseStartTime, phaseEndTime,
-        needWater, needWeed, needBug,
-        stealable: !!plant.stealable,
+        id: landId, unlocked: false, status: 'locked',
+        plantName: '', phaseName: '',
         level, maxLevel, landsLevel, landSize, landType, landTypeName,
         couldUnlock, couldUpgrade,
-        occupiedByMaster, masterLandId, occupiedLandIds,
-        plantSize, mutantEffects, qixiDew
+        currentSeason: 0, totalSeason: 0,
+        occupiedByMaster: false, masterLandId: 0,
+        occupiedLandIds: [], plantSize: 1
       });
+      continue;
     }
 
-    return { lands: details, summary: summarizeLandDetails(details) };
+    const plant = sourceLand && sourceLand.plant;
+
+    // 空地
+    if (!plant || !plant.phases || plant.phases.length === 0) {
+      details.push({
+        id: landId, unlocked: true, status: 'empty',
+        plantName: '', phaseName: '空地',
+        level, maxLevel, landsLevel, landSize, landType, landTypeName,
+        couldUnlock, couldUpgrade,
+        currentSeason: 0, totalSeason: 0,
+        occupiedByMaster, masterLandId, occupiedLandIds, plantSize: 1
+      });
+      continue;
+    }
+
+    const rawPlantId = toNum(plant.id);
+    const plantConfig = getPlantByIdOrSeedId(rawPlantId);
+    const plantId = toNum(plantConfig?.id) || rawPlantId;
+    const currentPhase = getCurrentPhase(plant.phases, false, '', plantId);
+    if (!currentPhase) {
+      details.push({
+        id: landId, unlocked: true, status: 'empty',
+        plantName: '', phaseName: '',
+        level, maxLevel, landsLevel, landSize, landType, landTypeName,
+        couldUnlock, couldUpgrade,
+        currentSeason: 0, totalSeason: 0,
+        occupiedByMaster, masterLandId, occupiedLandIds, plantSize: 1
+      });
+      continue;
+    }
+
+    const phase = toNum(currentPhase.phase);
+    const mutantConfigIds = plant.mutant_config_ids || [];
+    const displayPlantId = getMutantDisplayPlantId(plantId, mutantConfigIds);
+    const runtimeItemName = String(getItemById(rawPlantId)?.name || '')
+      .replace(/种子$/, '')
+      .trim();
+    const displayName = getKnownPlantName(displayPlantId)
+      || getKnownPlantName(plantId)
+      || String(plant.name || '').trim()
+      || runtimeItemName
+      || getPlantName(plantId);
+    const plantInfo = plantConfig;
+    const seedId = toNum(plantInfo?.seed_id)
+      || toNum(plant.seed_id)
+      || (isSeedItem(rawPlantId) ? rawPlantId : 0);
+    const seedImage = seedId > 0 ? getSeedImageBySeedId(seedId) : '';
+    const occupiedPlantSize = occupiedLandIds.length > 1
+      ? Math.round(Math.sqrt(occupiedLandIds.length))
+      : 1;
+    const plantSize = Math.max(
+      1,
+      toNum(plantInfo && plantInfo.size) || 1,
+      occupiedPlantSize
+    );
+    const plantImage = getMutantPlantImageByPhase(plantId, mutantConfigIds, toNum(currentPhase.image_phase));
+    const totalSeason = Math.max(1, toNum(plantInfo && plantInfo.seasons) || 1);
+    const rawSeason = toNum(plant.season);
+    const currentSeason = rawSeason > 0 ? Math.min(rawSeason, totalSeason) : 1;
+    const phaseName = currentPhase.phaseName || PHASE_NAMES[phase] || '';
+
+    // 计算剩余成熟时间
+    const maturePhaseData = Array.isArray(plant.phases)
+      ? plant.phases
+        .filter(p => p && toTimeSec(p.begin_time) > 0)
+        .sort((left, right) => toTimeSec(right.begin_time) - toTimeSec(left.begin_time))[0]
+      : null;
+    const matureTime = maturePhaseData ? toTimeSec(maturePhaseData.begin_time) : 0;
+    const matureInSec = matureTime > serverTime ? matureTime - serverTime : 0;
+    const totalGrowTime = getPlantGrowTime(plantId);
+    const phaseStartTime = toTimeSec(currentPhase.begin_time);
+    const nextPhaseData = Array.isArray(plant.phases)
+      ? plant.phases
+        .filter(item => item && toTimeSec(item.begin_time) > phaseStartTime)
+        .sort((left, right) => toTimeSec(left.begin_time) - toTimeSec(right.begin_time))[0]
+      : null;
+    const phaseEndTime = nextPhaseData ? toTimeSec(nextPhaseData.begin_time) : 0;
+
+    // 确定状态
+    let status = 'growing';
+    if (phase === PlantPhase.MATURE) status = 'harvestable';
+    else if (phase === PlantPhase.DEAD) status = 'dead';
+    else if (phase === PlantPhase.UNKNOWN || !plant.phases.length) status = 'empty';
+
+    // 是否需要浇水/除草/除虫
+    const needWater = toNum(plant.dry_num) > 0 ||
+      (toTimeSec(currentPhase.dry_time) > 0 && toTimeSec(currentPhase.dry_time) <= serverTime);
+    const needWeed = (plant.weed_owners && plant.weed_owners.length > 0) ||
+      (toTimeSec(currentPhase.weeds_time) > 0 && toTimeSec(currentPhase.weeds_time) <= serverTime);
+    const needBug = (plant.insect_owners && plant.insect_owners.length > 0) ||
+      (toTimeSec(currentPhase.insect_time) > 0 && toTimeSec(currentPhase.insect_time) <= serverTime);
+
+    // 变异效果
+    const mutantEffects = getMutantEffectsByIds(mutantConfigIds);
+    const qixiDew = getQixiDewStatus(plant);
+
+    details.push({
+      id: landId, unlocked: true, status, batchFertilize: true,
+      plantName: displayName, plantId, displayPlantId, seedId, seedImage, plantImage,
+      phase, imagePhase: toNum(currentPhase.image_phase), phaseName, currentSeason, totalSeason,
+      matureInSec, matureAtSec: matureTime, totalGrowTime, phaseStartTime, phaseEndTime,
+      needWater, needWeed, needBug,
+      stealable: !!plant.stealable,
+      level, maxLevel, landsLevel, landSize, landType, landTypeName,
+      couldUnlock, couldUpgrade,
+      occupiedByMaster, masterLandId, occupiedLandIds,
+      plantSize, mutantEffects, qixiDew
+    });
+  }
+
+  return { lands: details, summary: summarizeLandDetails(details) };
+}
+
+async function getLandsDetail({ reportDeferral = false } = {}) {
+  try {
+    return describeLands(await getAllLands());
   } catch (error) {
     if (reportDeferral && getGameRequestDeferral(error)) throw error;
     return { lands: [], summary: {} };
@@ -550,21 +553,35 @@ const LANDS_PANEL_CACHE_MS = 60 * 1000;
 let panelLandsCache = null;
 let panelLandsCacheAt = 0;
 let panelLandsInFlight = null;
+let panelRevision = 0;
+// Keep the last complete layout across invalidations. A push with only the
+// harvested plots must not shrink the map, even while its cache is empty.
+let panelLandIds = [];
 
-async function getLandsDetailForPanel() {
+function cachePanelDetail(detail) {
+  if (detail.lands.length) panelLandIds = detail.lands.map(land => land.id);
+  panelLandsCache = detail;
+  panelLandsCacheAt = Date.now();
+}
+
+function timedPanelDetail(detail) {
+  return { ...detail, serverTimeSec: getServerTimeSec() };
+}
+
+async function getLandsDetailForPanel({ cachedOnly = false } = {}) {
   const now = Date.now();
   if (panelLandsCache && now - panelLandsCacheAt < LANDS_PANEL_CACHE_MS) {
-    return panelLandsCache;
+    return timedPanelDetail(panelLandsCache);
   }
+  // The extra UI update just after a maturity deadline is strictly local.
+  // Leave its current map in place when the harvest worker has no full snapshot.
+  if (cachedOnly) return null;
   if (panelLandsInFlight) return panelLandsInFlight;
   const pending = (async () => {
     try {
       const detail = await getLandsDetail({ reportDeferral: true });
-      if (panelLandsInFlight === pending) {
-        panelLandsCache = detail;
-        panelLandsCacheAt = Date.now();
-      }
-      return detail;
+      if (panelLandsInFlight === pending) cachePanelDetail(detail);
+      return timedPanelDetail(panelLandsCache || detail);
     } finally {
       if (panelLandsInFlight === pending) panelLandsInFlight = null;
     }
@@ -573,7 +590,32 @@ async function getLandsDetailForPanel() {
   return pending;
 }
 
+// The harvest loop already reads a full snapshot to verify a new season or
+// replant. Only publish it if every target is represented and no intervening
+// own-land change invalidated the request. Never prime from a partial push.
+function capturePanelUpdate(targets) {
+  const revision = panelRevision;
+  const required = new Set([...targets, ...panelLandIds]);
+  return snapshot => {
+    if (revision !== panelRevision || !Array.isArray(snapshot?.lands) || !snapshot.lands.length) return false;
+    try {
+      const ids = new Set(snapshot.lands.map(row => toNum(row?.id)));
+      if (ids.size !== snapshot.lands.length || [...ids].some(id => !Number.isSafeInteger(id) || id <= 0)
+        || [...required].some(id => !ids.has(id))) return false;
+      const detail = describeLands(snapshot);
+      if (detail.lands.length !== ids.size || revision !== panelRevision) return false;
+      invalidatePanelLandsCache();
+      cachePanelDetail(detail);
+      return true;
+    } catch {
+      // A display failure cannot alter the acknowledged harvest or request a retry.
+      return false;
+    }
+  };
+}
+
 function invalidatePanelLandsCache() {
+  panelRevision++;
   panelLandsCache = null;
   panelLandsCacheAt = 0;
   // 在途读取解除引用：其完成体检查 inFlight === pending 失败，不写回旧状态
@@ -591,7 +633,8 @@ module.exports = {
   getQixiDewStatus,
   getLandsDetail,
   getLandsDetailForPanel,
-  invalidatePanelLandsCache
+  invalidatePanelLandsCache,
+  capturePanelUpdate
 };
 
 // Persistent-session data capsule. No handles, functions or in-flight work.
@@ -600,5 +643,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   registerDataState('services/farm-land-analyzer.js', () => ({ panelLandsCache, panelLandsCacheAt }), value => {
       panelLandsCache = value.panelLandsCache;
       panelLandsCacheAt = value.panelLandsCacheAt;
+      panelRevision++;
+      panelLandIds = panelLandsCache?.lands?.map(land => land.id) || [];
   }, { idle: () => !panelLandsInFlight, });
 }

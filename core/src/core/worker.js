@@ -1869,7 +1869,7 @@ async function handleApiCall(msg) {
                 break;
             }
             case 'getLands':
-                result = await require('../services/farm-land-analyzer').getLandsDetailForPanel();
+                result = await require('../services/farm-land-analyzer').getLandsDetailForPanel({ cachedOnly: args[0] === true });
                 break;
             case 'getFriends':
                 result = await getFriendsList(args[0] === true);

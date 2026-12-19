@@ -178,3 +178,99 @@ test('真实土地DTO透传绝对成熟时刻，60秒缓存不重新锚定旧倒
     assert.equal(cached.lands[0].matureInSec, 200, '旧相对值不会被误当新的绝对截止');
   } finally { Date.now = originalNow; fixture.restore(); }
 });
+
+test('两季作物连收后面板立即展示新一季和补种时间，不增加读地，迟到回包不覆盖', async () => {
+  let reads = 0, oldRead;
+  const planted = (id, due) => ({ id, unlocked: true, level: 1, plant: { id: 1020001,
+    phases: [{ phase: 1, begin_time: 900 }, { phase: 6, begin_time: due }] } });
+  const before = landReply([planted(1, 1200), planted(2, 1201)]);
+  const fixture = loadLandsFixture(async () => {
+    reads++;
+    if (reads === 1) return before;
+    return new Promise(resolve => { oldRead = resolve; });
+  });
+  try {
+    const s = fixture.service;
+    const read = () => s.getLandsDetailForPanel();
+    assert.deepEqual((await read()).lands.map(x => x.matureAtSec), [1200, 1201]);
+    s.invalidatePanelLandsCache();
+    const stale = read();
+    const harvest = s.capturePanelUpdate([1, 2]);
+    assert.equal(harvest(landReply([planted(1, 1800), { id: 2, unlocked: true, level: 1 }])), true);
+    assert.equal((await read()).lands[1].status, 'empty');
+    s.invalidatePanelLandsCache();
+    const replant = s.capturePanelUpdate(new Set([1, 2]));
+    assert.equal(replant(landReply([planted(1, 1800), planted(2, 2401)])), true);
+    oldRead(before);
+    assert.deepEqual((await stale).lands.map(x => x.matureAtSec), [1800, 2401]);
+    assert.deepEqual((await read()).lands.map(x => x.matureAtSec), [1800, 2401]);
+    assert.equal(reads, 2);
+    assert.equal(replant(before), false);
+  } finally { fixture.restore(); }
+});
+
+test('不完整、重复、非法或跨推送的种植快照不能替换全量土地', async () => {
+  const one = { id: 1, unlocked: true, level: 1 };
+  const two = { id: 2, unlocked: true, level: 1 };
+  const fixture = loadLandsFixture(async () => landReply([one, two]));
+  try {
+    const s = fixture.service;
+    const panel = await s.getLandsDetailForPanel();
+    const commit = s.capturePanelUpdate([1]);
+    for (const lands of [[one], [one, one, two], [one, two, { id: 0 }], [one, two, null], []]) {
+      assert.equal(commit(landReply(lands)), false);
+      assert.deepEqual(await s.getLandsDetailForPanel(), panel);
+    }
+    s.invalidatePanelLandsCache();
+    assert.equal(commit(landReply([one, two])), false);
+    const afterClear = s.capturePanelUpdate([1]);
+    assert.equal(afterClear(landReply([one])), false, '清除旧缓存后也不接受单个地块的推送');
+    assert.equal(afterClear(landReply([one, two])), true);
+  } finally { fixture.restore(); }
+});
+
+test('成熟回读只查面板快照，缺失、正在读地、过期与失效时均不触发新请求', async () => {
+  let calls = 0, done;
+  const originalNow = Date.now;
+  const fixture = loadLandsFixture(() => { calls++; return new Promise(resolve => { done = resolve; }); });
+  try {
+    const s = fixture.service;
+    const peek = () => s.getLandsDetailForPanel({ cachedOnly: true });
+    assert.equal(await peek(), null);
+    assert.equal(calls, 0);
+    const loading = s.getLandsDetailForPanel();
+    assert.equal(await peek(), null);
+    done(landReply([{ id: 1, unlocked: true, level: 1 }]));
+    assert.deepEqual(await loading, await peek());
+    assert.equal((await peek()).serverTimeSec, 1000);
+    const now = Date.now(); Date.now = () => now + 60001;
+    assert.equal(await peek(), null);
+    s.invalidatePanelLandsCache();
+    assert.equal(await peek(), null);
+    assert.equal(calls, 1);
+  } finally { Date.now = originalNow; fixture.restore(); }
+});
+
+test('成熟快照使用原账号权限，查不到缓存时不自动改成在线读地', async () => {
+  const { registerAdminFarmResourceRoutes } = require('../src/controllers/admin-farm-resource-routes');
+  const calls = [];
+  let handler;
+  registerAdminFarmResourceRoutes({
+    app: { get(path, fn) { if (path === '/api/lands') handler = fn; }, post() {} },
+    provider: { getLands: async (...args) => { calls.push(args); return null; } },
+    getAccountIdFromRequest: req => req.accountId,
+    canAccessAccount: (_, id) => id === 'active',
+    sendProviderError: assert.fail,
+  });
+  const invoke = async (id, query) => {
+    const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(data) { this.data = data; } };
+    await handler({ accountId: id, query }, res);
+    return [res.statusCode, res.data];
+  };
+  assert.equal((await invoke('other', { cachedOnly: '1' }))[0], 403);
+  assert.equal((await invoke('', { cachedOnly: '1' }))[0], 400);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await invoke('active', { cachedOnly: '1' }), [200, { ok: true, data: null }]);
+  await invoke('active');
+  assert.deepEqual(calls, [['active', true], ['active']]);
+});

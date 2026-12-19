@@ -212,7 +212,9 @@ function createDataProvider(deps) {
         },
 
         // ========== Farm API ==========
-        getLands: (ref) => callWorkerApi(resolveAccountId(ref), 'getLands'),
+        getLands: (ref, cachedOnly) => cachedOnly === true
+            ? callWorkerApi(resolveAccountId(ref), 'getLands', true)
+            : callWorkerApi(resolveAccountId(ref), 'getLands'),
         getSeeds: (ref) => callWorkerApi(resolveAccountId(ref), 'getSeeds'),
         getBag: (ref) => callWorkerApi(resolveAccountId(ref), 'getBag'),
         getBagSeeds: (ref) => callWorkerApi(resolveAccountId(ref), 'getBagSeeds'),

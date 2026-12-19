@@ -1,5 +1,6 @@
 const fetch = require('node-fetch');
 const { createScheduler } = require('../services/scheduler');
+const { getTodayKey } = require('../services/stats');
 const wxLoginAdapter = require('../services/wx-login-adapter');
 const { bindingIdentity } = require('./session-registry');
 
@@ -99,7 +100,8 @@ function createAutoCodeRefreshService(deps) {
   const MAX_CONSECUTIVE_FAILURES = 3;
 
   function getRecoveryState(accountId) {
-    const date = new Date().toISOString().slice(0, 10);
+    // Count actual attempts on the same Beijing calendar day as farm stats.
+    const date = getTodayKey();
     const current = recoveryState.get(String(accountId));
     if (!current || current.date !== date) {
       const fresh = { date, attempts: 0, failures: 0 };

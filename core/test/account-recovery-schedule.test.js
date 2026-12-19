@@ -23,7 +23,7 @@ const flush = () => new Promise(setImmediate);
 const fixtureValue = n => Buffer.from([n]).toString('hex');
 
 async function fixture(t, options = {}) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date() });
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: new Date(options.now ?? Date.UTC(2026, 4, 12, 2)) });
   const workers = [];
   const codeCalls = [];
   const starts = [];
@@ -548,7 +548,10 @@ test('pausing a waiting account does not cancel another account recovering at th
 });
 
 test('expiry of a custom kickout delay does not postpone a pending takeover and the next attempt uses backoff', async t => {
-  const f = await fixture(t, { codeReply: () => ({ Success: false, Message: 'temporary failure' }) });
+  // First attempt 07:42, second 08:12 Beijing time: crossing UTC midnight
+  // must neither replenish the account's daily quota nor reset its backoff.
+  const f = await fixture(t, { now: Date.UTC(2026, 4, 12, 23, 40),
+    codeReply: () => ({ Success: false, Message: 'temporary failure' }) });
   const kickoutRelogin = { delayMinutes: 2, maxAttempts: 2, validUntil: new Date(Date.now() + minute).toISOString() };
   await f.provider.saveSettings(f.id, { kickoutRelogin });
   f.kickout();
@@ -560,6 +563,22 @@ test('expiry of a custom kickout delay does not postpone a pending takeover and 
   assert.equal(f.codeCalls.length, 1);
   await f.tick(1);
   assert.equal(f.codeCalls.length, 2);
+  assert.equal(f.state().recovery, undefined);
+});
+
+test('跨北京时间午夜按实际执行日计次数，不提前触发接管，也不沿用昨天的已用额度', async t => {
+  const start = Date.UTC(2026, 4, 12, 15, 57);
+  const f = await fixture(t, { now: start, maxAttempts: 2,
+    codeReply: () => ({ Success: false, Message: 'temporary failure' }) });
+  f.kickout();
+  await f.tick(2 * minute);
+  assert.deepEqual(f.codeCalls, [start + 2 * minute]);
+  await f.tick(2 * minute - 1);
+  assert.equal(f.codeCalls.length, 1);
+  await f.tick(1);
+  assert.equal(f.state().recovery?.nextAt, start + 6 * minute);
+  await f.tick(2 * minute);
+  assert.deepEqual(f.codeCalls, [2, 4, 6].map(elapsed => start + elapsed * minute));
   assert.equal(f.state().recovery, undefined);
 });
 

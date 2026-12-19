@@ -179,7 +179,10 @@ function mountPanel(h, shared) {
     if (spec === '@/stores/account') return { useAccountStore: () => account };
     if (spec === '@/stores/farm') return { useFarmStore: () => farm };
     if (spec === '@/stores/status') return { useStatusStore: () => status };
-    if (spec === '@vueuse/core') return { useIntervalFn: () => ({ pause() {}, resume() {} }) };
+    if (spec === '@vueuse/core') return { useIntervalFn: (fn, ms) => {
+      if (ms === 1000) h.tick = fn;
+      return { pause() {}, resume() {} };
+    } };
     if (spec === '@/components/LandCard.vue') return { __esModule: true, default: { render: () => null } };
     return h.resolve(spec);
   };
@@ -537,5 +540,92 @@ test('批量施肥回执重复地块、错目标、超时均不误计成功或�
     await h.run();
     assert.equal(h.posts.length, 1);
     assert.equal(h.store.progress.A.confirmed, 0);
+  }
+});
+
+test('成熟读缓存使用响应时钟，空快照和切号期间的旧响应不抹去当前地图', async () => {
+  const h = harness(); const requests = []; const pending = deferred();
+  const id = vue.ref('A');
+  const snapshot = { lands: [land(1, { matureInSec: 60, matureAtSec: 1060 })], serverTimeSec: 1055 };
+  const api = { async get(url, config) {
+    requests.push({ url, config });
+    if (requests.length === 3) return pending.promise;
+    return { data: { ok: true, data: requests.length === 1 ? snapshot : null } };
+  } };
+  const resolve = spec => spec === '@/api' ? { __esModule: true, default: api }
+    : spec === '@/stores/account' ? { useAccountStore: () => ({ currentAccountId: id }) } : h.resolve(spec);
+  const farm = evaluateModule(fs.readFileSync(sourceFiles[2], 'utf8'), resolve, sourceFiles[2]).useFarmStore(h.container);
+  const first = Date.now();
+  assert.equal(await farm.fetchLands('A'), true);
+  assert.equal(farm.lands[0].matureInSec, 5);
+  assert(farm.lands[0].localMaturityMs >= first + 5000 && farm.lands[0].localMaturityMs <= Date.now() + 5000);
+  assert.equal(await farm.fetchLands('A', 'consumer', true), false);
+  assert.deepEqual(requests[1].config.params, { cachedOnly: '1' });
+  assert.equal(requests[0].config.params, undefined);
+  assert.equal(farm.lands[0].id, 1);
+  const old = farm.fetchLands('A', 'consumer', true);
+  assert.equal(await farm.fetchLands('A', 'consumer', true), false);
+  assert.equal(requests.length, 3);
+  id.value = 'B';
+  farm.clearFarmData();
+  farm.lands = [land(2)];
+  pending.resolve({ data: { ok: true, data: snapshot } });
+  assert.equal(await old, false);
+  assert.equal(farm.lands[0].id, 2);
+  assert.equal(farm.loading, false);
+});
+
+test('农场倒计时按主地合并，同秒成熟只读一次缓存，后台切回按实际经过时间更新', async () => {
+  const originalNow = Date.now;
+  const originalHidden = document.hidden;
+  const h = harness();
+  const p = mountPanel(h);
+  try {
+    await flush();
+    const reads = [];
+    p.farm.fetchLands = async (...args) => { reads.push(args); return true; };
+    const start = Date.now();
+    let elapsed = 0;
+    Date.now = () => start + elapsed;
+    const growing = { plantName: '黑布林', matureAtSec: 1005, localMaturityMs: start + 5000, matureInSec: 5 };
+    p.farm.lands = [land(1, growing), land(2, growing),
+      land(3, { ...growing, occupiedByMaster: true }), land(4, { ...growing, status: 'dead' })];
+    await flush();
+    const text = () => textOf(p.root).replace(/\s/g, '');
+    assert.match(text(), /下一批成熟黑布林·2块00:00:05/);
+    elapsed = 3000;
+    h.tick(); await flush();
+    assert.match(text(), /00:00:02/);
+    document.hidden = true;
+    elapsed = 8000;
+    h.tick(); await flush();
+    document.hidden = false;
+    p.farm.loading = true;
+    h.tick();
+    assert.equal(reads.length, 0);
+    p.farm.loading = false;
+    h.tick(); h.tick(); await flush();
+    assert.deepEqual(reads, [['A', 'consumer', true]]);
+    assert.doesNotMatch(text(), /下一批成熟/);
+    elapsed = 16000;
+    h.tick();
+    elapsed = 61000;
+    h.tick();
+    assert.equal(reads.length, 2);
+    assert.equal(h.posts.length, 0);
+    p.account.currentAccountId = 'B';
+    await flush();
+    h.tick(); await flush();
+    assert.deepEqual(reads.filter(x => x[2] === true).at(-1), ['B', 'consumer', true]);
+    p.unmount();
+    elapsed = 85000;
+    const before = reads.length;
+    h.tick();
+    assert.equal(reads.length, before);
+  } finally {
+    Date.now = originalNow;
+    if (originalHidden === undefined) delete document.hidden;
+    else document.hidden = originalHidden;
+    if (roots.has(p.root)) p.unmount();
   }
 });
