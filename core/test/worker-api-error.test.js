@@ -33,7 +33,8 @@ for (const wire of [value => JSON.parse(JSON.stringify(value)), value => structu
   await loadProto();
   const ws = { readyState: 1 }; const calls = []; const responses = [];
   const files = ['../src/utils/network', '../src/services/solar-calendar'].map(require.resolve); const old = files.map(file => [file, require.cache[file]]);
-  require.cache[files[0]] = { exports: { getWs: () => ws, isConnected: () => true, sendMsgAsync: async (_service, method) => {
+  require.cache[files[0]] = { exports: { getWs: () => ws, isConnected: () => true,
+    getUserState: () => ({ gid: '701' }), sendMsgAsync: async (_service, method) => {
     calls.push(method); assert.equal(method, 'GetSolarTermsV2');
     return { body: types.GetSolarTermsV2Reply.encode({ server_time: Math.floor(Date.now() / 1000), events: [{ id: 401, direct_claimed: true }] }).finish() };
   } } }; delete require.cache[files[1]];

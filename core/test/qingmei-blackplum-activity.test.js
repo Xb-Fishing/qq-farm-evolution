@@ -395,6 +395,7 @@ test('自动投料按本期上限编码，库存充足时只发 100，出售后�
       require: spec => {
         if (spec === '../services/qingmei-activity') return qingmei;
         if (spec === '../services/shop-travel-actions') return { tick: async () => {} };
+        if (spec === '../services/solar-calendar') return { patrol: async () => {} };
         throw new Error('unexpected worker dependency: ' + spec);
       },
     });

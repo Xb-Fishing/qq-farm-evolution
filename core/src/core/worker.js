@@ -534,6 +534,7 @@ async function onTimer_shop_travel() {
     };
     await require('../services/shop-travel-actions').tick(current);
     await require('../services/qingmei-activity').patrol(current);
+    await require('../services/solar-calendar').patrol(current);
 }
 
 function startRanchAutomationTimer() {
@@ -1214,7 +1215,8 @@ function pauseRemainMsNow() {
 
 function nextActivityRewardsAt() {
     return Math.min(require('../services/shop-travel-actions').nextAt?.() ?? Infinity,
-        require('../services/qingmei-activity').nextAt?.() ?? Infinity);
+        require('../services/qingmei-activity').nextAt?.() ?? Infinity,
+        require('../services/solar-calendar').nextAt?.() ?? Infinity);
 }
 
 async function runUnifiedTick(onPatrol) {
@@ -2153,8 +2155,11 @@ async function handleApiCall(msg) {
                     && (!connection || connection !== service.calendarConnection(getWs()))) {
                     throw new Error('账号连接已变化，请重新读取节令状态');
                 }
-                const deps = { isReady: () => loginReady && getWs()?.readyState === 1, getConnection: () => getWs() };
+                const deps = { managed: connection != null,
+                    isReady: () => isRunning && loginReady && getWs()?.readyState === 1, getConnection: () => getWs() };
                 result = method === 'getSolarCalendar' ? await service.getSolarCalendar(deps) : await service.operateSolarCalendar(args[0], args[1] || {}, deps);
+                if (method === 'operateSolarCalendar' && args[0] === 'policy' && result?.ok && unifiedSchedulerRunning)
+                    scheduleUnifiedNextTick();
                 break;
             }
             // S3 萌宠 / 秋祈良愿 / 快乐不独享（getBearActivity/getWishActivity/

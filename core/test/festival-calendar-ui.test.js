@@ -39,3 +39,48 @@ test('configured 立冬 absent from server renders a clear status without action
   assert.equal(button(root, '领取签到奖励'), undefined);
   assert.equal(api.calls.post.length, 0);
 });
+
+test('expired server default is hidden, next event uses Beijing time and policy saves only after confirmation', async () => {
+  const api = apiMock();
+  const calendar = {
+    ...state, serverTime: 1797711711, events: [
+      { ...state.events[0], open: false, endTime: 1797177599, canClaim: false },
+      { ...state.events[0], id: 406, name: '冬至', open: false, startTime: 1797868800, endTime: 1798473599, canClaim: false },
+    ],
+    automation: { policy: { claim: false, season: false, answer: false }, revision: 'sample-revision', blocked: [] },
+  };
+  api.setGet(async () => ({ data: { ok: true, calendar } }));
+  api.setPost(async () => ({ data: { ok: true, message: '节令托管已开启' } }));
+  const { root, account } = mount(api);
+  click(button(root, '查询节日签到')); await flush();
+  assert.match(textOf(root), /冬至/);
+  assert.match(textOf(root), /12月22日 00:00 开放/);
+  assert.doesNotMatch(textOf(root), /重阳/);
+  assert.equal(button(root, '领取签到奖励'), undefined);
+  click(button(root, '一键托管')); await vue.nextTick();
+  click(button(root, '取消')); await vue.nextTick();
+  assert.equal(api.calls.post.length, 0);
+  click(button(root, '只领奖励')); await vue.nextTick();
+  click(button(root, '确认节日操作')); await flush();
+  assert.deepEqual(api.calls.post.map(x => x.body), [{ action: 'policy', input: {
+    confirm: true, policy: { claim: true, answer: false, season: true }, revision: 'sample-revision',
+  } }]);
+  assert.equal(api.calls.get.length, 2);
+  click(button(root, '一键托管')); await vue.nextTick();
+  account.value = 'synthetic-festival-fresh'; await vue.nextTick();
+  assert.equal(button(root, '确认节日操作'), undefined);
+  assert.equal(api.calls.post.length, 1);
+});
+
+test('manual confirmation sends the matching operation stamp and never the quiz stamp', async () => {
+  const api = apiMock();
+  const calendar = { ...state, events: [{ ...state.events[0], claimStamp: 'direct-only', answerStamp: 'question-only' }],
+    automation: { policy: { claim: true, season: true, answer: true }, revision: 'sample', blocked: [] } };
+  api.setGet(async () => ({ data: { ok: true, calendar } }));
+  api.setPost(async () => ({ data: { ok: true, message: '奖励已领取' } }));
+  const { root } = mount(api);
+  click(button(root, '查询节日签到')); await flush();
+  click(button(root, '领取签到奖励')); await vue.nextTick();
+  click(button(root, '确认节日操作')); await flush();
+  assert.deepEqual(api.calls.post.map(x => x.body), [{ action: 'claim', input: { id: 401, stamp: 'direct-only' } }]);
+});
