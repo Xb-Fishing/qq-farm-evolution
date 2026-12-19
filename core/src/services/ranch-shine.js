@@ -87,11 +87,22 @@ function exhibit(data) {
       .map(row => ({ name: effects[row.color], value: row.value, count: row.count })) };
 }
 
+function siteStatus(raw, lab, now) {
+  const ids = new Set((lab?.occupied_cell_ids || []).map(String));
+  const occupied = raw?.cells?.cells?.filter(cell => ids.has(String(cell.cell_id))
+    || lab && String(cell.occupied_by) === String(lab.instance_id)) || [];
+  if (!occupied.length) return null;
+  const time = Number(occupied.find(c => Number(c.unlock_end_time) > 0)?.unlock_end_time || 0);
+  const readyAt = time < 100000000000 ? time * 1000 : time;
+  return { tiles: occupied.length, requirements: occupied.some(cell => cell.unlock_need?.length > 0),
+    unlocking: readyAt > now, readyAt: readyAt || null, statuses: [...new Set(occupied.map(cell => cell.status))] };
+}
+
 function summarize(raw, level, now, balance) {
   if (!active(level)) return { unlocked: false };
   const lab = building(raw);
   if (lab?.state !== 1) return { unlocked: false,
-    activation: lab?.state === 3 ? String(lab.instance_id) : null, eligible: true };
+    activation: lab?.state === 3 ? String(lab.instance_id) : null, eligible: true, site: siteStatus(raw, lab, now) };
   const remaining = raw.lab?.quotas?.length === 1 ? quota(raw.lab.quotas[0], now) : null;
   const display = exhibit(raw.exhibit);
   const funds = id => BigInt(balance(raw.bag, id, now).available);
@@ -100,6 +111,28 @@ function summarize(raw, level, now, balance) {
   const animals = breeds.map(row => ({ ...row, source, price: source ? price : null,
     affordable: !!source && funds('1007') >= BigInt(row.tickets) && funds(source) >= BigInt(price) }));
   return { unlocked: true, remaining, display, animals };
+}
+
+// Replies can include account-specific text. Expose only a fixed category
+// and the numeric business error, never the raw transport message.
+function refusal(failure, code) {
+  const text = typeof failure?.message === 'string' ? failure.message.slice(0, 360) : '';
+  const categories = [
+    [/版本|version/i, '客户端版本不满足要求'],
+    [/等级|level/i, '牧场等级未满足要求'],
+    [/区域|地块|土地|region|cell/i, '请检查设施所在区域的解锁状态'],
+    [/未开启|未开放|not open|not enabled/i, '当前功能尚未开放'],
+    [/已激活|已启用|already active/i, '设施已启用，请刷新牧场'],
+    [/未激活|未启用|not active/i, '设施未启用'],
+    [/余额|不足|not enough/i, '材料或可用额度不足'],
+    [/次数|limit/i, '已触发次数限制'],
+    [/不存在|not found/i, '目标设施或物品不存在'],
+    [/未解锁|锁定|locked/i, '解锁条件尚未满足'],
+    [/参数|param/i, '操作参数与当前玩法不符'],
+    [/条件|condition/i, '当前操作条件未满足'],
+  ];
+  const reason = categories.find(([pattern]) => pattern.test(text))?.[1] || '牧场已拒绝本次操作';
+  return reason + '（游戏错误码 ' + code + '）';
 }
 
 function prepare(plan, input, state, itemDto, fail) {
@@ -220,4 +253,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, prepare, verify, inspect, allows };
+module.exports = { SCHEMA, ROUTES, active, byCub, breeds, summarize, prepare, verify, inspect, allows, refusal };

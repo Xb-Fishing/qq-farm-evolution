@@ -1125,9 +1125,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
             : expiredBeforeDispatch || failure.isLocalRequestRejection === true || failure.isGovernedRejection === true
               || (plan.upgradeTarget || plan.shineTerms || orderKey ? !operationAttempted
                 : /^SESSION_(?:CONFIG_CHANGED|EPOCH_RETIRED|CONNECTION_CHANGED|BINDING_REVOKED)$/.test(failure.code || ''));
-          const rejected = operationAttempted && (canFailure ? canFailure.rejected : (plan.upgradeTarget || plan.shineTerms) && failure.isServerBusinessError === true);
+          const refusal = plan.shineTerms && classifyWriteFailure(failure).rejected;
+          const rejected = operationAttempted && (canFailure ? canFailure.rejected : plan.shineTerms ? !!refusal
+            : plan.upgradeTarget && failure.isServerBusinessError === true);
           result = { ...pending, outcome: local ? 'not_sent' : rejected ? 'rejected' : 'unknown', completed: 0,
-            message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作' : plan.shineTerms ? '牧场已拒绝本次操作，已停止提交' : '服务端已拒绝本次升级') : '请求结果尚未确认，不会自动重试；请刷新核对' };
+            message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作' : refusal ? require('./ranch-shine').refusal(failure, refusal) : '服务端已拒绝本次升级') : '请求结果尚未确认，不会自动重试；请刷新核对' };
         }
         let receiptProof;
         if (reply || (baseline && operationAttempted && result?.outcome === 'unknown')) {
@@ -1217,7 +1219,8 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         }
         const reservedQuote = plan.upgradeTarget || plan.canTarget || orderKey ? admittedQuote : quote;
         const settleCan = plan.canTarget && ['confirmed', 'rejected'].includes(result.outcome);
-        if ((result.outcome === 'not_sent' || settleCan) && reservedQuote?.autoReservation && data.automation?.day === reservedQuote.autoReservation.day) {
+        const refusedBreeding = plan.shineTerms && result.outcome === 'rejected';
+        if ((result.outcome === 'not_sent' || settleCan || refusedBreeding) && reservedQuote?.autoReservation && data.automation?.day === reservedQuote.autoReservation.day) {
           for (const cost of reservedQuote.autoReservation.costs) {
             const key = `${policyTools.SLOTS[reservedQuote.autoSlot]?.feed ? 'smartFeed:' : ''}${reservedQuote.action}:${cost.id}`;
             const charged = settleCan && result.outcome === 'confirmed' ? BigInt(result.costs[0].count) : 0n;

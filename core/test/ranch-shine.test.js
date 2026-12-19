@@ -30,6 +30,7 @@ function setup() {
       const route = Object.values(codec.ROUTES).find(r => r.method === method && r.service === service);
       const input = codec.decode(route.request, body);
       if (route.writing) f.writes.push({ method, input });
+      if (route.writing && f.error) throw f.error;
       let result;
       if (method === 'AllCells') result = { grid_width: 6, grid_height: 6, facilities: [
         { instance_id: '11', facility_id: 6001002, module_type: 6, state: 1, level: 2, capacity: 4,
@@ -176,4 +177,32 @@ test('重启后托管能自动放养、装扮，已使用的培育预算继续�
   assert.equal(result(await f.api.automate()).outcome, 'confirmed');
   assert.deepEqual(f.writes.map(x => x.method), ['ResearchAnimal', 'PlaceAnimal', 'PlaceDecor']);
   assert.equal(f.bag[67002], 0);
+});
+
+test('松果培育收到明确拒绝时归还当天额度，下一次可以按预算培育', async () => {
+  const f = setup();
+  result(await f.api.setAutomation({ enabled: true, shineResearch: true, harvest: false, produce: false, clean: false, tasks: false }));
+  f.error = Object.assign(new Error('not active'), { isServerBusinessError: true, serverErrorCode: 42 });
+  assert.equal(result(await f.api.automate()).outcome, 'rejected');
+  f.error = null;
+  f.clock += 300000;
+  const breed = result(await f.api.automate());
+  assert.equal(breed.outcome, 'confirmed', breed.message);
+  assert.equal(f.bag[1008], 2000);
+});
+
+test('培育所只显示明确拒绝的错误码和限定原因，不泄露传输层详情，冲突回执保持拦截', async () => {
+  const f = setup();
+  f.closed = true;
+  f.error = Object.assign(new Error('区域尚未解锁 secret-field'), { isServerBusinessError: true, serverErrorCode: 98765 });
+  const opening = result(await f.api.prepare('activateLab', { facilityId: '20' }));
+  const refusal = result(await f.api.execute(opening.id));
+  assert.equal(refusal.outcome, 'rejected');
+  assert.match(refusal.message, /区域.*98765/);
+  assert.doesNotMatch(JSON.stringify(refusal), /secret-field/);
+  assert.equal(result(await f.api.execute(opening.id)).replayed, true);
+  assert.equal(f.writes.length, 1);
+  f.error.unknown = true;
+  const next = result(await f.api.prepare('activateLab', { facilityId: '20' }));
+  assert.equal(result(await f.api.execute(next.id)).outcome, 'unknown');
 });
