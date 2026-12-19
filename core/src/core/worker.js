@@ -2071,7 +2071,7 @@ async function handleApiCall(msg) {
                 break;
             case 'getQingmeiActivity': {
                 const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.getQingmeiActivity();
+                result = await qingmei.getQingmeiActivity({ forPanel: true });
                 break;
             }
             case 'claimQingmeiDailySeed': {

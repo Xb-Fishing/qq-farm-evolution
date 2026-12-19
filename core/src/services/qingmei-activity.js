@@ -39,6 +39,7 @@ const network = require('../utils/network');
 const clock = require('../utils/utils');
 const bag = require('./bag-reader');
 const { getDataFile } = require('../config/runtime-paths');
+const { createActivityReadCache } = require('../controllers/activity-read-cache');
 const { writeJsonFileAtomic } = require('./json-db');
 const { classifyWriteFailure } = require('./operation-error-meta');
 const day = () => Math.floor((clock.getServerTimeSec() + 28800) / 86400);
@@ -47,6 +48,9 @@ const active = () => clock.getServerTimeSec() >= QINGMEI_ACTIVITY_BEGIN_SEC
 const positive = n => Number.isSafeInteger(Number(n)) && Number(n) > 0;
 const quantity = n => Number.isSafeInteger(n) && n >= 0;
 const previews = new Map();
+const panelReads = createActivityReadCache({ ttlMs: 15000, now: () => Date.now() });
+const panelKey = 'qingmei';
+let panelSlot;
 let writing = false;
 let generation = 0;
 let nextCheck = Date.now() + 4000;
@@ -109,6 +113,7 @@ function setQingmeiPolicy(input) {
   journal.policy = next;
   writeJsonFileAtomic(ctx.file, journal);
   generation++;
+  invalidatePanelRead();
   previews.clear();
   nextCheck = Date.now() + 2000;
   return { message: input.clearLimits === true ? '已清除用量设置，本期消耗记录已保留' : '已保存本期琼酿托管设置', policy: journal.policy };
@@ -172,6 +177,33 @@ function check(ctx) {
   if (!active() || !network.isConnected() || ctx.socket !== network.getWs()
       || ctx.gid !== String(network.getUserState()?.gid) || ctx.day !== day())
     throw new Error('活动时间或账号已变化，请刷新');
+}
+
+function invalidatePanelRead() {
+  panelSlot = undefined;
+  panelReads.clear(panelKey);
+}
+
+function checkPanelSlot(slot) {
+  if (panelSlot !== slot) throw new Error('活动面板已变化，请刷新');
+  try {
+    check(slot.ctx);
+    if (generation !== slot.generation || slot.closed !== (clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC))
+      throw new Error('活动面板已变化，请刷新');
+  } catch (error) {
+    invalidatePanelRead();
+    throw error;
+  }
+}
+
+function panelSlotFor(ctx) {
+  const closed = clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC;
+  if (!panelSlot || panelSlot.ctx.gid !== ctx.gid || panelSlot.ctx.socket !== ctx.socket
+      || panelSlot.ctx.day !== ctx.day || panelSlot.closed !== closed || panelSlot.generation !== generation) {
+    invalidatePanelRead();
+    panelSlot = { ctx, closed, generation };
+  }
+  return panelSlot;
 }
 
 function readJournal(ctx) {
@@ -244,9 +276,10 @@ function expectedGrant(daily) {
     && Number(grant.item?.id) === QINGMEI_SEED_ITEM_ID && Number(grant.item.count) === QINGMEI_DAILY_SEED_COUNT;
 }
 
-async function read(ctx) {
+async function read(ctx, slot) {
   const startedAt = generation;
   const { group } = await operate(ctx, QINGMEI_BREW_ACTIVITY_ID, QINGMEI_QUERY_OPERATE_TYPE);
+  if (slot) checkPanelSlot(slot);
   if (!validNode(group, QINGMEI_BREW_ACTIVITY_ID)) return null;
   const brew = group.qingmei_brew_data;
   const currentRound = Number(brew?.current_round || 0);
@@ -264,6 +297,7 @@ async function read(ctx) {
       daily = await readDailyGrant(ctx);
     } catch { check(ctx); }
   }
+  if (slot) checkPanelSlot(slot);
   const known = expectedGrant(daily);
   let ingredients = [], balance = null, rewardBalance = null, seedBalance = null;
   try {
@@ -278,7 +312,8 @@ async function read(ctx) {
       .reduce((sum, item) => sum + BigInt(String(item.count)), 0n).toString();
     balance = ingredients.reduce((sum, item) => sum + BigInt(item.count), 0n).toString();
   } catch { ingredients = []; }
-  check(ctx);
+  if (slot) checkPanelSlot(slot);
+  else check(ctx);
   if (startedAt !== generation) throw new Error('活动记录已变化，请刷新');
   const journal = readJournal(ctx);
   const claimed = (known && daily.claimed === true) || journal.claimedDay === ctx.day;
@@ -302,7 +337,7 @@ async function read(ctx) {
   const quote = group.qingmei_quote;
   const unconfirmedBrew = Object.hasOwn(journal, 'brew');
   const canBrew = usable && !unconfirmedBrew;
-  return {
+  const snapshot = {
     active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
     dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance, seedBalance,
     policy: policyOf(journal), fruitUsage: fruitUsage(journal), lastResult: journal.lastResult || null,
@@ -317,6 +352,9 @@ async function read(ctx) {
       settle: { enabled: canBrew && started && currentRound > 0 && (quoteTotals.some(positive) || positive(quote?.total_gold)) },
     },
   };
+  // This snapshot contains the reconciled journal and belongs to the new generation.
+  if (slot) slot.generation = generation;
+  return snapshot;
 }
 
 // 只读建议不进入交易凭据。施肥造成的时间变化不能使同一份酿造报价失效。
@@ -342,10 +380,36 @@ function seasonGuide(snapshot) {
   };
 }
 
-async function getQingmeiActivity() {
-  if (!active()) return null;
-  const ctx = session();
-  const snapshot = await read(ctx);
+async function getQingmeiActivity({ forPanel } = {}) {
+  if (!active()) {
+    if (forPanel) invalidatePanelRead();
+    return null;
+  }
+  let ctx;
+  try {
+    ctx = session();
+  } catch (error) {
+    if (forPanel) invalidatePanelRead();
+    throw error;
+  }
+  let snapshot;
+  if (forPanel) {
+    const slot = panelSlotFor(ctx);
+    try {
+      ({ value: snapshot } = await panelReads.read(panelKey, async () => {
+        checkPanelSlot(slot);
+        const value = await read(ctx, slot);
+        checkPanelSlot(slot);
+        return value;
+      }));
+    } catch (error) {
+      checkPanelSlot(slot);
+      throw error;
+    }
+    checkPanelSlot(slot);
+  } else {
+    snapshot = await read(ctx);
+  }
   if (!snapshot) return null;
   const stamp = randomUUID();
   if (previews.size >= 16) previews.delete(previews.keys().next().value);
@@ -395,6 +459,7 @@ async function execute(action, input, patrolPermit) {
   check(ctx);
   writing = true;
   try {
+    invalidatePanelRead();
     const state = await read(ctx);
     if (!state?.actions[action].enabled || (patrolPermit && chooseNext(state) !== action)
         || preview.state !== JSON.stringify(state)
@@ -506,7 +571,10 @@ async function execute(action, input, patrolPermit) {
     const snapshot = await getQingmeiActivity().catch(() => null);
     check(ctx);
     return { message, snapshot };
-  } finally { writing = false; }
+  } finally {
+    invalidatePanelRead();
+    writing = false;
+  }
 }
 
 async function patrol(current) {

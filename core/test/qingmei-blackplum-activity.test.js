@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const qingmei = require('../src/services/qingmei-activity');
 const activityService = require('../src/services/activity');
@@ -107,15 +108,17 @@ async function fixture(t) {
     else process.env.FARM_DATA_DIR = old;
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const f = { now: 1797573600, gid: '42', socket: {}, writes: [], starts: [], reads: [], reports: 0,
+  const f = { now: 1797573600, gid: '42', socket: { readyState: 1 }, connected: true,
+    writes: [], starts: [], reads: [], bagReads: 0, reports: 0,
     brew: { current_round: 0, max_rounds: 3, reward_item_id: 1005, base_gold: 0 },
     grant: { grant_id: 5, item: { id: 20017, count: 24 } },
     items: [{ uid: '9007199254740999', id: 40017, count: '300' }] };
   t.mock.method(clock, 'getServerTimeSec', () => f.now);
   t.mock.method(network, 'getUserState', () => ({ gid: f.gid }));
   t.mock.method(network, 'getWs', () => f.socket);
-  t.mock.method(network, 'isConnected', () => true);
+  t.mock.method(network, 'isConnected', () => f.connected);
   t.mock.method(bag, 'getBag', async () => {
+    f.bagReads++;
     f.beforeBag?.();
     if (f.bagError) throw new Error('offline');
     return { items: f.items };
@@ -148,6 +151,9 @@ async function fixture(t) {
       reply.group = { activity: { id: f.wrongId || id } };
       assert.equal(id, 2026121702);
       reply.group.qingmei_brew_data = f.brew;
+      const body = BlackPlumReply.encode(reply).finish();
+      if (f.beforeQuery) await f.beforeQuery();
+      return { body };
     } else {
       f.writes.push(cmd);
       if (cmd === 14) {
@@ -181,6 +187,227 @@ async function fixture(t) {
   f.input = async () => ({ stamp: (await qingmei.getQingmeiActivity()).stamp, confirm: true });
   return f;
 }
+
+const panel = () => qingmei.getQingmeiActivity({ forPanel: true });
+const brewQuery = 2026121702;
+const grantQuery = 2026121700;
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+function workerPanel(f) {
+  const source = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
+  const start = source.indexOf('const FRIEND_PANEL_ENTRY_METHODS = new Set([');
+  const end = source.indexOf('// ==================== 每日礼包总览', start);
+  assert.ok(start >= 0 && end > start);
+  const responses = new Map();
+  const handleApiCall = vm.runInNewContext(source.slice(start, end) + '\nhandleApiCall', {
+    isRunning: true, loginReady: true, getWs: () => f.socket,
+    sendToMaster: response => responses.set(response.id, response),
+    require: name => {
+      assert.equal(name, '../services/qingmei-activity');
+      return qingmei;
+    },
+  });
+  let sequence = 0;
+  return async () => {
+    const id = ++sequence;
+    await handleApiCall({ id, method: 'getQingmeiActivity', args: [] });
+    const response = responses.get(id);
+    assert.equal(response?.type, 'api_response');
+    assert.equal(response.error, null);
+    return response.result;
+  };
+}
+
+test('Worker 琼酿面板两次并发与短窗口刷新共用一组查询，TTL 到期重新读取', async t => {
+  const f = await fixture(t);
+  const getPanel = workerPanel(f);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const [first, second] = await Promise.all([getPanel(), getPanel()]);
+  f.items[0].count = '299';
+  now += 14999;
+  const third = await getPanel();
+  assert.equal(first.actions.claimSeed.enabled, true);
+  assert.equal(second.actions.start.enabled, true);
+  assert.deepEqual(f.reads, [brewQuery, grantQuery]);
+  assert.equal(f.bagReads, 1);
+  assert.equal(third.balance, '300');
+  now++;
+  assert.equal((await getPanel()).balance, '299');
+  assert.deepEqual(f.reads, [brewQuery, grantQuery, brewQuery, grantQuery]);
+  assert.equal(f.bagReads, 2);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.reports, 0);
+});
+
+test('琼酿面板共用并发查询错误，短窗口限流后可恢复', async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  f.beforeQuery = () => { throw new Error('合成查询超时'); };
+  const results = await Promise.allSettled([panel(), panel()]);
+  assert.deepEqual(results.map(r => r.reason?.message), ['合成查询超时', '合成查询超时']);
+  assert.equal(results[0].reason, results[1].reason);
+  f.beforeQuery = undefined;
+  await assert.rejects(panel(), /合成查询超时/);
+  assert.deepEqual(f.reads, [brewQuery]);
+  assert.equal(f.bagReads, 0);
+  now += 15000;
+  assert.equal((await panel()).balance, '300');
+  assert.deepEqual(f.reads, [brewQuery, brewQuery, grantQuery]);
+});
+
+test('琼酿面板断线、换连接和切号后丢弃旧成功与旧错误', async t => {
+  const f = await fixture(t);
+  for (const [change, lateError] of [
+    [async () => {
+      f.connected = false;
+      await assert.rejects(panel(), /请先连接游戏账号/);
+      f.connected = true;
+      f.socket = {};
+    }, undefined],
+    [() => { f.gid = '43'; }, new Error('旧账号超时')],
+    [() => { f.socket = {}; }, new Error('旧连接超时')],
+  ]) {
+    f.socket = {};
+    const response = deferred();
+    const started = deferred();
+    f.beforeQuery = () => { started.resolve(); return response.promise; };
+    const stale = assert.rejects(panel(), /活动面板已变化/);
+    await started.promise;
+    f.beforeQuery = undefined;
+    await change();
+    const count = String(Number(f.items[0].count) - 1);
+    f.items[0].count = count;
+    assert.equal((await panel()).balance, count);
+    if (lateError) response.reject(lateError);
+    else response.resolve();
+    await stale;
+    assert.equal((await panel()).balance, count);
+  }
+  assert.deepEqual(f.reads, Array.from({ length: 3 }, () => [brewQuery, brewQuery, grantQuery]).flat());
+  assert.equal(f.bagReads, 3);
+  assert.deepEqual(f.writes, []);
+});
+
+test('琼酿面板缓存命中和在途读取均遵守北京时间换日、发种截止与活动结束', async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  f.now--;
+  assert.equal(await panel(), null);
+  assert.deepEqual(f.reads, []);
+  f.now = Date.parse('2026-12-19T00:00:00+08:00') / 1000 - 1;
+  assert.equal((await panel()).dailySeed.claimed, false);
+  f.now++;
+  f.claimed = true;
+  assert.equal((await panel()).dailySeed.claimed, true);
+  f.now = qingmei.QINGMEI_SEED_END_SEC - 1;
+  const response = deferred();
+  const started = deferred();
+  f.beforeQuery = () => { started.resolve(); return response.promise; };
+  const stale = assert.rejects(panel(), /活动面板已变化/);
+  await started.promise;
+  f.beforeQuery = undefined;
+  f.now++;
+  assert.equal((await panel()).dailySeed.closed, true);
+  response.resolve();
+  await stale;
+  assert.deepEqual(f.reads, [brewQuery, grantQuery, brewQuery, grantQuery, brewQuery, brewQuery]);
+  assert.equal(f.bagReads, 3);
+  f.now = qingmei.QINGMEI_ACTIVITY_END_SEC;
+  assert.equal((await panel()).actions.start.enabled, true);
+  now += 15000;
+  const lastResponse = deferred();
+  const lastStarted = deferred();
+  f.beforeQuery = () => { lastStarted.resolve(); return lastResponse.promise; };
+  const afterEnd = assert.rejects(panel(), /活动面板已变化/);
+  await lastStarted.promise;
+  f.now++;
+  assert.equal(await panel(), null);
+  lastResponse.reject(new Error('活动结束前的旧错误'));
+  await afterEnd;
+  assert.equal(await panel(), null);
+  assert.equal(f.reads.length, 7);
+  assert.equal(f.bagReads, 3);
+  assert.deepEqual(f.writes, []);
+});
+
+test('琼酿策略保存和手动执行入场使旧面板失效，库存减少时按实时库存拒绝', async t => {
+  const f = await fixture(t);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const initial = await panel();
+  now += 15000;
+  const response = deferred();
+  const started = deferred();
+  f.beforeQuery = () => { started.resolve(); return response.promise; };
+  const stale = assert.rejects(panel(), /活动面板已变化/);
+  await started.promise;
+  f.beforeQuery = undefined;
+  qingmei.setQingmeiPolicy({ stamp: initial.stamp, confirm: true,
+    policy: { revision: initial.policy.revision, claim: true } });
+  const updated = await panel();
+  assert.equal(updated.policy.claim, true);
+  assert.equal(updated.policy.revision, initial.policy.revision + 1);
+  response.reject(new Error('旧策略超时'));
+  await stale;
+
+  f.items[0].count = '299';
+  await assert.rejects(qingmei.startQingmeiBrew({ stamp: initial.stamp, confirm: true }), /确认本次操作/);
+  await assert.rejects(qingmei.startQingmeiBrew({ stamp: updated.stamp, confirm: false }), /确认本次操作/);
+  assert.equal((await panel()).balance, '300');
+  await assert.rejects(qingmei.startQingmeiBrew({ stamp: updated.stamp, confirm: true,
+    ingredients: [{ uid: f.items[0].uid, count: '300' }] }), /活动状态已变化/);
+  assert.equal((await panel()).balance, '299');
+  assert.deepEqual(f.reads, [brewQuery, grantQuery, brewQuery, brewQuery, grantQuery, brewQuery, grantQuery, brewQuery, grantQuery]);
+  assert.equal(f.bagReads, 4);
+  assert.deepEqual(f.writes, []);
+});
+
+test('琼酿托管未知回执后重建面板，迟到快照不能污染对账后的缓存', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { brew: true, fruitLimit: 100, fruitReserve: 50 });
+  assert.equal((await panel()).fruitUsage.pending, 0);
+  const writeStarted = deferred();
+  const writeResponse = deferred();
+  f.beforeStart = () => { writeStarted.resolve(); return writeResponse.promise; };
+  const executing = step();
+  await writeStarted.promise;
+
+  const readStarted = deferred();
+  const readResponse = deferred();
+  f.beforeQuery = () => { readStarted.resolve(); return readResponse.promise; };
+  const stale = Promise.allSettled([panel()]);
+  await readStarted.promise;
+  f.beforeQuery = undefined;
+  writeResponse.reject(Object.assign(new Error('发送后超时'), { code: 'LOCAL_REQUEST_TIMEOUT' }));
+  await executing;
+  assert.deepEqual(f.writes, [14]);
+
+  f.brew.base_gold = 300;
+  const before = f.bagReads;
+  const results = await Promise.allSettled([panel(), panel()]);
+  readResponse.resolve();
+  const [previous] = await stale;
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'fulfilled']);
+  assert.equal(previous.status, 'rejected');
+  assert.match(previous.reason.message, /活动面板已变化/);
+  const snapshots = [...results.map(result => result.value), await panel()];
+  for (const snapshot of snapshots) assert.deepEqual(snapshot.fruitUsage, { used: 100, pending: 0 });
+  assert.equal(f.bagReads, before + 1);
+  assert.equal(f.readJournal().brew, undefined);
+});
 
 test('真实编解码覆盖领种、64 位批次、三轮报价和明确授权后的分享结算', async t => {
   const f = await fixture(t);
