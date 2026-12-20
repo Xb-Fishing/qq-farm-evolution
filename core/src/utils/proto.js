@@ -59,6 +59,7 @@ async function performLoad() {
         getResourcePath('proto', 'corepb.proto'),
         getResourcePath('proto', 'shoppb.proto'),
         getResourcePath('proto', 'friendpb.proto'),
+        getResourcePath('proto', 'closefriendpb.proto'),
         getResourcePath('proto', 'visitpb.proto'),
         getResourcePath('proto', 'notifypb.proto'),
         getResourcePath('proto', 'taskpb.proto'),
@@ -229,6 +230,8 @@ async function performLoad() {
     resolved.ActivityStarRecordInfo = newRoot.lookupType('gamepb.activitypb.StarRecordInfo');
     resolved.ActivityStarRecordClaimResult = newRoot.lookupType('gamepb.activitypb.StarRecordClaimResult');
     // 好友
+    resolved.CheckIntimacyWeeklyLimitRequest = newRoot.lookupType('gamepb.closefriendpb.CheckIntimacyWeeklyLimitRequest');
+    resolved.CheckIntimacyWeeklyLimitReply = newRoot.lookupType('gamepb.closefriendpb.CheckIntimacyWeeklyLimitReply');
     resolved.GetAllFriendsRequest = newRoot.lookupType('gamepb.friendpb.GetAllRequest');
     resolved.GetAllFriendsReply = newRoot.lookupType('gamepb.friendpb.GetAllReply');
     resolved.GetApplicationsRequest = newRoot.lookupType('gamepb.friendpb.GetApplicationsRequest');

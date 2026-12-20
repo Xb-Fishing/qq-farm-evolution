@@ -19,6 +19,7 @@ const schema = {
   bindConnection: true,
   initial: () => ({ policy: defaults, held: null, day: '', spent: 0, next: 0, status: '' }),
   validate: r => valid(r.policy) && isInt(r.spent, 0, 20) && isInt(r.next) && typeof r.status === 'string'
+    && (r.weeklyReset === undefined || isInt(r.weeklyReset))
     && typeof r.day === 'string' && validHold(r.held),
   active: r => r.policy.enabled,
 };
@@ -42,12 +43,51 @@ function available(batches, now, useEarliestExpiry = false) {
   return { count, selected };
 }
 
+const weekSeconds = 7 * 86400;
+
+function currentWeek(start, end, now) {
+  return isInt(start, 1) && isInt(end, 1) && isInt(end * 1000) && end - start === weekSeconds
+    && start * 1000 <= now && now < end * 1000;
+}
+
+async function weeklyQuota(ctx, target, itemId) {
+  const unavailable = { state: 'unavailable' };
+  let reply;
+  try {
+    reply = await ctx.read('CheckIntimacyWeeklyLimit', { gid: target.gid, item_id: itemId });
+  } catch {
+    ctx.assertCurrent();
+    return unavailable;
+  }
+  if (!reply || !Object.hasOwn(reply, 'period_start') || !Object.hasOwn(reply, 'period_end')) return unavailable;
+  const start = Number(decimalOf(reply.period_start));
+  const end = Number(decimalOf(reply.period_end));
+  if (!currentWeek(start, end, ctx.now())) return unavailable;
+  // proto3 会省略值为零的数值字段。完整的当周起止时间才能证明这是一份有效的周额度回包。
+  const value = Object.hasOwn(reply, 'remaining') ? decimalOf(reply.remaining) : '0';
+  if (!value || !isInt(Number(value))) return unavailable;
+  const remaining = Number(value);
+  return { state: remaining ? 'available' : 'reached', remaining, resetsAt: end * 1000 };
+}
+
+function cappedWeek(ctx) {
+  const end = ctx.record.weeklyReset / 1000;
+  if (!currentWeek(end - weekSeconds, end, ctx.now())) return null;
+  return { state: 'reached', remaining: 0, resetsAt: ctx.record.weeklyReset };
+}
+
 async function rpc(method, input) {
   if (method === 'Bag') return getBag();
   if (method === 'Friends') return require('./friend-land-analyzer').getFriendsList(true, { throwOnError: true });
-  if (method !== 'Use') throw new Error('未知的好友操作');
   const { types } = require('../utils/proto');
   const send = require('./own-quiet-priority').wrapSend(require('../utils/network').sendMsgAsync);
+  if (method === 'CheckIntimacyWeeklyLimit') {
+    const { CheckIntimacyWeeklyLimitRequest: request, CheckIntimacyWeeklyLimitReply: reply } = types;
+    const bytes = request.encode(request.create(input)).finish();
+    const { body } = await send('gamepb.closefriendpb.CloseFriendService', method, bytes);
+    return reply.decode(body);
+  }
+  if (method !== 'Use') throw new Error('未知的好友操作');
   const bytes = types.UseRequest.encode(types.UseRequest.create(input)).finish();
   const { body } = await send('gamepb.itempb.ItemService', 'Use', bytes);
   require('./warehouse').invalidatePanelBagCache();
@@ -106,14 +146,19 @@ function createFriendItems(deps = {}) {
     const stock = await inventory(ctx);
     const friends = await contacts(ctx);
     const { policy, held, status } = ctx.record;
-    return { revision: ctx.revision(), policy, status, pending: Boolean(held), quiet: guard().quiet, spent: spent(ctx),
+    const target = friends.find(f => f.key === policy.peer);
+    const weekly = target && !held ? cappedWeek(ctx) || await weeklyQuota(ctx, target, policy.itemId) : null;
+    const access = guard();
+    const visible = access.quiet ? [] : friends.filter(f => access.allows(f.gid));
+    return { revision: ctx.revision(), policy, status, pending: Boolean(held), quiet: access.quiet, spent: spent(ctx),
+      weekly: visible.includes(target) ? weekly : null,
       items: [...stock].map(([id, batches]) => {
         const { count } = available(batches, ctx.now());
         const { name, intervalHours, placement } = names[id];
         return { id: Number(id), name, intervalHours, placement: Boolean(placement),
           count: count <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(count) : String(count) };
       }),
-      friends: friends.map(({ key, name }) => ({ key, name })) };
+      friends: visible.map(({ key, name }) => ({ key, name })) };
   });
   const configure = request => run(schema, async ctx => {
     const p = request?.policy;
@@ -121,6 +166,7 @@ function createFriendItems(deps = {}) {
     if (p.enabled && (request.confirm !== true || !(await contacts(ctx)).some(f => f.key === p.peer)))
       throw new Error('请确认当前可用的指定好友与自动消耗上限');
     const { enabled, peer, itemId, limit, reserve } = p;
+    if (peer !== ctx.record.policy.peer || itemId !== ctx.record.policy.itemId) delete ctx.record.weeklyReset;
     ctx.update(request, { enabled, peer, itemId, limit, reserve });
     return { message: enabled ? '已开启指定好友自动互动' : '已保存，自动互动关闭' };
   });
@@ -139,6 +185,18 @@ function createFriendItems(deps = {}) {
     const target = (await contacts(ctx)).find(f => f.key === peer);
     const access = guard();
     if (!target || access.quiet || !access.allows(target.gid)) throw new Error('指定好友当前不可用');
+    if (automatic) {
+      const quota = await weeklyQuota(ctx, target, itemId);
+      const current = guard();
+      if (current.quiet || !current.allows(target.gid)) throw new Error('指定好友当前不可用');
+      if (quota.state === 'reached') {
+        r.weeklyReset = quota.resetsAt;
+        ctx.save();
+        return { message: '该好友本周亲密度已达上限，自动互动暂停至下周' };
+      }
+      if (quota.state !== 'available' || quota.resetsAt <= ctx.now())
+        return { message: '未读到本周亲密度额度，本次未消耗道具' };
+    }
     const now = ctx.now();
     const { name, intervalHours, placement } = names[itemId];
     const { count, selected: item } = available(batches, now, placement);
@@ -151,7 +209,7 @@ function createFriendItems(deps = {}) {
     r.revision++;
     r.held = { id: itemId, uid: item.uid, before: item.count, expire: item.expire };
     r.next = now + intervalHours * 60 * minute;
-    r.status = name + '回执待核对，原批次数量核实前暂停互动';
+    r.status = `${name}回执待核对，原批次数量核实前暂停互动`;
     const { reply, unsent, rejected } = await ctx.write('Use', {
       item: { id: itemId, uid: item.uid, count: 1 }, target: { host_gid: target.gid, use_config_id: 0 },
     });
@@ -159,11 +217,11 @@ function createFriendItems(deps = {}) {
     if (unsent || rejected) {
       if (automatic) r.spent--;
       r.held = null;
-      r.status = unsent ? '本次互动未发送' : '互动被拒绝（' + rejected + '）';
+      r.status = unsent ? '本次互动未发送' : `互动被拒绝（${rejected}）`;
     } else if (Array.isArray(used) && used.length === 1 && decimalOf(used[0]?.id) === String(itemId)
       && decimalOf(used[0]?.count) === '1' && decimalOf(used[0]?.uid) === item.uid) {
       r.held = null;
-      r.status = (placement ? '已放置' : '已使用') + name + ' × 1';
+      r.status = `${placement ? '已放置' : '已使用'}${name} × 1`;
     }
     ctx.save();
     if (!r.held && !unsent && !rejected) {
@@ -181,7 +239,8 @@ function createFriendItems(deps = {}) {
     checkAt = now + 5 * minute;
     return run(schema, async ctx => {
       const r = ctx.record;
-      if (guard().quiet || ctx.now() < r.next || spent(ctx) >= r.policy.limit) return null;
+      if (!r.policy.enabled || guard().quiet || ctx.now() < r.next || spent(ctx) >= r.policy.limit) return null;
+      if (!r.held && cappedWeek(ctx)) return null;
       return use(ctx, null, true);
     }, current);
   };

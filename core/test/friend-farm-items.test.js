@@ -15,7 +15,7 @@ test.before(() => proto.loadProto());
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(root, 'fixture-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const f = { count: 3, calls: [], writes: [], blocked: false, quiet: false, now: 86400000, socket: {} };
+  const f = { count: 3, calls: [], checks: [], writes: [], blocked: false, quiet: false, now: 86400000, socket: {} };
   f.open = () => createFriendItems({ dir, now: () => f.now,
     ownership: () => {
       const account = f.account || 'a';
@@ -30,6 +30,15 @@ function setup(t) {
         return [{ gid: 9 }, { gid: 15, name: '好友' }, { gid: f.secondGid || 16, name: '另一位' }];
       }
       if (method === 'Bag') return { item_bag: { items: f.items || [6011, 6012].map(id => ({ id, count: f.count, uid: '9007199254740993' })) } };
+      if (method === 'CheckIntimacyWeeklyLimit') {
+        const { CheckIntimacyWeeklyLimitRequest: request, CheckIntimacyWeeklyLimitReply: reply } = proto.types;
+        const query = request.decode(request.encode(request.create(data)).finish());
+        f.checks.push([String(query.gid), Number(query.item_id)]);
+        const start = Math.floor((f.now / 1000 - 1) / 604800) * 604800 + 1;
+        const quota = { remaining: 100, period_start: start, period_end: start + 604800 };
+        if (f.onWeekly) return f.onWeekly(quota, reply);
+        return reply.decode(reply.encode(reply.create(quota)).finish());
+      }
       assert.equal(method, 'Use');
       const { UseRequest } = proto.types;
       const decoded = UseRequest.decode(UseRequest.encode(UseRequest.create(data)).finish());
@@ -284,4 +293,157 @@ test('automatic unknown firework outcome reserves quota and blocks replay on a n
   assert.match((await restarted.tick(() => true)).message, /待核对/);
   assert.equal((await restarted.panel()).pending, true);
   assert.equal(f.writes.length, 1);
+});
+
+test('周额度耗尽时四种道具均不写入，省略零值时也保留库存和每日次数，重启跨周后读取新额度', async t => {
+  for (const id of [6001, 6002, 6011, 6012]) {
+    const f = setup(t);
+    f.items = [{ id, uid: '9007199254740993', count: 3 }];
+    f.secondGid = '9007199254740997';
+    await f.enable(id, 1, 2);
+    const end = 604801000;
+    f.onWeekly = (period, reply) => {
+      const current = { ...period, remaining: 0 };
+      if (id % 2) delete current.remaining;
+      return reply.decode(reply.encode(reply.create(current)).finish());
+    };
+    assert.match((await f.api.tick(() => true)).message, /亲密度已达上限/);
+    assert.deepEqual(f.checks, [[f.secondGid, id]]);
+    assert.equal(f.writes.length, 0);
+    const snapshot = await f.open().panel();
+    assert.equal(snapshot.spent, 0);
+    assert.equal(snapshot.pending, false);
+    assert.deepEqual(snapshot.weekly, { state: 'reached', remaining: 0, resetsAt: end });
+    assert.equal(snapshot.items.find(row => row.id === id).count, 3);
+    const n = f.calls.length;
+    f.now = end - 1;
+    await f.open().tick(() => true);
+    assert.equal(f.calls.length, n);
+    f.now++;
+    f.onWeekly = period => ({ ...period, remaining: '1' });
+    await f.open().tick(() => true);
+    assert.equal(f.writes.length, 1);
+    assert.equal(String(f.writes[0].target.host_gid), f.secondGid);
+    assert.equal(Number(f.writes[0].item.id), id);
+    assert.equal((await f.api.panel()).spent, 1);
+  }
+});
+
+test('亲密度周额度按本次好友和道具重新核对，手动确认仍能使用，换目标不沿用上个好友的暂停', async t => {
+  const f = setup(t);
+  await f.enable(6011);
+  f.onWeekly = period => ({ ...period, remaining: 0 });
+  await f.api.tick(() => true);
+  const manual = await f.request(6011);
+  await f.api.manual(manual);
+  assert.equal(f.checks.length, 1);
+  assert.equal(f.writes.length, 1);
+  assert.equal((await f.open().panel()).spent, 0);
+  f.now += 3600000;
+  await f.open().tick(() => true);
+  assert.equal(f.writes.length, 1);
+  await f.enable(6012, 1);
+  f.onWeekly = null;
+  await f.open().tick(() => true);
+  assert.deepEqual(f.checks, [['15', 6011], ['16', 6012]]);
+  assert.deepEqual(f.writes.map(row => String(row.target.host_gid)), ['15', '16']);
+  f.account = 'b';
+  await f.enable(6011);
+  await f.open().tick(() => true);
+  assert.equal(f.writes.length, 3);
+});
+
+test('缺失、跨期、损坏或拒绝的周额度只跳过本次，保留重读能力，绝不从报错猜测已满', async t => {
+  const f = setup(t);
+  await f.enable(6011);
+  for (const bad of [() => undefined, () => ({}), () => ({ remaining: 4 }),
+    p => ({ ...p, remaining: -1 }), p => ({ ...p, remaining: null }), p => ({ ...p, remaining: [] }),
+    p => ({ ...p, remaining: '9007199254740993' }), p => ({ ...p, period_end: p.period_start }),
+    p => ({ ...p, period_start: p.period_end, period_end: p.period_end + 604800 }),
+    () => { throw new Error('limit transport timeout'); }]) {
+    f.onWeekly = bad;
+    const blocked = await f.open().tick(() => true);
+    assert.match(blocked.message, /本次未消耗/);
+    const snapshot = await f.open().panel();
+    assert.deepEqual(snapshot.weekly, { state: 'unavailable' });
+    assert.equal(snapshot.spent, 0);
+    assert.equal(snapshot.pending, false);
+    assert.equal(f.writes.length, 0);
+  }
+  f.onWeekly = period => { f.now = period.period_end * 1000; return period; };
+  await f.open().tick(() => true);
+  assert.equal(f.writes.length, 0);
+  f.onWeekly = null;
+  await f.open().tick(() => true);
+  assert.equal(f.writes.length, 1);
+});
+
+test('周额度读取中静默、拉黑、停用业务或切号立即拦截，临期库存重新判断', async t => {
+  const f = setup(t);
+  await f.enable(6011);
+  let active = true;
+  for (const change of [() => { f.quiet = true; }, () => { f.blocked = true; }, () => { active = false; },
+    () => { f.socket = {}; }, () => { f.account = 'b'; throw new Error('closed'); }]) {
+    f.onWeekly = period => { change(); return period; };
+    await assert.rejects(f.open().tick(() => active), /不可用|账号连接/);
+    assert.equal(f.writes.length, 0);
+    active = true;
+    f.account = 'a';
+    f.blocked = false;
+    f.quiet = false;
+  }
+  f.items = [{ id: 6011, uid: '81', count: 5, expire_time: f.now / 1000 + 2 }];
+  f.onWeekly = period => { f.now += 2000; return period; };
+  await assert.rejects(f.open().tick(() => true), /保留/);
+  assert.equal(f.writes.length, 0);
+  assert.equal((await f.open().panel()).spent, 0);
+});
+
+test('生产读写入口按指定好友和道具查本周剩余，零值不发送 Use，跨周先查再用', async t => {
+  const dir = fs.mkdtempSync(path.join(root, 'weekly-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const contacts = require('../src/services/friend-land-analyzer');
+  const network = require('../src/utils/network');
+  const gid = '9007199254740997';
+  const connection = {};
+  let now = 86400000;
+  const api = () => createFriendItems({
+    dir, now: () => now, ownership: () => ({ account: 'test', connection, valid: () => true }),
+    permission: () => ({ quiet: false, allows: id => id === gid }),
+  });
+  const events = [];
+  t.mock.method(contacts, 'getFriendsList', async () => [{ gid }]);
+  t.mock.method(network, 'sendMsgAsync', async (service, method, bytes) => {
+    events.push(method);
+    const { BagReply, UseRequest, UseReply, CheckIntimacyWeeklyLimitReply: weekly } = proto.types;
+    if (method === 'Bag') return { body: BagReply.encode({ item_bag: { items: [{ id: 6011, count: 3, uid: 72 }] } }).finish() };
+    if (method === 'CheckIntimacyWeeklyLimit') {
+      assert.equal(service, 'gamepb.closefriendpb.CloseFriendService');
+      const request = require('protobufjs').Reader.create(bytes);
+      assert.equal(request.uint32(), 8);
+      assert.equal(String(request.int64()), gid);
+      assert.equal(request.uint32(), 16);
+      assert.equal(Number(request.int64()), 6011);
+      assert.equal(request.pos, request.len);
+      const period = now >= 604801000
+        ? { period_start: 604801, period_end: 1209601, remaining: 1 }
+        : { period_start: 1, period_end: 604801 };
+      return { body: weekly.encode(period).finish() };
+    }
+    assert.equal(method, 'Use');
+    const used = UseRequest.decode(bytes);
+    assert.equal(String(used.target.host_gid), gid);
+    return { body: UseReply.encode({ used_items: [used.item] }).finish() };
+  });
+  const view = await api().panel();
+  const policy = { ...view.policy, enabled: true, peer: view.friends[0].key };
+  await api().configure({ policy, confirm: true, revision: view.revision });
+  assert.deepEqual(events, ['Bag']);
+  events.length = 0;
+  assert.match((await api().tick(() => true)).message, /上限/);
+  await api().tick(() => true);
+  assert.deepEqual(events, ['Bag', 'CheckIntimacyWeeklyLimit']);
+  now = 604801000;
+  assert.match((await api().tick(() => true)).message, /已使用/);
+  assert.deepEqual(events.slice(2), ['Bag', 'CheckIntimacyWeeklyLimit', 'Use']);
 });

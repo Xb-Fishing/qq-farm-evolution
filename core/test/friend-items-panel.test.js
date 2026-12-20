@@ -107,3 +107,29 @@ test('互动提交和刷新失败时撤下旧库存，切号卸载不接收上�
   assert.equal(f.button('手动放置').props.disabled, true);
   assert.match(textOf(f.root), /静默时段/);
 });
+
+test('好友周额度随保存目标显示，满额确认提醒扣道具，切换好友或道具不沿用原提示', async t => {
+  const f = mount(t);
+  f.content.policy = { ...f.content.policy, enabled: true, peer: 'chosen' };
+  f.content.friends.push({ key: 'next', name: '另一位' });
+  f.content.weekly = { state: 'reached', remaining: 0, resetsAt: Date.UTC(2026, 11, 20, 16) };
+  await f.press('展开');
+  assert.match(textOf(f.root), /本周亲密度已达上限，自动互动暂停/);
+  assert.match(textOf(f.root), /北京时间 12 月 21 日 00:00 后重新核对/);
+  await f.press('手动使用');
+  assert.match(f.prompts[0], /本周亲密度已达上限，仍会消耗道具/);
+  assert.equal(f.api.calls.post.length, 0);
+  await f.update('目标好友', 'next');
+  assert.doesNotMatch(textOf(f.root), /已达上限|12 月 21 日/);
+  await f.update('目标好友', 'chosen');
+  await f.update('互动道具', 6001);
+  assert.doesNotMatch(textOf(f.root), /已达上限|12 月 21 日/);
+  f.content.weekly = { state: 'available', remaining: 15 };
+  await f.press('刷新库存');
+  assert.match(textOf(f.root), /本周还能增加 15 点亲密度/);
+  f.content.weekly = { state: 'unavailable' };
+  await f.press('刷新库存');
+  assert.match(textOf(f.root), /未读到本周额度，本次不自动消耗/);
+  assert.doesNotMatch(textOf(f.root), /15 点|已达上限/);
+  assert.equal(f.api.calls.post.length, 0);
+});

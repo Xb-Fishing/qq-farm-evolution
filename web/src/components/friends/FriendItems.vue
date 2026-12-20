@@ -18,6 +18,7 @@ interface Panel {
   pending: boolean
   quiet: boolean
   status: string
+  weekly?: { state: 'available' | 'reached' | 'unavailable', remaining?: number, resetsAt?: number } | null
 }
 const props = defineProps<{ accountId: string }>()
 const { data, busy, message, error, request } = useGamePanel<Panel>(props.accountId, '/api/friend-items')
@@ -27,6 +28,18 @@ const expanded = ref(false)
 const filtered = computed(() => data.value?.friends.filter(f => f.key === form.value?.peer || f.name.toLowerCase().includes(search.value.trim().toLowerCase())))
 const friend = computed(() => data.value?.friends.find(f => f.key === form.value?.peer))
 const item = computed(() => data.value?.items.find(i => i.id === form.value?.itemId))
+const weekly = computed(() => {
+  const saved = data.value?.policy
+  return saved && saved.peer === friend.value?.key && saved.itemId === item.value?.id ? data.value?.weekly : null
+})
+const resetLabel = computed(() => {
+  const time = weekly.value?.resetsAt
+  if (!time)
+    return '新一周'
+  const stamp = new Date(time + 8 * 3600000)
+  const clock = [stamp.getUTCHours(), stamp.getUTCMinutes()].map(v => String(v).padStart(2, '0')).join(':')
+  return `北京时间 ${stamp.getUTCMonth() + 1} 月 ${stamp.getUTCDate()} 日 ${clock} 后`
+})
 const changed = computed(() => JSON.stringify(form.value) !== JSON.stringify(data.value?.policy))
 const validPolicy = computed(() => {
   const p = form.value
@@ -72,7 +85,8 @@ async function submit(manual: boolean) {
     const confirmation = manual
       ? `在「${target}」的农场${action} 1 个「${selected.name}」，保留 ${panel.policy.reserve} 个？`
       : `允许自动在「${target}」的农场${action}「${selected.name}」？\n每次 1 个，间隔至少 ${selected.intervalHours} 小时，每日最多 ${p.limit} 个，保留 ${p.reserve} 个。`
-    if (!window.confirm(confirmation + note))
+    const warning = manual && weekly.value?.state === 'reached' ? '\n本周亲密度已达上限，仍会消耗道具。' : ''
+    if (!window.confirm(confirmation + note + warning))
       return
   }
   const args = manual ? { itemId: p.itemId, peer: p.peer } : { policy: { ...p } }
@@ -132,6 +146,22 @@ async function submit(manual: boolean) {
               <option v-for="i in data.items" :key="i.id" :value="i.id">{{ i.name }} · 可用 {{ i.count }}</option>
             </select>
           </label>
+        </div>
+        <div v-if="friend" role="status" class="rounded-lg bg-slate-50 px-3 py-2 text-sm leading-5 dark:bg-slate-900/50">
+          <strong v-if="weekly?.state === 'reached'" class="text-amber-700 dark:text-amber-300">
+            本周亲密度已达上限{{ data.policy.enabled ? '，自动互动暂停' : '' }}
+          </strong>
+          <strong v-else-if="weekly?.state === 'available'" class="text-emerald-700 dark:text-emerald-300">
+            本周还能增加 {{ weekly.remaining }} 点亲密度
+          </strong>
+          <strong v-else-if="weekly?.state === 'unavailable'">未读到本周额度，本次不自动消耗道具</strong>
+          <strong v-else>按目标好友的本周亲密度额度自动互动</strong>
+          <div v-if="weekly?.state === 'reached'" class="mt-1 text-xs text-slate-600 leading-5 dark:text-slate-300">
+            {{ resetLabel }}重新核对额度。手动使用仍会消耗道具。
+          </div>
+          <div v-else class="mt-1 text-xs text-slate-600 leading-5 dark:text-slate-300">
+            自动使用前会核对周额度，达到上限后停用至下周。手动使用由你确认。
+          </div>
         </div>
         <div class="grid items-end gap-3 sm:grid-cols-3">
           <label>保留数量<input v-model.number="form.reserve" type="number" min="0" max="999999"></label>

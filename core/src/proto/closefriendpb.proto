@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package gamepb.closefriendpb;
+
+// 互动道具的周额度由游戏按好友及本次道具核对。
+message CheckIntimacyWeeklyLimitRequest {
+    int64 gid = 1;
+    int64 item_id = 2;
+}
+
+message CheckIntimacyWeeklyLimitReply {
+    int64 remaining = 2;
+    int64 period_start = 3;
+    int64 period_end = 4;
+}
