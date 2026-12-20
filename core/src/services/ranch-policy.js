@@ -43,6 +43,7 @@ const SLOTS = [
   { action: 'research', key: 'shineResearch', shine: true, view: 'lab' },
   { action: 'displayShine', key: 'shineDisplay', shine: true, view: 'exhibit' },
   { action: 'claimAlbum', key: 'albumRewards', view: 'album' },
+  { action: 'claimShineGift', key: 'shineGifts', shine: true, view: 'exhibit' },
 ];
 const upgradeActions = new Set(['upgrade', 'completeUpgrade']);
 const maxUpgradeLevel = Math.max(...model.metadata.facilities.map(row => row.level));
@@ -77,6 +78,7 @@ function fixedConfigured(policy, action) {
 }
 
 function slotEnabled(policy, slot) {
+  if (slot?.key === 'shineGifts') return policy.harvest === true;
   if (!slot || (!policy[slot.key] && !(slot.feed && policy.growGrass))) return false;
   const { action } = slot;
   if (slot.shine) return true;

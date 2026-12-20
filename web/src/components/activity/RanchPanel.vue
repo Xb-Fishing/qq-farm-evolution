@@ -440,6 +440,18 @@ async function openShineSettings() {
   card.scrollIntoView({ block: 'center' })
 }
 const harvests = computed(() => animals.value.filter((row: any) => row.canHarvest).length + facilities.value.reduce((n: number, row: any) => n + (row.ranch?.shelves?.filter((s: any) => s.canCollect).length || 0), 0))
+const giftSlots = computed<any[]>(() => ranch.state?.giftSlots || [])
+const giftCount = computed(() => giftSlots.value.reduce((total, row) => total + row.count, 0))
+function harvestAll() {
+  if (harvests.value)
+    return ranch.prepare('harvest', { all: true }, false, true)
+  const first = giftSlots.value[0]
+  if (first)
+    return ranch.prepare('claimShineGift', { slot: first.slot }, false, true)
+}
+function hasGift(slot: number) {
+  return giftSlots.value.some(row => row.slot === slot)
+}
 function isRaisedShine(row: any) {
   return !row.shineConflict && (row.shineCubId || row.mutation?.mutation_type === 2)
 }
@@ -518,6 +530,9 @@ const shineStep = computed(() => {
     return { action: 'place', input: { itemId: cub.id, ranchId: coop.id, count: 1 }, text: '放养' + cub.name + ' × 1' }
   if ((shineShelves.value.size || (cub && collectFirst)) && harvests.value)
     return { action: 'harvest', input: { all: true }, text: '收获全部动物与货架 × ' + harvests.value }
+  const gift = giftSlots.value[0]
+  if (gift)
+    return { action: 'claimShineGift', input: { slot: gift.slot }, text: `${gift.slot} 号位 · 领取闪耀礼包 × ${gift.count}` }
   const pick = shinePick.value
   if (pick)
     return { action: 'displayShine', input: { uid: pick.uid }, text: '放置' + pick.name + ' · ' + pick.score + ' 分' }
@@ -540,6 +555,8 @@ const shineAdvice = computed(() => {
     return '空位还有货架产物。先收取产物，自动放养会保留已有幼崽。'
   if (cubs)
     return room ? '窝舍有空位，优先放养库存里的闪耀幼崽。' : '窝舍已满。收获成熟动物后即可放养已有幼崽。'
+  if (giftCount.value)
+    return `有 ${giftCount.value} 个礼包可领。自动收获会优先腾出已满的展示位，装扮会继续加成。`
   if (shinePick.value)
     return '推荐' + shinePick.value.name + '，可提升' + shinePick.value.effect + '。按设定目标优先选高分装扮，只填空位。'
   if (display?.available?.length && display.used < display.limit)
@@ -650,9 +667,15 @@ const message = computed(() => {
   const notSent = quote.notSentMessage ? `操作未发出：${quote.notSentMessage}\n` : ''
   if (ranch.reviewNotice)
     return `${notSent}${ranch.reviewNotice}\n重新核对后会显示最新数量和费用，仍需你确认执行。`
+  const extra = quote.followingGifts?.length
+    ? `\n同时领取${quote.followingGifts.map((row: any) => `${row.slot} 号位闪耀礼包 × ${row.count}`).join('、')}。各位单独核对，发生变化就停止。`
+    : ''
+  const amount = Number.isSafeInteger(quote.count) && quote.count > 0
+    ? `本次 ${quote.count + (quote.followingGifts?.length || 0)} 项。`
+    : ''
   const costs = quote.costItems?.map((row: any) => `${saleName(row)} × ${row.count}`).join('、') || '无额外物品消耗'
   const rewards = quote.expectedRewards?.map((row: any) => `${row.name} × ${row.count}`).join('、')
-  return `${notSent}${quote.renewed ? '已重新核对。\n' : ''}本次 ${quote.count} 项。\n消耗：${costs}${rewards ? `\n预计获得：${rewards}` : ''}\n确认单 60 秒有效。确认后执行一次，结果不明不会自动重试。`
+  return `${notSent}${quote.renewed ? '已重新核对。\n' : ''}${amount}${extra}\n消耗：${costs}${rewards ? `\n预计获得：${rewards}` : ''}\n确认单 60 秒有效。确认后执行一次，结果不明不会自动重试。`
 })
 defineExpose({ refresh })
 </script>
@@ -797,9 +820,9 @@ defineExpose({ refresh })
             <span class="i-fas-egg mr-1.5" />
             一键生产（{{ producers }}）
           </BaseButton>
-          <BaseButton variant="primary" :disabled="ranch.blocked || !harvests" @click="ranch.prepare('harvest', { all: true })">
+          <BaseButton variant="primary" :disabled="ranch.blocked || (!harvests && !giftCount)" :title="giftCount ? `包含闪耀礼包 × ${giftCount}` : undefined" @click="harvestAll">
             <span class="i-fas-box-open mr-1.5" />
-            一键收获（{{ harvests }}）
+            一键收获（{{ harvests + giftCount }}）
           </BaseButton>
           <BaseButton variant="secondary" :disabled="ranch.blocked || !hazards" @click="ranch.prepare('clean')">
             <span class="i-fas-broom mr-1.5" />
@@ -810,6 +833,10 @@ defineExpose({ refresh })
             批量出售产物（{{ saleItems.length }} 批）
           </BaseButton>
         </div>
+        <p v-if="giftCount" class="mb-4 flex flex-wrap items-center gap-2 rounded-lg bg-amber-400/10 px-3 py-2.5 text-sm">
+          <span class="i-fas-gift text-amber-500" aria-hidden="true" />
+          一键收获包含 {{ giftSlots.length }} 个展示位的 {{ giftCount }} 个闪耀礼包
+        </p>
         <details v-if="saleItems.length" class="mb-4 rounded-lg border border-gray-200 p-3 dark:border-gray-700">
           <summary class="cursor-pointer text-sm font-medium">
             按批次出售
@@ -1054,7 +1081,10 @@ defineExpose({ refresh })
         </section>
         <div v-if="shine?.gifts != null && (shine.gifts !== '0' || shine.display?.used)" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-400/10 px-4 py-3 text-sm">
           <strong class="inline-flex min-w-0 items-center gap-2"><span class="i-fas-gift shrink-0 text-amber-500" aria-hidden="true" /> 背包内的闪耀礼包 × {{ shine.gifts }}</strong>
-          <span class="text-xs opacity-75">仅统计已到账且可用的礼包，展示位产出另计</span>
+          <span v-if="giftCount" class="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-1 text-xs text-amber-900 font-medium tabular-nums dark:bg-amber-400/15 dark:text-amber-200">
+            展示位待领 {{ giftCount }} 个
+          </span>
+          <span class="w-full text-xs leading-relaxed opacity-80">一键收获和自动收获会将礼包放入牧场背包。可在游戏的牧场道具里打开。</span>
         </div>
         <section v-if="shine?.display" aria-label="现有闪耀动物" class="rounded-2xl border border-slate-400/25 bg-white p-4 shadow-sm dark:bg-slate-800">
           <h4 class="flex flex-wrap items-center justify-between gap-2 font-semibold">
@@ -1131,6 +1161,12 @@ defineExpose({ refresh })
                   <span>下轮 {{ displayClock.format(entry.production.nextAt) }}（北京）</span>
                 </div>
               </template>
+              <div v-if="hasGift(entry.slot)" class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-teal-600/15 pt-2.5">
+                <span class="text-xs text-teal-900 dark:text-teal-100">领取后保留装扮与加成</span>
+                <BaseButton variant="primary" class="min-h-10 w-full sm:w-auto" :disabled="ranch.blocked || !!ranch.quote" @click="ranch.prepare('claimShineGift', { slot: entry.slot })">
+                  <span class="i-fas-gift mr-1.5" aria-hidden="true" />领取闪耀礼包 × {{ entry.production.count }}
+                </BaseButton>
+              </div>
             </section>
           </div>
         </section>

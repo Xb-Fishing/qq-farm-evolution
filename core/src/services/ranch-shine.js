@@ -25,6 +25,9 @@ message ExhibitQuery { int32 kind = 2; }
 message ExhibitReply { repeated Exhibit exhibits = 1; }
 message DisplayQuery { int64 uid = 1; int32 kind = 2; }
 message DisplayReply { repeated Ornament pieces = 1; repeated Exhibit exhibits = 2; }
+message ShineGiftQuery { repeated int32 slots = 1 [packed = true]; }
+message GiftSlotReceipt { int32 slot = 1; int32 count = 2; }
+message ShineGiftReply { repeated Item rewards = 1; repeated Exhibit changes = 3; repeated GiftSlotReceipt collected = 4; }
 `;
 const route = (service, method, request, reply, writing) => ({ service, method, request, reply, writing });
 const lab = 'gamepb.ranchlabpb.RanchLabService';
@@ -35,6 +38,7 @@ const ROUTES = {
   research: route(lab, 'ResearchAnimal', 'BreedQuery', 'BreedReply', true),
   exhibit: route(decor, 'GetRanchDecorPanel', 'ExhibitQuery', 'ExhibitReply', false),
   displayShine: route(decor, 'PlaceDecor', 'DisplayQuery', 'DisplayReply', true),
+  claimShineGift: route(decor, 'ClaimDecorRewards', 'ShineGiftQuery', 'ShineGiftReply', true),
 };
 const breeds = [
   ['60002', '67002', '鸭', 1080], ['60003', '67003', '鹅', 2712],
@@ -614,6 +618,49 @@ function refusal(failure, code) {
   return reason + '（游戏错误码 ' + code + '）';
 }
 
+// The game shares a harvest button but settles each ornament separately.
+// The scene can advertise a slot. A write also requires a freshly read panel.
+function giftIdentity(row) {
+  if (!row?.known || !row.slot || !row.placedAt) return null;
+  return [row.slot, row.placedAt, row.itemId, row.color, row.tier, row.score].join(':');
+}
+
+function giftSlots(raw, level, now) {
+  if (!active(level) || building(raw)?.state !== 1) return [];
+  const scene = raw.sceneExhibit?.kind === 3 ? exhibit({ exhibits: [raw.sceneExhibit] }, now) : null;
+  const panel = raw.exhibit ? exhibit(raw.exhibit, now) : scene;
+  if (!panel || (raw.sceneExhibit && !scene) || (raw.shineView && !raw.exhibit)) return [];
+  const slots = [];
+  for (const entry of panel.entries) {
+    const identity = giftIdentity(entry);
+    const drop = entry.production;
+    if (!identity || !drop?.count || entry.placedAt > now || (drop.nextAt && drop.nextAt <= now + 2500)) continue;
+    if (scene && scene !== panel) {
+      const other = scene.entries.find(row => row.slot === entry.slot);
+      if (giftIdentity(other) !== identity || other.production?.count !== drop.count
+        || other.production.nextAt !== drop.nextAt) continue;
+    }
+    slots.push({ slot: entry.slot, count: drop.count, nextAt: drop.nextAt, identity });
+  }
+  // Free full slots first. A running timer takes precedence over a later one.
+  return slots.sort((a, b) => (a.nextAt || 0) - (b.nextAt || 0) || a.slot - b.slot);
+}
+
+function verifyGift(plan, reply, after, now, sameItems, unknown) {
+  const target = plan.shineTerms.gift;
+  const [settled] = reply.collected || [];
+  const emptied = panel => {
+    const row = panel?.entries.find(entry => entry.slot === target.slot);
+    return giftIdentity(row) === target.identity && row.production?.count === 0 && row.production.nextAt > now;
+  };
+  if (reply.collected?.length !== 1 || settled.slot !== target.slot || settled.count !== target.count
+    || reply.rewards?.length !== 1 || !sameItems(reply.rewards, plan.expectedRewards)
+    || reply.changes?.length !== 1 || !emptied(exhibit({ exhibits: reply.changes }, now))
+    || !emptied(exhibit(after.exhibit, now)))
+    unknown('闪耀礼包的位号、产出或奖励与本次领取不符，已保留原单');
+  return reply.rewards;
+}
+
 function prepare(plan, input, state, itemDto, fail) {
   const data = state.shine;
   if (plan.action === 'activateLab') {
@@ -624,6 +671,16 @@ function prepare(plan, input, state, itemDto, fail) {
     return;
   }
   if (!data?.unlocked) fail('RANCH_STATE_CHANGED', '牧场 26 级并启用培育所后可使用');
+  if (plan.action === 'claimShineGift') {
+    const gift = state.giftSlots?.find(row => row.slot === input?.slot);
+    if (!gift || Object.keys(input).length !== 1) fail('RANCH_STATE_CHANGED', '展示位或可领数量已变化，请刷新牧场');
+    plan.label = `${gift.slot} 号位 · 领取闪耀礼包`;
+    plan.payload = { slots: [gift.slot] };
+    plan.expectedRewards = [itemDto({ id: '300001', count: gift.count })];
+    plan.shineTerms = { gift };
+    plan.resultKeys = [gift.identity];
+    return;
+  }
   if (plan.action === 'research') {
     const row = data.animals.find(x => x.animalId === String(input.animalId));
     if (!row?.source || row.source !== input.source || !row.affordable)
@@ -648,6 +705,7 @@ function prepare(plan, input, state, itemDto, fail) {
 
 function verify(plan, reply, after, now, sameItems, unknown) {
   if (!after) unknown('请先核对培育所最新进度');
+  if (plan.action === 'claimShineGift') return verifyGift(plan, reply, after, now, sameItems, unknown);
   if (plan.action === 'activateLab') {
     const ready = row => row?.state === 1 && row.module_type === 10 && String(row.facility_id) === '8001001'
       && String(row.instance_id) === plan.shineTerms.activation;
@@ -744,6 +802,10 @@ function inspect(policy, state, action, usage = {}) {
   if (data?.activation && ['research', 'activateLab'].includes(action))
     return { selected: { action: 'activateLab', input: { facilityId: data.activation } } };
   if (!data?.unlocked || action === 'activateLab') return { reason: 'shine_locked' };
+  if (action === 'claimShineGift') {
+    const gift = state.giftSlots?.[0];
+    return gift ? selected({ slot: gift.slot }) : {};
+  }
   if (action === 'displayShine') {
     const display = data.display;
     if (display?.readOnly) return { reason: 'shine_collection_unavailable' };
@@ -774,6 +836,14 @@ function inspect(policy, state, action, usage = {}) {
 }
 
 function allows(policy, state, plan, usage) {
+  if (plan.action === 'claimShineGift') {
+    const target = plan.shineTerms?.gift;
+    return !!target && policy.harvest && state.giftSlots?.some(row => row.identity === target.identity
+      && row.count === target.count && row.nextAt === target.nextAt && row.slot === target.slot)
+      && plan.payload.slots.length === 1 && plan.payload.slots[0] === target.slot && plan.count === 1
+      && !plan.costItems.length && plan.expectedRewards.length === 1 && plan.expectedRewards[0].id === '300001'
+      && plan.expectedRewards[0].count === String(target.count);
+  }
   const selected = inspect(policy, state, plan.action, usage).selected?.input;
   if (!selected) return false;
   if (plan.action === 'activateLab') return selected.facilityId === plan.payload.instance_id
@@ -789,4 +859,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, needsCoopCheck, checkCoops, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, building, giftSlots, giftIdentity, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, needsCoopCheck, checkCoops, openSlots };

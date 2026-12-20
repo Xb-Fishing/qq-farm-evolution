@@ -161,7 +161,7 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
     for (const cost of plan.costItems) if (BigInt(model.balance(before.bag, cost.id).total) - BigInt(model.balance(after.bag, cost.id).total) !== BigInt(cost.count))
       unknown('库存变化与本次费用未匹配，请核对结果');
   }
-  if (plan.action === 'exchange' || plan.action === 'research') {
+  if (['exchange', 'research', 'claimShineGift'].includes(plan.action)) {
     for (const reward of plan.expectedRewards) {
       const delta = BigInt(model.balance(after.bag, reward.id).total) - BigInt(model.balance(before.bag, reward.id).total);
       if (delta === 0n && market.farmReward(plan)) {
@@ -173,7 +173,7 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
       if (delta !== BigInt(reward.count)) unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
     }
   }
-  const success = { claimAlbum: '五色图鉴等级奖励已领取', activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
+  const success = { claimShineGift: '闪耀礼包已存入牧场背包', claimAlbum: '五色图鉴等级奖励已领取', activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
   const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;
   return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count, ...(stealReceipt && { stealReceipt }),
     ...(partial && ['harvest', 'produce', 'clean'].includes(plan.action) && { verifiedKeys: reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`) }),

@@ -2616,3 +2616,108 @@ test('出售明细区分同名的闪耀与普通产物，确认前可核对来�
   assert.match(h.textOf(f.root), /小兔崽（来自闪耀兔子） × 3/);
   assert.equal(f.posts.filter(post => post.url.endsWith('/operate')).length, 0);
 });
+
+function harvestPanel(withAnimals = true, revise = () => {}) {
+  const pending = [{ slot: 2, identity: '2:duck', count: 2, nextAt: null }, { slot: 1, identity: '1:turkey', count: 1, nextAt: 1797900000000 }];
+  const f = fixture({ harvest: true }, { ...state(), animals: withAnimals ? [{ id: 7, ranchId: '11', canHarvest: true }] : [], giftSlots: pending });
+  let current;
+  f.prepare(() => {
+    const { action, input } = f.posts.at(-1).body;
+    const gift = pending.find(row => row.slot === input.slot);
+    const q = { id: gift ? `free-${gift.slot}` : 'ordinary', action, gift: gift && { ...gift }, label: gift ? '领取闪耀礼包' : '收获动物', count: 1,
+      costItems: [], expectedRewards: gift ? [{ id: '300001', name: '闪耀礼包', count: String(gift.count) }] : [], validForMs: 60000 };
+    revise(q);
+    current = q;
+    return { data: { ok: true, data: q } };
+  });
+  f.operate(() => ({ data: { ok: true, data: { id: current.id, action: current.action, outcome: 'confirmed',
+    completed: 1, rewards: current.expectedRewards, snapshot: state() } } }));
+  f.operations = () => f.posts.filter(row => row.url.endsWith('/operate')).map(row => row.body.quoteId);
+  return f;
+}
+
+test('一键收获同一确认单包含闪耀礼包，普通收获和多个展示位各操作一次，只有礼包也可领', async () => {
+  for (const ordinary of [true, false]) {
+    const f = harvestPanel(ordinary);
+    await h.flush();
+    const collect = button(f.root, '一键收获');
+    assert.equal(collect.props.disabled, false);
+    h.click(collect);
+    await h.flush();
+    assert.deepEqual(f.operations(), []);
+    assert.match(h.textOf(f.root), /1 号位闪耀礼包 × 1/);
+    h.click(button(f.root, '确认执行'));
+    await h.flush();
+    assert.deepEqual(f.operations(), [...(ordinary ? ['ordinary'] : []), 'free-2', 'free-1']);
+    assert.equal(f.store.operating, false);
+    assert.equal(f.store.quote, null);
+  }
+});
+
+test('一键收获的闪耀礼包批次有变化或出现费用时撤销子单，已经确认的货架不重发', async () => {
+  for (const change of [
+    q => { q.gift.count = 1; }, q => { q.gift.identity = '2:goose'; },
+    q => { q.expectedRewards[0].count = '1'; }, q => { q.costItems = [{ id: '1002', count: '1' }]; },
+    q => { q.gift.slot = 3; }, q => { q.action = 'sell'; },
+  ]) {
+    const f = harvestPanel(true, (q) => { if (q.gift) change(q); });
+    await h.flush();
+    h.click(button(f.root, '一键收获'));
+    await h.flush();
+    assert.equal(await f.store.execute(), false);
+    assert.deepEqual(f.operations(), ['ordinary']);
+    assert.deepEqual(f.posts.filter(x => x.url.endsWith('/cancel')).map(x => x.body.quoteId), ['free-2']);
+    assert.match(f.store.error, /停止领取/);
+    assert.equal(f.store.result.id, 'ordinary');
+    assert.equal(f.store.operating, false);
+  }
+});
+
+test('一键收获闪耀礼包中途切号、场景未恢复、回执丢失或确认过期时不再领其他位', async () => {
+  for (const alternative of ['switch', 'lost', 'expired', 'replayed', 'session']) {
+    const f = harvestPanel();
+    await h.flush();
+    h.click(button(f.root, '一键收获'));
+    await h.flush();
+    const initial = f.store.quote;
+    f.operate(() => {
+      if (alternative === 'switch') f.mount('account-b');
+      if (alternative === 'lost') throw new Error('timeout');
+      if (alternative === 'expired') initial.deadline = -1;
+      return { data: { ok: true, data: { id: 'ordinary', action: 'harvest', outcome: 'confirmed',
+        sceneRecoveryRequired: alternative === 'session', replayed: alternative === 'replayed', snapshot: state() } } };
+    });
+    assert.equal(await f.store.execute(), false, alternative);
+    await h.flush();
+    assert.deepEqual(f.operations(), ['ordinary'], alternative);
+    assert.equal(f.posts.filter(row => row.url.endsWith('/prepare')).length, 1, alternative);
+  }
+});
+
+test('从闪耀展示位手动领取只预览选中位，不碰另一位和普通动物', async () => {
+  const f = harvestPanel();
+  await h.flush();
+  f.store.state.shine = { unlocked: true, animals: [], gifts: '3', display: { available: [], used: 2, limit: 3, effects: [],
+    entries: f.store.state.giftSlots.map(gift => ({ slot: gift.slot, known: true, name: '闪耀鸭', score: 100,
+      production: { count: gift.count, nextAt: null, intervalMs: 14400000 } })) } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text, /背包内的闪耀礼包×3/);
+  assert.match(text, /展示位待领3个/);
+  h.click(button(f.root, '领取闪耀礼包 × 1'));
+  await h.flush();
+  assert.deepEqual(f.operations(), []);
+  assert.deepEqual(f.posts.at(-1).body, { action: 'claimShineGift', input: { slot: 1 } });
+  await f.store.execute();
+  assert.deepEqual(f.operations(), ['free-1']);
+});
+
+test('缺少数量的旧确认单不显示 NaN，包含闪耀礼包时区分礼包个数和展示位', async () => {
+  const f = harvestPanel();
+  await h.flush();
+  assert.match(h.textOf(f.root).replace(/\s+/g, ''), /包含2个展示位的3个闪耀礼包/);
+  f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+  await h.flush();
+  assert.doesNotMatch(h.textOf(f.root), /NaN|undefined/);
+});

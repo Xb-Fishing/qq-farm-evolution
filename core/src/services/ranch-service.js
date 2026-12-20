@@ -252,7 +252,16 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   }
   function observeOwn(snapshot, data, placement) {
     require('./ranch-shine').observePlacements(data, snapshot, String(network.getUserState().gid), placement);
-    harvest = { owner: String(network.getUserState().gid), socket: network.getWs(), at: nextHarvestAt(snapshot, now()) };
+    const owner = String(network.getUserState().gid);
+    const socket = network.getWs();
+    const at = now();
+    let giftsAt = harvest?.owner === owner && harvest.socket === socket ? harvest.giftsAt : 0;
+    if (snapshot.giftSlots?.length) giftsAt = 0;
+    else if (snapshot.shine?.display) {
+      const times = snapshot.shine.display.entries.map(row => row.production?.nextAt).filter(time => time > at);
+      giftsAt = times.length ? Math.min(...times) : at + 15 * 60000;
+    }
+    harvest = { owner, socket, at: nextHarvestAt(snapshot, at), giftsAt, hasLab: snapshot.shineLabActive === true };
     if (!data.automation?.policy.enabled) return;
     updateOwner();
     forage.observe(data, snapshot, patrolOwner, policyTools.feedDemand);
@@ -645,6 +654,10 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       throw error('RANCH_RESPONSE_MISMATCH', '牧场地块信息未完整提供');
     const bag = await loadRanchBag();
     const raw = { cells, bag, embeddedCells };
+    if (initial && view === 'animals') {
+      const scene = require('./ranch-shine').sceneDisplay(initial, codec);
+      if (scene) raw.sceneExhibit = scene;
+    }
     if (view === 'album') {
       raw.album = require('./ranch-shine').active(model.normalizeState(raw, now()).level)
         ? await rpc('ranchBook', { type: 102 }) : null;
@@ -721,7 +734,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   function viewFor(action, input, autoRevision) {
     if (action === 'research' && autoRevision !== undefined && input?.collectSet === true) return 'shine';
     if (action === 'research' || action === 'activateLab') return 'lab';
-    if (action === 'displayShine') return 'exhibit';
+    if (action === 'displayShine' || action === 'claimShineGift') return 'exhibit';
     if (action === 'claimAlbum') return 'album';
     if (action === 'claimMallGift') return 'mallGift';
     if (action === 'exchange') return 'market';
@@ -978,10 +991,23 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const observedId = original.lastOperation?.id;
     const observedGift = gifts.pending(original)?.id;
     const observedCan = canHold(original)?.id;
-    const state = await withScene(async ({ initial, assertCurrent }) => {
+
+    let includeDisplay = manualOpen && view === 'animals';
+    let entered = false;
+    const readView = () => withScene(async ({ initial, assertCurrent }) => {
+      entered = true;
       const raw = await loadRaw(initial, view, shopId, manualOpen); assertCurrent();
       await readUnlocks(raw, assertCurrent, { refresh: !scan && (view === 'animals' || view === 'overview') });
       let snapshot = await stage('state', 'normalize', () => model.normalizeState(raw, now()));
+      // Some clients omit the decoration panel on entry. Keep animal reads
+      // usable if the optional panel fails, and recheck it for any claim.
+      if (includeDisplay && snapshot.shineLabActive && !raw.sceneExhibit) {
+        try {
+          raw.exhibit = await rpc('exhibit', { kind: 1 });
+          snapshot.giftSlots = require('./ranch-shine').giftSlots(raw, snapshot.level, now());
+        } catch { /* Ordinary harvest remains available. */ }
+        assertCurrent();
+      }
       const needsShop = scan?.feed ? policyTools.chooseSmartFeed(scan.policy, snapshot).needsShop
         : scan?.type && policyTools.chooseStock(scan.policy, snapshot, scan.type, scan.usage).needsShop;
       if (needsShop) {
@@ -1005,6 +1031,11 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       const reconciled = reconcileObserved(data, raw, observedId);
       const giftReconciled = gifts.reconcile(data, raw, observedGift || observedId);
       const replanned = reconcileAutomaticTargets(data, observedId, raw, snapshot);
+      if (snapshot.giftSlots?.length && data.autoOperationHolds) {
+        const owner = String(network.getUserState().gid);
+        snapshot.giftSlots = snapshot.giftSlots.filter(gift => !ownAudit.blocks(data.autoOperationHolds, owner,
+          { action: 'claimShineGift', resultKeys: [gift.identity], costItems: [] }));
+      }
       // An upgrade receipt may be lost on the same connection. Use the current
       // facility for subsequent husbandry without replaying or inferring a debit.
       const upgradeQuote = data.quotes.find(row => row.id === observedId && row.plan?.upgradeTarget);
@@ -1056,14 +1087,20 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       return { ...snapshot, view, automaticRevision, upgradePending: upgradePending(data),
         dailyEarnings: dailyEarnings.summary(data, network.getUserState().gid, snapshot.serverTime),
         lastOperation: targetedReview ? null : latest };
-    }, READ_CALLS[scan ? 'shop' : view]);
+    }, READ_CALLS[scan ? 'shop' : view] + Number(includeDisplay));
+    const state = await readView().catch(failure => {
+      // Only a refused admission can drop the optional read. Never re-enter a scene.
+      if (!includeDisplay || entered || failure.code !== 'RANCH_BUDGET_BUSY') throw failure;
+      includeDisplay = false;
+      return readView();
+    });
     if (state.mallGift && model.ranchDay(state.serverTime) !== model.ranchDay(now()))
       throw error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试');
     if (!autoRunning) scheduleChanged();
     return state;
   }
   async function prepare(action, input = {}, autoRevision, autoSlot, activeScene) {
-    if (!['activateLab', 'research', 'displayShine', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'claimAlbum', 'upgrade', 'completeUpgrade'].includes(action)
+    if (!['activateLab', 'research', 'displayShine', 'claimShineGift', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'claimAlbum', 'upgrade', 'completeUpgrade'].includes(action)
       && !(action === 'exchange' && autoRevision !== undefined)
       && !friends.actions.has(action) && !(social.ACTIONS.has(action) && activeScene?.friend?.taskPlan)
       && !(Object.hasOwn(cans.ROUTES, action) && activeScene?.taskPlan?.action === action))
@@ -1097,6 +1134,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       data.quotes = data.quotes.filter(row => row.status !== 'prepared' || row.expiresAt > quoteNow()).slice(-19);
       data.quotes.push(quote); save(data);
       return { id: quote.id, action, label: plan.label, count: plan.count,
+        ...(plan.shineTerms?.gift && { gift: plan.shineTerms.gift }),
         costItems: action === 'sell' ? sumItems(plan.costItems, { bySource: true }) : plan.costItems,
         expectedRewards: sumItems(plan.expectedRewards), expiresAt: quote.expiresAt };
     }, READ_CALLS[policyTools.SLOTS[autoSlot]?.type ? 'shop' : viewFor(action, input, autoRevision)]
@@ -1244,6 +1282,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
                 })))
                 throw Object.assign(error('RANCH_AUTOMATION_PAUSED', '自动化设置或额度日期已变化'), { isLocalRequestRejection: true });
             }
+            if (plan.shineTerms?.gift?.nextAt && plan.shineTerms.gift.nextAt <= now() + 2500)
+              throw error('RANCH_STATE_CHANGED', '展示位即将产出，请刷新后再领');
             if (plan.shineTerms?.remaining && plan.shineTerms.remaining.resetAt <= now() + 2500)
               throw Object.assign(error('RANCH_STATE_CHANGED', '培育次数即将重置，请重新核对'), { isLocalRequestRejection: true });
             if (plan.marketTerms && (Math.floor(now() / 1000) < plan.marketTerms.startsAt
@@ -1288,7 +1328,9 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             try {
               // Inspect decorations before spending. Only the bag and quota affect
               // this receipt. Preserve both scene restore calls even without embedded cells.
-              if (plan.action === 'claimAlbum') {
+              if (plan.action === 'claimShineGift') {
+                after = { cells: before.cells, shineView: true, bag: await loadRanchBag(), exhibit: await rpc('exhibit', { kind: 1 }) };
+              } else if (plan.action === 'claimAlbum') {
                 // This free claim changes the album and inventory only. Reuse the same
                 // scene's cells so the two restore requests always fit the budget.
                 after = { cells: before.cells, bag: await loadRanchBag(), album: await rpc('ranchBook', { type: 102 }) };
@@ -1298,7 +1340,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
                   : await loadRaw(null, view);
               }
               assertCurrent();
-              if ((plan.canTarget || orderKey) && quote.origin !== origin()) after = null;
+              if ((plan.canTarget || orderKey || plan.shineTerms?.gift) && quote.origin !== origin()) after = null;
             } catch { after = null; }
           }
           if (baseline) {
@@ -2141,8 +2183,11 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       }
       const at = now();
       const giftDue = gifts.dueAt(data, at) <= at;
+      const checkDisplay = harvest?.hasLab && harvest.owner === String(network.getUserState().gid)
+        && harvest.socket === network.getWs() && harvest.giftsAt <= at;
       const eligibleSlots = SLOTS.flatMap((slot, index) =>
-        !slot.friend && (index === MALL_GIFT_SLOT ? giftDue : policyTools.slotEnabled(state.policy, slot) && !manualReviewOwns(data, slot)) ? [index] : []);
+        !slot.friend && (slot.key !== 'shineGifts' || checkDisplay)
+        && (index === MALL_GIFT_SLOT ? giftDue : policyTools.slotEnabled(state.policy, slot) && !manualReviewOwns(data, slot)) ? [index] : []);
       if (!eligibleSlots.length) return { skipped: true };
       const regularSlot = eligibleSlots.find(i => i >= state.cursor % SLOTS.length) ?? eligibleSlots[0];
       const timedSlot = ownStage.at <= at ? eligibleSlots.find(i => SLOTS[i].key === ownStage.key) : undefined;

@@ -436,7 +436,7 @@ export const useRanchStore = defineStore('ranch', () => {
         loading.value = false
     }
   }
-  async function prepare(action: string, input: Record<string, any> = {}, renewing = false) {
+  async function prepare(action: string, input: Record<string, any> = {}, renewing = false, withGifts = false) {
     const id = accountId.value
     if (!id || blocked.value)
       return false
@@ -450,6 +450,9 @@ export const useRanchStore = defineStore('ranch', () => {
     const request = requestConfig(id, token)
     try {
       const intent = { action, input: JSON.parse(JSON.stringify(input)) }
+      const followingGifts = withGifts && ((action === 'harvest' && input.all === true) || action === 'claimShineGift')
+        ? (state.value?.giftSlots || []).filter((row: any) => row.slot !== input.slot).map((row: any) => ({ ...row }))
+        : []
       const { data } = await api.post('/api/ranch/prepare', intent, request.config)
       // An abandoned prepare can finish despite aborting the request. Its quote expires on the worker.
       if (generation !== token || sequence !== confirmationSequence)
@@ -469,7 +472,7 @@ export const useRanchStore = defineStore('ranch', () => {
         // A fresh review replaces the earlier one. If cancellation fails, its worker TTL still applies.
         void cancelPreparedQuote(id, previous.id).catch(() => {})
       }
-      showQuote({ ...data.data, intent, deadline, renewed: renewing })
+      showQuote({ ...data.data, intent, deadline, renewed: renewing, followingGifts, withGifts })
       return true
     }
     catch (e: any) {
@@ -492,13 +495,73 @@ export const useRanchStore = defineStore('ranch', () => {
     if (!selected || !id || preparing.value || operating.value || acknowledging.value)
       return false
     if (reviewNotice.value || (selected.deadline !== null && performance.now() >= selected.deadline)) {
-      await prepare(selected.intent.action, selected.intent.input, true)
+      await prepare(selected.intent.action, selected.intent.input, true, selected.withGifts)
       return false
     }
     const token = generation
     const sequence = confirmationSequence
     clearQuote()
     operating.value = true
+    try {
+      return await executeHarvest(selected, id, token, sequence)
+    }
+    finally {
+      if (generation === token)
+        operating.value = false
+    }
+  }
+  // Each slot has its own receipt. An all-harvest confirmation covers only
+  // the shown, free gifts and expires even while earlier actions are running.
+  async function executeHarvest(selected: any, id: string, token: number, sequence: number) {
+    const session = sessionKey()
+    const current = () => token === generation && id === accountId.value && sequence === confirmationSequence && sessionKey() === session
+    let step = selected
+    const remaining = [...(selected.followingGifts || [])]
+    for (;;) {
+      if (!await dispatch(step, id, token, sequence))
+        return false
+      if (!remaining.length)
+        return true
+      if (!current() || result.value?.id !== step.id || result.value?.action !== step.intent.action
+        || result.value?.outcome !== 'confirmed' || result.value?.sceneRecoveryRequired || result.value?.replayed) {
+        return false
+      }
+      if (selected.deadline === null || performance.now() >= selected.deadline) {
+        error.value = '确认时间已到，剩余展示位未领取。'
+        return false
+      }
+      const gift = remaining.shift()
+      const intent = { action: 'claimShineGift', input: { slot: gift.slot } }
+      const request = requestConfig(id, token)
+      try {
+        const { data } = await api.post('/api/ranch/prepare', intent, request.config)
+        const q = data?.data
+        if (!current())
+          return false
+        if (!data?.ok || !q?.id)
+          throw Object.assign(new Error('其余礼包未领取，请刷新牧场。'), { response: { data } })
+        if (performance.now() >= selected.deadline || q.sceneRecoveryRequired || q.action !== intent.action
+          || q.gift?.identity !== gift.identity || q.gift?.slot !== gift.slot || q.gift?.count !== gift.count
+          || q.gift?.nextAt !== gift.nextAt || q.count !== 1 || q.costItems?.length !== 0
+          || q.expectedRewards?.length !== 1 || q.expectedRewards[0].id !== '300001'
+          || q.expectedRewards[0].count !== String(gift.count)) {
+          error.value = '确认时间或展示位状态已变化，已停止领取其余礼包。'
+          await cancelPreparedQuote(id, q.id).catch(() => {})
+          return false
+        }
+        step = { ...q, intent, deadline: selected.deadline }
+      }
+      catch (e: any) {
+        if (current())
+          failure(e)
+        return false
+      }
+      finally {
+        controllers.delete(request.controller)
+      }
+    }
+  }
+  async function dispatch(selected: any, id: string, token: number, sequence: number) {
     error.value = ''
     if (selected.intent.action === 'claimMallGift')
       clearMallGift()
@@ -580,8 +643,6 @@ export const useRanchStore = defineStore('ranch', () => {
     }
     finally {
       controllers.delete(request.controller)
-      if (generation === token)
-        operating.value = false
     }
   }
   async function acknowledge() {

@@ -405,6 +405,10 @@ function normalizeState(raw, nowMs = Date.now()) {
         if (reward) state.album.reward = reward;
     }
     if (state.shine?.unlocked && raw.exhibit) state.shine.collection = shine.collection(state);
+    if (shine.active(level?.level) && shine.building(raw)?.state === 1) {
+        state.shineLabActive = true;
+        if (raw.sceneExhibit || raw.exhibit) state.giftSlots = shine.giftSlots(raw, level.level, nowMs);
+    }
     return state;
 }
 
@@ -468,10 +472,10 @@ function selectedFacility(rows, instanceId) {
 function planAction(action, input = {}, raw, nowMs = Date.now()) {
     const state = normalizeState(raw, nowMs);
     const labels = { activateLab: '启用动物培育所', research: '培育闪耀幼崽', displayShine: '放置闪耀装扮', exchange: '兑换牧场集市商品', buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
-        claimTasks: '领取牧场任务', claimAlbum: '领取五色图鉴等级奖励', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
+        claimTasks: '领取牧场任务', claimShineGift: '领取闪耀礼包', claimAlbum: '领取五色图鉴等级奖励', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
     if (!labels[action]) fail('INVALID_ARGUMENT', '不支持的牧场操作');
     const plan = { action, label: labels[action], route: action, payload: {}, costItems: [], expectedRewards: [], marker: null, count: 1 };
-    if (['activateLab', 'research', 'displayShine'].includes(action)) {
+    if (['activateLab', 'research', 'displayShine', 'claimShineGift'].includes(action)) {
         shine.prepare(plan, input, state, itemDto, fail);
     } else if (action === 'exchange') {
         Object.assign(plan, market.planExchange(state, input, itemDto, fail));

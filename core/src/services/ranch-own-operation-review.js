@@ -25,7 +25,7 @@ function capture(plan, raw) {
 }
 
 function create(quote, operation) {
-  if (!quote || (quote.autoRevision === undefined && !quote.autoCheckedAt) || !['harvest', 'produce', 'clean', 'claimTasks', 'claimAlbum', 'buy', 'sell', 'place'].includes(quote.action)
+  if (!quote || (quote.autoRevision === undefined && !quote.autoCheckedAt) || !['harvest', 'produce', 'clean', 'claimTasks', 'claimAlbum', 'claimShineGift', 'buy', 'sell', 'place'].includes(quote.action)
     || quote.feedBefore || quote.plan.taskSale && operation.taskSaleReceipt) return;
   const { plan } = quote;
   const keys = operation.verifiedKeys?.length ? operation.verifiedKeys : targets(plan);
@@ -74,6 +74,15 @@ function outstanding(guard, snapshot, raw) {
   if (action === 'buy') return keys.filter(id => !limits?.[id] || BigInt(model.balance(raw.bag, id).total) < BigInt(limits[id]));
   if (action === 'sell') return keys.filter(uid => raw.bag.physical_items.some(stack =>
     String(stack.uid) === uid && BigInt(stack.count) > BigInt(limits?.[uid] || 0)));
+  if (action === 'claimShineGift') {
+    const panel = snapshot.shine?.display;
+    if (!raw.exhibit || !panel || panel.readOnly) return;
+    const { giftIdentity } = require('./ranch-shine');
+    return keys.filter(key => {
+      const row = panel.entries.find(item => giftIdentity(item) === key);
+      return row && row.production?.count !== 0;
+    });
+  }
   if (action === 'claimAlbum') {
     if (!snapshot.album?.unlocked) return;
     if (!snapshot.album.canClaim) return keys.filter(id => snapshot.album.level < Number(id));
