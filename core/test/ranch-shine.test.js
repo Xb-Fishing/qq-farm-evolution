@@ -47,6 +47,7 @@ function setup() {
       }
       else if (method === 'GetLabInfo') result = { quotas: [quota()] };
       else if (method === 'GetRanchDecorPanel') {
+        if (f.malformedDecor) return { body: Buffer.from([10, 128]) };
         const panel = display();
         result = { exhibits: [f.decor ? f.decor(panel) : panel] };
       }
@@ -528,5 +529,82 @@ test('装扮按独立展示位读取四小时计数，背包、下一次产出�
     assert.equal(view.display.entries[0].known, true);
     assert.equal(view.display.entries[0].production, undefined);
     assert.equal(view.gifts, '0');
+  }
+});
+
+test('次数耗尽时从装扮和背包独立找回现有成体，冲突数据只读且不补种', () => {
+  const shine = require('../src/services/ranch-shine');
+  const animal = { breed: '60002', cub: '67002', glow: { active: 2, color: { id: 2, score: 86, tier: 2 } } };
+  const piece = (id = uid, slot = 0) => ({ slot, uid: id, item: '2060002', box: { items: [
+    { id: '2060002', uid: id, detail: { animals: [animal] } },
+  ] } });
+  const held = piece(), placed = piece('0', 1);
+  const panel = (...pieces) => ({ kind: 3, pieces, effects: [] });
+  const adult = { id: held.item, count: '1', uid, item_detail: { ranch_product: {
+    src_animal_id: animal.breed, shine_item: animal.cub, glow: animal.glow,
+  } } };
+  const egg = { ...adult, id: '1060002', uid: '123' };
+  const state = (exhibits, physical_items = [egg], sceneExhibit) => {
+    const raw = { exhibit: exhibits && { exhibits }, sceneExhibit, bag: { physical_items },
+      cells: { facilities: [{ instance_id: '11', module_type: 10, facility_id: '8001001', state: 1 }] },
+      lab: { quotas: [{ pine_used: 3, pine_max: 3, coupon_used: 3, coupon_max: 3, reset_at: now + 70000 }] } };
+    const data = shine.summarize(raw, 32, now, () => ({ available: '0' }));
+    assert.equal(data.remaining.pine + data.remaining.coupons, 0);
+    return { shine: data, facilities: [], cubs: [], animals: [] };
+  };
+  const valid = state([panel(held)], [adult, egg]);
+  assert.equal(valid.shine.display.entries.length, 1);
+  assert.equal(valid.shine.display.available[0].uid, uid);
+  assert.equal(shine.collection(valid).count, 1);
+  const wrong = { slot: 0, uid: '0', item: '0' };
+  for (const args of [
+    [[panel(placed, wrong)]], [[{ ...panel(placed), kind: 1 }]], [null, [adult, egg]],
+    [[panel(placed, placed)]], [[panel()], [adult]], [[panel({ ...held, uid: '0' })], [adult]],
+    [[panel(placed), panel(placed)]], [[panel(held, held)]], [[panel(placed, piece('42', 4))]],
+    [[panel(placed), panel(wrong)]], [[panel()], [], panel(placed)], [undefined, [], panel(placed)],
+    [[panel(piece('0'))]], [[panel(piece('0'))], [adult]], [[panel(piece('0'))], [], panel(piece('0'))],
+  ]) {
+    const snapshot = state(...args);
+    const view = snapshot.shine.display;
+    assert.ok(view?.readOnly);
+    assert.equal(view.entries.filter(x => x.name === '闪耀鸭' && x.score === 86 && x.slot < 4).length, 1);
+    assert.deepEqual(view.available, []);
+    assert.equal(shine.collection(snapshot), null);
+    assert.throws(() => shine.prepare({ action: 'displayShine' }, { uid }, snapshot, null,
+      code => { throw new Error(code); }), /RANCH_STATE_CHANGED/);
+  }
+  for (const items of [[egg], [{ ...adult, count: '0' }], [{ ...adult, id: '2060003' }],
+    [{ ...adult, item_detail: { ranch_product: { ...adult.item_detail.ranch_product, shine_item: '67003' } } }],
+    [{ ...adult, item_detail: { ranch_product: { ...adult.item_detail.ranch_product, glow: null } } }]]) {
+    assert.equal(state(null, items).shine.display?.entries.length || 0, 0);
+  }
+});
+
+test('同次进场的闪耀展示可独立回读，旧副本不能开出放置或补齐报价', async () => {
+  const { Writer } = require('protobufjs/minimal');
+  const shine = require('../src/services/ranch-shine');
+  const panel = { kind: 3, pieces: [{ item: '2060002', slot: 1, box: { items: [{ id: '2060002',
+    detail: { animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 1, score: 95, tier: 2 } } }] },
+  }] } }] };
+  const bytes = codec.encode('Exhibit', panel);
+  const initial = Writer.create().uint32(8).uint32(1).uint32(42).bytes(bytes).finish();
+  assert.deepEqual(shine.sceneDisplay(initial, codec), codec.decode('Exhibit', bytes));
+  for (const other of [null, Buffer.from([42, 128]), Buffer.concat([initial, initial]), Buffer.alloc(512001),
+    Writer.create().uint32(42).bytes(codec.encode('Exhibit', { kind: 1 })).finish()]) {
+    assert.equal(shine.sceneDisplay(other, codec), null);
+  }
+  for (const malformedDecor of [true, false]) {
+    const f = setup();
+    f.network.withRanchScene = fn => fn({ initial, assertCurrent() {} });
+    f.malformedDecor = malformedDecor;
+    f.decor = () => ({ kind: 3 });
+    const snapshot = result(await f.api.getState('shine'));
+    assert.equal(snapshot.shine.display.entries[0].name, '闪耀鸭');
+    assert.equal(snapshot.shine.display.entries[0].slot, 1);
+    assert.equal(snapshot.shine.display.readOnly, true);
+    assert.equal(shine.collection(snapshot), null);
+    assert.equal(shine.inspect(policy.normalizePolicy(collectSet), snapshot, 'research').reason, 'shine_collection_unavailable');
+    assert.equal((await f.api.prepare('displayShine', { uid })).ok, false);
+    assert.deepEqual(f.writes, []);
   }
 });

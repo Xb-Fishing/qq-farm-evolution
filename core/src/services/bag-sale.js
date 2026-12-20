@@ -7,13 +7,32 @@ const {
   ownership, exclusive, readJournal, writeJournal, guardedWrite,
 } = require('./commerce-ledger');
 
+// The shop closed on Nov 14. Its final settlement ran through Nov 16,
+// 23:59:59 Beijing time. Only a server observation after both phases ends
+// the reservation; the workstation clock and an absent activity are not proof.
+const materialSaleStart = Date.parse('2026-11-17T00:00:00+08:00');
+function materialPrice(id, info) {
+  if (info.sell_cond !== '活动区间外:2026110101' || Number(info.id) !== id
+    || !require('../gameConfig/MilkTeaActivity.json').fruitItemIds.includes(id)) return '';
+  if (typeof info.cond_sells !== 'string') return '';
+  const match = /^1001:([1-9][0-9]{0,18})$/.exec(info.cond_sells);
+  if (!match || !decimalOf(match[1])) return '';
+  const serverTimeMs = require('../utils/utils').getServerClockSnapshot?.()?.serverTimeMs;
+  return Number.isSafeInteger(serverTimeMs) && serverTimeMs >= materialSaleStart ? match[1] : '';
+}
+
 function getSaleQualification(itemId) {
   const config = require('../config/gameConfig');
   const info = config.getItemById(Number(itemId));
   if (info?.catalogOnly || isRanchCanBalance(itemId)) return { sellable: false, priceId: 0, price: '' };
   const direct = /^(\d+):(\d+)$/.exec(String(info?.sells || ''));
   const conditional = Boolean(info?.sell_cond && !info?.sells);
-  const sellable = !conditional && Boolean(direct || config.getPlantByFruitId(Number(itemId)));
+  if (conditional) {
+    const price = materialPrice(Number(itemId), info);
+    return price && config.getPlantByFruitId(Number(itemId))
+      ? { sellable: true, priceId: 1001, price } : { sellable: false, priceId: 0, price: '' };
+  }
+  const sellable = Boolean(direct || config.getPlantByFruitId(Number(itemId)));
   return { sellable, priceId: direct ? Number(direct[1]) : Number(info?.price_id || 0),
     price: decimalOf(direct ? direct[2] : info?.price) };
 }
@@ -107,8 +126,8 @@ async function withAutomaticBagSale(task, readBag) {
       if (updated) writeJournal(owner.account, journal);
       const available = Math.min(batchSize, MAX_JOURNAL_TARGETS - Object.keys(targets).length);
       const batches = [];
-      const batchIds = new Set();
-      let batch = [];
+      const nextBatch = new Map();
+      let firstOpen = 0;
       let deferredStack;
       for (const stack of stacks) {
         const claim = targets[bagTarget(stack)];
@@ -125,15 +144,14 @@ async function withAutomaticBagSale(task, readBag) {
         if (available === 0) continue;
         // A Sell reply may omit the UID. A single stack per ID keeps its
         // acknowledgement unambiguous.
-        if (batch.length === available || batchIds.has(stack.id)) {
-          batches.push(batch);
-          batch = [];
-          batchIds.clear();
-        }
-        batch.push(stack);
-        batchIds.add(stack.id);
+        // Different fruits may fill earlier gaps. Keep the original order
+        // among instances of one fruit even when the bag groups them together.
+        const index = Math.max(firstOpen, nextBatch.get(stack.id) || 0);
+        if (index === batches.length) batches.push([]);
+        batches[index].push(stack);
+        nextBatch.set(stack.id, index + 1);
+        while (batches[firstOpen]?.length === available) firstOpen++;
       }
-      if (batch.length) batches.push(batch);
       if (deferredStack) batches.push([deferredStack]);
       return batches;
     },

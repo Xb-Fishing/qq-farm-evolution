@@ -1,7 +1,7 @@
 // 仅保留 version 1 旧会话和未决材料。无活动读取、调度或写操作。
 const fs = require('node:fs');
 const { getDataFile } = require('../config/runtime-paths');
-const { createMaterialSale, normalizeActionStateJournal, validClaims, validateCheckpoint } = require('./milk-tea-materials');
+const { reservedMaterial, createMaterialSale, normalizeActionStateJournal, validClaims, validateCheckpoint } = require('./milk-tea-materials');
 
 const emptyState = () => ({ nextCheckAt: 0, claims: {}, actionState: null, loaded: false });
 let automaticState = emptyState();
@@ -73,4 +73,11 @@ if (process.env.FARM_SESSION_BUSINESS === '1') {
   });
 }
 
-module.exports = { withMilkTeaMaterialSale };
+// Pre-filter without consuming any claims. The actual sale still holds the
+// lease and checks its precise set of stacks again immediately before sending.
+function unreservedMilkTeaMaterials(items) {
+  const reserved = readCrafts();
+  return items.filter(row => !reservedMaterial(row, reserved));
+}
+
+module.exports = { withMilkTeaMaterialSale, unreservedMilkTeaMaterials };

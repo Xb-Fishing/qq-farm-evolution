@@ -408,6 +408,18 @@ async function getCurrentTotalsFromBag() {
   return { gold, exp };
 }
 
+// Use the same exact stack identifiers for the panel and automatic batches.
+// A damaged historical ledger only affects the materials it could reserve.
+function availableMaterials(rows) {
+  const stacks = rows.map(row => ({ id: row.id, uid: row.uidDec ?? row.uid, row }));
+  try {
+    const free = require('./milk-tea-activity').unreservedMilkTeaMaterials(stacks);
+    return new Set(free.map(stack => stack.row));
+  } catch {
+    return null;
+  }
+}
+
 // ---- 背包详情 ----
 
 async function getBagDetail() {
@@ -509,6 +521,21 @@ async function getBagDetail() {
     if (holds.length) item.saleHolds = holds;
     item.saleQuoteFingerprint = quoteFingerprint(quote);
     item.sellable = !journal.unavailable && quote.sellable && quote.price !== '' && quote.priceId > 0 && BigInt(quote.price) > 0n;
+    if (quote.sellable && getItemById(item.id)?.sell_cond && quote.priceId === 1001) {
+      item.priceId = quote.priceId;
+      item.priceDec = quote.price;
+      item.price = Number(quote.price);
+      item.priceUnit = '金币';
+      item.afterEventSale = true;
+      const materials = originalItems.filter(row => row.id === item.id);
+      const free = availableMaterials(materials);
+      for (const row of materials) {
+        if (!free?.has(row)) row.reservedForCraft = true;
+      }
+      if (!free?.size) item.sellable = false;
+      if (!free) item.materialGuardUnavailable = true;
+      else if (materials.length > free.size) item.reservedStacks = materials.length - free.size;
+    }
   }
 
   // 计算容器时间显示
@@ -592,7 +619,9 @@ async function runAutomaticFruitSale(sale, scope) {
       continue;
     }
     const info = getItemById(Number(id));
-    if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
+    if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false) continue;
+    const material = info?.sell_cond && !info.sells ? getSaleQualification(id) : null;
+    if (material && !material.sellable) continue;
     if (id === '40017') continue; // Reserved for the seasonal brewing recipe.
     const golden = isGoldenFruitItem(id, info);
     if (golden) {
@@ -601,12 +630,20 @@ async function runAutomaticFruitSale(sale, scope) {
       if (!sellable || priceId !== 1005 || !price || BigInt(price) <= 0n) continue;
     } else if (scope === 'golden' || !isFruitItemId(id)) continue;
     const explicitlyOpen = ['locked', 'is_locked'].some(field => Object.hasOwn(item, field) && item[field] === false);
-    fruits.push({ id, uid, count, key, explicitlyOpen, golden });
+    fruits.push({ id, uid, count, key, explicitlyOpen, golden, ...(material && { materialPrice: material.price }) });
   }
 
   const observedTargets = Array.isArray(bag?.item_bag?.items)
     ? new Set([...targetCounts.keys()].map(key => `bag:${key}`)) : null;
-  const batches = sale.plan(fruits.filter(row => targetCounts.get(row.key) === 1), lockedTargets, observedTargets, SELL_BATCH_SIZE);
+  const unique = fruits.filter(row => targetCounts.get(row.key) === 1);
+  const materials = unique.filter(row => row.materialPrice);
+  let eligible = unique;
+  if (materials.length) {
+    const free = availableMaterials(materials);
+    if (!free) logWarn('仓库', '无法读取历史制作预留，已保留本轮森野果实');
+    eligible = unique.filter(row => !row.materialPrice || free?.has(row));
+  }
+  const batches = sale.plan(eligible, lockedTargets, observedTargets, SELL_BATCH_SIZE);
   if (fruits.length && !batches.length) {
     log('仓库', '本轮没有可提交的果实，请在背包查看锁定状态或核对出售记录', {
       module: 'warehouse', event: 'sell_done', result: 'skipped',
@@ -638,6 +675,8 @@ async function runAutomaticFruitSale(sale, scope) {
     try {
       const reply = await sellItems(batch, send => {
         assertCanSell();
+        if (batch.some(row => row.materialPrice && getSaleQualification(row.id).price !== row.materialPrice))
+          throw Object.assign(new Error('森野果实出售条件已变化'), { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true });
         return sale.sell(batch, () => {
           assertCanSell();
           return send();

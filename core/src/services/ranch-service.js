@@ -617,7 +617,17 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         raw.shinePlacements = placements.filter(p => p?.owner === String(network.getUserState().gid));
       if (require('./ranch-shine').active(model.normalizeState(raw, now()).level)) {
         if (view !== 'exhibit') raw.lab = await rpc('lab');
-        if (view !== 'lab') raw.exhibit = await rpc('exhibit', { kind: 1 });
+        if (view !== 'lab') {
+          const scene = initial && require('./ranch-shine').sceneDisplay(initial, codec);
+          if (scene) raw.sceneExhibit = scene;
+          try {
+            raw.exhibit = await rpc('exhibit', { kind: 1 });
+          } catch (failure) {
+            // A malformed secondary reply must not discard the current scene.
+            // Transport, session, budget and write failures still propagate.
+            if (view !== 'shine' || !scene || failure?.ranchFailureKind !== 'decode') throw failure;
+          }
+        }
       }
     }
     if (view === 'market') {

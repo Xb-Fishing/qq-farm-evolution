@@ -2266,3 +2266,46 @@ test('展示倒计时跨点只读一次、先等报价完成，不推算到账�
   assert.doesNotMatch(text(), /展示产出/);
   assert.equal(f.posts.length, 0);
 });
+
+test('松果及点券为零时展示成体，缺项只读且同一次浏览仅自动补读一次', async t => {
+  const f = fixture();
+  await h.flush();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  t.after(() => { h.render(null, f.root); });
+  const start = Date.UTC(2026, 11, 18, 1);
+  const snapshot = () => ({ ...state(), animals: [], level: 26, serverTime: start + elapsed, shine: {
+    unlocked: true, remaining: { pine: 0, pineTotal: 3, coupons: 0, resetAt: start + 35000000 },
+    animals: ['鸭', '鹅', '兔子', '火鸡'].map((name, i) => ({ name, itemId: String(67002 + i), missing: [] })),
+    gifts: '0', display: { used: 1, limit: 3, readOnly: true, effects: [], entries: [
+      { name: '闪耀鸭', uid: '', slot: 1, known: true, score: 85, effect: '金券收益' },
+      { name: '闪耀鹅', uid: '123', slot: 0, known: true, score: 81, effect: '牧场经验' },
+    ], available: [{ uid: '123', name: '闪耀鹅', known: true, slot: 0 }] },
+  } });
+  let reads = 0;
+  f.read(async () => { reads++; return { data: { ok: true, data: snapshot() } }; });
+  f.store.state = snapshot();
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /现有闪耀动物.*闪耀鸭.*已放置.*闪耀鹅.*已入库/);
+  assert.match(text(), /本轮培育次数已用完/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  assert.doesNotMatch(text(), /放置闪耀鹅|请刷新后核对|本轮无可用次数|在培育所获得幼崽/);
+  f.store.preparing = true;
+  elapsed += 65000;
+  t.mock.timers.tick(65000);
+  await h.flush();
+  assert.equal(reads, 0);
+  f.store.preparing = false;
+  elapsed += 2000;
+  t.mock.timers.tick(2000);
+  await h.flush();
+  assert.equal(reads, 1);
+  elapsed += 130000;
+  t.mock.timers.tick(130000);
+  await h.flush();
+  assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
+});

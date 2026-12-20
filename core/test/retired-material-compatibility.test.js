@@ -82,7 +82,7 @@ test('production registration has no retired activity messages even after isolat
 test('loading the production capsule exposes only the inventory guard', () => {
   setup();
   capsule();
-  assert.deepEqual(Object.keys(require(servicePath)), ['withMilkTeaMaterialSale']);
+  assert.deepEqual(Object.keys(require(servicePath)), ['withMilkTeaMaterialSale', 'unreservedMilkTeaMaterials']);
 });
 test('production settings retain old identifiers and normalization without action or expense calculators', () => {
   const policy = require('../src/services/milk-tea-auto-policy');
@@ -119,6 +119,11 @@ test('pending and confirmed material UIDs stay reserved across reload, account c
   const snapshot = journal(data({ [uid]: row, '121': { ...row, status: 'confirmed', itemId: 40526 } }));
   const file = setup(snapshot);
   const first = process.env.FARM_ACCOUNT_ID;
+  const free = { ...item, uid: '122' };
+  assert.deepEqual(require(servicePath).unreservedMilkTeaMaterials([
+    item, free, { ...item, uid: '0' }, { ...item, uid: '121', id: 40526 },
+  ]), [free]);
+  assert.equal(calls.length, 0);
   await assert.rejects(sell(), blocked);
   await assert.rejects(automatic({ ...item, uid: '121', id: 40526 }), blocked);
   await assert.rejects(automatic({ ...item, uid: '0' }), blocked);

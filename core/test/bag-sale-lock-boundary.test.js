@@ -74,6 +74,7 @@ function fixture(t, bag, platform = process.platform) {
     ...config,
     getItemById(id) {
       const info = config.getItemById(id);
+      if (state.changedPrice && Number(id) === 40525) return { ...info, ...state.changedPrice };
       // Exercise the material lease for an otherwise eligible synthetic quote.
       return state.materialGate && Number(id) === 40021 ? { ...info, sell_cond: null, sells: '1001:1' } : info;
     },
@@ -106,9 +107,12 @@ function fixture(t, bag, platform = process.platform) {
         return settings.getSellFruitScope('synthetic-bag');
       },
     },
-    '../utils/utils': { ...utils, log: record, logWarn: record, sleep: async ms => { state.now += ms; } },
+    '../utils/utils': { ...utils, getServerClockSnapshot: () => ({ serverTimeMs: state.serverTimeMs || 0 }), log: record, logWarn: record, sleep: async ms => { state.now += ms; } },
     './status': { updateStatusGold() {} }, './stats': { recordOperation() {} },
-    './milk-tea-activity': { withMilkTeaMaterialSale: async (_items, send) => {
+    './milk-tea-activity': { unreservedMilkTeaMaterials(items) {
+      if (state.badMaterials) throw new Error('unreadable');
+      return items.filter(row => row.uid !== state.reserved);
+    }, withMilkTeaMaterialSale: async (_items, send) => {
       if (state.materialGate) await state.materialGate();
       return send();
     } },
@@ -805,4 +809,120 @@ test('a sale receipt cannot overwrite a newer live balance or count unrelated in
     assert.equal(f.state.saleEvents[0].gold, 17);
     assert.deepEqual(f.state.calls, ['Bag', 'Sell']);
   }
+});
+
+const materialSaleStart = Date.parse('2026-11-17T00:00:00+08:00');
+const forestPrices = new Map([[40525, 5000], [40526, 5000], [40527, 5000], [40528, 5000], [40021, 5000],
+  [41435, 10000], [40529, 10000], [49005, 50000]]);
+
+test('奶茶营业、结算和最后一秒均保留果实，服务器确认关店后按活动外金币价出售', async t => {
+  const stacks = [...forestPrices.keys()].map((id, i) => stock(id, String(BigInt(uidA) + BigInt(i))));
+  for (const time of [undefined, Date.parse('2026-11-14T19:00:00+08:00'), Date.parse('2026-11-15T00:00:00+08:00'),
+    materialSaleStart - 1, materialSaleStart]) {
+    const f = fixture(t, stacks);
+    f.state.serverTimeMs = time;
+    const allowed = time === materialSaleStart;
+    const { items } = await f.warehouse.getBagDetail();
+    assert.equal(items.length, 8);
+    for (const item of items) {
+      assert.equal(item.sellable, allowed);
+      assert.equal(item.priceId, allowed ? 1001 : 0);
+      assert.equal(item.priceDec, String(allowed ? forestPrices.get(item.id) : 0));
+      if (allowed) assert.equal(item.price, forestPrices.get(item.id));
+    }
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells.flat(), allowed ? stacks : []);
+    assert.deepEqual(f.claims(), {});
+  }
+});
+
+test('森野材料的资格、范围、预留和锁逐堆复核，黄金芽按普通果实出售', async t => {
+  const required = stock(49005, uidC, '9007199254740995');
+  const golden = stock(1040525, '98');
+  const ordinary = stock(40002, '99');
+  for (const scope of ['normal', 'golden', 'both']) {
+    const f = fixture(t, [stock(40526, uidA), stock(40021, uidB, '10', { is_locked: true }),
+      required, golden, ordinary, stock(40017, '101')]);
+    Object.assign(f.state, { scope, serverTimeMs: materialSaleStart, reserved: uidA });
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells.flat(), scope === 'normal' ? [required, ordinary] :
+      scope === 'golden' ? [golden] : [required, golden, ordinary]);
+    assert.deepEqual(f.claims(), {});
+  }
+  const f = fixture(t, [ordinary, required]);
+  Object.assign(f.state, { serverTimeMs: materialSaleStart, badMaterials: true });
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells.flat(), [ordinary]);
+});
+
+test('其他活动、未知价格、非金币或等待期间条件变化不提交森野出售', async t => {
+  for (const changedPrice of [{ sell_cond: '活动区间外:2027110101' }, { cond_sells: '1005:1' },
+    { cond_sells: '1001:0' }, { cond_sells: '1001:90071992547409950000' }, { cond_sells: '1001:5000,1002:5' }]) {
+    const f = fixture(t, [stock(40525, uidA)]);
+    Object.assign(f.state, { serverTimeMs: materialSaleStart, changedPrice });
+    assert.equal((await f.warehouse.getBagDetail()).items[0].sellable, false);
+    await f.warehouse.sellAllFruits();
+    assert.equal(f.state.sells.length, 0);
+  }
+  const f = fixture(t, [stock(40525, uidA)]);
+  f.state.serverTimeMs = materialSaleStart;
+  f.state.materialGate = () => { f.state.serverTimeMs = 0; };
+  await f.warehouse.sellAllFruits();
+  assert.equal(f.state.serverTimeMs, 0);
+  assert.deepEqual(f.state.sells, []);
+  assert.deepEqual(f.claims(), {});
+});
+
+test('部分森野预留堆在背包与自动出售中一致，手动批量确认只报可用数量和金币', async t => {
+  const held = stock(40526, uidA, '9');
+  const free = stock(40526, uidB, '11');
+  const f = fixture(t, [held, free, stock(40526, uidC, '8', { locked: true })]);
+  Object.assign(f.state, { serverTimeMs: materialSaleStart, reserved: uidA });
+  const { items, originalItems } = await f.warehouse.getBagDetail();
+  assert.equal(items[0].reservedStacks, 1);
+  assert.equal(items[0].afterEventSale, true);
+  assert.equal(items[0].priceUnit, '金币');
+  assert.equal(originalItems.find(x => x.uidDec === uidA).reservedForCraft, true);
+  assert.equal(originalItems.find(x => x.uidDec === uidB).reservedForCraft, undefined);
+  const page = mountBagPanel();
+  try {
+    page.items.value = items;
+    page.originalItems.value = originalItems;
+    const { panel } = page;
+    panel.toggleBatchMode();
+    panel.selectAllSellable();
+    assert.equal(panel.selectedSellableCount, 1);
+    panel.handleBatchSellClick();
+    assert.match(panel.confirmModal.message, /55,000 金币/);
+    assert.deepEqual(panel.confirmModal.selectedItems, [free]);
+    assert.equal(page.calls.filter(([type]) => type === 'sell').length, 0);
+  } finally { page.unmount(); }
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[free]]);
+});
+
+test('同类多堆按实例顺序分批，跨果实填满已有空位，回执省略 UID 也能逐堆核对', async t => {
+  const stacks = [];
+  for (const [id, count] of [[40525, 4], [40526, 3], [40021, 3], [40529, 2]]) {
+    for (let i = 0; i < count; ++i)
+      stacks.push(stock(id, String(BigInt(uidA) + BigInt(stacks.length)), String(i + 1)));
+  }
+  const f = fixture(t, stacks);
+  Object.assign(f.state, { serverTimeMs: materialSaleStart, sellReplyUid: '0' });
+  await f.warehouse.sellAllFruits();
+  assert.equal(f.state.sells.length, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.deepEqual(f.state.sells[i], stacks.filter(x => Number(x.count) === i + 1));
+    assert.equal(new Set(f.state.sells[i].map(x => x.id)).size, f.state.sells[i].length);
+  }
+  assert.deepEqual(f.claims(), {});
+});
+
+test('有异议的首批回执不重放，也不发送后续的同品种果实', async t => {
+  const stacks = [stock(40525, uidA), stock(40525, uidB), stock(40527, uidC)];
+  const f = fixture(t, stacks);
+  Object.assign(f.state, { serverTimeMs: materialSaleStart, badReply: true });
+  await f.warehouse.sellAllFruits();
+  assert.deepEqual(f.state.sells, [[stacks[0], stacks[2]]]);
+  assert.deepEqual(Object.keys(f.claims()).sort(), ['bag:40525:' + uidA, 'bag:40527:' + uidC]);
 });

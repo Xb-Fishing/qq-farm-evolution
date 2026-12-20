@@ -90,7 +90,7 @@ const saleStacks = computed(() => {
     const key = `${row.id}:${uid}`
     targets.set(key, (targets.get(key) || 0) + 1)
     const count = exactDecimal(row.countDec ?? row.count)
-    if (held.has(key) || !count || count === '0' || row.locked === true || row.is_locked === true)
+    if (held.has(key) || row.reservedForCraft === true || !count || count === '0' || row.locked === true || row.is_locked === true)
       return []
     return [{ id: Number(row.id), count, uid, key }]
   })
@@ -519,9 +519,17 @@ useIntervalFn(loadBag, 60000)
           <div class="mb-2 flex flex-col items-center gap-0.5 text-xs text-gray-400">
             <span v-if="item.uid">UID: {{ item.uid }}</span>
             <span>
-              类型: {{ item.itemType || 0 }}
-              <span v-if="item.level > 0"> · Lv{{ item.level }}</span>
-              <span v-if="item.price > 0" :class="getPriceClass(item)"> · {{ item.price }}{{ item.priceUnit || '金' }}</span>
+              <template v-if="item.afterEventSale">
+                <span class="font-medium text-teal-700 dark:text-teal-300">活动已结束</span>
+                <span class="block text-slate-600 tabular-nums dark:text-slate-300">每个 {{ Number(item.price).toLocaleString('zh-CN') }} 金币</span>
+                <span v-if="item.materialGuardUnavailable" class="block text-amber-700 dark:text-amber-200">预留记录读取失败，已保留</span>
+                <span v-else-if="item.reservedStacks" class="block text-amber-700 dark:text-amber-200">制作预留 {{ item.reservedStacks }} 堆</span>
+              </template>
+              <template v-else>
+                类型: {{ item.itemType || 0 }}
+                <span v-if="item.level > 0"> · Lv{{ item.level }}</span>
+                <span v-if="item.price > 0" :class="getPriceClass(item)"> · {{ item.price }}{{ item.priceUnit || '金' }}</span>
+              </template>
             </span>
           </div>
 

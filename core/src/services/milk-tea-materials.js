@@ -105,6 +105,12 @@ function reject(code, message) {
   throw Object.assign(new Error(message), { code: 'SEASON_WISH_MILK_TEA_' + code, business: true });
 }
 
+function reservedMaterial(item, reserved) {
+  const uid = String(item?.uid ?? 0);
+  return Object.hasOwn(reserved, uid) || (uid === '0' && isMaterial(item)
+    && Object.values(reserved).some(row => row.itemId === Number(item.id)));
+}
+
 function createMaterialSale({ acquireLease, releaseLease, readCrafts }) {
   return async function withMilkTeaMaterialSale(items, send) {
     if (!Array.isArray(items) || !items.some(isMaterial)) return send();
@@ -120,8 +126,7 @@ function createMaterialSale({ acquireLease, releaseLease, readCrafts }) {
         }
         if (uid !== '0' && seen.has(uid)) reject('INVALID_INPUT', '材料出售条目不唯一');
         if (uid !== '0') seen.add(uid);
-        if (Object.hasOwn(reserved, uid) || (uid === '0' && isMaterial(item)
-          && Object.values(reserved).some(row => row.itemId === Number(item.id)))) {
+        if (reservedMaterial(item, reserved)) {
           reject('LIMIT', '果实已用于奶茶制作声明，等待背包对账');
         }
       }
@@ -130,4 +135,4 @@ function createMaterialSale({ acquireLease, releaseLease, readCrafts }) {
   };
 }
 
-module.exports = { ACTION_JOURNAL_LIMITS, normalizeActionStateJournal, validClaims, validateCheckpoint, createMaterialSale };
+module.exports = { ACTION_JOURNAL_LIMITS, normalizeActionStateJournal, validClaims, validateCheckpoint, createMaterialSale, reservedMaterial };
