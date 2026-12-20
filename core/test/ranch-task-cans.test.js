@@ -179,3 +179,75 @@ test('两桶共用补罐上限，单独核对保留量并优先使用已有储�
   assert.equal(choose({ organic: 419 }, { 'fillCan:80021': '1' }), null);
   assert.equal(choose({ organic: 419, items: [items[0], { ...items[1], locked: true }] }), null);
 });
+
+function dualCanRooms() {
+  const raw = autoState();
+  const shed = structuredClone(raw.cells.facilities[0]);
+  shed.instance_id = shed.ranch.ranch_inst_id = '9007199254740995';
+  shed.module_type = 7;
+  shed.ranch.husbandry_type = 2;
+  Object.assign(shed.ranch.animals[0], { animal_inst_id: 5, ranch_inst_id: shed.instance_id, stage: 3,
+    produce_ready_at_ms: String(now + 180000) });
+  raw.cells.facilities.push(shed);
+  const config = { ...policy, canAdditional: [{ ranchId: shed.instance_id, stage: 3 }] };
+  return { raw, config, shed, first: raw.cells.facilities[0] };
+}
+
+test('多栏罐头只加速指定栏舍与阶段，顺序由上次回执决定，编号保留整数精度', () => {
+  const { raw, config, shed, first } = dualCanRooms();
+  raw.cells.facilities.reverse();
+  const decide = preferred => helper.planStep(raw, now, config, {}, preferred).plan;
+  assert.equal(decide().canTarget.ref.ranch_inst_id, ranchId);
+  const next = decide(shed.instance_id);
+  assert.deepEqual(next.payload.targets, [{ ranch_inst_id: shed.instance_id, animal_inst_id: 5 }]);
+  assert.deepEqual(roundTrip(codec.ROUTES.feedCan.request, next.payload), next.payload);
+  assert.equal(next.costItems[0].count, '180');
+  assert.equal(decide('99').canTarget.ref.ranch_inst_id, ranchId);
+  first.state = 3;
+  assert.equal(decide().canTarget.ref.ranch_inst_id, shed.instance_id);
+  shed.ranch.animals[0].stage = 2;
+  assert.equal(decide(), null);
+  first.state = 1;
+  first.ranch.animals[0].grass_blocked = true;
+  assert.equal(decide(), null);
+  shed.ranch.animals[0].stage = 3;
+  assert.equal(helper.planStep(raw, now, policy).plan, null);
+  assert.equal(decide().canTarget.ref.ranch_inst_id, shed.instance_id);
+  raw.cells.facilities.push(structuredClone(shed));
+  assert.equal(decide(), null);
+});
+
+test('多栏罐头先用已有时长再补罐，跨栏跨桶共用上限并保留每种库存', () => {
+  const { raw, config, shed } = dualCanRooms();
+  raw.bag.virtual_items[0].count = '240';
+  raw.bag.physical_items.push(item('80021', 2, { uid: '47' }));
+  Object.assign(config, { canRefill: true });
+  const decide = (usage = {}) => helper.planStep(raw, now, config, usage);
+  const chosen = decide().plan;
+  assert.equal(chosen.action, 'feedCan');
+  assert.equal(chosen.canTarget.ref.ranch_inst_id, shed.instance_id);
+  assert.equal(decide({ 'feedCan:7004': '120' }).plan.costItems[0].count, '180');
+  assert.equal(decide({ 'feedCan:7004': '121' }).reason, 'can_limit');
+  raw.bag.virtual_items[0].count = '0';
+  assert.equal(decide({ 'fillCan:80031': '1' }).reason, 'can_fill_limit');
+  assert.equal(decide().plan.action, 'fillCan');
+  assert.equal(decide().plan.canTarget.ref.ranch_inst_id, ranchId);
+  raw.bag.physical_items[0].count = '1';
+  assert.equal(decide().reason, 'can_inventory');
+});
+
+test('多栏罐头预扣前重算原目标，不允许旧订单换栏或使用新配置之外的栏舍', () => {
+  const { raw, config, shed } = dualCanRooms();
+  const { allowance, SLOTS } = require('../src/services/ranch-policy');
+  const slot = SLOTS.findIndex(row => row.cans);
+  const plan = helper.planStep(raw, now, config, {}, shed.instance_id).plan;
+  const allows = (p, use = {}) => allowance(p, plan, raw, use, slot, now, shed.instance_id);
+  assert.equal(allows(config), true);
+  assert.equal(allows(policy), false);
+  assert.equal(allows(config, { 'feedCan:7003': '121' }), false);
+  shed.ranch.animals[0].animal_inst_id = 77;
+  assert.equal(allows(config), false);
+  shed.ranch.animals[0].animal_inst_id = 5;
+  shed.ranch.animals[0].produce_ready_at_ms = String(now + 170000);
+  assert.equal(allows(config), false);
+});

@@ -5185,3 +5185,120 @@ test('只收获闪耀货架产物也优先触发出售，未开启出售的账�
     assert.equal(f.calls.filter(x => x === 'Sell').length, sellProducts ? 1 : 0);
   }
 });
+
+const dualCans = { ...canRule, canDailyMinutes: 10, canAdditional: [{ ranchId: '33', stage: 3 }] };
+
+async function setupDualCans(overrides = {}, seconds = 900) {
+  const f = fixture();
+  f.wallNow = f.time;
+  await setOnlyAutomation(f, { ...dualCans, ...overrides });
+  const { animal, bucket, stack } = stockCans(f, seconds);
+  const shed = stockRoom('33', 2, 3);
+  const other = { ranch_inst_id: '33', animal_inst_id: 8, animal_id: '70001', stage: 3,
+    can_feed: true, limited_can_used: false, produce_ready_at_ms: String(f.time() + 240000) };
+  shed.ranch.animal_count = 1;
+  shed.ranch.animals.push(other);
+  f.facilities.push(shed);
+  const orders = [];
+  const initial = f.onCan;
+  f.onCan = (method, request) => {
+    if (method === 'Use') return initial(method, request);
+    const [{ ranch_inst_id: id, animal_inst_id: target }] = request.targets;
+    assert.equal(request.targets.length, 1);
+    assert.equal(request.bucket_type, 2);
+    const chosen = id === '11' ? animal : other;
+    assert.equal(id, chosen.ranch_inst_id);
+    assert.equal(target, chosen.animal_inst_id);
+    const used = id === '11' ? 284 : 222;
+    bucket.count = String(Number(bucket.count) - used);
+    chosen.can_feed = false;
+    orders.push(id);
+    return { op_results: [{ facility_inst_id: id, kind: 1, target_id: String(target), costs: [{ id: bucket.id, count: String(used) }] }],
+      deduct_secs: String(used), bucket_remain_secs: bucket.count };
+  };
+  return { f, orders, animal, other, stack, bucket };
+}
+
+test('多栏罐头同轮分次核对窝和棚，确认后轮到下一栏，保留一次操作一单', async () => {
+  const { f, orders, animal } = await setupDualCans();
+  f.realScene = true;
+  const first = await f.service.automate();
+  assert.equal(first.data?.outcome, 'confirmed', JSON.stringify(first));
+  assert.deepEqual(orders, ['11']);
+  assert.equal(f.service.schedule().farmAt, f.time() + 3000);
+  animal.can_feed = true;
+  await f.service.automate();
+  assert.equal(f.writes, 1);
+  f.advance(3000);
+  assert.equal((await f.service.automate()).data?.outcome, 'confirmed');
+  assert.deepEqual(orders, ['11', '33']);
+  assert.equal(f.service.schedule().farmAt, Infinity);
+  assert.deepEqual(f.leases, [9, 9]);
+  const saved = (await f.make().getAutomation()).data;
+  assert.deepEqual(saved.policy.canAdditional, dualCans.canAdditional);
+  assert.equal(saved.usage['feedCan:7003'], '506');
+  assert.equal(saved.nextCanRanchId, '11');
+  assert.equal(f.writes, 2);
+});
+
+test('多栏罐头跨重启轮转，第二栏可用额度按第一栏的实扣结算', async () => {
+  for (const minutes of [8, 10]) {
+    const { f, orders, animal } = await setupDualCans({ canDailyMinutes: minutes });
+    assert.equal((await f.service.automate()).data?.outcome, 'confirmed');
+    animal.can_feed = true;
+    f.advance(3000);
+    const service = f.make();
+    assert.equal((await service.getAutomation()).data.nextCanRanchId, '33');
+    await service.automate();
+    assert.deepEqual(orders, minutes === 8 ? ['11'] : ['11', '33']);
+    assert.equal((await service.getAutomation()).data.usage['feedCan:7003'], minutes === 8 ? '284' : '506');
+  }
+});
+
+test('多栏罐头移除、换号、阶段变化及静默会中断连续加速', async () => {
+  for (const mode of ['remove', 'disable', 'owner', 'expired', 'pause', 'stage']) {
+    const { f, orders, other } = await setupDualCans();
+    await f.service.automate();
+    f.advance(3000);
+    if (mode === 'remove') await setOnlyAutomation(f, canRule);
+    if (mode === 'disable') await setOnlyAutomation(f, { ...dualCans, canEnabled: false });
+    if (mode === 'owner') f.reconnect(99);
+    if (mode === 'expired') other.produce_ready_at_ms = String(f.time() + 1000);
+    if (mode === 'pause') f.allow(false);
+    if (mode === 'stage') other.stage = 4;
+    if (['owner', 'remove', 'disable'].includes(mode)) assert.equal(f.service.schedule().farmAt, Infinity);
+    await f.service.automate();
+    assert.deepEqual(orders, ['11'], mode);
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('多栏罐头共用一次补罐额度，每次喂养都在新的场景重查', async () => {
+  const { f, orders, stack } = await setupDualCans({ canRefill: true, canRefillDailyLimit: 1, canRefillReserve: 1 }, 0);
+  for (const action of ['fillCan', 'feedCan', 'feedCan']) {
+    const result = await f.service.automate();
+    assert.equal(result.data?.action, action, JSON.stringify(result));
+    assert.equal(result.data?.outcome, 'confirmed');
+    f.advance(3000);
+  }
+  assert.deepEqual(orders, ['11', '33']);
+  const usage = (await f.service.getAutomation()).data.usage;
+  assert.deepEqual([usage['fillCan:80021'], usage['feedCan:7003']], ['1', '506']);
+  assert.equal(stack.count, '1');
+  assert.equal(f.calls.filter(method => method === 'GetBag').length, 6);
+  assert.ok(!f.calls.includes('ShopInfo'));
+});
+
+test('多栏罐头不接受重复、缺少主栏、非法阶段和损失精度的编号，单栏旧设置不扩大范围', async () => {
+  const f = fixture();
+  for (const canAdditional of [null, {}, [{ ranchId: '11', stage: 3 }], [{ ranchId: '011', stage: 2 }],
+    [{ ranchId: '33', stage: 0 }], [{ ranchId: '33', stage: 5 }], [{ ranchId: '33', stage: '2' }],
+    [{ ranchId: '0', stage: 3 }], [{ ranchId: 9007199254740992, stage: 3 }], [...dualCans.canAdditional, ...dualCans.canAdditional]]) {
+    assert.equal((await f.service.setAutomation({ ...dualCans, canAdditional })).ok, false);
+  }
+  assert.equal((await f.service.setAutomation({ ...dualCans, canRanchId: '' })).ok, false);
+  await setOnlyAutomation(f, dualCans);
+  await f.service.setAutomation({ ...canRule, enabled: true });
+  assert.deepEqual((await f.make().getAutomation()).data.policy.canAdditional, []);
+  assert.equal(f.writes, 0);
+});

@@ -24,6 +24,7 @@ watch(() => props.automation?.revision, () => {
         canStage: value.policy.canStage || '',
         canBucketIds: [...(value.policy.canBucketIds ?? (value.policy.canBucketId ? [value.policy.canBucketId] : []))],
         canRanchId: value.policy.canRanchId || '',
+        canAdditional: (value.policy.canAdditional || []).map((row: CanRoom) => ({ ...row })),
         canDailyMinutes: value.policy.canDailyMinutes ?? 0,
         canRefillDailyLimit: value.policy.canRefillDailyLimit ?? 0,
         canOrdinaryReserveMinutes: value.policy.canBucketIds == null && value.policy.canBucketId === '7003'
@@ -75,7 +76,35 @@ const rooms = computed(() => (props.state?.facilities || []).filter((row: any) =
   row.active && row.ranch && (!selectedCub.value || row.ranch.husbandryType === selectedCub.value.type)))
 const canRooms = computed<{ id: string, name: string, level: number }[]>(() =>
   (props.state?.facilities || []).filter((row: any) => row.active && row.ranch && [6, 7].includes(row.moduleType)))
+interface CanRoom {
+  ranchId: string
+  stage: number | ''
+}
+const canStages = ['幼崽期', '成长期', '生产期', '成熟期']
 const savedCanRoom = computed(() => canRooms.value.find(row => row.id === draft.value.canRanchId))
+const extraCanRooms = computed<CanRoom[]>(() => draft.value.canAdditional || [])
+function chosenRoom(id: string, except = -1) {
+  return (except !== -1 && draft.value.canRanchId === id)
+    || extraCanRooms.value.some((row, i) => i !== except && row.ranchId === id)
+}
+const freeCanRooms = computed(() => canRooms.value.filter(room => room.id !== draft.value.canRanchId && !chosenRoom(room.id)))
+function addCanRoom(all = false) {
+  const rooms = freeCanRooms.value.slice(0, all ? 15 - extraCanRooms.value.length : 1)
+  if (!draft.value.canRanchId || !draft.value.canStage || extraCanRooms.value.length >= 15)
+    return
+  for (const room of rooms)
+    draft.value.canAdditional.push({ ranchId: room.id, stage: draft.value.canStage })
+}
+function removeFirstCanRoom() {
+  const next = draft.value.canAdditional.shift()
+  if (next) {
+    draft.value.canRanchId = next.ranchId
+    draft.value.canStage = next.stage
+  }
+}
+function hasCanRoom(id: string) {
+  return canRooms.value.some(row => row.id === id)
+}
 const canBuckets = [
   { id: '7003', name: '普通罐头（无机）', minutes: 'canOrdinaryReserveMinutes', items: 'canOrdinaryRefillReserve' },
   { id: '7004', name: '有机罐头', minutes: 'canOrganicReserveMinutes', items: 'canOrganicRefillReserve' },
@@ -273,8 +302,12 @@ const shineLimits = [
 ] as const
 function save() {
   const policy = { ...draft.value }
-  if (!policy.canEnabled)
+  if (!policy.canEnabled) {
     policy.canRefill = false
+    policy.canAdditional = policy.canRanchId && policy.canStage
+      ? policy.canAdditional.filter((row: CanRoom) => row.ranchId && row.stage)
+      : []
+  }
   const hiddenFields = []
   if (!policy.canEnabled)
     hiddenFields.push('canStage', 'canDailyMinutes')
@@ -490,20 +523,54 @@ const routineActions = [
           等待核对上次罐头操作，暂不重复使用。其他任务照常进行。
         </p>
         <template v-if="draft.canEnabled">
+          <div class="can-room-list" aria-label="加速栏舍与阶段">
+            <div class="can-room-row">
+              <label class="automation-field"><span>加速栏舍</span>
+                <select v-model="draft.canRanchId" name="canRanchId" required>
+                  <option value="" :disabled="!!extraCanRooms.length">选择已建的窝或棚</option>
+                  <option v-if="draft.canRanchId && !savedCanRoom" :value="draft.canRanchId">已保存的栏舍（当前不可用）</option>
+                  <option v-for="(room, index) in canRooms" :key="room.id" :value="room.id" :disabled="chosenRoom(room.id)">{{ index + 1 }} · {{ room.name }} Lv.{{ room.level }}</option>
+                </select>
+              </label>
+              <label class="automation-field"><span>加速阶段</span>
+                <select v-model.number="draft.canStage" name="canStage" required>
+                  <option value="" :disabled="!!extraCanRooms.length">选择阶段</option>
+                  <option v-for="(stage, i) in canStages" :key="stage" :value="i + 1">{{ stage }}</option>
+                </select>
+              </label>
+              <button v-if="extraCanRooms.length" type="button" class="can-remove" aria-label="移除第 1 个加速栏舍" @click="removeFirstCanRoom">
+                <span class="i-carbon-trash-can" aria-hidden="true" />
+              </button>
+            </div>
+            <div v-for="(rule, i) in extraCanRooms" :key="i" class="can-room-row">
+              <label class="automation-field"><span>附加栏舍 {{ i + 1 }}</span>
+                <select v-model="rule.ranchId" :name="`canAdditionalRanch${i}`" required>
+                  <option v-if="!hasCanRoom(rule.ranchId)" :value="rule.ranchId">已保存的栏舍（当前不可用）</option>
+                  <option v-for="(room, index) in canRooms" :key="room.id" :value="room.id" :disabled="chosenRoom(room.id, i)">{{ index + 1 }} · {{ room.name }} Lv.{{ room.level }}</option>
+                </select>
+              </label>
+              <label class="automation-field"><span>加速阶段</span>
+                <select v-model.number="rule.stage" :name="`canAdditionalStage${i}`" required>
+                  <option v-for="(stage, j) in canStages" :key="stage" :value="j + 1">{{ stage }}</option>
+                </select>
+              </label>
+              <button type="button" class="can-remove" :aria-label="`移除第 ${i + 2} 个加速栏舍`" @click="draft.canAdditional.splice(i, 1)">
+                <span class="i-carbon-trash-can" aria-hidden="true" />
+              </button>
+            </div>
+            <div v-if="draft.canRanchId && draft.canStage && freeCanRooms.length && extraCanRooms.length < 15" class="can-room-actions">
+              <BaseButton type="button" variant="secondary" @click="addCanRoom()">
+                <span class="i-carbon-add mr-1" aria-hidden="true" />添加栏舍
+              </BaseButton>
+              <BaseButton v-if="freeCanRooms.length > 1" type="button" variant="text" @click="addCanRoom(true)">
+                添加全部已建栏舍
+              </BaseButton>
+            </div>
+            <p v-if="extraCanRooms.length" class="automation-note">
+              已选 {{ extraCanRooms.length + 1 }} 个栏舍，按各自阶段轮流加速，共用每日加速和补罐上限。跳过空栏和当前不可用的栏舍。
+            </p>
+          </div>
           <div class="automation-config-grid">
-            <label class="automation-field"><span>加速栏舍</span>
-              <select v-model="draft.canRanchId" name="canRanchId" required>
-                <option value="">选择已建的窝或棚</option>
-                <option v-if="draft.canRanchId && !savedCanRoom" :value="draft.canRanchId">已保存的栏舍（当前不可用）</option>
-                <option v-for="(room, index) in canRooms" :key="room.id" :value="room.id">{{ room.name }} Lv.{{ room.level }} · 栏舍 {{ index + 1 }}</option>
-              </select>
-            </label>
-            <label class="automation-field"><span>加速阶段</span>
-              <select v-model.number="draft.canStage" name="canStage" required>
-                <option value="">选择阶段</option>
-                <option v-for="(stage, i) in ['幼崽期', '成长期', '生产期', '成熟期']" :key="stage" :value="i + 1">{{ stage }}</option>
-              </select>
-            </label>
             <label class="automation-field"><span>每日加速上限（分钟）</span>
               <input v-model.number="draft.canDailyMinutes" name="canDailyMinutes" type="number" min="1" max="1000000000" required>
             </label>
@@ -918,6 +985,67 @@ const routineActions = [
 </template>
 
 <style scoped>
+.can-room-list {
+  display: grid;
+  min-width: 0;
+  gap: 0.75rem;
+  container-type: inline-size;
+}
+
+.can-room-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(5.75rem, 1fr) auto;
+  gap: 0.5rem;
+  align-items: end;
+}
+
+.can-room-row:has(> :last-child:nth-child(2)) {
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+}
+
+@container (max-width: 260px) {
+  .can-room-list .can-room-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .can-room-row > label {
+    grid-column: 1;
+  }
+
+  .can-room-row > .can-remove {
+    grid-area: 1 / 2 / 3 / 3;
+  }
+
+  .can-room-row + .can-room-row {
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--automation-stroke);
+  }
+}
+
+.can-room-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.can-remove {
+  display: inline-flex;
+  width: 2.75rem;
+  height: 2.75rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.75rem;
+  color: var(--text-secondary, currentColor);
+  background: var(--surface-2);
+}
+
+.can-remove:hover,
+.can-remove:focus-visible {
+  color: #b42318;
+  background: #fef3f2;
+}
+
 .ranch-automation {
   --automation-stroke: var(--surface-border-strong, #aebaca);
   --automation-muted: var(--muted-text, #506176);

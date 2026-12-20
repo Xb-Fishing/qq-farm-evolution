@@ -18,7 +18,7 @@ const DEFAULT_POLICY = Object.freeze({ enabled: false, shineResearch: false, shi
   marketEnabled: false, marketAllGoods: false, marketItemIds: Object.freeze([]), marketPerItem: 1, marketDiscount: 80,
   marketDungLimit: 0, marketTicketLimit: 0, marketPineLimit: 0,
   marketDungReserve: 0, marketTicketReserve: 0, marketPineReserve: 0,
-  canEnabled: false, canBucketId: '', canBucketIds: null, canRanchId: '', canStage: 0, canDailyMinutes: 0, canReserveMinutes: 0,
+  canEnabled: false, canBucketId: '', canBucketIds: null, canRanchId: '', canStage: 0, canAdditional: [], canDailyMinutes: 0, canReserveMinutes: 0,
   canRefill: false, canRefillDailyLimit: 0, canRefillReserve: 0,
   canOrdinaryReserveMinutes: 0, canOrganicReserveMinutes: 0, canOrdinaryRefillReserve: 0, canOrganicRefillReserve: 0,
   upgradeEnabled: false, upgradeAdditional: Object.freeze([]), upgradeFacilityId: '', upgradeTargetLevel: 0, upgradeDailyLimit: 0, upgradeReserve: 0 });
@@ -125,6 +125,12 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
           throw new Error('请为每座设施选择有效目标等级');
         return { facilityId: model.positiveId(row.facilityId), targetLevel: row.targetLevel };
       });
+    } else if (key === 'canAdditional') {
+      if (!Array.isArray(value[key]) || value[key].length > 15) throw new Error('最多选择 16 个加速栏舍');
+      result[key] = value[key].map(row => {
+        if (![1, 2, 3, 4].includes(row?.stage)) throw new Error('请为每个栏舍选择加速阶段');
+        return { ranchId: model.positiveId(row.ranchId), stage: row.stage };
+      });
     } else if (key === 'canBucketIds') {
       if (value[key] === null) continue;
       if (!Array.isArray(value[key]) || value[key].length > BUCKETS.length || new Set(value[key]).size !== value[key].length
@@ -159,6 +165,10 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
     throw new Error('请选择可培育的动物和装扮加成');
   if (result.shineResearch && (!result.shineTicketLimit || (!result.shinePineLimit && !result.shineCouponLimit)))
     throw new Error('请设置每日金券上限，以及松果或点券上限');
+  const rooms = cans.roomRules(result);
+  if (result.canAdditional.length && (!result.canRanchId || ![1, 2, 3, 4].includes(result.canStage)))
+    throw new Error('请先选择第一个加速栏舍和阶段');
+  if (new Set(rooms.map(room => room.ranchId)).size !== rooms.length) throw new Error('同一加速栏舍只能选择一次');
   if (result.canEnabled) {
     const reserveKeys = result.canBucketIds === null ? [{ minutes: 'canReserveMinutes', items: 'canRefillReserve' }]
       : result.canBucketIds.map(id => cans.BUCKET_RESERVES[id]);
@@ -461,7 +471,7 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
   return { selected: { action: 'buy', input: { shopId: FEED_SHOP, goodsId: FEED_GOODS, count: Number(quantity.count) } } };
 }
 
-function allowance(policy, plan, raw, usage, slot, now) {
+function allowance(policy, plan, raw, usage, slot, now, nextCanRanchId) {
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
   if (currentSlot.key === 'albumRewards') {
@@ -472,7 +482,7 @@ function allowance(policy, plan, raw, usage, slot, now) {
   }
   if (currentSlot.shine) return shine.allows(policy, model.normalizeState(raw, now), plan, usage);
   if (currentSlot.cans) {
-    const next = cans.planStep(raw, now, policy, usage).plan;
+    const next = cans.planStep(raw, now, policy, usage, nextCanRanchId).plan;
     // A shorter remaining phase may cost less, but the approved target and batch cannot change.
     return next?.action === plan.action && plan.count === 1 && next.bucketId === plan.bucketId
       && JSON.stringify(next.canTarget) === JSON.stringify(plan.canTarget)

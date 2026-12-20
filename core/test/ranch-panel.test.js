@@ -2721,3 +2721,72 @@ test('缺少数量的旧确认单不显示 NaN，包含闪耀礼包时区分礼�
   await h.flush();
   assert.doesNotMatch(h.textOf(f.root), /NaN|undefined/);
 });
+
+function canPanelRooms() {
+  const snapshot = state();
+  snapshot.facilities = ['11', '9007199254740993', '9007199254740995'].map((id, i) => ({
+    id, name: i ? '动物棚' : '动物窝', level: 2, moduleType: i ? 7 : 6, active: i !== 2,
+    ranch: { id, husbandryType: i ? 2 : 1, count: 0, capacity: 3, animals: [], shelves: [] },
+  }));
+  return snapshot;
+}
+
+const initialCanRule = { enabled: true, canEnabled: true, canRanchId: '11', canStage: 2, canBucketId: '7003',
+  canDailyMinutes: 100, canReserveMinutes: 5, canRefill: true, canRefillDailyLimit: 2, canRefillReserve: 1 };
+
+test('多栏罐头面板添加自动选中另一处已建栏舍，可以独立选阶段且只在保存时写入', async () => {
+  const f = fixture(initialCanRule, canPanelRooms());
+  await h.flush();
+  const field = name => h.findAll(f.root, node => node.props.name === name)[0];
+  assert.ok(!field('canAdditionalRanch0'));
+  h.click(button(f.root, '添加栏舍'));
+  await h.flush();
+  assert.equal(button(f.root, '添加栏舍'), undefined);
+  assert.match(h.textOf(f.root), /已选 2 个栏舍/);
+  assert.equal(h.findAll(field('canRanchId'), node => node.tag === 'option' && node.props.disabled && node.props.value === '9007199254740993').length, 1);
+  assert.equal(h.findAll(field('canAdditionalRanch0'), node => node.tag === 'option').length, 2);
+  field('canAdditionalStage0').props['onUpdate:modelValue'](3);
+  await h.flush();
+  assert.equal(f.posts.length, 0);
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const { body, config } = f.posts.at(-1);
+  assert.equal(config.headers['x-account-id'], 'account-a');
+  assert.deepEqual(JSON.parse(JSON.stringify(body.canAdditional)), [{ ranchId: '9007199254740993', stage: 3 }]);
+  assert.deepEqual([body.canRanchId, body.canStage, body.canDailyMinutes, body.canRefillDailyLimit], ['11', 2, 100, 2]);
+  assert.equal(f.posts.length, 1);
+});
+
+test('多栏罐头面板移除第一栏时保留下一栏和阶段，撤销草稿及切号不沿用未保存范围', async () => {
+  const canAdditional = [{ ranchId: '9007199254740993', stage: 4 }];
+  const f = fixture({ ...initialCanRule, canAdditional }, canPanelRooms());
+  await h.flush();
+  const remove = i => h.findAll(f.root, node => node.props['aria-label'] === `移除第 ${i} 个加速栏舍`)[0];
+  h.click(remove(2));
+  await h.flush();
+  assert.ok(!remove(2));
+  assert.equal(canAdditional.length, 1);
+  f.mount('account-b');
+  await h.flush();
+  assert.ok(remove(2));
+  h.click(remove(1));
+  await h.flush();
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const saved = f.posts.at(-1);
+  assert.equal(saved.config.headers['x-account-id'], 'account-b');
+  assert.equal(saved.body.canRanchId, '9007199254740993');
+  assert.equal(saved.body.canStage, 4);
+  assert.equal(saved.body.canAdditional.length, 0);
+  assert.equal(f.posts.length, 1);
+});
+
+test('多栏罐头已保存目标暂不可用时显示原选择，不会把别的栏舍补进来', async () => {
+  const canAdditional = [{ ranchId: '44', stage: 3 }];
+  const f = fixture({ ...initialCanRule, canAdditional }, canPanelRooms());
+  await h.flush();
+  assert.match(h.textOf(f.root), /已保存的栏舍（当前不可用）/);
+  h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(f.posts.at(-1).body.canAdditional)), canAdditional);
+});

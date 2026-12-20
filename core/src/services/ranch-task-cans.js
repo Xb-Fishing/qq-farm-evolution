@@ -111,7 +111,32 @@ function terms(target) {
   return { ref: target.ref, stage: target.stage, deadline: target.deadline };
 }
 
-function planStep(raw, nowMs, policy, usage = {}) {
+function roomRules(policy, first) {
+  const rules = [{ ranchId: policy.canRanchId, stage: policy.canStage }, ...(policy.canAdditional || [])];
+  const start = rules.findIndex(row => row.ranchId === first);
+  return start > 0 ? [...rules.slice(start), ...rules.slice(0, start)] : rules;
+}
+
+// A room may be paused, out of grass or no longer present. Only select an
+// authorized animal. Try all existing balances before opening any refill.
+function planStep(raw, nowMs, policy, usage = {}, first) {
+  if (!policy?.canAdditional?.length) return planForRoom(raw, nowMs, policy, usage);
+  const rules = roomRules(policy, first);
+  if (new Set(rules.map(row => row.ranchId)).size !== rules.length)
+    return { plan: null, reason: 'can_unavailable' };
+  let refill;
+  const reasons = new Set();
+  for (const { ranchId, stage } of rules) {
+    const choice = planForRoom(raw, nowMs, { ...policy, canRanchId: ranchId, canStage: stage }, usage);
+    if (choice.plan?.action === 'feedCan') return choice;
+    if (choice.plan) refill ??= choice;
+    else reasons.add(choice.reason);
+  }
+  const priority = ['can_limit', 'can_fill_limit', 'can_balance', 'can_inventory', 'can_unavailable'];
+  return refill || { plan: null, reason: priority.find(key => reasons.has(key)) || 'can_no_target' };
+}
+
+function planForRoom(raw, nowMs, policy, usage) {
   try {
     if (!Number.isSafeInteger(nowMs) || nowMs <= 0 || !Array.isArray(raw?.cells?.facilities))
       return { plan: null, reason: '罐头喂养状态未确认' };
@@ -268,4 +293,4 @@ function observed(held, raw) {
   } catch { return false; }
 }
 
-module.exports = { SCHEMA, ROUTES, BUCKET_RESERVES, selectedBuckets, planStep, verifyStep, hold, observed };
+module.exports = { SCHEMA, ROUTES, BUCKET_RESERVES, selectedBuckets, roomRules, planStep, verifyStep, hold, observed };
