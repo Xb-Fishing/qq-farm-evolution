@@ -66,7 +66,7 @@ test('重启后自动巡查可处理旧设置，空名单、不可买食物、�
   }
 });
 
-test('账号不符、核心记录缺失、金额矛盾、未能识别的在途操作和备份冲突不改原件', async t => {
+test('账号不符、核心记录缺失、金币保护日期损坏、未能识别的在途操作和备份冲突不改原件', async t => {
   for (const variant of ['owner', 'version', 'holds', 'amount', 'unknown', 'backup', 'offline']) {
     const f = setup(t);
     await f.configure({ autoClaim: true });
@@ -75,7 +75,7 @@ test('账号不符、核心记录缺失、金额矛盾、未能识别的在途�
     if (variant === 'owner') r.owner = 'someone-else';
     if (variant === 'version') r.version++;
     if (variant === 'holds') delete r.holds;
-    if (variant === 'amount') r.confirmedGold = 100;
+    if (variant === 'amount') r.goldRecovery = { detected: 'not-a-day', through: r.day };
     if (variant === 'unknown') r.holds.unknown = { at: f.now, checks: 0 };
     if (variant === 'offline') f.valid = false;
     if (variant === 'backup') fs.writeFileSync(f.file() + '.' + fingerprint(r).slice(0, 16) + '.bak', '{}');
@@ -159,10 +159,10 @@ test('不能无损还原的记录按受影响的功能分类，拒绝写入且�
   for (const [section, breakRecord] of [
     ['OWNER', r => r.owner = 'other-owner'], ['FORMAT', r => r.version = 2],
     ['REVISION', r => r.revision = '08'], ['ORDERS', r => r.holds.unknown = { at: 1, checks: 0 }],
-    ['GOLD', r => r.confirmedGold = r.spent + 1], ['GUARD', r => r.guardChange = { to: 90001 }],
+    ['GOLD', r => r.goldRecovery = { detected: '2026-12-10', through: '2026-12-11' }], ['GUARD', r => r.guardChange = { to: 90001 }],
     ['CONTACTS', r => r.joinRejections = { invalid: 1 }], ['POSTCARDS', r => delete r.cards.holds],
     ['REWARDS', r => delete r.finished.album],
-    ['GOLD', r => { r.spent = 1; r.day = '2026-02-30'; }],
+    ['GOLD', r => { r.spent = 1; r.day = '2026-02-30'; r.goldRecovery = {}; }],
     ['POSTCARDS', r => { r.cards.spent = 1; delete r.cards.day; }],
   ]) {
     const f = setup(t);
@@ -228,4 +228,141 @@ test('写入前校验实际 JSON，拦住失效声明，发出后若回执不合
   assert.deepEqual(calls, ['PlaceItem']);
   assert.deepEqual(await run(schema, ctx => ctx.record.hold), { at: 2 });
   assert.deepEqual(f.record().hold, { at: 2 });
+});
+
+test('旧游历金币汇总不一致只锁补购，现货、手动设置和原订单仍保留，次日自动解除', async t => {
+  for (const fault of [
+    { spent: 10000, confirmedGold: 15000 },
+    { spent: '15000', confirmedGold: '10000', legacyGold: '10000' },
+    { spent: -20, legacyGold: 10000 }, { spent: null }, { spent: '1.5' },
+    { confirmedGold: -1 }, { legacyGold: 'bad' }, { spent: 1, day: '2026-02-30' },
+    { spent: 10000, day: '' }, { spent: 10000, day: null },
+    { spent: 4, confirmedGold: Number.MAX_SAFE_INTEGER, legacyGold: 1 },
+  ]) {
+    const f = setup(t);
+    await f.configure({ smart: true, autoDepart: true, dailyGold: 60000 });
+    const r = f.record();
+    r.cards.spent = 8;
+    Object.assign(r, fault);
+    const original = JSON.stringify(r);
+    write(f, r);
+    let p = await f.make().panel();
+    assert.equal(p.goldLocked, true);
+    assert.equal(p.travel.canBuy, false);
+    assert.equal(p.travel.canStart, true);
+    assert.equal(p.policy.smart, true);
+    assert.equal(p.policy.dailyGold, 60000);
+    assert.equal(p.fragmentsSpent, 8);
+    assert.equal(p.goldDay, '2026-12-12');
+    assert.equal(p.travel.plan.action, 'start');
+    assert.equal(f.record().revision, r.revision + 1);
+    assert.equal(backups(f).length, 1);
+    const backup = path.join(path.dirname(f.file()), backups(f)[0]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(backup, 'utf8')), JSON.parse(original));
+    assert.equal(fs.statSync(backup).mode & 0o077, 0);
+    assert.ok(p.spent >= (Number.isSafeInteger(r.spent) ? r.spent : 0));
+    assert.equal(JSON.stringify(p).includes('"bad"'), false);
+    assert.equal(Number.isSafeInteger(p.legacyGold), true);
+    f.data.inventory = [];
+    f.data.supplies = [{ food: 8010011, goods: 30001, unlocked: true, price: 5000, limit: 3, bought: 0 }];
+    await f.configure({ smart: true, autoDepart: true, dailyGold: 100000, autoJoin: true, buyJoinFood: true });
+    p = await f.make().panel();
+    assert.equal(p.goldLocked, true);
+    assert.equal(p.travel.canBuy, false);
+    await assert.rejects(f.make().action({ stamp: p.travel.supplyStamp, action: 'buy', foodId: 8010011,
+      count: 1, cost: 5000, confirm: true }), /金币记录|补购|不满足/);
+    for (let i = 0; i < 3; i++) await f.make().tick(() => true);
+    assert.equal(f.writes.length, 0);
+    assert.equal(backups(f).length, 1);
+    f.now = Date.parse('2026-12-12T15:59:59Z') / 1000;
+    assert.equal((await f.make().panel()).goldLocked, true);
+    f.now++;
+    p = await f.make().panel();
+    assert.equal(p.goldLocked, false);
+    assert.equal(p.travel.canBuy, true);
+    assert.deepEqual([p.goldDay, p.spent, p.confirmedGold], ['2026-12-13', 0, 0]);
+    assert.equal(p.policy.dailyGold, 100000);
+    assert.equal(f.writes.length, 0);
+    assert.equal(backups(f).length, 1);
+  }
+});
+
+test('前一日旧汇总自动归档，订单防重跨日继续，不能用额度恢复掩盖原订单', async t => {
+  for (const pending of [false, true]) {
+    const f = setup(t);
+    await f.configure({ smart: true, dailyGold: 60000 });
+    const old = f.record();
+    old.day = '2026-12-11';
+    old.spent = 10000;
+    old.confirmedGold = 10500;
+    if (pending) {
+      old.holds.buy = { at: f.now - 5, checks: 0, food: 8010011, count: 1, cost: 5000, source: 'auto', before: 3 };
+      old.replenishment = { at: f.now - 5, food: 8010011, count: 1, automatic: true, before: 3 };
+    }
+    write(f, old);
+    const p = await f.make().panel();
+    assert.equal(p.goldLocked, false);
+    assert.equal(p.goldRecovered, true);
+    assert.equal(p.spent, 0);
+    assert.equal(p.travel.canBuy, !pending);
+    assert.equal(p.travel.awaitingSupply, pending);
+    assert.equal(backups(f).length, 1);
+    assert.deepEqual(f.record().holds, old.holds);
+    assert.deepEqual(f.record().replenishment, old.replenishment);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('金币记录单独隔离不跨账号、不绕过订单校验，失败备份不得读取远端或覆盖原记录', async t => {
+  for (const kind of ['owner', 'orders', 'backup', 'offline']) {
+    const f = setup(t);
+    await f.configure({ autoClaim: true });
+    const old = f.record();
+    old.spent = 20000;
+    old.confirmedGold = 30000;
+    if (kind === 'owner') old.owner = 'someone-else';
+    if (kind === 'orders') old.holds.unknown = { at: f.now, checks: 0 };
+    if (kind === 'offline') f.valid = false;
+    if (kind === 'backup') fs.writeFileSync(f.file() + '.' + fingerprint(old).slice(0, 16) + '.bak', '{}');
+    write(f, old);
+    f.calls.length = 0;
+    await assert.rejects(async () => f.make().panel(), /记录格式错误|原操作记录备份|连接或运行状态变化/);
+    assert.deepEqual(f.record(), old);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('同日金币保护只禁补购，有库存可以真实执行出发，服务重启不丢保护', async t => {
+  const f = setup(t);
+  await f.configure({ smart: true, autoDepart: true, dailyGold: 100000 });
+  const r = f.record();
+  Object.assign(r, { confirmedGold: 20000, spent: 10000 });
+  write(f, r);
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(x => x.method), ['PlaceItem']);
+  const active = await f.make().panel();
+  assert.equal(active.goldLocked, true);
+  assert.equal(active.travel.canBuy, false);
+  assert.equal(active.travel.stage, 'traveling');
+  assert.equal(backups(f).length, 1);
+});
+
+test('新操作产生非法汇总仍在写盘之前被拒绝，只有加载旧记录才允许隔离', async t => {
+  const { createFeatureJournal } = require('../src/services/feature-journal');
+  const ledger = require('../src/services/pet-travel-gold');
+  const f = setup(t);
+  await f.configure({});
+  const before = f.record();
+  const run = createFeatureJournal('travel', {
+    dir: f.dir, now: () => f.now * 1000,
+    ownership: () => ({ account: f.owner, valid: () => true }),
+    rpc: f.handler,
+  });
+  await assert.rejects(run({ validate: ledger.valid, diagnose: () => 'GOLD' }, async ctx => {
+    ctx.record.confirmedGold = ctx.record.spent + 1;
+    return ctx.write('BuyTravelItem', {});
+  }), { code: 'FEATURE_JOURNAL_INVALID', section: 'GOLD' });
+  assert.deepEqual(f.record(), before);
+  assert.equal(backups(f).length, 0);
+  assert.deepEqual(f.writes, []);
 });

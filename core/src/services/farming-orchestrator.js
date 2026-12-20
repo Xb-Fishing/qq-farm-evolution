@@ -347,7 +347,14 @@ async function performOwnHarvest(landIds, options = {}) {
       try { require('./ranch-service').onGrassHarvest(); }
       catch { /* A missed wake-up is covered by the regular ranch patrol. */ }
     }
+    // Only the acknowledged plots and product types are useful to
+    // listeners. Keep inventory instances and the raw reply local.
+    const cropIds = sentCrops.filter(([id]) => ids.includes(id)).map(([, , crop]) => crop.plantId);
+    const fruitIds = (Array.isArray(reply?.items) ? reply.items : [])
+      .filter(item => toNum(item?.count) > 0).map(item => toNum(item.id));
     networkEvents.emit('farmHarvested', {
+      cropIds: [...new Set(cropIds.filter(id => id > 0))],
+      fruitIds: [...new Set(fruitIds.filter(id => id > 0))],
       count: ids.length,
       landIds: [...ids],
       opType: options.opType || 'harvest',

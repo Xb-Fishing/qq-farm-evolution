@@ -26,7 +26,7 @@ async function mount(t) {
     ? { __esModule: true, default: api.instance } : undefined;
   const Panel = h.compileSfcModule(path.join(h.WEB, 'src/components/activity/QingmeiActivityPanel.vue'), resolve);
   const root = h.makeNode('root');
-  const bind = (accountId, receiptAt) => h.render(h.vue.h(Panel, { accountId, receiptAt }), root);
+  const bind = (accountId, receiptAt, harvestAt) => h.render(h.vue.h(Panel, { accountId, receiptAt, harvestAt }), root);
   const unmount = () => h.render(null, root);
   t.after(() => { unmount(); globalThis.window.confirm = original; });
   api.setGet(async (_url, config) => response(snapshot(config.headers['x-account-id'])));
@@ -597,4 +597,67 @@ test('手动领种补读与切号相撞时不带回原账号成功或错误提�
   await h.flush();
   assert.match(p.text(), /账号 B/);
   assert.doesNotMatch(p.text(), /账号 A|手动补核|写入应答中断|今日已领取/);
+});
+
+function earlyField(at = 0) {
+  const state = timedField();
+  state.guide.serverNow -= 295;
+  state.guide.harvestAt = at;
+  return state;
+}
+
+test('提前采收只将原本的库存刷新前移一次，页面操作和过时标记不产生请求', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await mount(t);
+  let reads = 0;
+  p.api.setGet(async () => {
+    reads++;
+    const state = earlyField(reads === 1 ? 1000 : 2000);
+    if (reads > 1) { state.guide.field = null; state.balance = '20'; }
+    return response(state);
+  });
+  p.click('刷新'); await h.flush();
+  for (const old of [999, 1000, '2000']) {
+    p.bind('账号 A', undefined, old);
+    await h.flush(); t.mock.timers.tick(12000); await h.flush();
+    assert.equal(reads, 1);
+  }
+  p.bind('账号 A', undefined, 2000); await h.flush();
+  t.mock.timers.tick(4999); await h.flush();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(3002); await h.flush();
+  assert.equal(reads, 2);
+  assert.match(p.text(), /黑布林库存：20/);
+  t.mock.timers.tick(400000); await h.flush();
+  assert.equal(reads, 2);
+  assert.equal(p.api.calls.post.length, 0);
+});
+
+test('酿造结果先到时复用本地进度，提前刷新取消，切号也取消旧计划', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await mount(t);
+  const calls = [];
+  p.api.setGet(async url => {
+    calls.push(url);
+    const state = earlyField();
+    if (url.endsWith('/progress')) {
+      state.guide.field = null;
+      state.lastResult = { action: 'start', at: 3000 };
+      state.receipts = [{ action: 'start', at: 3000, auto: true, base: '80', amount: '7' }];
+    }
+    return response(state);
+  });
+  p.click('刷新'); await h.flush();
+  p.bind('账号 A', undefined, 2000); await h.flush();
+  t.mock.timers.tick(3000); await h.flush();
+  p.bind('账号 A', 3000, 2000); await h.flush();
+  t.mock.timers.tick(50000); await h.flush();
+  assert.match(p.text(), /投入 7 个黑布林/);
+  assert.deepEqual(calls, ['/api/activity/qingmei', '/api/activity/qingmei/progress']);
+  p.bind('账号 B'); await h.flush();
+  p.bind('账号 B', undefined, 4000); await h.flush();
+  p.bind('账号 C'); await h.flush();
+  t.mock.timers.tick(50000); await h.flush();
+  assert.equal(calls.length, 4);
+  assert.equal(p.api.calls.post.length, 0);
 });

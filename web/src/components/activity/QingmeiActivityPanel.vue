@@ -4,7 +4,7 @@ import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { panelTransport } from '@/composables/useGamePanel'
 
-const props = defineProps<{ accountId: string, receiptAt?: number }>()
+const props = defineProps<{ accountId: string, receiptAt?: number, harvestAt?: number }>()
 
 const data = ref<any>(null)
 const loading = ref(false)
@@ -282,7 +282,11 @@ watch([() => props.receiptAt, loading, busy, editing, () => props.accountId], (_
 // An expected harvest is a hint to re-read inventory once. A user can keep
 // editing an unsaved budget or considering a quote across that transition.
 let lastBoundaryRead = 0
-watch(() => props.accountId, () => { lastBoundaryRead = 0 }, { flush: 'sync' })
+let lastEarlyRead = 0
+watch(() => props.accountId, () => {
+  lastBoundaryRead = 0
+  lastEarlyRead = 0
+}, { flush: 'sync' })
 watch(data, (state, _, onCleanup) => {
   const guide = state?.guide
   if (!Number.isSafeInteger(guide?.serverNow) || state.quote) return
@@ -293,26 +297,43 @@ watch(data, (state, _, onCleanup) => {
   if (!at) return
   const turn = generation
   let due = false
+  let early = 0
   const safe = () => alive && turn === generation && state === data.value && !loading.value && !busy.value
     && !editing.value && !error.value && (typeof document === 'undefined' || !document.hidden)
   const readOnce = () => {
     if (!due || !safe()) return
     due = false
-    lastBoundaryRead = at
+    if (early) lastEarlyRead = early
+    else lastBoundaryRead = at
     void load().then((next) => {
       if (next && safe()) data.value = next
     }).catch(() => {
       if (safe()) error.value = '到点后未能读取最新库存，请刷新。'
     })
   }
-  const timer = setTimeout(() => {
+  const fire = () => {
     due = true
     readOnce()
-  }, (at - guide.serverNow + (at === harvest ? 5 : 1)) * 1000)
-  const stop = watch([loading, busy], readOnce)
+  }
+  const delay = (at - guide.serverNow + (at === harvest ? 5 : 1)) * 1000
+  const scheduled = Date.now() + delay
+  let timer = setTimeout(fire, delay)
+  // Advance this read for a real early harvest only. A patrol receipt
+  // replaces the snapshot and cancels the timer before we read again.
+  const stopHarvest = watch(() => props.harvestAt, (signal) => {
+    if (at !== harvest || due || early || !Number.isSafeInteger(signal) || !Number.isSafeInteger(guide.harvestAt)
+      || Number(signal) <= Math.max(lastEarlyRead, guide.harvestAt)) return
+    const wait = state.policy.brew ? 8000 : 5000
+    if (scheduled <= Date.now() + wait) return
+    early = Number(signal)
+    clearTimeout(timer)
+    timer = setTimeout(fire, wait)
+  }, { immediate: true })
+  const stop = watch([loading, busy, editing], readOnce)
   if (typeof document !== 'undefined') document.addEventListener?.('visibilitychange', readOnce)
   onCleanup(() => {
     clearTimeout(timer)
+    stopHarvest()
     stop()
     if (typeof document !== 'undefined') document.removeEventListener?.('visibilitychange', readOnce)
   })

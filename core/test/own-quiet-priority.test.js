@@ -569,3 +569,20 @@ test('活动进度只汇总本账号目标作物，跟随施肥和收获更新�
   h.farm.stopFarmCheckLoop();
   assert.equal(peek(1002), null);
 });
+
+test('提前收获只公布本次确认的作物种类，不携带相邻地块或原始回包', async () => {
+  const plum = growing(1, base);
+  plum.plant.id = 1020017;
+  const h = harness({ initial: [plum, growing(2, base + 600)] });
+  const events = [];
+  h.events.on('farmHarvested', e => events.push(e));
+  await h.strike();
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.deepEqual([...event.cropIds], [1020017]);
+  assert.deepEqual([...event.fruitIds], []);
+  assert.equal(event.quietPriority, true);
+  assert.equal(event.reply, undefined);
+  assert.equal(event.items, undefined);
+  assert.equal(h.calls.filter(row => row[0] === 'Harvest').length, 1);
+});

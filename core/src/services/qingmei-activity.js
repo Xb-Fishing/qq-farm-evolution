@@ -59,6 +59,7 @@ let latestProgress;
 let nextCheck = Date.now() + 4000;
 let lastSupplyCheck = null;
 let waitingForFruit = null;
+let lastHarvest = null;
 const sowBefore = duration => QINGMEI_ACTIVITY_END_SEC - Number(duration) - 300;
 
 function policyOf(journal) {
@@ -242,11 +243,38 @@ function onBagDelta(changes) {
     latestProgress = undefined;
     invalidatePanelRead();
   }
-  if (!waitingForFruit || !gain) return;
+  return gain && advanceFruitCheck();
+}
+
+function advanceFruitCheck() {
+  if (!waitingForFruit) return false;
   const ctx = waitingForFruit;
   waitingForFruit = null;
-  try { check(ctx); } catch { return; }
-  nextCheck = Math.min(nextCheck, Date.now() + 3000);
+  try { check(ctx); } catch { return false; }
+  const at = Date.now() + 3000;
+  if (nextCheck <= at) return false;
+  nextCheck = at;
+  return true;
+}
+
+// Some harvest replies name only the plots. Match the crop on those plots
+// or an explicit fruit gain, then let the ordinary patrol re-read the bag.
+function onHarvested(event) {
+  if (!active() || writing) return false;
+  const contains = (list, id) => Array.isArray(list) && list.includes(id);
+  if (!contains(event?.fruitIds, QINGMEI_ITEM_ID) && !contains(event?.cropIds, 1020017)) return false;
+  try { lastHarvest = { ctx: session(), at: Date.now() }; } catch { return false; }
+  latestProgress = undefined;
+  invalidatePanelRead();
+  return advanceFruitCheck();
+}
+
+function getHarvestAt() {
+  if (!lastHarvest) return 0;
+  const age = Date.now() - lastHarvest.at;
+  if (age < 0 || age >= 120000) return 0;
+  try { check(lastHarvest.ctx); } catch { return 0; }
+  return lastHarvest.at;
 }
 
 function checkPanelSlot(slot) {
@@ -459,7 +487,7 @@ function seasonGuide(snapshot) {
   const serverNow = clock.getServerTimeSec();
   const lastSowBefore = sowBefore(baseSeconds);
   return {
-    baseSeconds, seedDays, fruitPerSeed, field,
+    baseSeconds, seedDays, fruitPerSeed, field, harvestAt: getHarvestAt(),
     serverNow, lastSowBefore, stopSeedAt: QINGMEI_SEED_END_SEC, closeAt: QINGMEI_ACTIVITY_END_SEC + 1,
     sow: serverNow < lastSowBefore,
     autoPlant: !!(farm && isAutomationOn('plant')), autoHarvest: !!(farm && isAutomationOn('harvest')),
@@ -783,6 +811,8 @@ module.exports = {
   setQingmeiPolicy,
   plantingDecision,
   onBagDelta,
+  onHarvested,
+  getHarvestAt,
   chooseNext,
   patrol,
   nextAt: () => nextCheck,

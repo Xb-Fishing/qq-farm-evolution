@@ -98,6 +98,7 @@ interface Policy extends ExtraPolicy {
   autoDepart: boolean
   dogId: number
   dogPriority?: number[]
+  guardPriority?: number[]
   rotateGuard?: boolean
   foodId: number
   toyId: number
@@ -105,6 +106,8 @@ interface Policy extends ExtraPolicy {
 }
 interface Panel {
   policyRecovered?: boolean
+  goldLocked?: boolean
+  goldRecovered?: boolean
   fragmentsSpent?: number
   spent: number
   confirmedGold?: number | null
@@ -178,6 +181,22 @@ const left = computed(() => Math.max(0, (state.value?.end || 0) - now.value))
 const stageNames = { home: '在家', preparing: '准备出发', traveling: '游历中', settle: '待结算', returning: '归家中' }
 const dogStates = { idle: '空闲', rest: '休息中', guard: '守卫中', away: '游历中', unknown: '状态未知' }
 const fixedDog = computed(() => !policy.value.smart && policy.value.autoDepart && !!policy.value.dogId)
+const guardPriority = computed(() => policy.value.guardPriority || [])
+const guardRanked = computed(() => guardPriority.value.map(id => ({ id, dog: state.value?.dogs.find(row => row.id === id) })))
+const guardChoices = computed(() => state.value?.dogs.filter(row => !guardPriority.value.includes(row.id)) || [])
+function addGuard(id: number) {
+  if (guardPriority.value.length >= 32 || guardPriority.value.includes(id)) return
+  policy.value.guardPriority = [...guardPriority.value, id]
+  policy.value.rotateGuard = true
+}
+function moveGuard(index: number, step: -1 | 0 | 1) {
+  const draft = [...guardPriority.value]
+  const [id] = draft.splice(index, 1)
+  if (step && id !== undefined)
+    draft.splice(index + step, 0, id)
+  policy.value.guardPriority = draft
+}
+
 const priority = computed(() => policy.value.dogPriority || [])
 const orderControls = [{ name: '上移', step: -1 }, { name: '下移', step: 1 }, { name: '移除', step: 0 }] as const
 const ranked = computed(() => priority.value.map(id => ({ id, dog: state.value?.dogs.find(row => row.id === id) })))
@@ -404,13 +423,18 @@ function guardReview(dog: Dog) {
   if (!current?.guard?.available.includes(dog.id) || stale.value || requestReview.value) return
   requestReview.value = {
     title: '安排' + dog.name + '看家',
-    text: '将直接替换当前守卫。不会消耗背包里的宠物卡或狗粮。',
+    text: '将直接替换当前守卫，不消耗宠物卡或狗粮。'
+      + (dog.state === 'rest' ? '休息中的宠物也能看家，休息结束后才可出游。' : '')
+      + (data.value?.policy.rotateGuard && data.value.policy.guardPriority?.length ? '自动换岗仍按已保存的看家顺序执行。' : ''),
     body: { stamp: current.stamp, action: 'guard', dogId: dog.id },
     path: '/action',
   }
 }
 function guardPlan(value: Policy) {
-  return value.rotateGuard ? '空闲宠物接班后，原守卫可出游。' : '保留守卫犬。'
+  if (!value.rotateGuard) return '保留守卫犬。'
+  if (!value.guardPriority?.length) return '空闲或休息中的宠物可接班，原守卫满足出行条件后才能出游。'
+  const names = value.guardPriority.map(id => state.value?.dogs.find(d => d.id === id)?.name || '暂不可用的宠物')
+  return '看家顺序为' + names.join(' → ') + '。优先安排第一只可上岗的宠物，优先级高于出游排序。'
 }
 function dogStatus(row: Dog) {
   return row.state === 'rest' && row.rest > now.value ? `休息 ${formatDuration(row.rest - now.value)}` : dogStates[row.state]
@@ -591,6 +615,7 @@ function reviewPolicy() {
   const acceptGold = needsGoldConfirmation(policy.value, data.value.policy)
   const showsJoinCost = joinBudget(policy.value) && policy.value.dailyGold > 0 && policy.value.buyFoodIds?.length !== 0
   const extra = social + timingText(policy.value) + (acceptGold && !showsJoinCost ? goldText(policy.value) : '')
+    + (policy.value.rotateGuard && !policy.value.autoDepart ? guardPlan(policy.value) : '')
   const body = {
     policy: { ...policy.value },
     revision: data.value.revision,
@@ -728,6 +753,16 @@ defineExpose({ refresh, busy })
       </div>
     </header>
     <div class="px-4 py-4 sm:px-6 sm:py-5">
+      <aside v-if="data?.goldLocked && !stale" role="status" class="mb-4 flex items-start gap-3 rounded-2xl bg-amber-50 p-4 text-amber-950 dark:bg-amber-900/25 dark:text-amber-100">
+        <span aria-hidden="true" class="i-carbon-document-protected shrink-0 text-xl" />
+        <div>
+          <h3 class="text-sm font-semibold">旧金币记录已备份，今天只用库存</h3>
+          <p class="mt-1 text-sm leading-relaxed">补购总额与记录无法对上，今天暂停游历补购。收信、结算和使用现有食物出发照常。北京时间次日零点按原设置恢复，未结订单仍受保护。</p>
+        </div>
+      </aside>
+      <aside v-else-if="data?.goldRecovered && !stale" role="status" class="mb-4 rounded-xl bg-emerald-500/10 p-3 text-sm">
+        已备份往日金币记录，今天按原设置计算额度。未结订单仍受保护。
+      </aside>
       <aside v-if="data?.policyRecovered && !stale" role="status" class="mb-4 flex flex-wrap items-center gap-3 rounded-2xl bg-amber-50 p-4 text-amber-950 dark:bg-amber-900/25 dark:text-amber-100">
         <span aria-hidden="true" class="i-carbon-document-protected text-2xl" />
         <div class="min-w-0 flex-1 basis-52">
@@ -788,9 +823,12 @@ defineExpose({ refresh, busy })
             </template>
           </p>
           <p class="travel-hint mt-1">
-            {{ data.policy.smart ? `本日已占用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
-            <template v-if="data.policy.smart">
-              · {{ data.policy.dailyGold && data.policy.buyFoodIds?.length !== 0 ? `今日自动补给剩余 ${amount(goldRemaining)} 金币` : '仅使用已有行囊' }}
+            <span v-if="data.goldLocked">今日只用库存</span>
+            <template v-else>
+              {{ data.policy.smart ? `本日已占用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
+              <template v-if="data.policy.smart">
+                · {{ data.policy.dailyGold && data.policy.buyFoodIds?.length !== 0 ? `今日自动补给剩余 ${amount(goldRemaining)} 金币` : '仅使用已有行囊' }}
+              </template>
             </template>
             · 不花钻石
           </p>
@@ -978,6 +1016,7 @@ defineExpose({ refresh, busy })
             <p v-if="food?.order" class="travel-hint mt-2">
               {{ purchaseLimit(food.order.remaining) }}。手动购买独立于每日自动补给额度。
               <span v-if="count > food.order.remaining">所选份数超过限购。</span>
+              <span v-else-if="data?.goldLocked">今日暂停游历补购，可使用现有食物。</span>
               <span v-else-if="!state.canBuy">正在核对行囊或上一笔操作。</span>
             </p>
             <p v-else-if="food?.unlocked" class="travel-hint mt-2">
@@ -1087,7 +1126,7 @@ defineExpose({ refresh, busy })
       </div>
 
       <div v-else-if="tab === 'policy' && data" ref="policySection" tabindex="-1" class="scroll-mt-20 space-y-4">
-        <section v-if="data.goldDay" class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-950 space-y-1 dark:bg-emerald-900/20 dark:text-emerald-100">
+        <section v-if="data.goldDay && !data.goldLocked" class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-950 space-y-1 dark:bg-emerald-900/20 dark:text-emerald-100">
           <h3 class="font-semibold">
             自动补给 · {{ data.goldDay }}（北京时间）
           </h3>
@@ -1104,7 +1143,47 @@ defineExpose({ refresh, busy })
         <div ref="rotationSettings" class="scroll-mt-20 rounded-xl px-2 focus-within:ring-2 focus-within:ring-emerald-500">
           <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="policy.rotateGuard = !!$event" />
         </div>
-        <p class="travel-hint mb-3">按出游优先顺序安排接班。空闲宠物上岗并核对保护时间后，原守卫才可出游。没有合适的接班宠物时保留当前守卫。</p>
+        <section v-if="state?.dogs.length || guardPriority.length" aria-label="看家优先级" class="guard-order rounded-2xl bg-emerald-50 p-3 text-sm space-y-3 dark:bg-emerald-950/40">
+          <div class="flex flex-wrap items-center justify-between gap-x-2">
+            <h3 class="inline-flex items-center gap-1.5 font-bold">
+              <span aria-hidden="true" class="i-carbon-security text-emerald-600" />看家优先级
+            </h3>
+            <button v-if="guardPriority.length" type="button" class="px-1 text-xs underline" :disabled="busy" @click="policy.guardPriority = []">
+              清除看家排序
+            </button>
+          </div>
+          <p class="travel-hint">
+            先选最想看家的宠物，再选备选。空闲和休息中的宠物都能看家。首选在旅行时由备选接班，回来后优先换回。
+          </p>
+          <ol v-if="guardRanked.length" class="space-y-2">
+            <li v-for="(item, index) in guardRanked" :key="item.id" class="flex flex-wrap items-center gap-x-1 rounded-xl bg-white px-2 py-1 dark:bg-slate-800">
+              <span class="min-w-0 flex-1 basis-24 py-1">
+                <small class="block font-semibold text-emerald-700 dark:text-emerald-300">{{ index ? '备选 ' + index : '首选' }}</small>
+                <b>{{ item.dog?.name || '暂不可用的宠物' }}</b>
+                <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
+              </span>
+              <div class="ml-auto flex items-center">
+                <button v-if="index > 0" type="button" :aria-label="'提前第 ' + (index + 1) + ' 位看家宠物'" :disabled="busy" @click="moveGuard(index, -1)">
+                  <span aria-hidden="true" class="i-carbon-arrow-up" /><span class="sr-only">提前</span>
+                </button>
+                <button v-if="index + 1 < guardRanked.length" type="button" :aria-label="'后移第 ' + (index + 1) + ' 位看家宠物'" :disabled="busy" @click="moveGuard(index, 1)">
+                  <span aria-hidden="true" class="i-carbon-arrow-down" /><span class="sr-only">后移</span>
+                </button>
+                <button type="button" :aria-label="'移除第 ' + (index + 1) + ' 位看家宠物'" :disabled="busy" @click="moveGuard(index, 0)">
+                  <span aria-hidden="true" class="i-carbon-close" /><span class="sr-only">取消看家优先</span>
+                </button>
+              </div>
+            </li>
+          </ol>
+          <div v-if="guardChoices.length" class="flex flex-wrap gap-2">
+            <button v-for="row in guardChoices" :key="row.id" type="button" class="dog-choice bg-white px-3 text-xs dark:bg-slate-800" :disabled="busy || guardPriority.length >= 32" @click="addGuard(row.id)">
+              <span aria-hidden="true" class="i-carbon-add align-middle text-emerald-600" /><span class="sr-only">看家选</span>{{ row.name }} · {{ dogStatus(row) }}
+            </button>
+          </div>
+          <p class="travel-hint">
+            {{ guardPriority.length ? (policy.rotateGuard ? '保存后按看家顺序优先安排。名单内都无法上岗时保留当前守卫。' : '已暂停自动换岗，看家顺序仍保留。') : '选择宠物会启用自动换岗，保存后生效。留空时按原有出游顺序安排接班。' }}
+          </p>
+        </section>
         <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
         <section v-if="policy.smart || policy.autoDepart || policy.autoClaim" aria-label="静默时段的个人行程" class="space-y-2 rounded-2xl bg-sky-50 px-4 py-3 dark:bg-sky-950/40">
           <BaseSwitch v-model="policy.quietTravel" label="静默时段继续个人游历" />
@@ -1205,7 +1284,7 @@ defineExpose({ refresh, busy })
           </label>
         </div>
         <p v-if="!policy.smart" class="travel-hint">
-          单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。{{ guardPlan(policy) }}休息中的宠物会被跳过。指定物品不足时暂停出发，不会自动购买。
+          单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。{{ guardPlan(policy) }}出游时会跳过休息中的宠物。指定物品不足时暂停出发，不会自动购买。
         </p>
         <section v-if="state?.dogs.length || priority.length" aria-label="出游优先级" class="rounded-2xl bg-slate-50 p-4 text-sm space-y-3 dark:bg-slate-900/50">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1383,6 +1462,15 @@ defineExpose({ refresh, busy })
   line-height: 1.6;
   color: #586878;
 }
+.guard-order li button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  min-height: 44px;
+  border-radius: .75rem;
+  font-size: 1.05rem;
+}
+.guard-order li button:enabled:hover { background: rgb(16 185 129 / 12%); }
 .dog-choice {
   border: 1px solid var(--surface-border, #dce4e5);
   border-radius: 0.875rem;

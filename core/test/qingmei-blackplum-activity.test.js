@@ -1320,3 +1320,64 @@ test('手动领种即使未开托管也能在五秒后自动只读核对一次�
   assert.equal(qingmei.nextAt(), Infinity);
   assert.equal(qingmei.getQingmeiProgress().lastResult.at, snapshot.lastResult.at);
 });
+
+test('提前收获的确认事件和背包推送合并唤醒，不凭事件虚构库存或越权扣果', async t => {
+  const f = await fixture(t);
+  f.items = [];
+  const step = steps(t);
+  const field = { count: 2, nextAt: f.now + 299 };
+  t.mock.method(require('../src/services/farming-orchestrator'), 'getCropProgress', () => field);
+  t.mock.method(require('../src/models/store'), 'isAutomationOn', () => true);
+  await save(f, { claim: false, plant: false, brew: true, share: false, rounds: 3, fruitLimit: 20, fruitReserve: 9 });
+  await step();
+  const deadline = qingmei.nextAt(), reads = f.bagReads;
+  assert.equal(deadline - Date.now(), 300000);
+  const harvest = event => qingmei.onHarvested(event);
+  for (const event of [{}, { cropIds: [40017], fruitIds: [1020017] }, { cropIds: [1020016] }, { fruitIds: ['40017'] }]) {
+    assert.equal(harvest(event), false);
+    assert.equal(qingmei.getHarvestAt(), 0);
+    assert.equal(qingmei.nextAt(), deadline);
+  }
+  assert.equal(harvest({ cropIds: [1020017] }), true);
+  assert.equal(qingmei.getHarvestAt(), Date.now());
+  assert.equal(qingmei.nextAt() - Date.now(), 3000);
+  assert.notEqual(qingmei.onBagDelta([{ item: { id: 40017 }, delta: 20 }]), true);
+  assert.equal(f.bagReads, reads);
+  assert.deepEqual(f.writes, []);
+  await step(() => false);
+  assert.equal(f.bagReads, reads);
+  await step();
+  assert.deepEqual(f.writes, []);
+  assert.equal((await panel()).guide.harvestAt, qingmei.getHarvestAt());
+  assert.equal(qingmei.onBagDelta([{ item: { id: 40017 }, delta: '20' }]), true);
+  assert.equal(harvest({ fruitIds: [40017] }), false);
+  assert.equal(qingmei.nextAt() - Date.now(), 3000);
+  f.items = [{ uid: '17', id: 40017, count: '19' }];
+  await step();
+  assert.deepEqual(f.writes, [14]);
+  assert.equal(f.readJournal().autoFruitUsed, 10);
+  f.gid = '77';
+  assert.equal(qingmei.getHarvestAt(), 0);
+  f.gid = '42';
+  f.now += 86400;
+  assert.equal(qingmei.getHarvestAt(), 0);
+});
+
+test('未开酿造时提前收获只提示页面，次日和活动结束不展示过期通知', async t => {
+  const f = await fixture(t);
+  await save(f, { brew: false, claim: false, share: false });
+  await steps(t)();
+  assert.equal(qingmei.nextAt(), Infinity);
+  await panel();
+  const seen = f.bagReads;
+  assert.equal(qingmei.onHarvested({ fruitIds: [40017] }), false);
+  assert.equal(f.bagReads, seen);
+  assert.equal(qingmei.nextAt(), Infinity);
+  assert(qingmei.getHarvestAt() > 0);
+  await panel();
+  assert.equal(f.bagReads, seen + 1);
+  f.now = qingmei.QINGMEI_ACTIVITY_END_SEC + 1;
+  assert.equal(qingmei.onHarvested({ fruitIds: [40017] }), false);
+  assert.equal(qingmei.getHarvestAt(), 0);
+  assert.deepEqual(f.writes, []);
+});

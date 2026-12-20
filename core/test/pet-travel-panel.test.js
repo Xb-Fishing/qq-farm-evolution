@@ -34,7 +34,7 @@ function panel() {
   };
 }
 
-function mount(t, api) {
+function mount(t, api, showRoster = false) {
   const account = vue.ref('one');
   const root = makeNode('root');
   // Render actual controls and dialogs. Only the CSS transition needs a browser.
@@ -43,7 +43,7 @@ function mount(t, api) {
     if (spec === 'vue') return runtime;
     if (spec === '@/api') return { __esModule: true, default: api.instance };
   });
-  render(vue.h({ setup: () => () => vue.h(Parent, { key: account.value, accountId: account.value }) }), root);
+  render(vue.h({ setup: () => () => vue.h(Parent, { key: account.value, accountId: account.value, showRoster }) }), root);
   t.after(() => render(null, root));
   async function press(label) {
     const target = button(root, label);
@@ -748,4 +748,70 @@ test('面板可设置同游等待、静默个人行程，确认前没有请求�
   await press('刷新行程');
   assert.match(textOf(root), /静默时段不检查好友邀请/);
   assert.equal(api.calls.post.length, 1);
+});
+
+test('旧金币记录不平时明确今日只用库存，隐藏有矛盾的支出和余量，次日恢复', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data, { goldDay: '2026-12-12', spent: 70000, confirmedGold: 70000, goldLocked: true });
+  data.policy.smart = true;
+  data.travel.canBuy = false;
+  api.setGet(() => response(structuredClone(data)));
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  assert.match(textOf(root), /旧金币记录已备份/);
+  assert.match(textOf(root), /北京时间.*零点/);
+  assert.doesNotMatch(textOf(root), /70,000|今日自动补给剩余|正在核对行囊或上一笔操作/);
+  data.goldDay = '2026-12-13';
+  data.goldLocked = false;
+  data.spent = data.confirmedGold = 0;
+  data.travel.canBuy = true;
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /旧金币记录已备份/);
+  assert.match(textOf(root), /已占用 0 金币/);
+});
+
+test('看家排序单独启用和确认，支持休息宠物、移动、删除、清空并保留出游优先级', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.policy.dogPriority = [1];
+  data.travel.dogs.push({ id: 2, name: '比熊犬', state: 'rest' });
+  data.travel.guard = { known: true, current: 1, seconds: 8000, available: [2] };
+  data.travel.dogs[0].state = 'guard';
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = JSON.parse(JSON.stringify(body.policy));
+    data.revision += 'x';
+    return response(structuredClone(data));
+  });
+  const { root, press } = mount(t, api, true);
+  await flush();
+  await press('安排看家');
+  assert.match(textOf(root), /安排比熊犬看家/);
+  await press('取消');
+  await press('托管设置');
+  assert.match(textOf(root), /看家优先级/);
+  await press('看家选牧羊犬 · 守卫中');
+  await press('看家选比熊犬 · 休息中');
+  await press('提前');
+  await press('刷新行程');
+  assert.match(textOf(root), /首选.*比熊犬.*备选 1.*牧羊犬/s);
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  assert.match(textOf(root), /看家顺序.*比熊犬.*牧羊犬/s);
+  await press('确定');
+  const p = api.calls.post[0].body.policy;
+  assert.deepEqual(p.guardPriority, [2, 1]);
+  assert.deepEqual(p.dogPriority, [1]);
+  assert.equal(p.rotateGuard, true);
+  assert.equal(p.autoDepart, false);
+  assert.equal(p.smart, false);
+  await press('取消看家优先');
+  assert.match(textOf(root), /首选.*牧羊犬/s);
+  await press('清除看家排序');
+  await press('保存游历设置');
+  if (button(root, '确定')) await press('确定');
+  assert.deepEqual(api.calls.post.at(-1).body.policy.guardPriority, []);
+  assert.deepEqual(api.calls.post.at(-1).body.policy.dogPriority, [1]);
 });

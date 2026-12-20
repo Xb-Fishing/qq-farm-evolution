@@ -70,6 +70,7 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
       <QingmeiActivityPanel
         v-if="plumSeason" ref="plumPanel" :key="'qingmei-' + currentAccountId" :account-id="String(currentAccountId)"
         :receipt-at="statusStore.statusAccountId === String(currentAccountId) ? statusStore.status?.qingmeiReceiptAt : undefined"
+        :harvest-at="statusStore.statusAccountId === String(currentAccountId) ? statusStore.status?.qingmeiHarvestAt : undefined"
       />
       <InviteGiftsPanel v-if="inviteSeason" ref="invitePanel" :key="'invite-' + currentAccountId" :account-id="String(currentAccountId)" />
       <GameUpdatePanel :key="`update-${currentAccountId}`" :open-guard-dog="$route?.query.panel === 'dog'" :account-id="String(currentAccountId || '')" />

@@ -1012,3 +1012,33 @@ test('账号工作进程复用背包通知解码，向酿造传递实际增量�
   assert.equal(f.reader.observedGoldBean(), '');
   assert.equal(f.writes().length, 0);
 });
+
+test('果实引起的巡查提前必须重排工作进程已有计时器，运行中的巡查自行收尾', async () => {
+  const worker = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
+  const source = worker.slice(worker.indexOf('function onWalletNotify('), worker.indexOf('function onOwnLandsPanelChanged('));
+  const block = worker.slice(worker.indexOf('onFarmHarvested = async (event'), worker.indexOf("networkEvents.on('farmHarvested'"));
+  let scheduled = 0, advanced = false, deferred = 0;
+  const sandbox = {
+    unifiedSchedulerRunning: true, unifiedTickActive: false, pauseRemainMsNow: () => 0,
+    deferOwnHarvestSale: () => { deferred++; }, scheduleUnifiedNextTick: () => { scheduled++; },
+    require: name => name === '../services/bag-reader' ? { invalidateWalletNotify: () => [{}] }
+      : { onBagDelta: () => advanced, onHarvested: () => advanced },
+  };
+  const [push, harvested] = vm.runInNewContext(source + '\nlet onFarmHarvested;\n' + block + '\n[onWalletNotify,onFarmHarvested]', sandbox);
+  const send = async () => {
+    push({ type: 'ItemNotify' });
+    await harvested({ quietPriority: true, cropIds: [1020017] });
+  };
+  await send();
+  assert.equal(scheduled, 0);
+  advanced = true;
+  await send();
+  assert.equal(scheduled, 2);
+  sandbox.unifiedTickActive = true;
+  await send();
+  sandbox.unifiedTickActive = false;
+  sandbox.unifiedSchedulerRunning = false;
+  await send();
+  assert.equal(scheduled, 2);
+  assert.equal(deferred, 4);
+});

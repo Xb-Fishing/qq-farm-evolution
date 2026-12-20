@@ -100,7 +100,10 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
   if (panel.stage === 'returning') return wait('正在同步归家行程');
   if (!panel.guardKnown) return wait('稍后核对守卫犬，保留当前守卫');
   if (!panel.canStart) return wait('正在核对上一趟行程与行囊');
-  if (!panel.dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
+  const dogs = manual || !panel.reservedGuard ? panel.dogs : panel.dogs.filter(d => d.id !== panel.reservedGuard);
+  if (panel.reservedGuard && !manual && !dogs.some(d => d.state === 'idle'))
+    return wait('已为看家首选留岗，其他宠物空闲后再出发');
+  if (!dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
   const applyPolicy = !manual && (record.policy.smart || forJoin);
   const buyFoodIds = manual ? undefined : record.policy.buyFoodIds;
   const options = panel.foods.filter(row => row.unlocked && row.count >= count);
@@ -111,6 +114,7 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
       && (!buyFoodIds || buyFoodIds.includes(row.id)));
     if (!cheap.length && buyFoodIds) return wait('名单中的金币食物暂不可购');
     if (!cheap.length) return wait('食物不足，等待金币商品上架或限购恢复');
+    if (panel.goldLocked) return wait('今日游历只使用库存，明日按原设置恢复补购');
     if (!panel.canBuy || record.replenishment) return wait('正在核对补给，暂不重复下单');
     const affordable = manual ? cheap : cheap.filter(row => cost(row) <= record.policy.dailyGold - record.spent);
     if (!affordable.length) return wait('今日金币补给额度不足，有库存或明日额度恢复后继续');
@@ -133,7 +137,7 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
   const preferred = applyPolicy && record.policy.foodPriority?.map(id => options.find(food => food.id === id)).find(Boolean);
   const { food, route, missing, visits } = preferredFood(preferred ? [preferred] : options, progress);
   const toy = chooseToy(panel.toys, route, progress);
-  const dog = chooseDog(panel.dogs, toy, panel.level, record.lastDog, record.policy.dogPriority);
+  const dog = chooseDog(dogs, toy, panel.level, record.lastDog, record.policy.dogPriority);
   const secret = toy?.id === 70110000;
   const city = secret ? cities[hidden] : food.destination;
   const goal = preferred ? '按库存优先级选食物'

@@ -270,7 +270,15 @@ test('new automatic receipts stay visible alongside the unclassified balance fro
     assert.equal(f.writes.length, 1);
     const invalid = { ...old, legacyGold: old.spent, confirmedGold: 1 };
     fs.writeFileSync(f.file(), JSON.stringify(invalid));
-    await assert.rejects(async () => f.make().panel(), /记录格式错误/);
+    const recovered = await f.make().panel();
+    assert.equal(recovered.goldRecovered, true);
+    assert.equal(recovered.goldLocked, false, 'the disputed day has already ended');
+    assert.deepEqual([recovered.spent, recovered.legacyGold, recovered.confirmedGold], [0, 0, 0]);
+    const dir = require('node:path').dirname(f.file());
+    const copy = fs.readdirSync(dir).filter(name => name.endsWith('.bak'));
+    assert.equal(copy.length, 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(require('node:path').join(dir, copy[0]), 'utf8')), invalid);
+    assert.equal(f.writes.length, 1);
   }
 });
 

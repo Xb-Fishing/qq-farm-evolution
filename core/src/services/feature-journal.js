@@ -101,7 +101,7 @@ function createFeatureJournal(kind, deps = {}) {
       return { record, save: () => save(record) };
     // A header conversion can change representation only, never account.
     if (!stored || !migrate || !isInt(header.revision + 1)) fail('REVISION');
-    const repaired = migrate({ ...structuredClone(record), version: header.version, revision: header.revision });
+    const repaired = migrate({ ...structuredClone(record), version: header.version, revision: header.revision }, now());
     if (!repaired || repaired.version !== header.version || repaired.owner !== record.owner
       || repaired.revision !== header.revision || !validate(repaired)) fail(diagnose?.(repaired || record));
     repaired.revision++;

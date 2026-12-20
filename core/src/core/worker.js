@@ -1632,7 +1632,8 @@ function onReconnectFailed(info) {
 function onWalletNotify(event) {
     if (!event?.type?.includes('ItemNotify')) return;
     const changes = require('../services/bag-reader').invalidateWalletNotify(event);
-    if (changes?.length) require('../services/qingmei-activity').onBagDelta(changes);
+    if (changes?.length && require('../services/qingmei-activity').onBagDelta(changes) === true
+        && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
 }
 
 function onOwnLandsPanelChanged(lands) {
@@ -2495,6 +2496,8 @@ function syncStatus() {
     stats.levelProgress = levelProgress;
     stats.configRevision = appliedConfigRevision;
     if (qingmeiReceiptAt) stats.qingmeiReceiptAt = qingmeiReceiptAt;
+    const plumHarvestAt = require('../services/qingmei-activity').getHarvestAt?.();
+    if (plumHarvestAt) stats.qingmeiHarvestAt = plumHarvestAt;
     const harvestUpdatedAt = require('../services/farm-land-analyzer').getPanelHarvestAt?.();
     if (harvestUpdatedAt) stats.harvestUpdatedAt = harvestUpdatedAt;
 
@@ -2526,6 +2529,8 @@ function bindWorkerReadyEvents() {
     // 收获后自动出售
     if (onFarmHarvested) networkEvents.off('farmHarvested', onFarmHarvested);
     onFarmHarvested = async (event = {}) => {
+        if (require('../services/qingmei-activity').onHarvested?.(event) === true
+            && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
         if (event.quietPriority || pauseRemainMsNow() > 0) { deferOwnHarvestSale(); return; }
         if (harvestSellRunning) return;
         if (!getAutomation().sell) return;
