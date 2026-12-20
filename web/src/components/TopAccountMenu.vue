@@ -26,6 +26,7 @@ const accountToEdit = ref<any>(null)
 const failedAvatars = ref(new Set<string>())
 
 const triggerRef = useTemplateRef<HTMLElement>('trigger')
+const accountList = useTemplateRef<HTMLElement>('accountList')
 const dropdownPos = ref({ top: 0, left: 0, width: 320 })
 
 function onScroll() {
@@ -172,10 +173,46 @@ async function openDropdown() {
   showAccountDropdown.value = true
   await nextTick()
   updateDropdownPos()
+  const panel = accountList.value
+  const target = panel?.querySelector<HTMLButtonElement>('[aria-pressed="true"]') || panel?.querySelector('button')
+  target?.focus()
 }
 
 function closeDropdown() {
+  if (!showAccountDropdown.value)
+    return
   showAccountDropdown.value = false
+  triggerRef.value?.focus({ preventScroll: true })
+}
+
+function navigateAccounts(event: KeyboardEvent) {
+  const panel = accountList.value
+  if (!panel || event.ctrlKey || event.metaKey || event.altKey)
+    return
+  const buttons = [...panel.querySelectorAll<HTMLElement>('button, a[href]')]
+  if (event.key === 'Tab') {
+    const boundary = event.shiftKey ? buttons[0] : buttons[buttons.length - 1]
+    if (event.target === boundary) {
+      event.preventDefault()
+      closeDropdown()
+    }
+    return
+  }
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')
+    return
+  const choices = buttons.filter(button => button.hasAttribute('aria-pressed'))
+  const current = choices.indexOf(event.target as HTMLElement)
+  if (current < 0)
+    return
+  event.preventDefault()
+  const offset = event.key === 'ArrowDown' ? 1 : -1
+  choices[(current + choices.length + offset) % choices.length]?.focus()
+}
+
+function finishRemark() {
+  showRemarkModal.value = false
+  accountToEdit.value = null
+  nextTick(() => triggerRef.value?.focus({ preventScroll: true }))
 }
 
 function toggleDropdown() {
@@ -247,7 +284,7 @@ async function handleAccountSaved() {
           class="h-full w-full object-cover"
           @error="markAvatarFailed(currentAccount)"
         >
-        <span v-else class="text-sm text-gray-500 font-semibold dark:text-gray-300">
+        <span v-else class="text-sm text-gray-700 font-semibold dark:text-gray-300">
           {{ avatarInitial(currentAccount) }}
         </span>
       </div>
@@ -255,7 +292,7 @@ async function handleAccountSaved() {
         <span class="truncate text-sm text-gray-900 font-semibold dark:text-gray-100">
           {{ displayName }}
         </span>
-        <span class="mt-0.5 flex items-center gap-1.5 text-xs text-gray-400">
+        <span class="mt-0.5 flex items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300">
           <span
             v-if="platform"
             class="rounded px-1 py-0.2 text-[10px] font-medium leading-tight"
@@ -281,62 +318,76 @@ async function handleAccountSaved() {
 
       <div
         v-if="showAccountDropdown"
-        class="fixed z-[9999] overflow-hidden border border-gray-200/70 rounded-xl bg-white/95 py-1 shadow-xl backdrop-blur-sm dark:border-gray-700/70 dark:bg-gray-900/95"
-        :style="{ top: `${dropdownPos.top}px`, left: `${dropdownPos.left}px`, width: `${dropdownPos.width}px` }"
+        ref="accountList"
+        role="group"
+        aria-label="农场账号"
+        class="account-popover fixed z-[9999] overflow-y-auto border border-gray-200/70 rounded-xl bg-white/95 py-1 shadow-xl backdrop-blur-sm dark:border-gray-700/70 dark:bg-gray-900/95"
+        :style="{ top: `${dropdownPos.top}px`, left: `${dropdownPos.left}px`, width: `${dropdownPos.width}px`, maxHeight: `calc(100dvh - ${dropdownPos.top + 8}px)` }"
+        @keydown.esc.stop.prevent="closeDropdown"
+        @keydown="navigateAccounts"
       >
         <div class="custom-scrollbar max-h-72 overflow-y-auto">
           <template v-if="accounts.length > 0">
-            <button
+            <div
               v-for="acc in accounts"
               :key="acc.id || acc.uin"
-              class="w-full flex items-center gap-3 px-4 py-2 transition-colors hover:bg-gray-100/60 dark:hover:bg-gray-700/50"
+              class="mx-1 flex items-center gap-1 rounded-lg pr-1"
               :style="{ backgroundColor: currentAccount?.id === acc.id ? 'color-mix(in srgb, var(--theme-primary) 10%, transparent)' : undefined }"
-              @click="selectAccount(acc)"
             >
-              <div class="h-7 w-7 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-200 dark:bg-gray-600">
-                <img
-                  v-if="shouldShowAvatar(acc)"
-                  :src="avatarSource(acc)"
-                  :alt="accountDisplayName(acc)"
-                  class="h-full w-full object-cover"
-                  @error="markAvatarFailed(acc)"
-                >
-                <span v-else class="text-xs text-gray-500 font-semibold dark:text-gray-300">
-                  {{ avatarInitial(acc) }}
-                </span>
-              </div>
-              <div class="min-w-0 flex flex-1 flex-col items-start">
-                <span class="w-full truncate text-left text-sm font-medium">
-                  {{ accountDisplayName(acc) }}
-                </span>
-                <div class="flex items-center gap-1.5">
-                  <span
-                    v-if="getPlatformLabel(acc.platform)"
-                    class="rounded px-1 py-0.2 text-[10px] font-medium leading-tight"
-                    :class="getPlatformClass(acc.platform)"
-                  >
-                    {{ getPlatformLabel(acc.platform) }}
-                  </span>
-                  <span v-if="accountSubtitle(acc)" class="truncate text-xs text-gray-400">{{ accountSubtitle(acc) }}</span>
-                </div>
-              </div>
               <button
-                class="rounded-full p-1 text-gray-400 transition-colors hover:bg-blue-50/50 hover:text-blue-500 dark:hover:bg-blue-900/20"
-                title="修改备注"
-                @click.stop="openRemarkModal(acc)"
+                type="button"
+                class="min-h-11 min-w-0 flex flex-1 items-center gap-3 rounded-lg px-3 py-2 transition-colors hover:bg-gray-100/60 dark:hover:bg-gray-700/50"
+                :aria-pressed="currentAccount?.id === acc.id"
+                :aria-label="`选择账号 ${accountDisplayName(acc)} ${getPlatformLabel(acc.platform)} ${accountSubtitle(acc)}`"
+                @click="selectAccount(acc)"
               >
-                <div class="i-carbon-edit" />
+                <div class="h-7 w-7 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-200 dark:bg-gray-600">
+                  <img
+                    v-if="shouldShowAvatar(acc)"
+                    :src="avatarSource(acc)"
+                    alt=""
+                    class="h-full w-full object-cover"
+                    @error="markAvatarFailed(acc)"
+                  >
+                  <span v-else class="text-xs text-gray-700 font-semibold dark:text-gray-300">
+                    {{ avatarInitial(acc) }}
+                  </span>
+                </div>
+                <div class="min-w-0 flex flex-1 flex-col items-start">
+                  <span class="w-full truncate text-left text-sm font-medium">
+                    {{ accountDisplayName(acc) }}
+                  </span>
+                  <div class="max-w-full flex items-center gap-1.5">
+                    <span
+                      v-if="getPlatformLabel(acc.platform)"
+                      class="rounded px-1 py-0.2 text-[10px] font-medium leading-tight"
+                      :class="getPlatformClass(acc.platform)"
+                    >
+                      {{ getPlatformLabel(acc.platform) }}
+                    </span>
+                    <span v-if="accountSubtitle(acc)" class="truncate text-xs text-gray-600 dark:text-gray-300">{{ accountSubtitle(acc) }}</span>
+                  </div>
+                </div>
+                <span v-if="currentAccount?.id === acc.id" class="i-carbon-checkmark shrink-0" :style="{ color: 'var(--theme-primary)' }" aria-hidden="true" />
               </button>
-              <div v-if="currentAccount?.id === acc.id" class="i-carbon-checkmark shrink-0" :style="{ color: 'var(--theme-primary)' }" />
-            </button>
+              <button
+                type="button"
+                class="h-11 w-11 flex shrink-0 items-center justify-center rounded-lg text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700"
+                title="修改备注"
+                :aria-label="`修改备注 ${accountDisplayName(acc)} ${accountSubtitle(acc)}`"
+                @click="openRemarkModal(acc)"
+              >
+                <span class="i-carbon-edit" aria-hidden="true" />
+              </button>
+            </div>
           </template>
-          <div v-else class="px-4 py-3 text-center text-sm text-gray-400">
+          <div v-else class="px-4 py-3 text-center text-sm text-gray-600 dark:text-gray-300">
             暂无账号
           </div>
         </div>
         <div class="mt-1 border-t border-gray-100 pt-1 dark:border-gray-700">
           <button
-            class="w-full flex items-center gap-2 px-4 py-2 text-sm transition-colors hover:bg-gray-100/50 dark:hover:bg-gray-700/50"
+            class="min-h-11 w-full flex items-center gap-2 px-4 py-2 text-sm transition-colors hover:bg-gray-100/50 dark:hover:bg-gray-700/50"
             :style="{ color: 'var(--theme-primary)' }"
             @click="openAddAccount"
           >
@@ -345,7 +396,7 @@ async function handleAccountSaved() {
           </button>
           <router-link
             to="/settings"
-            class="w-full flex items-center gap-2 px-4 py-2 text-sm transition-colors hover:bg-gray-100/50 dark:hover:bg-gray-700/50"
+            class="min-h-11 w-full flex items-center gap-2 px-4 py-2 text-sm transition-colors hover:bg-gray-100/50 dark:hover:bg-gray-700/50"
             :style="{ color: 'var(--theme-primary)' }"
             @click="closeDropdown"
           >
@@ -367,8 +418,8 @@ async function handleAccountSaved() {
       <RemarkModal
         :show="showRemarkModal"
         :account="accountToEdit"
-        @close="showRemarkModal = false"
-        @saved="handleAccountSaved"
+        @close="finishRemark"
+        @saved="accountStore.fetchAccounts()"
       />
 
       <AccountCareerModal
@@ -386,6 +437,11 @@ async function handleAccountSaved() {
 </template>
 
 <style scoped>
+.account-popover :is(button, a):focus-visible {
+  outline: 2px solid var(--theme-primary);
+  outline-offset: -2px;
+}
+
 .custom-scrollbar::-webkit-scrollbar {
   width: 4px;
 }

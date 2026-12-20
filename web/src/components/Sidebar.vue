@@ -403,7 +403,7 @@ async function copyToken() {
           <div class="truncate text-[15px] font-bold tracking-tight" style="color: var(--theme-text);">
             {{ loginPageConfig.title || 'QQ农场智能助手' }}
           </div>
-          <div class="mt-1 truncate text-[9px] tracking-widest opacity-65" style="color: var(--theme-text);">
+          <div class="mt-1 truncate text-[9px] tracking-widest" style="color: var(--muted-text);">
             QQ FARM ASSISTANT
           </div>
         </div>
@@ -576,7 +576,7 @@ async function copyToken() {
           />
           <span>{{ connectionStatus.text }}</span>
         </div>
-        <span class="font-mono opacity-60" style="color: var(--theme-text);">{{ uptime }}</span>
+        <span class="font-mono" style="color: var(--muted-text);">{{ uptime }}</span>
       </div>
 
       <div class="mt-2 flex items-center justify-between border-t pt-2 text-xs opacity-80" style="border-color: color-mix(in srgb, var(--theme-text) 10%, transparent); color: var(--theme-text);">
@@ -603,15 +603,16 @@ async function copyToken() {
           <span aria-hidden="true" class="i-carbon-renew" />刷新页面
         </button>
       </div>
-      <div class="mt-1 flex items-center justify-between text-[11px] font-mono opacity-45" style="color: var(--theme-text);">
+      <div class="mt-1 flex items-center justify-between text-[11px] font-mono" style="color: var(--muted-text);">
         <div class="flex items-center gap-2">
           <span>Web v{{ version }}</span>
           <a
             href="https://github.com/XyhTender/qq-farm-automation-bot"
             target="_blank"
             rel="noopener noreferrer"
-            title="开源地址"
-            class="inline-flex items-center transition-colors hover:opacity-70"
+            title="上游开源项目"
+            aria-label="上游开源项目"
+            class="min-h-6 min-w-6 inline-flex items-center justify-center rounded transition-colors hover:bg-gray-100 dark:hover:bg-gray-700"
           >
             <div class="i-carbon-logo-github text-base" />
           </a>

@@ -185,7 +185,7 @@ async function restartAccount() {
           </h4>
           <p class="text-xs text-slate-500 dark:text-slate-400">每账号共享 60 秒窗口。总预算按好友数比例增加，最高 10000。增量为 0 时使用基础总预算。</p>
         </div>
-        <span :class="policy.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'" class="text-sm font-medium">{{ policy.enabled ? '设置：本地限流开启' : '设置：本地限流关闭' }}</span>
+        <span :class="policy.enabled ? 'text-emerald-800 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'" class="text-sm font-medium">{{ policy.enabled ? '设置：本地限流开启' : '设置：本地限流关闭' }}</span>
       </div>
       <div class="auto-fields">
         <BaseInput v-model.number="totalBudget" type="number" min="1" max="10000" label="基础总请求 / 60 秒" />

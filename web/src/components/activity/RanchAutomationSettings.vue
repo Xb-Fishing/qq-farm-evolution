@@ -714,7 +714,7 @@ defineExpose({ showShine, showFeed })
             等待核对上次罐头操作，暂不重复使用。其他任务照常进行。
           </p>
           <template v-if="draft.canEnabled">
-            <div class="can-room-list" aria-label="加速栏舍与阶段">
+            <div class="can-room-list" role="group" aria-label="加速栏舍与阶段">
               <div class="can-room-row">
                 <label class="automation-field"><span>加速栏舍</span>
                   <select v-model="draft.canRanchId" name="canRanchId" required>

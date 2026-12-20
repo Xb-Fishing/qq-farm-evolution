@@ -114,7 +114,7 @@ function formatGiftProgress(gift: any) {
             >
               <div
                 class="text-base 2xl:text-lg"
-                :class="[getGiftIcon(gift.key), gift.doneToday ? 'text-green-500' : (gift.enabled ? 'text-blue-500' : 'text-gray-400')]"
+                :class="[getGiftIcon(gift.key), gift.doneToday ? 'text-green-800 dark:text-green-300' : (gift.enabled ? 'text-blue-800 dark:text-blue-300' : 'text-gray-600 dark:text-gray-300')]"
               />
             </div>
             <span class="text-sm text-gray-700 font-medium leading-tight 2xl:text-base dark:text-gray-300">
@@ -125,13 +125,13 @@ function formatGiftProgress(gift: any) {
           <div class="flex flex-wrap items-end justify-between gap-1">
             <span
               class="text-xs 2xl:text-sm"
-              :class="gift.doneToday ? 'text-green-500' : (gift.enabled ? 'text-blue-500' : 'text-gray-400')"
+              :class="gift.doneToday ? 'text-green-800 dark:text-green-300' : (gift.enabled ? 'text-blue-800 dark:text-blue-300' : 'text-gray-600 dark:text-gray-300')"
             >
               {{ getGiftStatusText(gift) }}
             </span>
 
             <div class="flex flex-col items-end">
-              <span v-if="formatGiftProgress(gift)" class="text-xs text-gray-500 font-bold 2xl:text-sm">
+              <span v-if="formatGiftProgress(gift)" class="text-xs text-gray-600 font-bold 2xl:text-sm dark:text-gray-300">
                 {{ formatGiftProgress(gift) }}
               </span>
               <span

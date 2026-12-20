@@ -124,7 +124,7 @@ function openHelp(accountId: string) {
             step="1"
           />
         </div>
-        <p class="text-xs text-gray-400">
+        <p class="text-xs text-gray-600 dark:text-gray-300">
           关闭后不发周期提前推送；若该次扫码尚未提前推送过，实际失效时仍会推送一张二维码。
           计划进度可在账号的「微信重新扫码」页面查看。
         </p>
@@ -153,7 +153,7 @@ function openHelp(accountId: string) {
       </BaseButton>
     </div>
 
-    <p class="mt-2 text-xs text-gray-400">
+    <p class="mt-2 text-xs text-gray-600 dark:text-gray-300">
       Apple Watch 的显示取决于 iPhone 通知镜像设置；二维码图片与按钮以 iPhone 实际收到为准。
     </p>
   </section>

@@ -167,6 +167,11 @@ function handleUserAgent(event: Event) {
   border: 1px solid var(--surface-border);
 }
 
+.protocol-agent::placeholder {
+  color: var(--muted-text);
+  opacity: 1;
+}
+
 .protocol-agent:focus-visible {
   outline: 2px solid var(--auto-accent);
 }

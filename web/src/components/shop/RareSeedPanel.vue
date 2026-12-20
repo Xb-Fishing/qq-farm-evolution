@@ -284,7 +284,7 @@ defineExpose({ refresh, busy })
           <span v-if="slot.discount < 10" class="absolute left-2 top-2 rounded-lg bg-amber-100 px-1.5 py-0.5 text-xs text-amber-900">{{ slot.discount }} 折</span>
           <span v-if="slot.owned != null" class="text-xs text-emerald-800 dark:text-emerald-300">背包 {{ slot.owned }} 颗</span>
           <span v-if="slot.valid" class="text-xs text-amber-700 font-semibold tabular-nums dark:text-amber-300">{{ slot.unit.toLocaleString() }} {{ slot.currencyName }} / 颗</span>
-          <span class="text-xs text-gray-500 dark:text-gray-400">{{ outcomes[slot.outcome] || (!slot.valid ? '条件不全，跳过' : slot.remaining ? `剩余 ${slot.remaining} / ${slot.limit}` : '已售罄') }}</span>
+          <span class="text-xs text-gray-600 dark:text-gray-400">{{ outcomes[slot.outcome] || (!slot.valid ? '条件不全，跳过' : slot.remaining ? `剩余 ${slot.remaining} / ${slot.limit}` : '已售罄') }}</span>
         </button>
       </div>
       <p v-else-if="!data.notice" class="py-3 text-center text-sm text-gray-500">

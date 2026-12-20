@@ -900,7 +900,7 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
           <div class="text-base text-gray-700 font-medium dark:text-gray-200">
             暂无好友数据
           </div>
-          <p class="mt-2 text-sm text-gray-400">
+          <p class="mt-2 text-sm text-gray-600 dark:text-gray-300">
             可以先刷新好友列表，或等待最近访客为 QQ 账号补充新的 GID。
           </p>
         </div>

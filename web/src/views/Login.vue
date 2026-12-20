@@ -17,6 +17,12 @@ const route = useRoute()
 const gameVersion = ref('')
 const loginLinks = computed(() => appStore.loginPageConfig)
 const showUpdateLog = ref(false)
+const updateLogTrigger = ref<HTMLButtonElement>()
+
+watch(showUpdateLog, (visible) => {
+  if (!visible)
+    updateLogTrigger.value?.focus()
+}, { flush: 'post' })
 const logoLoadFailed = ref(false)
 
 const username = ref('')
@@ -150,67 +156,91 @@ async function fetchGameVersion() {
 
 <template>
   <div class="login-container">
-    <div class="bg-decoration" aria-hidden="true">
-      <div class="sky-gradient" />
-      <div class="ground-pattern" />
-      <div class="sun-decoration" />
-      <div class="plant-decoration plant-left" />
-      <div class="plant-decoration plant-right" />
-    </div>
-
-    <main class="login-card">
-      <div class="logo-area">
-        <div class="logo-icon">
-          <img
-            v-if="loginLinks.logoUrl && !logoLoadFailed"
-            :src="loginLinks.logoUrl"
-            :alt="`${loginLinks.title || 'QQ农场智能助手'}图标`"
-            class="logo-image"
-            @error="logoLoadFailed = true"
-          >
-          <div v-else class="i-carbon-home text-3xl" />
-        </div>
-        <h1 class="logo-title">
-          {{ loginLinks.title || 'QQ农场智能助手' }}
-        </h1>
-        <p class="logo-subtitle">
-          {{ loginLinks.loginSubtitle || '欢迎回来，开启智慧农耕之旅' }}
-        </p>
-      </div>
-
-      <form class="form-area" @submit.prevent="handleSubmit">
-        <div class="form-group">
-          <label class="form-label">
-            <span class="label-icon i-carbon-user" />
-            用户名
-          </label>
-          <BaseInput
-            id="username"
-            v-model="username"
-            type="text"
-            placeholder="请输入用户名（3-32位字母数字下划线）"
-            required
-          />
-          <p v-if="username && !usernameValid.valid" class="form-hint error">
-            {{ usernameValid.message }}
-          </p>
+    <main class="login-card" :inert="showUpdateLog">
+      <header class="farm-cover">
+        <div class="brand">
+          <div class="brand-icon">
+            <img
+              v-if="loginLinks.logoUrl && !logoLoadFailed"
+              :src="loginLinks.logoUrl"
+              alt=""
+              class="logo-image"
+              @error="logoLoadFailed = true"
+            >
+            <span v-else class="i-carbon-sprout" aria-hidden="true" />
+          </div>
+          <div class="brand-copy">
+            <h1>{{ loginLinks.title || 'QQ农场智能助手' }}</h1>
+            <p>{{ loginLinks.loginSubtitle || '欢迎回来，开启智慧农耕之旅' }}</p>
+          </div>
         </div>
 
-        <div class="form-group">
-          <label class="form-label">
-            <span class="label-icon i-carbon-password" />
-            密码
-          </label>
-          <BaseInput
-            id="password"
-            v-model="password"
-            type="password"
-            placeholder="请输入密码"
-            required
-          />
-          <div v-if="error" class="message error-message">
-            <span class="message-icon i-carbon-warning" />
-            <div class="message-content">
+        <svg class="landscape" viewBox="0 0 440 214" aria-hidden="true" focusable="false">
+          <circle class="sun" cx="359" cy="47" r="28" />
+          <g class="clouds">
+            <path d="M53 77a13 13 0 0 1 14-12 20 20 0 0 1 38 3 10 10 0 0 1 14 9Z" />
+            <path d="M252 40a10 10 0 0 1 12-9 15 15 0 0 1 29 1 9 9 0 0 1 12 8Z" />
+          </g>
+          <path class="ridge" d="M0 109Q80 67 168 107T320 98Q403 60 440 71V214H0Z" />
+          <path class="meadow" d="M0 105Q130 161 243 114T440 93V214H0Z" />
+          <path class="orchard" d="M0 131Q132 96 287 138T440 121V214H0Z" />
+          <path class="wheat" d="M440 128Q345 119 267 149T132 214H440Z" />
+          <path class="furrows" fill="none" stroke-width="5" d="M417 128Q312 143 187 214M441 135Q352 153 253 214M441 153Q389 173 325 214M441 177Q419 188 387 214" />
+          <g class="poplars">
+            <path d="M62 131Q72 61 83 127ZM78 128Q93 35 108 124ZM291 133Q304 42 316 129ZM308 129Q318 67 328 128Z" />
+            <path d="M352 127Q362 68 373 125ZM363 126Q381 34 394 125Z" />
+          </g>
+          <g stroke-linecap="round" stroke-linejoin="round">
+            <path fill="#fdf0d4" d="M145 130V96L175 72 203 97V130Z" />
+            <path fill="#edc18a" d="M203 97H263V131H203Z" />
+            <path fill="#b4553f" d="M173 72H242L271 98H202Z" />
+            <path fill="#d37553" d="M136 100L173 66H240L245 72H176L145 100Z" />
+            <path fill="#435665" d="M162 130V108h22v22ZM169 88h10v10h-10ZM216 108h12v12h-12ZM239 108h12v12h-12Z" />
+            <path fill="none" stroke="#fff6dc" stroke-width="2" d="M173 110v19M222 109v10M245 109v10" />
+            <path class="fence" stroke-width="3" d="M24 127l108-9M24 133l108-9M34 121v16M63 117v18M92 115v18M121 113v16" />
+          </g>
+          <path class="path" d="M163 130C75 145 179 157 148 170Q126 183 23 214H137C301 141 54 156 183 130Z" />
+          <path class="field" d="M0 156Q89 172 154 214H0ZM222 214Q328 170 440 193V214Z" />
+          <g class="sprigs" fill="none" stroke-width="3" stroke-linecap="round">
+            <path d="M25 189l5 8 5-13M50 197l5 8 6-13M72 184l4 6 4-8M386 200l5 7 5-10M412 201l6 8 4-9" />
+          </g>
+        </svg>
+      </header>
+
+      <section class="access" aria-labelledby="login-heading">
+        <h2 id="login-heading">
+          登录面板
+        </h2>
+        <form class="form-area" novalidate @submit.prevent="handleSubmit">
+          <div class="form-group">
+            <label class="form-label" for="username">用户名</label>
+            <BaseInput
+              id="username"
+              v-model="username"
+              type="text"
+              autocomplete="username"
+              placeholder="请输入用户名"
+              :aria-describedby="username && !usernameValid.valid ? 'username-hint' : undefined"
+              required
+            />
+            <p v-if="username && !usernameValid.valid" id="username-hint" class="form-hint" role="status">
+              {{ usernameValid.message }}
+            </p>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="password">密码</label>
+            <BaseInput
+              id="password"
+              v-model="password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="请输入密码"
+              required
+            />
+          </div>
+          <div v-if="error" class="message error-message" role="alert">
+            <span class="i-carbon-warning" aria-hidden="true" />
+            <div>
               {{ error }}
               <span v-if="lockoutRemaining > 0" class="lockout-timer">
                 ({{ lockoutRemaining }} 分钟后解锁)
@@ -220,46 +250,46 @@ async function fetchGameVersion() {
               </span>
             </div>
           </div>
-          <div v-if="success" class="message success-message">
-            <span class="message-icon i-carbon-checkmark-filled" />
+          <div v-if="success" class="message success-message" role="status">
+            <span class="i-carbon-checkmark-filled" aria-hidden="true" />
             {{ success }}
           </div>
-        </div>
-
-        <BaseButton
-          type="submit"
-          variant="primary"
-          block
-          :loading="loading"
-          class="submit-btn"
-        >
-          <span v-if="!loading">登录</span>
-        </BaseButton>
-      </form>
-
-      <div class="card-footer">
-        <div class="footer-info">
+          <BaseButton
+            type="submit"
+            variant="primary"
+            block
+            :loading="loading"
+            class="submit-btn"
+          >
+            {{ loading ? '登录中' : '登录' }}
+          </BaseButton>
+        </form>
+        <footer class="card-footer">
           <a
             v-if="loginLinks.qqGroupUrl"
             :href="loginLinks.qqGroupUrl"
             target="_blank"
             rel="noopener noreferrer"
-            class="footer-link qq-group-link"
+            class="footer-link"
           >
+            <span class="i-carbon-group" aria-hidden="true" />
             加入QQ群
           </a>
           <button
+            ref="updateLogTrigger"
             type="button"
-            class="footer-link update-log-link"
+            class="footer-link"
+            aria-haspopup="dialog"
             @click="showUpdateLog = true"
           >
+            <span class="i-carbon-document" aria-hidden="true" />
             更新日志
           </button>
-        </div>
-        <div v-if="gameVersion" class="game-version">
-          当前游戏版本：{{ gameVersion }}
-        </div>
-      </div>
+          <div v-if="gameVersion" class="game-version">
+            当前游戏版本：{{ gameVersion }}
+          </div>
+        </footer>
+      </section>
     </main>
 
     <UpdateLogModal :show="showUpdateLog" @close="showUpdateLog = false" />
@@ -269,452 +299,319 @@ async function fetchGameVersion() {
 <style scoped>
 .login-container {
   min-height: 100vh;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: linear-gradient(180deg, #cfe8f9 0%, #edf7f9 48%, #fef9e8 55%, #eff8df 100%);
-  font-family:
-    'Noto Sans SC',
-    -apple-system,
-    BlinkMacSystemFont,
-    'Segoe UI',
-    sans-serif;
-  position: relative;
-  overflow: hidden;
-  padding: 24px;
-}
-
-.bg-decoration {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  overflow: hidden;
-}
-
-.sky-gradient {
-  position: absolute;
-  top: 0;
-  right: 0;
-  left: 0;
-  height: 56%;
-  background: linear-gradient(180deg, rgba(187, 222, 251, 0.42) 0%, rgba(255, 249, 230, 0.55) 100%);
-}
-
-.ground-pattern {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  height: 45%;
-  opacity: 0.58;
-  background:
-    repeating-linear-gradient(
-      90deg,
-      rgba(129, 199, 132, 0.04) 0,
-      rgba(129, 199, 132, 0.04) 40px,
-      rgba(255, 255, 255, 0.12) 40px,
-      rgba(255, 255, 255, 0.12) 80px
-    ),
-    linear-gradient(180deg, #f1f8e9 0%, #dcedc8 100%);
-}
-
-.sun-decoration {
-  position: absolute;
-  top: 8%;
-  right: 12%;
-  width: 78px;
-  height: 78px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgba(255, 224, 130, 0.75) 0%, rgba(255, 213, 79, 0.44) 52%, transparent 72%);
-  filter: blur(1px);
-}
-
-.plant-decoration {
-  position: absolute;
-  bottom: 6%;
-  width: 72px;
-  height: 120px;
-  opacity: 0.18;
-}
-
-.plant-decoration::before,
-.plant-decoration::after {
-  content: '';
-  position: absolute;
-  border-radius: 999px 999px 999px 0;
-  background: #81c784;
-  transform-origin: bottom center;
-}
-
-.plant-decoration::before {
-  left: 28px;
-  bottom: 42px;
-  width: 28px;
-  height: 48px;
-  transform: rotate(34deg);
-}
-
-.plant-decoration::after {
-  left: 12px;
-  bottom: 46px;
-  width: 30px;
-  height: 44px;
-  transform: rotate(-36deg);
-}
-
-.plant-decoration {
-  background: linear-gradient(86deg, transparent 45%, #81c784 47%, #81c784 53%, transparent 55%) bottom center / 30px
-    76px no-repeat;
-}
-
-.plant-left {
-  left: 9%;
-}
-
-.plant-right {
-  right: 9%;
-  transform: scaleX(-1);
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  padding: clamp(0.75rem, 3vw, 2rem);
+  background: radial-gradient(ellipse at 15% 10%, var(--panel-glow), transparent 50%), var(--app-bg);
 }
 
 .login-card {
-  width: 100%;
-  max-width: 420px;
-  min-height: 620px;
-  padding: 46px 36px 34px;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid rgba(102, 187, 106, 0.22);
-  border-radius: 18px;
-  box-shadow:
-    0 18px 56px rgba(46, 125, 50, 0.12),
-    0 8px 28px rgba(15, 23, 42, 0.08);
-  position: relative;
-  z-index: 10;
-  backdrop-filter: blur(18px);
+  width: min(100%, 56rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  color: var(--theme-text);
+  background: var(--surface-1);
+  border: 1px solid var(--surface-border);
+  border-radius: 1.6rem;
+  box-shadow: var(--surface-shadow);
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
-.logo-area {
+.farm-cover {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 0;
-  text-align: center;
-  margin-bottom: 34px;
+  justify-content: space-between;
+  gap: 0.5rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--theme-primary) 12%, var(--surface-1)), var(--surface-1));
 }
 
-.logo-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 74px;
-  height: 74px;
-  flex: 0 0 auto;
-  background: #e8f5e9;
-  border: 3px solid #66bb6a;
-  border-radius: 50%;
-  color: #43a047;
-  margin-bottom: 24px;
-  box-shadow: 0 6px 18px rgba(102, 187, 106, 0.16);
+.brand {
+  display: flex;
+  flex-direction: column;
+  gap: 1.4rem;
+  align-items: flex-start;
+  padding: 3rem 2.75rem 0;
 }
 
-.logo-title {
-  color: #2e7d32;
-  font-size: 1.82rem;
-  font-weight: 700;
-  line-height: 1.2;
-  margin: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-
-.logo-subtitle {
-  color: #757575;
-  font-size: 0.9rem;
-  margin: 10px 0 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
+.brand-icon {
+  flex: none;
+  width: 3.6rem;
+  height: 3.6rem;
+  display: grid;
+  place-items: center;
+  background: var(--theme-gradient);
+  color: var(--theme-on-gradient);
+  font-size: 1.9rem;
+  border-radius: 1.15rem;
+  box-shadow: var(--surface-shadow-soft);
+  overflow: hidden;
 }
 
 .logo-image {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: 50%;
 }
 
-.form-area {
+.brand-copy {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.brand h1 {
+  font-size: clamp(1.5rem, 3vw, 1.85rem);
+  font-weight: 750;
+  line-height: 1.35;
+  margin: 0;
+}
+
+.brand p {
+  color: var(--muted-text);
+  line-height: 1.6;
+  margin: 0.5rem 0 0;
+  font-size: 0.95rem;
+}
+
+.landscape {
+  display: block;
+  width: 100%;
+  margin-top: auto;
+}
+.sun {
+  fill: #ffcc75;
+}
+.clouds {
+  fill: var(--surface-1);
+}
+.ridge {
+  fill: #b5d8cb;
+}
+.meadow {
+  fill: #83bd9c;
+}
+.orchard {
+  fill: #47997a;
+}
+.wheat {
+  fill: #f7cd83;
+}
+.furrows {
+  stroke: #db995e;
+}
+.poplars {
+  fill: #256f5f;
+}
+.path {
+  fill: #f9e4b4;
+}
+.fence {
+  stroke: #f7ecce;
+}
+.field {
+  fill: #245c52;
+}
+.sprigs {
+  stroke: #8cc38d;
+}
+
+.dark .landscape {
+  filter: brightness(0.82) saturate(0.87);
+}
+.dark .sun {
+  fill: #fff3ce;
+}
+.dark .ridge {
+  fill: #507d83;
+}
+.dark .meadow {
+  fill: #448376;
+}
+.dark .orchard {
+  fill: #296357;
+}
+.dark .poplars {
+  fill: #173e3e;
+}
+.dark .field {
+  fill: #143e41;
+}
+
+.access {
+  min-width: 0;
+  padding: clamp(2rem, 4vw, 3.25rem);
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  justify-content: center;
 }
 
-.login-card :deep(.base-input) {
-  min-height: 42px;
-  border-color: #d7dce2;
-  border-radius: 8px;
-  background: #fafafa;
-  padding: 10px 12px;
-  font-size: 0.94rem;
+.access h2 {
+  margin: 0 0 1.65rem;
+  font-size: 1.4rem;
+  font-weight: 700;
 }
 
-.login-card :deep(.base-input:focus) {
-  border-color: #66bb6a;
-  background: #ffffff;
-  box-shadow: 0 0 0 3px rgba(102, 187, 106, 0.16);
-}
-
+.form-area,
 .form-group {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 1.15rem;
+}
+
+.form-group {
+  gap: 0.45rem;
 }
 
 .form-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.875rem;
-  font-weight: 700;
-  color: #558b2f;
+  align-self: flex-start;
+  font-size: 0.9rem;
+  font-weight: 600;
 }
 
-.label-icon {
-  color: #7cb342;
+.access :deep(.base-input) {
+  min-height: 3rem;
   font-size: 1rem;
+  border-radius: 0.75rem;
+  color: var(--theme-text);
+  border-color: var(--surface-border-strong);
+}
+
+.access :deep(input:focus) {
+  border-color: var(--theme-primary);
 }
 
 .form-hint {
-  font-size: 0.75rem;
-  color: #64748b;
-  margin-top: 4px;
-}
-
-.form-hint.error {
-  color: #ef5350;
-}
-
-.lockout-timer {
-  display: block;
-  font-size: 0.75rem;
-  opacity: 0.8;
-  margin-top: 2px;
+  margin: 0;
+  font-size: 0.83rem;
+  color: #b91c1c;
 }
 
 .message {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border-radius: 0.65rem;
+  line-height: 1.5;
   font-size: 0.875rem;
-  line-height: 1.45;
 }
 
-.message-icon {
-  flex: 0 0 auto;
-  font-size: 1rem;
-  margin-top: 1px;
+.message > span {
+  flex: none;
+  margin-top: 0.15rem;
 }
-
+.lockout-timer {
+  display: block;
+}
 .error-message {
-  background: #fef2f2;
-  color: #c62828;
-  border: 1px solid #fecaca;
+  background: #fee2e2;
+  color: #991b1b;
 }
-
 .success-message {
-  background: #f0fdf4;
+  background: #dcfce7;
   color: #166534;
-  border: 1px solid #bbf7d0;
+}
+.dark .form-hint {
+  color: #fca5a5;
+}
+.dark .error-message {
+  background: #472632;
+  color: #fecaca;
+}
+.dark .success-message {
+  background: #153d32;
+  color: #bbf7d0;
 }
 
 .submit-btn {
-  margin-top: 6px;
-  height: 52px;
+  min-height: 3rem;
   font-size: 1rem;
-  font-weight: 700;
-  border-radius: 10px;
-  box-shadow: 0 8px 18px rgba(76, 175, 80, 0.32);
-  transition: all 0.25s ease;
-}
-
-.submit-btn:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 24px rgba(76, 175, 80, 0.38);
-}
-
-.submit-btn:active {
-  transform: translateY(0);
-}
-
-.switch-area {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-top: 22px;
-  text-align: center;
-}
-
-.switch-area.single-action {
-  grid-template-columns: 1fr;
-}
-
-.switch-btn {
-  background: #ffffff;
-  border: 1px solid #e0e0e0;
-  color: #757575;
-  font-size: 0.875rem;
-  font-weight: 600;
-  cursor: pointer;
-  padding: 12px 16px;
-  border-radius: 10px;
-  transition: all 0.2s ease;
-}
-
-.switch-btn:hover {
-  background: #f0fdf4;
-  border-color: #86efac;
-  color: #15803d;
-}
-
-.login-quick-actions {
-  display: contents;
-}
-
-.quick-action-btn {
-  background: #ffffff;
-  border: 1px solid #e0e0e0;
-  border-radius: 10px;
-  color: #757575;
-  cursor: pointer;
-  font-size: 0.875rem;
-  font-weight: 600;
-  padding: 12px 14px;
-  transition: all 0.2s ease;
-}
-
-.quick-action-btn:hover {
-  background: #f0fdf4;
-  color: #166534;
+  font-weight: 650;
+  border-radius: 0.75rem;
+  margin-top: 0.3rem;
 }
 
 .card-footer {
-  text-align: center;
-  margin-top: 28px;
-  color: #94a3b8;
-  font-size: 0.8rem;
-}
-
-.footer-info {
   display: flex;
+  gap: 0 1rem;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  font-size: 0.75rem;
-  color: #94a3b8;
+  flex-wrap: wrap;
+  margin-top: 1.65rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--surface-border);
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--muted-text);
 }
 
 .footer-link {
-  border-radius: 6px;
-  padding: 5px 10px;
-  font-weight: 700;
-  text-decoration: none;
-  transition: all 0.2s ease;
-  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2.75rem;
+  border-radius: 0.35rem;
+  color: var(--theme-primary);
+  font-weight: 550;
 }
 
 .footer-link:hover {
-  text-decoration: none;
+  text-decoration: underline;
 }
-
-.purchase-link {
-  color: #166534;
-  background: #dcfce7;
-  border: 1px solid #bbf7d0;
-}
-
-.purchase-link:hover {
-  background: #bbf7d0;
-}
-
-.qq-group-link {
-  color: #075985;
-  background: #e0f2fe;
-  border: 1px solid #bae6fd;
-}
-
-.qq-group-link:hover {
-  background: #bae6fd;
-}
-
-.update-log-link {
-  color: #854d0e;
-  background: #fef9c3;
-  border: 1px solid #fde047;
-  font-size: inherit;
-}
-
-.update-log-link:hover {
-  color: #713f12;
-  background: #fef08a;
-}
-
 .game-version {
-  margin-top: 8px;
-  font-size: 0.7rem;
-  color: #94a3b8;
-  text-align: center;
+  font-size: 0.78rem;
 }
 
-.claim-card-btn {
-  width: 100%;
-  padding: 9px 14px;
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
-  border-radius: 8px;
-  color: #15803d;
-  font-size: 0.875rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-}
-
-.claim-card-btn:hover {
-  border-color: #86efac;
-  background: #dcfce7;
-}
-
-.claim-card-btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-@media (max-width: 480px) {
-  .login-container {
-    align-items: flex-start;
-    padding: 16px;
-  }
-
+@media (max-width: 760px) {
   .login-card {
-    padding: 24px;
-    border-radius: 14px;
+    max-width: 27rem;
+    grid-template-columns: minmax(0, 1fr);
+    border-radius: 1.25rem;
   }
 
-  .logo-icon {
-    width: 46px;
-    height: 46px;
+  .farm-cover {
+    gap: 0;
+  }
+  .brand {
+    flex-direction: row;
+    align-items: center;
+    padding: 1.35rem 1.25rem 0;
+    gap: 0.85rem;
   }
 
-  .logo-title {
-    font-size: 1.25rem;
+  .brand-icon {
+    width: 2.75rem;
+    height: 2.75rem;
+    font-size: 1.45rem;
+    border-radius: 0.9rem;
   }
+  .brand h1 {
+    font-size: 1.22rem;
+  }
+  .brand p {
+    font-size: 0.8rem;
+    margin-top: 0.15rem;
+  }
+  .access {
+    padding: 1.3rem clamp(1rem, 5vw, 1.75rem) 0.85rem;
+  }
+  .access h2 {
+    font-size: 1.1rem;
+    margin-bottom: 1.05rem;
+  }
+  .form-area {
+    gap: 0.9rem;
+  }
+  .card-footer {
+    margin-top: 1.2rem;
+  }
+}
 
-  .plant-decoration {
+@media (max-width: 760px) and (max-height: 655px) {
+  .landscape {
     display: none;
+  }
+  .farm-cover {
+    padding-bottom: 1.25rem;
   }
 }
 </style>

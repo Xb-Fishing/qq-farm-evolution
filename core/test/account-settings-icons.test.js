@@ -104,3 +104,62 @@ test('owner account toggle renders Carbon icons and ignores a legacy expiration 
   assert.equal(loginToken, 'i-carbon-login');
   assert.equal(stopToken, 'i-carbon-stop-filled');
 });
+
+function mountInput(t, props) {
+  const file = path.join(WEB, 'src/components/ui/BaseInput.vue');
+  const Input = compileSfcModule(file, spec => spec === 'vue' ? vue : undefined);
+  const root = makeNode('root');
+  t.after(() => render(null, root));
+  const update = patch => render(vue.h(Input, { ...props, ...patch }), root);
+  const input = () => findAll(root, node => node.tag === 'input')[0];
+  const action = () => buttonsOf(root)[0];
+  update({});
+  return { root, input, action, update };
+}
+
+test('login field identity and password visibility stay on the same input', async (t) => {
+  const edits = [];
+  const { root, input, action, update } = mountInput(t, {
+    id: 'field-example', label: '当前密码', type: 'password', autocomplete: 'current-password',
+    modelValue: '', required: true, 'onUpdate:modelValue': value => edits.push(value),
+  });
+  assert.equal(input().props.id, 'field-example');
+  assert.equal(findAll(root, node => node.tag === 'label')[0].props.for, input().props.id);
+  assert.equal(input().props.required, true);
+  assert.equal(input().props.autocomplete, 'current-password');
+  assert.equal(input().props.type, 'password');
+  assert.equal(action().props.type, 'button');
+  assert.equal(action().props['aria-controls'], input().props.id);
+  assert.equal(action().props['aria-label'], '显示当前密码');
+  action().props.onClick();
+  await vue.nextTick();
+  assert.equal(input().props.type, 'text');
+  assert.equal(action().props['aria-label'], '隐藏当前密码');
+  update({ disabled: true });
+  await vue.nextTick();
+  assert.equal(action().props.disabled, true);
+  assert.equal(input().props.type, 'password');
+  update({ disabled: false });
+  assert.equal(input().props.type, 'password');
+  assert.deepEqual(edits, []);
+});
+
+test('clear action is named, follows disabled state and clears once without submitting', async (t) => {
+  const events = [];
+  const { input, action, update } = mountInput(t, {
+    clearable: true, ariaLabel: '搜索日志', modelValue: '田地', disabled: true,
+    onClear: () => events.push('clear'), 'onUpdate:modelValue': value => events.push(value),
+  });
+  assert.ok(input().props.id);
+  assert.equal(input().props['aria-label'], '搜索日志');
+  assert.equal(action().props.type, 'button');
+  assert.equal(action().props['aria-label'], '清空搜索日志');
+  assert.equal(action().props['aria-controls'], input().props.id);
+  assert.equal(action().props.disabled, true);
+  update({ disabled: false });
+  action().props.onClick();
+  await vue.nextTick();
+  assert.deepEqual(events, ['', 'clear']);
+  update({ disabled: false, modelValue: '' });
+  assert.equal(action(), undefined);
+});

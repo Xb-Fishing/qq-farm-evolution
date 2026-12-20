@@ -5,9 +5,17 @@ function escapeAttribute(value: string) {
 }
 
 export function renderUpdateLog(source: string): string {
-  const heading = /^##\s+详细记录\s*$/m.exec(source)
-  const details = (heading ? source.slice(heading.index) : source).trim()
-  if (!details)
+  // New releases are prepended above the older “详细记录” section.
+  const entries = marked.lexer(source.trim(), { gfm: true }).filter((token, index) => {
+    if (token.type === 'heading')
+      return !(index === 0 && token.text === '🌱 农场成长记录') && token.text !== '更新流水图'
+    if (token.type === 'code')
+      return token.lang?.toLowerCase() !== 'mermaid'
+    if (token.type === 'paragraph')
+      return token.text !== '[← 返回项目首页](../README.md)' && !token.text.startsWith('这里记录 QQ Farm Bot 已完成的重要功能')
+    return true
+  })
+  if (!entries.some(token => token.type !== 'space'))
     return '<p>暂无更新日志。</p>'
   const renderer = new Renderer()
   renderer.html = () => ''
@@ -23,5 +31,5 @@ export function renderUpdateLog(source: string): string {
     const caption = title ? ` title="${escapeAttribute(title)}"` : ''
     return `<a href="${escapeAttribute(target)}"${caption} target="_blank" rel="noopener noreferrer">${text}</a>`
   }
-  return marked.parse(details, { renderer, gfm: true, breaks: false, async: false })
+  return marked.parser(entries, { renderer, gfm: true, breaks: false })
 }

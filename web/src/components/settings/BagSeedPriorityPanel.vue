@@ -81,7 +81,7 @@ const emit = defineEmits<{
             <div class="font-medium">
               {{ seed.name }}
               <span v-if="seed.plantSize === 0" class="ml-1 text-xs text-amber-700 dark:text-amber-300">占地待确认</span>
-              <span v-if="seed.plantSize === 2" class="ml-1 text-xs text-emerald-600 dark:text-emerald-400">2×2</span>
+              <span v-if="seed.plantSize === 2" class="ml-1 text-xs text-emerald-800 dark:text-emerald-300">2×2</span>
             </div>
             <div class="auto-caption">
               数量: {{ seed.count }}<span v-if="seed.requiredLevel > 0"> · 土地等级: {{ seed.requiredLevel }}</span>
@@ -115,7 +115,7 @@ const emit = defineEmits<{
               <div class="font-medium">
                 {{ seed.name }}
                 <span v-if="seed.plantSize === 0" class="ml-1 text-xs text-amber-700 dark:text-amber-300">占地待确认</span>
-                <span v-if="seed.plantSize === 2" class="ml-1 text-xs text-emerald-600 dark:text-emerald-400">2×2</span>
+                <span v-if="seed.plantSize === 2" class="ml-1 text-xs text-emerald-800 dark:text-emerald-300">2×2</span>
               </div>
               <div class="auto-caption">
                 数量: {{ seed.count }}<span v-if="seed.requiredLevel > 0"> · 土地等级: {{ seed.requiredLevel }}</span>

@@ -93,7 +93,7 @@ function formatTaskProgress(task: any) {
           <div class="text-sm text-gray-600 font-medium dark:text-gray-300">
             未登录账号
           </div>
-          <div class="mt-1 text-xs text-gray-400">
+          <div class="mt-1 text-xs text-gray-600 dark:text-gray-300">
             请先添加农场账号
           </div>
         </div>
@@ -108,7 +108,7 @@ function formatTaskProgress(task: any) {
           class="flex items-center justify-between text-sm"
         >
           <span class="text-gray-600 dark:text-gray-400">{{ task.desc || task.name }}</span>
-          <span class="text-xs text-gray-500">{{ formatTaskProgress(task) }}</span>
+          <span class="text-xs text-gray-600 dark:text-gray-300">{{ formatTaskProgress(task) }}</span>
         </div>
       </div>
       <div
@@ -120,12 +120,12 @@ function formatTaskProgress(task: any) {
           <div class="text-sm text-gray-600 font-medium dark:text-gray-300">
             账号未登录
           </div>
-          <div class="mt-1 text-xs text-gray-400">
+          <div class="mt-1 text-xs text-gray-600 dark:text-gray-300">
             请先运行账号或检查网络连接
           </div>
         </div>
       </div>
-      <div v-else class="text-center text-sm text-gray-400">
+      <div v-else class="text-center text-sm text-gray-600 dark:text-gray-300">
         暂无任务详情
       </div>
     </div>

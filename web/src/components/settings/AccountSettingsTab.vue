@@ -155,7 +155,7 @@ function accountAvatar(acc: any) {
                 >
                   {{ getPlatformLabel(acc.platform) }}
                 </span>
-                <span class="truncate text-xs text-gray-500 sm:text-sm">
+                <span class="truncate text-xs text-gray-600 sm:text-sm dark:text-gray-300">
                   {{ acc.uin || '未绑定' }}
                 </span>
               </span>
@@ -170,7 +170,7 @@ function accountAvatar(acc: any) {
               variant="secondary"
               size="sm"
               class="min-h-[44px] whitespace-nowrap border rounded-full shadow-sm"
-              :class="[canStopAccount(acc) ? 'sm:w-20 border-red-200 bg-red-50 text-red-600 hover:bg-red-100 focus:ring-red-500 active:border-red-300 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/30 dark:focus:ring-red-500 dark:active:border-red-700' : 'sm:w-28 border-green-200 bg-green-50 text-green-600 hover:bg-green-100 focus:ring-green-500 active:border-green-300 dark:border-green-800 dark:bg-green-900/20 dark:text-green-400 dark:hover:bg-green-900/30 dark:focus:ring-green-500 dark:active:border-green-700']"
+              :class="[canStopAccount(acc) ? 'sm:w-20 border-red-200 bg-red-50 text-red-700 hover:bg-red-100 focus:ring-red-500 active:border-red-300 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30 dark:focus:ring-red-500 dark:active:border-red-700' : 'sm:w-28 border-green-200 bg-green-50 text-green-800 hover:bg-green-100 focus:ring-green-500 active:border-green-300 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300 dark:hover:bg-green-900/30 dark:focus:ring-green-500 dark:active:border-green-700']"
               @click.stop="emit('toggle', acc)"
             >
               <div :class="canStopAccount(acc) ? 'i-carbon-stop-filled' : 'i-carbon-login'" class="mr-1" />

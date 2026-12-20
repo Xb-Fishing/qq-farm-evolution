@@ -888,6 +888,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
               <BaseInput
                 v-model="filter.keyword"
                 placeholder="搜索日志"
+                aria-label="搜索日志"
                 class="min-w-0"
                 clearable
                 @keyup.enter="onLogSearchTrigger"

@@ -93,3 +93,34 @@ test('记录渲染保留安全链接并拒绝原始HTML、脚本链接和自动�
   assert.match(html, /href="\.\.\/README.md"/);
   assert.match(html, /rel="noopener noreferrer"/);
 });
+
+test('the first release in this build is visible before the historical details', () => {
+  const sourceText = fs.readFileSync(docFile, 'utf8');
+  const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+  const h = mount(sourceText);
+  try {
+    const rendered = h.html();
+    const releases = text => [...text.matchAll(/\bv\d+\.\d+\.\d+\b/g)].map(m => m[0]);
+    const expected = releases(sourceText.split('\n').filter(line => /^## v\d+\./.test(line)).join('\n'));
+    const actual = releases(rendered.split('<h2>详细记录')[0].split('\n').filter(line => /^<h2>v\d+\./.test(line)).join('\n'));
+    assert.equal(actual[0], `v${version}`);
+    assert.deepEqual(actual, expected);
+    assert.ok(rendered.indexOf('详细记录') > rendered.indexOf(actual[0]));
+    assert.doesNotMatch(rendered, /返回项目首页|更新流水图|flowchart TB/);
+  } finally {
+    h.unmount();
+  }
+});
+
+test('the release list keeps dates, links and ordinary code on either side of the diagram', () => {
+  const lines = [
+    '# 🌱 农场成长记录', '', '## v9.0.0 · 新记录', '', '见[说明](../guide.md)。',
+    '', '## 2026-01-01 · 日志', '', '- 一次改动',
+    '', '## 更新流水图', '', '~~~mermaid', 'flowchart TB', '~~~',
+    '', '## 详细记录', '', '### 旧记录', '', '~~~text', '普通代码', '~~~',
+  ];
+  const html = utility.renderUpdateLog(lines.join('\r\n'));
+  assert.match(html, /新记录[\s\S]*href="\.\.\/guide\.md"[\s\S]*一次改动[\s\S]*旧记录[\s\S]*普通代码/);
+  assert.doesNotMatch(html, /flowchart TB|更新流水图/);
+  assert.match(utility.renderUpdateLog('  \n '), /暂无更新日志/);
+});

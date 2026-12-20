@@ -31,18 +31,21 @@ const form = defineModel<PasswordForm>('form', { required: true })
         <BaseInput
           v-model="form.old"
           label="当前密码"
+          autocomplete="current-password"
           type="password"
           placeholder="当前用户密码"
         />
         <BaseInput
           v-model="form.new"
           label="新密码"
+          autocomplete="new-password"
           type="password"
           placeholder="至少 4 位"
         />
         <BaseInput
           v-model="form.confirm"
           label="确认新密码"
+          autocomplete="new-password"
           type="password"
           placeholder="再次输入新密码"
         />

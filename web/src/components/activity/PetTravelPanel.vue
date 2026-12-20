@@ -954,7 +954,7 @@ defineExpose({ refresh, busy })
         <button
           v-for="item in tabs" :key="item.key" type="button" :aria-pressed="tab === item.key" :disabled="busy"
           class="flex items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium sm:text-sm"
-          :class="tab === item.key ? 'bg-white text-emerald-800 shadow-sm dark:bg-slate-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-300'"
+          :class="tab === item.key ? 'bg-white text-emerald-800 shadow-sm dark:bg-slate-700 dark:text-emerald-300' : 'text-slate-700 dark:text-slate-300'"
           @click="showTab(item.key)"
         >
           <span class="hidden sm:inline-block" :class="item.icon" />

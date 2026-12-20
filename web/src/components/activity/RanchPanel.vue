@@ -1039,7 +1039,7 @@ defineExpose({ refresh })
             <div>在养闪耀<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.incomplete ? (shineStock.raised.length ? '≥' + shineStock.raised.length : '—') : shineStock.raised.length }}</strong></div>
             <div>窝舍空位<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.incomplete || !shineStock.coops.length ? '—' : shineStock.room }}</strong></div>
           </div>
-          <div class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 rounded-xl bg-white/70 px-2 py-2 text-xs font-medium tabular-nums dark:bg-black/15" aria-label="闪耀装扮概览">
+          <div class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 rounded-xl bg-white/70 px-2 py-2 text-xs font-medium tabular-nums dark:bg-black/15" role="group" aria-label="闪耀装扮概览">
             <span class="inline-flex items-center gap-1 text-teal-800 dark:text-teal-200">
               <span class="i-carbon-star-filled" aria-hidden="true" />展示中 {{ displayedShineCount(shine.display?.used, true) }}
             </span>
