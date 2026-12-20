@@ -289,6 +289,8 @@ const animals = computed(() => ranch.state?.animals || [])
 const cubProgress = computed(() => ranch.state?.shop?.shopId === '5' ? ranch.state.shop.unlocks : null)
 const shine = computed(() => ranch.state?.shine)
 const displayNow = ref(0)
+const partialRetryMs = 60000
+const shineSettleMs = 2000
 let retriedDisplayFor = ''
 const quotaSpent = computed(() => shine.value?.remaining?.pine === 0 && shine.value?.remaining?.coupons === 0)
 const displayClock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
@@ -319,15 +321,15 @@ watch(() => [ranch.state, ranch.view, props.accountId] as const, ([snapshot, vie
   const deadlines: number[] = (snapshot.shine?.display?.entries || [])
     .map((row: any) => row.production?.nextAt).filter((at: number) => Number.isSafeInteger(at) && at > serverTime)
   // A single foreground retry also covers a depleted lab with an incomplete
-  // display. Use the same timer as production and skip any open confirmation.
-  if (partial && retriedDisplayFor !== id && !snapshot.shine.nextChange)
-    deadlines.push(serverTime + 60000)
+  // display. A distant lab reset must not suppress this one retry.
+  if (partial && retriedDisplayFor !== id && (!coordinated || next.remainingMs > partialRetryMs + shineSettleMs))
+    deadlines.push(serverTime + partialRetryMs)
   if (!deadlines.length)
     return
   const receivedAt = performance.now()
   const first = Math.min(...deadlines)
   let active = true
-  // A current server coordinates growth and exhibit changes together.
+  // A current server coordinates growth, exhibit production and lab resets.
   // Keep the countdown, but leave the single read to the shared timer below.
   let requested = coordinated && next.at <= first
   let timer: ReturnType<typeof setTimeout>
@@ -337,8 +339,13 @@ watch(() => [ranch.state, ranch.view, props.accountId] as const, ([snapshot, vie
       || (typeof document !== 'undefined' && document.hidden))
       return
     displayNow.value = serverTime + performance.now() - receivedAt
+    // A hidden tab or an open confirmation can defer the retry past a reset.
+    // In that case the shared read below already covers it.
+    if (coordinated && displayNow.value >= next.at - shineSettleMs)
+      requested = true
     const due = displayNow.value >= first + 1500
-    if (due && !requested && !ranch.quote && !ranch.blocked && !ranch.closingQuotes && !ranch.savingAutomation) {
+    if (due && !requested && !ranch.quote && !ranch.blocked && !ranch.closingQuotes && !ranch.savingAutomation
+      && !ranch.error && !selectedBusy.value) {
       requested = true
       if (partial)
         retriedDisplayFor = id
@@ -408,7 +415,7 @@ watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId] as const, (
   const timer = setTimeout(() => {
     due = true
     check()
-  }, next.remainingMs + 2000)
+  }, next.remainingMs + shineSettleMs)
   const stop = watch(() => [ranch.blocked, ranch.quote, ranch.savingAutomation, selectedBusy.value, ranch.closingQuotes, ranch.error], check)
   if (typeof document !== 'undefined')
     document.addEventListener?.('visibilitychange', check)
@@ -950,7 +957,7 @@ defineExpose({ refresh })
           <p class="mt-3 border-t border-teal-600/15 pt-3 text-sm leading-relaxed">{{ shineAdvice }}</p>
           <p v-if="refreshAtBoundary" class="mt-2 inline-flex items-center gap-1.5 text-xs text-teal-800 dark:text-teal-200">
             <span aria-hidden="true" class="i-carbon-time" />
-            成长、生产和展示产出到点自动刷新，确认操作时暂停
+            培育次数、动物状态和展示产出到点自动刷新，确认操作时暂停
           </p>
           <ul v-if="shineStock.raised.length" aria-label="在养闪耀动物" class="mt-2 space-y-1.5">
             <li v-for="animal in shineStock.raised" :key="animal.ranchId + '-' + animal.id" class="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-white/75 px-2.5 py-2 text-xs dark:bg-slate-900/55">

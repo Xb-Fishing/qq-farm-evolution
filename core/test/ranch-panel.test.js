@@ -2276,7 +2276,7 @@ test('展示倒计时跨点只读一次、先等报价完成，不推算到账�
   assert.equal(f.posts.length, 0);
 });
 
-test('松果及点券为零时展示成体，缺项只读且同一次浏览仅自动补读一次', async t => {
+async function checkPartialShineDisplay(t, coordinated) {
   const f = fixture();
   await h.flush();
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -2286,6 +2286,7 @@ test('松果及点券为零时展示成体，缺项只读且同一次浏览仅�
   const start = Date.UTC(2026, 11, 18, 1);
   const snapshot = () => ({ ...state(), animals: [], level: 26, serverTime: start + elapsed, shine: {
     unlocked: true, remaining: { pine: 0, pineTotal: 3, coupons: 0, resetAt: start + 35000000 },
+    nextChange: coordinated ? { at: start + 35000000, remainingMs: 35000000 - elapsed } : undefined,
     animals: ['鸭', '鹅', '兔子', '火鸡'].map((name, i) => ({ name, itemId: String(67002 + i), missing: [] })),
     gifts: '0', display: { used: 1, limit: 3, readOnly: true, effects: [], entries: [
       { name: '闪耀鸭', uid: '', slot: 1, known: true, score: 85, effect: '金券收益' },
@@ -2317,7 +2318,9 @@ test('松果及点券为零时展示成体，缺项只读且同一次浏览仅�
   await h.flush();
   assert.equal(reads, 1);
   assert.equal(f.posts.length, 0);
-});
+}
+test('松果及点券为零时展示成体，缺项只读且同一次浏览仅自动补读一次', t => checkPartialShineDisplay(t, false));
+test('已有跨日计时也会先补读一次缺项的装扮清单', t => checkPartialShineDisplay(t, true));
 
 test('牧场任务入口按解锁和完成状态定位棚或牧草机，切换页面不提交升级', async () => {
   const f = fixture();
@@ -2431,4 +2434,73 @@ test('每日上限切回跟随游戏，保留原好友和今天的占用量', as
   assert.equal(saved.body.mosquitoDailyLimit, 0);
   assert.equal(saved.body.mosquitoTarget, '73');
   assert.equal(saved.body.friendMosquito, true);
+});
+
+test('跨日补读真实次数，展示已满也不推算背包礼包或重复请求', async t => {
+  const f = fixture();
+  await h.flush();
+  t.after(() => { h.render(null, f.root); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const start = Date.UTC(2026, 11, 24, 15, 59, 30);
+  const snapshot = reset => ({ ...state(), serverTime: start + (reset ? 32000 : 0), animals: [],
+    shine: { unlocked: true, animals: [], gifts: '0',
+      remaining: { pine: reset ? 2 : 0, pineTotal: 3, coupons: reset ? 1 : 0, resetAt: start + 30000 + (reset ? 86400000 : 0) },
+      nextChange: { at: start + 30000 + (reset ? 86400000 : 0), remainingMs: reset ? 86398000 : 1000 },
+      display: { available: [], effects: [], used: 1, limit: 3, entries: [
+        { name: '闪耀鸭', uid: '', slot: 1, known: true, score: 560, production: { count: 2, nextAt: null, intervalMs: 14400000 } },
+      ] },
+    } });
+  let reads = 0;
+  f.read(async (_url, config) => {
+    assert.equal(config.params.view, 'shine');
+    reads++;
+    return { data: { ok: true, data: snapshot(true) } };
+  });
+  f.store.state = snapshot(false);
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /本轮培育次数已用完/);
+  assert.match(text(), /培育次数.*到点自动刷新/);
+  t.mock.timers.tick(2999); await h.flush();
+  assert.equal(reads, 0);
+  f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+  t.mock.timers.tick(1000); await h.flush();
+  assert.equal(reads, 0);
+  f.store.quote = null;
+  await h.flush();
+  assert.equal(reads, 1);
+  assert.match(text(), /松果次数2\/3额外点券次数1/);
+  assert.doesNotMatch(text(), /本轮培育次数已用完/);
+  assert.match(text(), /展示产出×2产出已满/);
+  assert.match(text(), /背包内的闪耀礼包×0/);
+  t.mock.timers.tick(90000); await h.flush();
+  assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
+});
+
+test('装扮补读等到跨日后才解除确认时，合并为一次读取', async t => {
+  const f = fixture();
+  await h.flush();
+  t.after(() => { h.render(null, f.root); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0, reads = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const view = { ...state(), animals: [], serverTime: 10000, shine: {
+    unlocked: true, animals: [], remaining: { pine: 0, pineTotal: 3, coupons: 0, resetAt: 80000 },
+    nextChange: { at: 80000, remainingMs: 70000 }, display: null,
+  } };
+  f.read(async () => { reads++; return { data: { ok: true, data: state() } }; });
+  f.store.state = view;
+  f.store.view = 'shine';
+  f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+  await h.flush();
+  elapsed = 75000;
+  t.mock.timers.tick(elapsed); await h.flush();
+  assert.equal(reads, 0);
+  f.store.quote = null;
+  await h.flush();
+  t.mock.timers.tick(80000); await h.flush();
+  assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
 });

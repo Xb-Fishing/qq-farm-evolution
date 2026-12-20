@@ -14,7 +14,10 @@ const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4
 function nextShineChange(data) {
   const now = data?.serverTime;
   if (!data?.shine?.unlocked || !Number.isSafeInteger(now) || now <= 0 || !Array.isArray(data.animals)) return 0;
-  let next = Infinity;
+  // The lab can reset while every exhibit is full. Only a new snapshot
+  // supplies the refreshed quota, even when the previous one was exhausted.
+  const reset = data.shine.remaining?.resetAt;
+  let next = Number.isSafeInteger(reset) && reset > now && reset - now <= 7 * 86400000 ? reset : Infinity;
   // A slot can fill before either a growing animal or the normal read cache
   // expires. Use one clock for the complete snapshot, including an empty coop.
   for (const entry of data.shine.display?.entries || []) {

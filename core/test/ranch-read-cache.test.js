@@ -538,3 +538,58 @@ test('展示位先到时，缓存提前失效，满产后恢复成长计时；�
   assert.equal(empty.body.data.shine.nextChange, undefined);
   assert.equal((await read()).body.upstreamCached, true);
 });
+
+test('闪耀培育次数先重置，缓存只读回新次数，随后继续等待动物生产', async t => {
+  const start = Date.UTC(2026, 11, 24, 15, 59, 30);
+  let elapsed = 0;
+  t.mock.method(Date, 'now', () => 3000 + elapsed);
+  const f = registerFixture(t, id => {
+    const reset = elapsed >= 30000;
+    return { ok: true, data: { serverTime: start + elapsed, shine: {
+      unlocked: true, remaining: { pine: reset ? 2 : 0, pineTotal: 3, coupons: reset ? 1 : 0,
+        resetAt: start + 30000 + (reset ? 86400000 : 0) },
+      gifts: '0', display: { entries: [{ slot: 1, production: { count: 2, nextAt: null } }] },
+    }, animals: id === 'fixture-a' ? [{ shineCubId: '67004', produceReadyAtMs: String(start + 10800000) }] : [] } };
+  });
+  const read = (id = 'fixture-a') => f.state(id, { view: 'shine' });
+  const first = await read();
+  assert.deepEqual(first.body.data.shine.nextChange, { at: start + 30000, remainingMs: 30000 });
+  elapsed += 29000;
+  for (const id of ['fixture-a', 'fixture-b'])
+    assert.equal((await read(id)).body.data.shine.nextChange.remainingMs, 1000);
+  elapsed += 1000;
+  const [fresh, other, empty] = await Promise.all([read(), read(), read('fixture-b')]);
+  assert.equal(f.reads.length, 4);
+  assert.equal(first.body.data.shine.remaining.pine, 0);
+  for (const response of [fresh, other, empty]) {
+    const { remaining, gifts } = response.body.data.shine;
+    assert.equal(remaining.pine, 2);
+    assert.equal(remaining.coupons, 1);
+    assert.equal(gifts, '0');
+  }
+  assert.equal(fresh.body.data.shine.nextChange.at, start + 10800000);
+  assert.equal(empty.body.data.shine.nextChange.remainingMs, 86400000);
+  assert.equal((await read()).body.upstreamCached, true);
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});
+
+test('闪耀次数重置时间无效、过期或超出计时范围时忽略，展示产出更早时先读展示位', async t => {
+  const start = Date.UTC(2026, 11, 24, 10);
+  const due = start + 8640000;
+  const f = registerFixture(t, () => ({ ok: true, data: { serverTime: start, animals: [], shine: {
+    unlocked: true, remaining: { resetAt }, display: { entries: [{ slot: 1, production: { nextAt } }] },
+  } } }));
+  let resetAt, nextAt = null;
+  f.status.revisions = { 'fixture-a': 0 };
+  const read = async () => {
+    f.status.revisions['fixture-a']++;
+    return (await f.state('fixture-a', { view: 'shine' })).body.data.shine.nextChange;
+  };
+  for (resetAt of [null, start, start - 1, start + 7 * 86400000 + 1, String(due), NaN, 0])
+    assert.equal(await read(), undefined);
+  resetAt = due;
+  nextAt = due - 3000;
+  assert.equal((await read()).at, nextAt);
+  nextAt = due + 3000;
+  assert.equal((await read()).at, due);
+});
