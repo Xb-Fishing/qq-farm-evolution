@@ -1097,7 +1097,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       data.quotes = data.quotes.filter(row => row.status !== 'prepared' || row.expiresAt > quoteNow()).slice(-19);
       data.quotes.push(quote); save(data);
       return { id: quote.id, action, label: plan.label, count: plan.count,
-        costItems: action === 'sell' ? sumItems(plan.costItems) : plan.costItems, expectedRewards: sumItems(plan.expectedRewards), expiresAt: quote.expiresAt };
+        costItems: action === 'sell' ? sumItems(plan.costItems, { bySource: true }) : plan.costItems,
+        expectedRewards: sumItems(plan.expectedRewards), expiresAt: quote.expiresAt };
     }, READ_CALLS[policyTools.SLOTS[autoSlot]?.type ? 'shop' : viewFor(action, input, autoRevision)]
       + (action === 'upgrade' || (action === 'completeUpgrade' && autoRevision !== undefined) ? 1 : 0), activeScene);
     // Device clocks can differ from the game clock. Report time left after scene restoration.

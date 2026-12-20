@@ -602,6 +602,9 @@ function grassMax(facility: any) {
 function grassAmount(facility: any) {
   return amount(`grass-${facility.id}`, grassMax(facility))
 }
+function saleName(item: any) {
+  return item.shineSource ? `${item.name}（来自${item.shineSource}）` : item.name
+}
 function saleAmount(item: any) {
   return amount(`sell-${item.uid}`, cap(item.count))
 }
@@ -647,7 +650,7 @@ const message = computed(() => {
   const notSent = quote.notSentMessage ? `操作未发出：${quote.notSentMessage}\n` : ''
   if (ranch.reviewNotice)
     return `${notSent}${ranch.reviewNotice}\n重新核对后会显示最新数量和费用，仍需你确认执行。`
-  const costs = quote.costItems?.map((row: any) => `${row.name} × ${row.count}`).join('、') || '无额外物品消耗'
+  const costs = quote.costItems?.map((row: any) => `${saleName(row)} × ${row.count}`).join('、') || '无额外物品消耗'
   const rewards = quote.expectedRewards?.map((row: any) => `${row.name} × ${row.count}`).join('、')
   return `${notSent}${quote.renewed ? '已重新核对。\n' : ''}本次 ${quote.count} 项。\n消耗：${costs}${rewards ? `\n预计获得：${rewards}` : ''}\n确认单 60 秒有效。确认后执行一次，结果不明不会自动重试。`
 })
@@ -813,8 +816,16 @@ defineExpose({ refresh })
           </summary>
           <ul class="mt-2 divide-y divide-gray-100 dark:divide-gray-800">
             <li v-for="item in saleItems" :key="`${item.id}:${item.uid}`" class="flex flex-wrap items-center gap-2 py-2 text-sm">
-              <span class="min-w-28 flex-1">{{ item.name }} × {{ item.count }} · {{ item.sellPrices?.map((price: any) => `${price.name}×${price.count}`).join('、') }} / 件</span>
-              <input v-model="quantities[`sell-${item.uid}`]" class="ranch-quantity" type="number" min="1" :max="cap(item.count)" :aria-label="`${item.name}出售数量`" :placeholder="String(cap(item.count))">
+              <div class="min-w-28 flex-1">
+                <span class="font-medium">{{ item.name }} × {{ item.count }}</span>
+                <span v-if="item.shineSource" class="ml-1 inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-xs text-amber-800 dark:bg-amber-900/35 dark:text-amber-200">
+                  <span class="i-fas-star text-2.5" aria-hidden="true" />来自{{ item.shineSource }}
+                </span>
+                <div class="mt-0.5 text-xs text-gray-600 tabular-nums dark:text-gray-300">
+                  {{ item.sellPrices?.map((price: any) => `${price.name}×${price.count}`).join('、') }} / 件
+                </div>
+              </div>
+              <input v-model="quantities[`sell-${item.uid}`]" class="ranch-quantity" type="number" min="1" :max="cap(item.count)" :aria-label="`${saleName(item)}出售数量`" :placeholder="String(cap(item.count))">
               <BaseButton :disabled="ranch.blocked || !saleAmount(item) || saleAmount(item) > cap(item.count)" @click="ranch.prepare('sell', { uid: item.uid, itemId: item.id, count: saleAmount(item) })">
                 出售 {{ saleAmount(item) }} 件
               </BaseButton>

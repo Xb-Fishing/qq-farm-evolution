@@ -546,6 +546,8 @@ test('ranch sale and friend switches are initially disabled and save as independ
   inputs[0].props['onUpdate:modelValue'](true);
   inputs[2].props['onUpdate:modelValue'](true);
   await h.flush();
+  assert.match(h.textOf(form), /闪耀动物的货架产物/);
+  assert.match(h.textOf(form), /闪耀成体/);
   form.props.onSubmit({ preventDefault() {} });
   await h.flush();
   const saved = f.posts.find(row => row.url.endsWith('/automation'));
@@ -2595,4 +2597,22 @@ test('加成独立于背包，无位号的展示保留满产信息，无法确�
   assert.match(text(), /加成与摆放记录不一致/);
   assert.doesNotMatch(text(), /可领礼包|已放置0|0号位|已入库0/);
   assert.equal(f.posts.length, 0);
+});
+
+test('出售明细区分同名的闪耀与普通产物，确认前可核对来源、数量和报价', async () => {
+  const f = fixture(); await h.flush();
+  f.read(async () => ({ data: { ok: true, data: { ...state(), inventory: [
+    { id: '1060004', uid: '501', name: '小兔崽', count: '3', canSell: true, shineSource: '闪耀兔子', sellPrices: [{ name: '金券', count: '7' }] },
+    { id: '1060004', uid: '502', name: '小兔崽', count: '8', canSell: true, sellPrices: [{ name: '金券', count: '5' }] },
+    { id: '2060004', uid: '503', name: '兔子', count: '1', canSell: false },
+  ] } } }));
+  await f.store.refresh();
+  assert.equal((h.textOf(f.root).match(/来自闪耀兔子/g) || []).length, 1);
+  assert.match(h.textOf(f.root), /金券×7/);
+  f.prepare(async () => ({ data: { ok: true, data: { id: 'review', label: '出售牧场产物', count: 1,
+    costItems: [{ name: '小兔崽', count: '3', shineSource: '闪耀兔子' }], expectedRewards: [{ name: '金券', count: '21' }], validForMs: 60000 } } }));
+  h.click(button(f.root, '出售 3 件')); await h.flush();
+  assert.equal(f.posts.at(-1).body.input.uid, '501');
+  assert.match(h.textOf(f.root), /小兔崽（来自闪耀兔子） × 3/);
+  assert.equal(f.posts.filter(post => post.url.endsWith('/operate')).length, 0);
 });

@@ -5111,3 +5111,77 @@ test('指定好友默认使用游戏额度，保留更低的自定次数并拒�
   const manual = await mosquitoFixture({ mosquitoDailyLimit: 7 });
   assert.equal((await manual.make().getAutomation()).data.policy.mosquitoDailyLimit, 7);
 });
+
+test('自动出售同名普通与闪耀产物分别按批定价，重放不复卖并保留装扮', async () => {
+  const f = fixture();
+  const fromDuck = { src_item_id: '1060002', src_animal_id: '60002', shine_item: '67002', shine_weight: 35 };
+  const stack = (uid, id, count, price, mark) => saleStack(uid, id, count, {
+    show: { sells: [{ id: '1007', count: String(price) }] }, item_detail: { ranch_product: mark },
+  });
+  f.products.push(stack('411', '1060002', 3, 11, fromDuck), stack('412', '1060002', 2, 7, {}),
+    stack('413', '2060002', 1, 900, { ...fromDuck, src_item_id: '2060002' }),
+    stack('414', '67002', 1, 35, {}), stack('415', '1060004', 5, 12, {
+      src_item_id: '1060004', src_animal_id: '60004', shine_item: '67004', shine_weight: 12,
+    }));
+  await setOnlyAutomation(f, { sellProducts: true });
+  const result = await f.service.automate();
+  assert.equal(result.data.outcome, 'confirmed');
+  assert.deepEqual(f.products.map(row => row.count), ['0', '0', '1', '1', '0']);
+  assert.deepEqual(result.data.rewards.map(row => [row.id, row.count]), [['1007', '107']]);
+  assert.equal((await f.service.getAutomation()).data.usage['sell:1060002'], '5');
+  assert.equal((await f.make().execute(result.data.id)).data.replayed, true);
+  f.advance(300001);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.writes, 1);
+});
+
+test('同一批次在确认前失去闪耀来源时即使单价相同也要重新核对', async () => {
+  const f = fixture();
+  const product = { src_item_id: '1060003', src_animal_id: '60003', shine_item: '67003', shine_weight: 15 };
+  f.products.push(saleStack('455', '1060003', 4, { item_detail: { ranch_product: product } }));
+  const quote = await f.service.prepare('sell', { all: true });
+  assert.equal(quote.data.costItems[0].shineSource, '闪耀鹅');
+  f.products[0].item_detail = { ranch_product: { src_item_id: '1060003' } };
+  assert.equal((await f.service.execute(quote.data.id)).code, 'RANCH_STATE_CHANGED');
+  assert.equal(f.writes, 0);
+});
+
+test('同名普通与闪耀鸭蛋分开列示，同来源多批按各自单价核价和扣减', async () => {
+  const f = fixture();
+  const mark = { src_item_id: '1060002', src_animal_id: '60002', shine_item: '67002', shine_weight: 8 };
+  const eggs = (uid, count, price, shiny) => saleStack(uid, '1060002', count, {
+    show: { sells: [{ id: '1007', count: String(price) }] }, ...(shiny && { item_detail: { ranch_product: mark } }),
+  });
+  f.products.push(eggs('555', 2, 6, true), eggs('556', 2, 4, false), eggs('557', 3, 7, true));
+  const quote = await f.service.prepare('sell', { all: true });
+  assert.deepEqual(quote.data.costItems.map(x => [x.shineSource || '普通', x.count]), [['普通', '2'], ['闪耀鸭', '5']]);
+  assert.equal(quote.data.expectedRewards[0].count, '41');
+  const result = await f.service.execute(quote.data.id);
+  assert.equal(result.data.outcome, 'confirmed');
+  assert.equal(result.data.rewards[0].count, '41');
+  assert.equal(f.writes, 1);
+});
+
+test('只收获闪耀货架产物也优先触发出售，未开启出售的账号不交易', async () => {
+  for (const sellProducts of [false, true]) {
+    const f = fixture();
+    await setOnlyAutomation(f, { harvest: true, sellProducts });
+    f.beforeWrite(() => {
+      if (f.writes === 0) f.products.push(saleStack('588', '1060005', 3, {
+        item_detail: { ranch_product: { src_item_id: '1060005', src_animal_id: '60005', shine_item: '67005', shine_weight: 8 } },
+        show: { sells: [{ id: '1007', count: '8' }] },
+      }));
+    });
+    assert.equal((await f.service.automate()).data.action, 'harvest');
+    assert.equal(f.products[0].count, '3');
+    f.advance(31000);
+    const next = await f.service.automate();
+    if (sellProducts) {
+      assert.equal(next.data.action, 'sell');
+      assert.equal(next.data.outcome, 'confirmed');
+      assert.equal(next.data.rewards[0].count, '24');
+    }
+    assert.equal(f.products[0].count, sellProducts ? '0' : '3');
+    assert.equal(f.calls.filter(x => x === 'Sell').length, sellProducts ? 1 : 0);
+  }
+});

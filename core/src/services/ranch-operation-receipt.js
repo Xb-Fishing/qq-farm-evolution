@@ -25,14 +25,22 @@ const planIdentity = plan => digest({ action: plan.action, route: plan.route, pa
   ...(plan.marketTerms && { marketTerms: plan.marketTerms }),
   ...(plan.taskSale && { taskSale: plan.taskSale }),
   ...(plan.mallGiftDay && { mallGiftDay: plan.mallGiftDay, mallGiftTerms: plan.mallGiftTerms }) });
-function sumItems(items = []) {
+function sumItems(items = [], { bySource = false } = {}) {
   const values = new Map();
   for (const item of items) {
     const parsed = model.itemDto(item); const count = BigInt(parsed.count);
     if (count <= 0n) continue;
-    values.set(parsed.id, (values.get(parsed.id) || 0n) + count);
+    // Sale previews distinguish two batches of the same item. Protocol
+    // comparisons still total each item by ID independently of its label.
+    const source = bySource && item.shineSource;
+    const key = source ? `${parsed.id}:${source}` : parsed.id;
+    const row = values.get(key) || { id: parsed.id, count: 0n, source };
+    row.count += count;
+    values.set(key, row);
   }
-  return [...values].sort(([a], [b]) => a.localeCompare(b)).map(([id, count]) => model.itemDto({ id, count }));
+  return [...values].sort(([a], [b]) => a.localeCompare(b)).map(([, row]) => ({
+    ...model.itemDto(row), ...(row.source && { shineSource: row.source }),
+  }));
 }
 const sameItems = (a, b) => JSON.stringify(sumItems(a).map(({ id, count }) => ({ id, count })))
   === JSON.stringify(sumItems(b).map(({ id, count }) => ({ id, count })));

@@ -379,7 +379,7 @@ function normalizeState(raw, nowMs = Date.now()) {
         ...(giantCub(item.id) && { giantCub: true }),
         ...(shine.byCub(item.id) && { shineCub: true }),
         husbandryType: cubAnimal(item.id) ? (cubAnimal(item.id).husbandry_type === '窝' ? 1 : 2) : null,
-        sellPrices: (item.show?.sells || []).map(itemDto), canSell: physicalItems.has(item) && salePrices(item).length > 0,
+        ...saleOffer(item, physicalItems.has(item)),
         product: item.item_detail?.ranch_product || null }));
     const state = { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState, levelCap: growth.levelCap,
         ...(byTask ? { levelFromTask: true } : byCub && { levelCub: level.name }),
@@ -408,10 +408,27 @@ function normalizeState(raw, nowMs = Date.now()) {
     return state;
 }
 
-function salePrices(item) {
-    const products = [item.item_detail?.ranch_product, item.detail?.ranch_product];
-    if (products.some(product => product?.glow || Number(product?.shine_item) > 0 || Number(product?.shine_weight) > 0)) return [];
-    if (!isRanchProduct(items.get(String(item.id))) || item.is_locked || item.locked
+// Eggs and other shelf products carry the same shine marker as adult ornaments.
+// Only a matching species, cub and catalogued byproduct can lift that protection.
+function saleOrigin(item) {
+    const products = [item.item_detail?.ranch_product, item.detail?.ranch_product].filter(Boolean);
+    if (!products.some(p => p.glow || Number(p.shine_item ?? 0) !== 0 || Number(p.shine_weight ?? 0) !== 0)) return {};
+    const breed = shine.byCub(products[0].shine_item);
+    const id = String(item.id);
+    if (!breed || items.get(id)?.type !== 107 || String(animals.get(breed.animalId)?.byproduct_item?.id) !== id
+        || products.some(p => p.glow || String(p.shine_item) !== breed.itemId || String(p.src_animal_id) !== breed.animalId
+            || String(p.src_item_id) !== id || !Number.isSafeInteger(p.shine_weight ?? 0) || (p.shine_weight ?? 0) < 0)) return null;
+    return { shineSource: `闪耀${breed.name}` };
+}
+
+function saleOffer(item, physical) {
+    const origin = saleOrigin(item);
+    return { ...origin, sellPrices: (item.show?.sells || []).map(itemDto),
+        canSell: physical && salePrices(item, origin).length > 0 };
+}
+
+function salePrices(item, origin = saleOrigin(item)) {
+    if (!origin || !isRanchProduct(items.get(String(item.id))) || item.is_locked || item.locked
         || item.show?.sell_cond?.length || item.show?.cond_sells?.length || !item.show?.sells?.length
         || !/^\d+$/.test(String(item.uid)) || BigInt(item.uid) <= 0n || BigInt(item.count) <= 0n) return [];
     if (!item.show.sells.every(price => BigInt(decimal(price.id)) > 0n && BigInt(decimal(price.count)) > 0n)) return [];
@@ -588,7 +605,7 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
         if (selected.some(row => idCounts.get(String(row.item.uid)) !== 1)) fail('RANCH_STATE_CHANGED', '牧场产物批次重复，请重新读取背包');
         selected.sort((a, b) => String(a.item.uid).localeCompare(String(b.item.uid)));
         plan.payload = { items: selected.map(({ item, count }) => ({ id: positiveId(item.id), uid: positiveId(item.uid), count })) };
-        plan.costItems = plan.payload.items.map(itemDto);
+        plan.costItems = selected.map(({ item, count }) => ({ ...itemDto({ id: item.id, count }), ...saleOrigin(item) }));
         plan.expectedRewards = selected.flatMap(({ count, prices }) => prices.map(price => itemDto({ id: price.id, count: BigInt(count) * BigInt(price.count) })));
         plan.count = selected.length;
     } else if (action === 'claimTasks') {

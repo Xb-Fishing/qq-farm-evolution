@@ -638,3 +638,58 @@ test('成长任务只按已解锁的有效进度抬高下界，90 级单独显�
     exp.count = '461545';
     assert.equal(show(row).level, 32);
 });
+
+test('有闪耀来源的货架副产物按当前报价出售，未把同源装扮和可放养幼崽算进去', () => {
+    const raw = fixture();
+    const expected = ['闪耀鸭', '闪耀鹅', '闪耀兔子', '闪耀火鸡'];
+    const rows = expected.map((_, i) => {
+        const id = String(1060002 + i);
+        return { id, uid: String(201 + i), count: '3', item_detail: { ranch_product: {
+            src_item_id: id, src_animal_id: String(60002 + i), shine_item: String(67002 + i), shine_weight: 20 + i,
+        } }, show: { sells: [{ id: '1007', count: String(5 + i) }] } };
+    });
+    raw.bag = dto('GetBagReply', { global_scene_id: 2, physical_items: [
+        ...rows, { ...rows[0], uid: '211', id: '2060002' }, { ...rows[2], uid: '212', id: '67004' },
+        { ...rows[1], uid: '213', id: '60003' }, { ...rows[3], uid: '214', id: '65005' },
+    ] });
+    const items = model.normalizeState(raw, NOW).inventory;
+    assert.deepEqual(items.filter(x => x.canSell).map(x => x.shineSource), expected);
+    for (const input of [{ all: true }, { autoProducts: true }]) {
+        const plan = model.planAction('sell', input, raw, NOW);
+        assert.deepEqual(plan.costItems.map(x => x.shineSource), expected);
+        assert.deepEqual(plan.expectedRewards.map(x => x.count), ['15', '18', '21', '24']);
+        assert.deepEqual(plan.payload.items, rows.map(({ id, uid, count }) => ({ id, uid, count })));
+    }
+    const one = model.planAction('sell', { itemId: '1060004', uid: '203', count: 1 }, raw, NOW);
+    assert.equal(one.costItems[0].shineSource, expected[2]);
+    assert.equal(one.expectedRewards[0].count, '7');
+});
+
+test('闪耀副产物的来源冲突、装扮、锁定和条件价格不会绕过出售校验', () => {
+    const raw = fixture();
+    const product = { src_item_id: '1060004', src_animal_id: '60004', shine_item: '67004', shine_weight: 12 };
+    const row = { id: '1060004', uid: '301', count: '3', item_detail: { ranch_product: product },
+        show: { sells: [{ id: '1007', count: '7' }] } };
+    const bad = [
+        { is_locked: true }, { locked: true }, { show: {} }, { show: { sells: [{ id: '1007', count: '0' }] } },
+        { show: { ...row.show, cond_sells: row.show.sells } }, { show: { ...row.show, sell_cond: [{}] } },
+        { id: '2060004' }, { id: '1060003' }, { id: '67004' },
+        { detail: { ranch_product: { ...product, shine_item: '67005' } } },
+        ...[{ shine_item: '0' }, { shine_item: '67003' }, { src_animal_id: '60005' },
+            { src_item_id: '2060004' }, { src_item_id: '0' }, { src_animal_id: '0' },
+            { glow: { active: 2 } }, { glow: {} }, { shine_weight: -1 }, { shine_weight: 'bad' }]
+            .map(change => ({ item_detail: { ranch_product: { ...product, ...change } } })),
+    ];
+    for (const change of bad) {
+        raw.bag = { global_scene_id: 2, physical_items: [{ ...row, ...change }], virtual_items: [] };
+        assert.equal(model.normalizeState(raw, NOW).inventory[0].canSell, false);
+        for (const input of [{ autoProducts: true }, { all: true }]) {
+            assert.throws(() => model.planAction('sell', input, raw, NOW), { code: 'RANCH_NO_ELIGIBLE_TARGET' });
+        }
+        assert.throws(() => model.planAction('sell', { uid: '301', itemId: change.id || row.id, count: 1 }, raw, NOW),
+            { code: 'RANCH_STATE_CHANGED' });
+    }
+    raw.bag = { global_scene_id: 2, physical_items: [{ ...row, item_detail: undefined, detail: row.item_detail }],
+        virtual_items: [{ ...row, uid: '303' }] };
+    assert.deepEqual(model.normalizeState(raw, NOW).inventory.map(x => x.canSell), [true, false]);
+});
