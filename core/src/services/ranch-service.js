@@ -72,6 +72,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   const husbandry = createHusbandryQueue();
   let ownStage = { at: Infinity };
   let harvest;
+  let displayRetryAt = 0;
   let automaticRevision = 0;
   function markAutomaticChange() {
     automaticRevision = Math.max(automaticRevision + 1, wallNow());
@@ -197,7 +198,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const rosterAt = Math.min(discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
     const nextSteal = Math.min(knownStealAt, Math.max(rosterRetryAt, rosterAt));
     return { farm: farm || !!review || !!gift, help: policy.friendClean || !!policy.friendMosquito, steal,
-      farmAt: Math.min(reviewAt, supplies.at + offset, timedFarm ? ownStage.at + offset : Infinity, gifts.dueAt(scheduleRecord, at) + offset),
+      farmAt: Math.min(reviewAt, supplies.at + offset, timedFarm ? ownStage.at + offset : Infinity,
+        gifts.dueAt(scheduleRecord, at) + offset, displayDeadline(scheduleRecord, at) + offset),
       knownStealAt: knownStealAt + offset, stealAt: Math.max(friendRetryAt, nextSteal) + offset, partial };
   }
   function removeFriend(value) {
@@ -250,16 +252,30 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       || !network.isConnected() || harvest.at == null) return null;
     return Math.max(0, Math.ceil((harvest.at - now()) / 1000));
   }
+  function displayDeadline(data, at) {
+    if (!data.automation?.policy.harvest || !harvest?.hasLab || !network.isConnected()
+      || harvest.owner !== String(network.getUserState().gid) || harvest.socket !== network.getWs()) return Infinity;
+    const held = manualReviewExpiry(data, policyTools.SLOTS.find(slot => slot.key === 'shineGifts'));
+    return Math.max(harvest.giftsAt, displayRetryAt, held ? at + Math.max(0, held - quoteNow()) : 0);
+  }
   function observeOwn(snapshot, data, placement) {
     require('./ranch-shine').observePlacements(data, snapshot, String(network.getUserState().gid), placement);
     const owner = String(network.getUserState().gid);
     const socket = network.getWs();
     const at = now();
-    let giftsAt = harvest?.owner === owner && harvest.socket === socket ? harvest.giftsAt : 0;
-    if (snapshot.giftSlots?.length) giftsAt = 0;
-    else if (snapshot.shine?.display) {
-      const times = snapshot.shine.display.entries.map(row => row.production?.nextAt).filter(time => time > at);
-      giftsAt = times.length ? Math.min(...times) : at + 15 * 60000;
+    const previous = harvest?.owner === owner && harvest.socket === socket && harvest.hasLab;
+    // Animal and shop reads may omit the decor panel. Keep the last verified
+    // deadline on this connection, and discover it once on a fresh scene.
+    let giftsAt = previous ? harvest.giftsAt : at;
+    const ready = snapshot.giftSlots?.some(gift => !data.autoOperationHolds
+      || !ownAudit.blocks(data.autoOperationHolds, owner,
+        { action: 'claimShineGift', resultKeys: [gift.identity], costItems: [] }));
+    if (ready) giftsAt = at;
+    else if (snapshot.shine && snapshot.giftSlots) {
+      const times = (snapshot.shine.display?.entries || []).map(row => row.production?.nextAt).filter(Boolean);
+      const next = Math.min(...times);
+      // Allow the server to settle the drop. A stale timer must not spin.
+      giftsAt = !Number.isFinite(next) ? at + 15 * 60000 : next > at ? next + 500 : at + 30000;
     }
     harvest = { owner, socket, at: nextHarvestAt(snapshot, at), giftsAt, hasLab: snapshot.shineLabActive === true };
     if (!data.automation?.policy.enabled) return;
@@ -276,6 +292,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     patrolOwner = owner;
     patrolSocket = socket;
     automaticRevision = 0;
+    displayRetryAt = 0;
     resetReportedStatuses();
     const record = scheduleRecord ??= read();
     patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
@@ -2183,8 +2200,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       }
       const at = now();
       const giftDue = gifts.dueAt(data, at) <= at;
-      const checkDisplay = harvest?.hasLab && harvest.owner === String(network.getUserState().gid)
-        && harvest.socket === network.getWs() && harvest.giftsAt <= at;
+      const checkDisplay = displayDeadline(data, at) <= at;
       const eligibleSlots = SLOTS.flatMap((slot, index) =>
         !slot.friend && (slot.key !== 'shineGifts' || checkDisplay)
         && (index === MALL_GIFT_SLOT ? giftDue : policyTools.slotEnabled(state.policy, slot) && !manualReviewOwns(data, slot)) ? [index] : []);
@@ -2194,13 +2210,17 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       ownStage = { at: Infinity };
       const supplies = husbandry.next(state.policy, i => eligibleSlots.includes(i) ? 0 : Infinity, at);
       const stockSlot = supplies.at <= at ? supplies.index : undefined;
-      const cursor = timedSlot ?? (giftDue ? MALL_GIFT_SLOT : stockSlot ?? regularSlot);
+      const displaySlot = eligibleSlots.find(i => SLOTS[i].key === 'shineGifts');
+      const cursor = timedSlot ?? (giftDue ? MALL_GIFT_SLOT : displaySlot ?? stockSlot ?? regularSlot);
       if (cursor === regularSlot) state.cursor = (cursor + 1) % SLOTS.length;
       data.automation = state; save(data);
       viewedSlot = SLOTS[cursor];
       if (viewedSlot.cans) return await automateCans(state, cursor, markOperationNotSent);
       const checkingGift = cursor === MALL_GIFT_SLOT;
       if (checkingGift) gifts.startCheck(at);
+      // Reserve a retry delay before any read. Only a fresh check or a confirmed
+      // receipt can advance to the next display without this backoff.
+      if (cursor === displaySlot) displayRetryAt = at + 60000;
       const { type, feed } = viewedSlot;
       const view = viewedSlot.key === 'shineResearch' && state.policy.shineCollectSet ? 'shine' : viewedSlot.view || 'animals';
       const snapshot = await getState(view, state.policy.shopId, (type || feed) && { ...state, type, feed });
@@ -2211,6 +2231,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         noteAutoStatus(viewedSlot, 'scene_recovery', state.revision);
         return { skipped: true, deferred: true };
       }
+      if (cursor === displaySlot && !snapshot.giftSlots?.length) displayRetryAt = 0;
       if (viewedSlot.upgrade) {
         snapshot.nextUpgrade = fresh.nextUpgrade;
         for (const facility of snapshot.facilities) {
@@ -2245,6 +2266,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         attemptingAction = true;
         const result = await performAutomatic(selected, state.revision, slot, automationTarget(selected, snapshot), markOperationNotSent);
         if (checkingGift && result.outcome === 'not_sent') gifts.notSent();
+        if (selected.action === 'claimShineGift' && result.outcome === 'confirmed' && !result.sceneRecoveryRequired)
+          displayRetryAt = now() + 1500;
         if (selected.action === 'harvest' && result.snapshot?.inventory?.some(row => row.canSell))
           scheduleProductSale(state.revision, result);
         if (SLOTS[slot].key === 'eggSale' && result.outcome === 'confirmed' && state.policy.tasks) {
@@ -2276,6 +2299,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         if (['read_failed', 'shop_unavailable'].includes(reason)) husbandry.attempted(policyTools.SLOTS.indexOf(viewedSlot), now());
         if (['farm_priority', 'request_budget', 'scene_recovery', 'scene_busy'].includes(reason)) {
           if (viewedSlot.key === 'mallGift') gifts.reset();
+          if (viewedSlot.key === 'shineGifts') displayRetryAt = now() + 8000;
           const latest = read();
           if (latest.automation?.revision === state.revision) {
             latest.automation.cursor = policyTools.SLOTS.indexOf(viewedSlot);

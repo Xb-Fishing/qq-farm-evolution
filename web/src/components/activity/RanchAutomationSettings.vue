@@ -558,7 +558,7 @@ const routineActions = [
           </label>
         </div>
         <p v-if="draft.harvest" class="automation-note">
-          自动收获也会逐个领取展示位的闪耀礼包，存入牧场背包。不会自动开包或出售礼包。
+          自动收获也会逐个领取展示位的闪耀礼包，存入牧场背包。按产出时间检查，静默结束后补领。不会自动开包或出售礼包。
         </p>
         <section v-if="draft.friendMosquito" class="space-y-2">
           <div class="automation-routine-grid">

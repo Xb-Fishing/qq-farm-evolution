@@ -176,6 +176,11 @@ function ornament(row, now) {
     effect: effects[color?.id] || '', color: color?.id || 0, score: color?.score || 0, tier: color?.tier || 0, known };
 }
 
+// A display can hold three animals. The game assigns a fresh int32 ID on
+// each placement, so its identifier can be much larger than its capacity.
+const DISPLAY_CAPACITY = 3;
+const decorId = id => integer(id) && id <= 0x7FFFFFFF;
+
 function exhibit(data, now) {
   // The request selects the decor tab (1), which serves the shine panel (3).
   const panels = data?.exhibits?.filter(x => x?.kind === 3);
@@ -185,8 +190,8 @@ function exhibit(data, now) {
   if (!Array.isArray(panel.pieces)) return null;
   for (const row of panel.pieces) {
     if (!row) return null;
-    if ((!row.slot && !uid(row.uid)) || (uid(row.uid) && seen.has(String(row.uid))) || !integer(row.slot)
-      || row.slot > 3 || (row.slot && slots.has(row.slot))) return null;
+    if ((!row.slot && !uid(row.uid)) || (uid(row.uid) && seen.has(String(row.uid))) || !decorId(row.slot)
+      || (row.slot && (slots.has(row.slot) || slots.size >= DISPLAY_CAPACITY))) return null;
     if (uid(row.uid)) seen.add(String(row.uid));
     if (row.slot) slots.add(row.slot);
     const nested = row.box?.items?.[0]?.uid;
@@ -197,7 +202,7 @@ function exhibit(data, now) {
   // moving occupied slots or reordering the inventory as shown to the user.
   const available = entries.filter(row => !row.slot && row.known)
     .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid));
-  return { entries, available, used: slots.size, limit: 3,
+  return { entries, available, used: slots.size, limit: DISPLAY_CAPACITY,
     effects: (panel.effects || []).filter(row => effects[row?.color] && row.count > 0)
       .map(row => ({ name: effects[row.color], value: row.value, count: row.count })) };
 }
@@ -274,7 +279,7 @@ function displayEffects(panels) {
     }
     const active = [...values].filter(([, row]) => row.count).sort(([a], [b]) => a - b);
     const count = active.reduce((sum, [, row]) => sum + row.count, 0);
-    if (count > 3 || (confirmed && (confirmed.count !== count || active.some(([id, row]) =>
+    if (count > DISPLAY_CAPACITY || (confirmed && (confirmed.count !== count || active.some(([id, row]) =>
       confirmed.values.get(id)?.count !== row.count || confirmed.values.get(id)?.value !== row.value))))
       return { conflict: true };
     confirmed = { values, count, active };
@@ -325,7 +330,7 @@ function readableDisplay(raw, now) {
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
   function include(row, primary, shinePanel = primary) {
-    if (shinePanel && integer(row?.slot) && (!row.slot || row.slot > 3)) {
+    if (shinePanel && row?.slot === 0) {
       const extra = unnumberedOrnament(row, now, bonuses);
       if (extra) {
         complete = false;
@@ -335,7 +340,7 @@ function readableDisplay(raw, now) {
         return;
       }
     }
-    if (!row || !integer(row.slot) || row.slot > 3) {
+    if (!row || !decorId(row.slot)) {
       if (shinePanel) complete = false;
       return;
     }
@@ -416,20 +421,20 @@ function readableDisplay(raw, now) {
     others.push(extra);
   }
   const all = [...numbered, ...others];
-  const matched = all.length <= 3 && fitsEffects(all, bonuses);
+  const matched = all.length <= DISPLAY_CAPACITY && fitsEffects(all, bonuses);
   if (matched) entries.push(...others);
   const identified = matched ? all.length : numbered.length;
   const count = conflict ? numbered.length : bonuses?.count ?? identified;
   const unnamed = count - identified;
   const active = conflict ? [] : (bonuses?.active || []).map(([id, row]) =>
     ({ name: effects[id], colorName: colors[id], count: row.count, value: row.value }));
-  const slots = rows => rows.length ? [1, 2, 3].filter(slot =>
-    rows.some(group => group.pieces?.some(piece => piece?.slot === slot))) : null;
+  const slots = rows => rows.length ? [...new Set(rows.flatMap(group =>
+    (group.pieces || []).map(piece => piece?.slot).filter(id => id && decorId(id))))].sort((a, b) => a - b) : null;
   const slotSources = { panel: slots(current), scene: slots(scene ? [scene] : []) };
   if (!entries.length && !conflict && !count && !slotSources.panel?.length && !slotSources.scene?.length) return null;
-  const order = row => row.slot || (row.unnumbered ? 4 : 5);
+  const order = row => row.slot || (row.unnumbered ? 0x80000000 : 0x80000001);
   entries.sort((a, b) => order(a) - order(b));
-  return { entries, available: [], used: count, limit: 3, effects: active, readOnly: true, slotSources,
+  return { entries, available: [], used: count, limit: DISPLAY_CAPACITY, effects: active, readOnly: true, slotSources,
     ...(unnamed && { unnamed }), ...(conflict && { effectConflict: true }) };
 }
 
@@ -622,7 +627,7 @@ function refusal(failure, code) {
 // The game shares a harvest button but settles each ornament separately.
 // The scene can advertise a slot. A write also requires a freshly read panel.
 function giftIdentity(row) {
-  if (!row?.known || !row.slot || !row.placedAt) return null;
+  if (!row?.known || !row.slot || !decorId(row.slot) || !row.placedAt) return null;
   return [row.slot, row.placedAt, row.itemId, row.color, row.tier, row.score].join(':');
 }
 

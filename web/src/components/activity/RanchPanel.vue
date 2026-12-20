@@ -1167,6 +1167,9 @@ defineExpose({ refresh })
                   <span class="i-fas-gift mr-1.5" aria-hidden="true" />领取闪耀礼包 × {{ entry.production.count }}
                 </BaseButton>
               </div>
+              <p v-else-if="entry.production.count && !entry.slot" class="mt-2 text-xs leading-relaxed">
+                游戏未提供展示编号，保留产出，等下次读取时核对。
+              </p>
             </section>
           </div>
         </section>
