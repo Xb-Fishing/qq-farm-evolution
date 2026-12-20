@@ -10,6 +10,7 @@ interface DailyEarnings {
 }
 interface RanchSnapshot {
   level?: number
+  levelCub?: string
   exp?: string
   currentExp?: string | null
   neededExp?: string | null
@@ -49,7 +50,8 @@ const progress = computed(() => {
           <progress aria-label="升到下一级的牧场经验" class="block h-1.5 max-w-sm w-full accent-[var(--theme-primary)]" :value="Number(progress.current)" :max="Number(progress.needed)" />
         </dd>
         <dd v-else-if="snapshot?.level && snapshot.neededExp === null && snapshot.exp != null" class="mt-1">
-          至少 {{ snapshot.level }} 级 · 累计经验 {{ snapshot.exp }}
+          <strong class="tabular-nums">至少 {{ snapshot.level }} 级 · 累计经验 {{ snapshot.exp }}</strong>
+          <span v-if="snapshot.levelCub" class="mt-1 block text-xs opacity-75">根据已解锁的{{ snapshot.levelCub }}确认</span>
         </dd>
         <dd v-else>
           —

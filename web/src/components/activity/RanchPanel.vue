@@ -282,6 +282,7 @@ async function openFacility(task: any) {
   card?.scrollIntoView({ block: 'center' })
 }
 const animals = computed(() => ranch.state?.animals || [])
+const cubProgress = computed(() => ranch.state?.shop?.shopId === '5' ? ranch.state.shop.unlocks : null)
 const shine = computed(() => ranch.state?.shine)
 const displayNow = ref(0)
 const displayClock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
@@ -1022,6 +1023,18 @@ defineExpose({ refresh })
             {{ filter }}
           </button>
           <span class="ml-auto text-xs text-gray-500 dark:text-gray-400" aria-live="polite">{{ visibleGoods.length }} 种</span>
+        </div>
+        <div v-if="cubProgress" aria-label="幼崽解锁进度" class="mb-3 rounded-xl bg-emerald-500/8 px-3.5 py-3 text-sm dark:bg-emerald-600/15">
+          <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+            <strong class="inline-flex items-center gap-1.5 text-emerald-800 tabular-nums dark:text-emerald-200">
+              <span class="i-fas-paw text-xs" aria-hidden="true" />已解锁 {{ cubProgress.unlocked }} / {{ cubProgress.total }} 种
+            </strong>
+            <span v-if="cubProgress.next" class="text-xs">牧场 {{ cubProgress.next.level }} 级解锁<strong class="ml-1">{{ cubProgress.next.name }}</strong></span>
+            <span v-else class="text-xs">本期幼崽已全部解锁</span>
+          </div>
+          <div class="mt-2 h-1.5 overflow-hidden rounded-full bg-emerald-700/10 dark:bg-emerald-100/15" aria-hidden="true">
+            <div class="h-full rounded-full bg-emerald-600 dark:bg-emerald-400" :style="{ width: 100 * cubProgress.unlocked / cubProgress.total + '%' }" />
+          </div>
         </div>
         <p v-if="ranch.state.shop && !visibleGoods.length" class="py-4 text-center text-sm text-gray-500 dark:text-gray-400">
           {{ cubFilter === '可购买' ? '当前没有可购买的幼崽，请查看解锁条件与余额。' : '当前分类没有商品' }}

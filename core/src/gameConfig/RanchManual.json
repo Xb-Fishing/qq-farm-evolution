@@ -1628,252 +1628,288 @@
       "shop_id": 5,
       "item_id": 60001,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 1
     },
     {
       "id": 10003,
       "shop_id": 5,
       "item_id": 60002,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 3
     },
     {
       "id": 10004,
       "shop_id": 5,
       "item_id": 60003,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 9
     },
     {
       "id": 10005,
       "shop_id": 5,
       "item_id": 60004,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 11
     },
     {
       "id": 10006,
       "shop_id": 5,
       "item_id": 60005,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 14
     },
     {
       "id": 10007,
       "shop_id": 5,
       "item_id": 60006,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 17
     },
     {
       "id": 10008,
       "shop_id": 5,
       "item_id": 70001,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 21
     },
     {
       "id": 10009,
       "shop_id": 5,
       "item_id": 70002,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 23
     },
     {
       "id": 10010,
       "shop_id": 5,
       "item_id": 60007,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 25
     },
     {
       "id": 10011,
       "shop_id": 5,
       "item_id": 60008,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 27
     },
     {
       "id": 10012,
       "shop_id": 5,
       "item_id": 70003,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 29
     },
     {
       "id": 10013,
       "shop_id": 5,
       "item_id": 70004,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 31
     },
     {
       "id": 10014,
       "shop_id": 5,
       "item_id": 60009,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 33
     },
     {
       "id": 10015,
       "shop_id": 5,
       "item_id": 60010,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 35
     },
     {
       "id": 10016,
       "shop_id": 5,
       "item_id": 70005,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 37
     },
     {
       "id": 10017,
       "shop_id": 5,
       "item_id": 70006,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 39
     },
     {
       "id": 10018,
       "shop_id": 5,
       "item_id": 60011,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 41
     },
     {
       "id": 10019,
       "shop_id": 5,
       "item_id": 60012,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 43
     },
     {
       "id": 10020,
       "shop_id": 5,
       "item_id": 70007,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 45
     },
     {
       "id": 10021,
       "shop_id": 5,
       "item_id": 70008,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 47
     },
     {
       "id": 10022,
       "shop_id": 5,
       "item_id": 60013,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 49
     },
     {
       "id": 10023,
       "shop_id": 5,
       "item_id": 60014,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 51
     },
     {
       "id": 10024,
       "shop_id": 5,
       "item_id": 70009,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 53
     },
     {
       "id": 10025,
       "shop_id": 5,
       "item_id": 70010,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 55
     },
     {
       "id": 10026,
       "shop_id": 5,
       "item_id": 60015,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 58
     },
     {
       "id": 10027,
       "shop_id": 5,
       "item_id": 60016,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 61
     },
     {
       "id": 10028,
       "shop_id": 5,
       "item_id": 70011,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 64
     },
     {
       "id": 10029,
       "shop_id": 5,
       "item_id": 70012,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 67
     },
     {
       "id": 10030,
       "shop_id": 5,
       "item_id": 60017,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 69
     },
     {
       "id": 10031,
       "shop_id": 5,
       "item_id": 60018,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 72
     },
     {
       "id": 10032,
       "shop_id": 5,
       "item_id": 70013,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 75
     },
     {
       "id": 10033,
       "shop_id": 5,
       "item_id": 70014,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 77
     },
     {
       "id": 10034,
       "shop_id": 5,
       "item_id": 60019,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 79
     },
     {
       "id": 10035,
       "shop_id": 5,
       "item_id": 60020,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 82
     },
     {
       "id": 10036,
       "shop_id": 5,
       "item_id": 70015,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 85
     },
     {
       "id": 10037,
       "shop_id": 5,
       "item_id": 70016,
       "price_id": 1007,
-      "one_buy_count": 99
+      "one_buy_count": 99,
+      "ranch_level": 87
     }
   ],
   "levels": [

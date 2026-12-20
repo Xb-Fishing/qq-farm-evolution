@@ -570,14 +570,46 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (bag.global_scene_id !== 2) throw error('RANCH_RESPONSE_MISMATCH', '牧场背包场景不匹配');
     return bag;
   }
+  // A fresh entry with embedded cells leaves room for one read in the
+  // existing scene budget. No extra scene switch, purchase, or timer.
+  let unlockMemo;
+  async function readUnlocks(raw, assertCurrent, { forUpgrade, refresh } = {}) {
+    if (raw.shopId === '5' || !model.needsUnlocks(raw.bag, forUpgrade)) return;
+    const exp = model.balance(raw.bag, '1102').total;
+    const key = origin();
+    const at = now();
+    if (!forUpgrade && unlockMemo?.key === key && unlockMemo.exp === exp
+      && at >= unlockMemo.at && at - unlockMemo.at < 60000) {
+      raw.cubUnlocks = unlockMemo.value;
+      return;
+    }
+    if (!forUpgrade && !refresh) return;
+    // Preparation and execution must independently confirm any higher gate.
+    unlockMemo = undefined;
+    if (!raw.embeddedCells) return;
+    let reply;
+    try {
+      reply = await rpc('shop', { shop_id: '5' });
+    } catch (failure) {
+      assertCurrent();
+      if (forUpgrade) throw failure;
+      return;
+    }
+    assertCurrent();
+    if (key !== origin()) throw error('RANCH_STATE_CHANGED', '牧场连接已变化，请重新读取');
+    const value = model.cubUnlocks(reply);
+    raw.cubUnlocks = value;
+    unlockMemo = { key, exp, at, value };
+  }
   async function loadRaw(initial, view = 'animals', shopId = '5', manualOpen = false) {
     let cells;
     if (initial) cells = (await stage('scene_data', 'decode', () => codec.decode('SceneData', initial))).homestead_cells;
+    const embeddedCells = !!cells;
     if (!cells) cells = await rpc('cells');
     if (!Number.isInteger(cells.grid_width) || cells.grid_width <= 0 || !Number.isInteger(cells.grid_height) || cells.grid_height <= 0)
       throw error('RANCH_RESPONSE_MISMATCH', '牧场地块信息未完整提供');
     const bag = await loadRanchBag();
-    const raw = { cells, bag };
+    const raw = { cells, bag, embeddedCells };
     if (['shine', 'lab', 'exhibit'].includes(view)) {
       raw.shineView = true;
       const placements = read().shinePlacements;
@@ -616,7 +648,13 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const profile = profiles.shop_profiles.find(row => String(row.shop_id) === id && row.global_scene_ids.includes(2));
     if (!profile) throw error('RANCH_SHOP_UNAVAILABLE', '当前牧场未提供此商店');
     raw.shopId = id;
+    const remember = id === '5' && model.needsUnlocks(raw.bag);
+    const key = remember ? origin() : null;
     raw.shop = await rpc('shop', { shop_id: id });
+    if (remember && key === origin()) {
+      unlockMemo = { key, exp: model.balance(raw.bag, '1102').total,
+        at: now(), value: model.cubUnlocks(raw.shop) };
+    }
   }
   function viewFor(action, input, autoRevision) {
     if (action === 'research' && autoRevision !== undefined && input?.collectSet === true) return 'shine';
@@ -804,6 +842,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       }
       if (action === 'upgrade' || (action === 'completeUpgrade' && autoRevision !== undefined)) {
         const facility = model.selectedFacility(raw.cells.facilities, input.facilityId);
+        if (action === 'upgrade') await readUnlocks(raw, assertCurrent, { forUpgrade: facility });
         if (facility.state !== 1) throw error('RANCH_UPGRADE_UNAVAILABLE', '设施尚未建成或未就绪');
         raw.facilityDetail = (await rpc('facilityDetail', { instance_id: String(facility.instance_id) })).info;
         assertCurrent();
@@ -878,6 +917,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const observedCan = canHold(original)?.id;
     const state = await withScene(async ({ initial, assertCurrent }) => {
       const raw = await loadRaw(initial, view, shopId, manualOpen); assertCurrent();
+      await readUnlocks(raw, assertCurrent, { refresh: !scan && (view === 'animals' || view === 'overview') });
       let snapshot = await stage('state', 'normalize', () => model.normalizeState(raw, now()));
       const needsShop = scan?.feed ? policyTools.chooseSmartFeed(scan.policy, snapshot).needsShop
         : scan?.type && policyTools.chooseStock(scan.policy, snapshot, scan.type, scan.usage).needsShop;

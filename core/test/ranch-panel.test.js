@@ -123,8 +123,11 @@ test('the ranch tab distinguishes balances, progress and daily receipts, includi
   show({ ...snap, level: 65, exp: '5222000', neededExp: null });
   assert.match(h.textOf(root), /至少\s*65\s*级.*5222000/);
   assert.doesNotMatch(h.textOf(root), /已达最高等级/);
+  show({ ...snap, level: 82, levelCub: '安哥拉兔', exp: '8100000', currentExp: null, neededExp: null });
+  assert.match(h.textOf(root), /至少\s*82\s*级.*8100000.*根据已解锁的安哥拉兔确认/s);
+  assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
   show(null);
-  assert.doesNotMatch(h.textOf(root), /5222000|9007199254740993|2026-12-10/);
+  assert.doesNotMatch(h.textOf(root), /8100000|安哥拉兔|5222000|9007199254740993|2026-12-10/);
   assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
 });
 
@@ -2170,7 +2173,8 @@ test('幼崽按窝棚筛选，可购买排除未解锁和余额不足，切饲�
   });
   const goods = [card('小熊猫', '窝', 69, 10), card('穿山甲', '窝', 72, 200), card('袋鼠', '棚', 75, 30), card('羚羊', '棚', 87, 20, false)];
   f.store.view = 'shop';
-  f.store.state = { ...state(), currencies: [{ id: '1007', available: '40' }], shop: { shopId: '5', goods } };
+  const unlocks = { unlocked: 3, total: 4, last: { level: 75, name: '袋鼠' }, next: { level: 87, name: '羚羊' } };
+  f.store.state = { ...state(), currencies: [{ id: '1007', available: '40' }], shop: { shopId: '5', goods, unlocks } };
   await h.flush();
   const names = () => h.findAll(f.root, x => x.tag === 'article').map(x => h.textOf(x)).filter(x => x.includes('幼崽产物'));
   const choose = async label => {
@@ -2183,12 +2187,17 @@ test('幼崽按窝棚筛选，可购买排除未解锁和余额不足，切饲�
   assert.match(names()[1], /羚羊.*棚.*87\s*级.*30.*2\s*轮.*成熟收获.*羚羊/s);
   await choose('可购买');
   assert.deepEqual(names().map(row => row.match(/小熊猫|穿山甲|袋鼠|羚羊/)[0]), ['袋鼠', '小熊猫']);
+  assert.match(h.textOf(f.root).replace(/\s+/g, ''), /已解锁3\/4种牧场87级解锁羚羊/);
+  f.store.state.shop.unlocks = { ...unlocks, unlocked: 4, next: null };
+  await h.flush();
+  assert.match(h.textOf(f.root), /本期幼崽已全部解锁/);
   await choose('窝');
   assert.equal(names().length, 2);
   f.store.shopId = '6';
   f.store.state = { ...state(), shop: { shopId: '6', goods: [{ ...goods[0], animal: null, reward: { name: '牧草包', count: '1' } }] } };
   await h.flush();
   assert.match(h.textOf(f.root), /牧草包/);
+  assert.doesNotMatch(h.textOf(f.root), /已解锁|本期幼崽/);
   assert.equal(f.posts.length, 0);
 });
 

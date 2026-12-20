@@ -524,3 +524,51 @@ test('牧场新动物连通幼崽商店、普通与巨大产物、对应窝棚�
         assert.throws(() => model.planAction('buy', input, raw, NOW));
     }
 });
+
+test('经验表以外由本人的整组解锁条件给出等级下界，无货不等于未解锁', () => {
+    const raw = fixture();
+    const offers = model.metadata.goods.filter(x => x.shop_id === 5);
+    const last = model.metadata.levels.at(-1);
+    const exp = { id: '1102', count: String(last.exp + 1) };
+    raw.bag.virtual_items.push(exp);
+    const show = at => dto('ShopInfoReply', { goods_list: offers.map(x => ({ id: x.id, item_id: x.item_id,
+        unlocked: x.ranch_level <= at, price: 30000, item_count: 1, limit_count: 3, bought_num: 3,
+        conds: [{ type: 3, param: x.ranch_level }] })).reverse() });
+    assert.equal(offers.length, 36);
+    for (const [at, level, mark, next] of [[65, 65, '', '羊驼'], [67, 67, '羊驼', '小熊猫'],
+        [72, 72, '穿山甲', '袋鼠'], [77, 77, '猴子', '雉鸡'], [84, 82, '安哥拉兔', '长颈鹿'],
+        [85, 85, '长颈鹿', '羚羊'], [87, 87, '羚羊', undefined], [95, 87, '羚羊', undefined]]) {
+        raw.shop = show(at);
+        const state = model.normalizeState(raw, NOW);
+        assert.equal(state.level, level);
+        assert.equal(state.levelState, 'minimum');
+        assert.equal(state.levelCub || '', mark);
+        assert.equal(state.currentExp, null);
+        assert.equal(state.neededExp, null);
+        assert.equal(state.shop.unlocks.next?.name, next);
+        assert.equal(state.shop.unlocks.total, 36);
+        assert(state.shop.goods.every(x => !x.available));
+    }
+    for (const mutate of [list => list.pop(), list => list.push(list[0]),
+        list => { list[0].item_id = '1'; }, list => { list[1].conds[0].param = '99'; },
+        list => { list[1].conds = []; }, list => { list[0].conds.push(list[0].conds[0]); },
+        list => { list[3].unlocked = false; }]) {
+        raw.shop = show(87);
+        mutate(raw.shop.goods_list);
+        const state = model.normalizeState(raw, NOW);
+        assert.equal(state.shop.unlocks, undefined);
+        assert.equal(state.level, last.level);
+        assert.equal(state.levelCub, undefined);
+    }
+    raw.shop = show(87);
+    raw.shopId = '6';
+    assert.equal(model.normalizeState(raw, NOW).level, last.level);
+    raw.shopId = '5';
+    exp.count = String(last.exp);
+    assert.equal(model.normalizeState(raw, NOW).level, last.level);
+    exp.count = String(last.exp - 1);
+    const lower = model.normalizeState(raw, NOW);
+    assert.equal(lower.level, last.level - 1);
+    assert.equal(lower.levelState, 'known');
+    assert.equal(BigInt(lower.neededExp) - BigInt(lower.currentExp), 1n);
+});
