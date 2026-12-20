@@ -108,16 +108,19 @@ function quota(info, now) {
 }
 
 function placedTime(row) {
+  return row.slot ? placementTime(row) : null;
+}
+
+function placementTime(row) {
   const stamp = Number(row.placed_at_ms);
-  if (!row.slot || !integer(stamp)) return null;
+  if (!integer(stamp)) return null;
   const ms = stamp < 1e11 ? stamp * 1000 : stamp;
   return ms >= Date.UTC(2026, 11, 17, 16) && ms < Date.UTC(2100, 0, 1) ? ms : null;
 }
 
 // Production belongs to one placed ornament. It is neither an inventory
 // balance nor a receipt. An unfamiliar timer must not hide the decoration.
-function displayProduction(row, now) {
-  const start = placedTime(row);
+function displayProduction(row, now, start = placedTime(row)) {
   const bytes = row.production;
   if (!start || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
   try {
@@ -252,14 +255,82 @@ function placedOrnament(row, now) {
     ...(production && { production }) };
 }
 
+// Counts in the five active colour bonuses describe the current display,
+// not the collection book. Two snapshots describe the same slots, never add them.
+function displayEffects(panels) {
+  let confirmed;
+  for (const panel of panels) {
+    const rows = panel?.effects;
+    if (!rows?.length) continue;
+    const values = new Map();
+    for (const row of rows) {
+      if (!effects[row?.color] || values.has(row.color) || !integer(row.count)
+        || !integer(row.value) || !!row.count !== !!row.value) return { conflict: true };
+      values.set(row.color, { count: row.count, value: row.value });
+    }
+    const active = [...values].filter(([, row]) => row.count).sort(([a], [b]) => a - b);
+    const count = active.reduce((sum, [, row]) => sum + row.count, 0);
+    if (count > 3 || (confirmed && (confirmed.count !== count || active.some(([id, row]) =>
+      confirmed.values.get(id)?.count !== row.count || confirmed.values.get(id)?.value !== row.value))))
+      return { conflict: true };
+    confirmed = { values, count, active };
+  }
+  return confirmed;
+}
+
+function fitsEffects(entries, bonuses) {
+  if (!bonuses) return true;
+  if (bonuses.conflict || entries.length > bonuses.count) return false;
+  const counts = new Map();
+  for (const row of entries) {
+    if (!row.known) continue;
+    const n = (counts.get(row.color) || 0) + 1;
+    if (n > (bonuses.values.get(row.color)?.count || 0)) return false;
+    counts.set(row.color, n);
+  }
+  return true;
+}
+
+// A time and an adult identity need a second placement signal. Never assign
+// a number from row order, or reinterpret an item with a bag UID as placed.
+function unnumberedOrnament(row, now, bonuses) {
+  const product = row.box?.items?.[0];
+  if (uid(row.uid) || uid(product?.uid)) return;
+  const placedAt = placementTime(row);
+  if (!placedAt || placedAt > now + 60000) return;
+  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  const entry = ornament({ ...row, item, slot: 0 }, now);
+  if (!entry.known || !entry.tier || !entry.score) return;
+  const production = displayProduction(row, now, placedAt);
+  if (!production && !bonuses?.values?.get(entry.color)?.count) return;
+  return { ...entry, placedAt, unnumbered: true, ...(production && { production }) };
+}
+
+const placementKey = row => [row.itemId, row.placedAt, row.color, row.tier, row.score].join(':');
+
 // Use the full, current panel for all writes. A scene, inventory or partial
 // list can prove ownership but cannot prove a slot is free or a species missing.
 function readableDisplay(raw, now) {
   const live = exhibit(raw.exhibit, now);
+  const panels = raw.exhibit?.exhibits || [];
+  const current = panels.filter(panel => panel?.kind === 3);
+  const scene = raw.sceneExhibit?.kind === 3 ? raw.sceneExhibit : null;
+  const bonuses = current.length > 1 ? { conflict: true } : displayEffects([...current, scene]);
+  const unnumbered = [new Map(), new Map()];
   const entries = [];
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
   function include(row, primary, shinePanel = primary) {
+    if (shinePanel && integer(row?.slot) && (!row.slot || row.slot > 3)) {
+      const extra = unnumberedOrnament(row, now, bonuses);
+      if (extra) {
+        complete = false;
+        const key = placementKey(extra);
+        const source = unnumbered[primary ? 0 : 1];
+        if (!source.get(key)?.production) source.set(key, extra);
+        return;
+      }
+    }
     if (!row || !integer(row.slot) || row.slot > 3) {
       if (shinePanel) complete = false;
       return;
@@ -272,6 +343,10 @@ function readableDisplay(raw, now) {
       if (!shinePanel || !row.slot) return;
       entry = placedOrnament({ ...row, uid: id }, now);
       if (!entry) return;
+    }
+    if (shinePanel && !row.slot && (!id || placementTime(row) || row.production?.length)) {
+      entry.locationUnknown = true;
+      complete = false;
     }
     // A stack without either UID can establish the animal's presence, never
     // its quantity. Prefer the identified copy when the same bag supplies it.
@@ -294,6 +369,9 @@ function readableDisplay(raw, now) {
         if (!entry.known && prior.known) return;
       }
       if (!id && !row.slot) complete = false;
+      if (!shinePanel && !row.slot && prior.locationUnknown && prior.itemId === entry.itemId
+        && prior.color === entry.color && prior.score === entry.score && prior.tier === entry.tier)
+        delete prior.locationUnknown;
       if (id && !prior.uid && !row.slot) {
         prior.uid = id;
         byInstance.set(id, prior);
@@ -309,9 +387,6 @@ function readableDisplay(raw, now) {
     if (entry.slot) placed.set(entry.slot, entry);
     entries.push(entry);
   }
-  const panels = raw.exhibit?.exhibits || [];
-  const current = panels.filter(panel => panel?.kind === 3);
-  const scene = raw.sceneExhibit?.kind === 3 ? raw.sceneExhibit : null;
   // Incomplete snapshots may list a placed instance as bag stock. Record
   // occupied slots before stock, so one instance never hides its own slot.
   for (const placedFirst of [true, false]) {
@@ -323,13 +398,35 @@ function readableDisplay(raw, now) {
       if (!!row?.slot === placedFirst) include(row, false, true);
   }
   for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
-  if (complete) return live;
+  const numbered = [...placed.values()];
+  const conflict = !fitsEffects(numbered, bonuses);
+  if (complete && !conflict && (!bonuses || bonuses.count === numbered.length)) return live;
+  // A partial list cannot override a confirmed count. When the two sources
+  // disagree on identities, keep only their common records and the bonuses.
+  const [panelRows, sceneRows] = unnumbered;
+  const others = [];
+  for (const key of new Set([...panelRows.keys(), ...sceneRows.keys()])) {
+    if (panelRows.size && sceneRows.size && !(panelRows.has(key) && sceneRows.has(key))) continue;
+    const extra = panelRows.get(key) || sceneRows.get(key);
+    if (numbered.some(row => row.itemId === extra.itemId && row.placedAt === extra.placedAt)) continue;
+    others.push(extra);
+  }
+  const all = [...numbered, ...others];
+  const matched = all.length <= 3 && fitsEffects(all, bonuses);
+  if (matched) entries.push(...others);
+  const identified = matched ? all.length : numbered.length;
+  const count = conflict ? numbered.length : bonuses?.count ?? identified;
+  const unnamed = count - identified;
+  const active = conflict ? [] : (bonuses?.active || []).map(([id, row]) =>
+    ({ name: effects[id], colorName: colors[id], count: row.count, value: row.value }));
   const slots = rows => rows.length ? [1, 2, 3].filter(slot =>
     rows.some(group => group.pieces?.some(piece => piece?.slot === slot))) : null;
   const slotSources = { panel: slots(current), scene: slots(scene ? [scene] : []) };
-  if (!entries.length && !slotSources.panel?.length && !slotSources.scene?.length) return null;
-  entries.sort((a, b) => (a.slot || 4) - (b.slot || 4));
-  return { entries, available: [], used: placed.size, limit: 3, effects: [], readOnly: true, slotSources };
+  if (!entries.length && !conflict && !count && !slotSources.panel?.length && !slotSources.scene?.length) return null;
+  const order = row => row.slot || (row.unnumbered ? 4 : 5);
+  entries.sort((a, b) => order(a) - order(b));
+  return { entries, available: [], used: count, limit: 3, effects: active, readOnly: true, slotSources,
+    ...(unnamed && { unnamed }), ...(conflict && { effectConflict: true }) };
 }
 
 function siteStatus(raw, lab, now) {

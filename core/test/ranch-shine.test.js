@@ -1217,3 +1217,173 @@ test('进场有展示位但成体互斥，后读空面板也不能继续托管�
     'shine_collection_unavailable');
   assert.deepEqual(f.writes, []);
 });
+
+function activeColors(quantities = [0, 2, 1, 0, 0]) {
+  return quantities.map((count, index) => ({ color: index + 1, count, value: count * 200 }));
+}
+
+function looseAdult(n, color, score, slot = 0) {
+  const row = displayPiece(n - 1, { slot });
+  row.uid = '0';
+  row.placed_at_ms = String(now - 28800000 - score);
+  row.box.items[0].detail.animals[0].glow.color = { id: color, tier: 2, score };
+  return row;
+}
+
+function sampledDisplay(primary, scene) {
+  const shine = require('../src/services/ranch-shine');
+  const wire = (type, obj) => codec.decode(type, codec.encode(type, obj));
+  const raw = {
+    cells: { facilities: [{ instance_id: '11', module_type: 10, facility_id: '8001001', state: 1 }] },
+    ...(primary && { exhibit: wire('ExhibitReply', { exhibits: [{ kind: 3, ...primary }] }) }),
+    ...(scene && { sceneExhibit: wire('Exhibit', { kind: 3, ...scene }) }),
+  };
+  return shine.summarize(raw, 32, now, () => ({ available: '0' }));
+}
+
+test('三件库存与三件正在加成的装扮分开统计，缺少位号不能推断品种或自动补齐', () => {
+  const held = [displayPiece(3, { slot: 0 }), displayPiece(4, { slot: 0 }), {
+    ...displayPiece(4, { slot: 0 }), uid: '22',
+  }];
+  const effects = activeColors();
+  for (const [main, scene] of [
+    [{ pieces: held, effects }, { pieces: [], effects }],
+    [{ pieces: held, effects }, null],
+    [{ pieces: held }, { pieces: [], effects }],
+    [{ pieces: [{ slot: 0 }, ...held], effects }, { effects: [...effects].reverse() }],
+  ]) {
+    const shine = sampledDisplay(main, scene);
+    const view = shine.display;
+    assert.equal(view.used, 3);
+    assert.equal(view.readOnly, true);
+    assert.equal(view.unnamed, 3);
+    assert.deepEqual(view.entries.map(x => x.name), ['闪耀兔子', '闪耀火鸡', '闪耀火鸡']);
+    assert.ok(view.entries.every(row => !row.slot && !row.unnumbered && !row.production));
+    assert.deepEqual(view.effects.map(row => [row.name, row.count, row.value]),
+      [['牧场经验', 2, 400], ['生长提速', 1, 200]]);
+    assert.deepEqual(view.available, []);
+    assert.equal(shine.gifts, '0');
+    assert.equal(require('../src/services/ranch-shine').collection({ shine }), null);
+  }
+});
+
+test('摆放成体有时间和对应加成或产出时，即使位号不在一至三也保留独立的展示记录', () => {
+  const full = Buffer.from([8, 2, 16, 2, 32, 192, 112]);
+  const pieces = [looseAdult(2, 2, 72), looseAdult(3, 3, 82, 8), looseAdult(5, 2, 92, 12)];
+  pieces[0].production = full;
+  const held = displayPiece(3, { slot: 0 });
+  const effects = activeColors();
+  const view = sampledDisplay({ pieces: [held, ...pieces], effects }, { pieces: [...pieces].reverse(), effects }).display;
+  assert.equal(view.used, 3);
+  assert.equal(view.entries.length, 4);
+  assert.equal(view.readOnly, true);
+  assert.equal(view.unnamed || 0, 0);
+  assert.deepEqual(view.slotSources, { panel: [], scene: [] });
+  const current = view.entries.filter(row => row.unnumbered);
+  assert.deepEqual(current.map(row => row.name).sort(), ['闪耀火鸡', '闪耀鸭', '闪耀鹅'].sort());
+  assert.ok(current.every(row => !row.slot && row.placedAt > 0));
+  assert.equal(current.find(row => row.name === '闪耀鸭').production.count, 2);
+  const solo = sampledDisplay({ pieces: [pieces[0]] }).display;
+  assert.equal(solo.used, 1);
+  assert.equal(solo.entries[0].unnumbered, true);
+  assert.equal(solo.entries[0].production.nextAt, null);
+  assert.deepEqual(solo.available, []);
+});
+
+test('已标号与未标号的同一条摆放记录只计一次，独立库存不受影响', () => {
+  const placed = looseAdult(2, 2, 72);
+  const normal = { ...placed, slot: 2 };
+  const effects = activeColors([0, 1, 0, 0, 0]);
+  for (const groups of [[normal, placed], [placed, normal]]) {
+    const view = sampledDisplay({ pieces: [groups[0]], effects }, { pieces: [groups[1]], effects }).display;
+    assert.equal(view.entries.length, 1);
+    assert.equal(view.entries[0].slot, 2);
+    assert.equal(view.used, 1);
+    assert.deepEqual(view.available, []);
+  }
+});
+
+test('冲突、缺失、超限及不可信的加成不能确认摆放或冒充背包礼包', () => {
+  const held = displayPiece(3, { slot: 0 });
+  const duplicate = activeColors();
+  duplicate[0].color = 2;
+  for (const bad of [activeColors([1, 1, 1, 1, 0]), activeColors([0, 0, 3, 0, 0]), duplicate,
+    activeColors([0, -1, 0, 0, 0]), activeColors([0, 0, 0, 0, 0]),
+    activeColors().map(row => ({ ...row, value: 0 }))]) {
+    const snapshot = sampledDisplay({ pieces: [held], effects: activeColors() }, { effects: bad });
+    assert.equal(snapshot.display.readOnly, true);
+    assert.equal(snapshot.display.used, 0);
+    assert.equal(snapshot.display.effects.length, 0);
+    assert.equal(snapshot.display.entries.length, 1);
+    assert.equal(snapshot.gifts, '0');
+  }
+  const active = looseAdult(2, 2, 88);
+  const timed = { ...active, production: Buffer.from([8, 2, 16, 2, 32, 192, 112]) };
+  const nested = structuredClone(timed);
+  nested.box.items[0].uid = '555';
+  for (const piece of [active, nested, { ...timed, uid }, { ...timed, item: '1060002' },
+    { ...timed, placed_at_ms: String(now + 120000) }, { ...timed, production: Buffer.from([8, 128]) }]) {
+    const snapshot = sampledDisplay({ pieces: [piece] });
+    assert.equal(snapshot.display?.used || 0, 0);
+    assert.ok(!snapshot.display?.entries.some(row => row.production || row.unnumbered));
+    assert.equal(snapshot.gifts, '0');
+  }
+});
+
+test('有加成无位号的回包不会生成放置、补购或重复计数，完整快照恢复后仍可正常读取', async () => {
+  const f = setup();
+  const shine = require('../src/services/ranch-shine');
+  const effects = activeColors();
+  f.decor = panel => ({ ...panel, effects });
+  let state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.display.used, 3);
+  assert.equal(state.shine.display.unnamed, 3);
+  assert.equal(state.shine.collection, null);
+  for (const action of ['research', 'displayShine'])
+    assert.equal(shine.inspect(policy.normalizePolicy(collectSet), state, action).reason, 'shine_collection_unavailable');
+  assert.equal((await f.api.prepare('displayShine', { uid })).ok, false);
+  assert.deepEqual(f.writes, []);
+  const occupied = [looseAdult(2, 2, 72, 1), looseAdult(3, 3, 82, 2), looseAdult(5, 2, 92, 3)];
+  f.decor = panel => ({ ...panel, pieces: [...occupied, ...panel.pieces], effects });
+  f.clock += 65000;
+  state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.display.used, 3);
+  assert.ok(!state.shine.display.readOnly);
+  assert.equal(state.shine.display.entries.length, 4);
+  assert.equal(state.shine.collection.count, 3);
+  assert.equal(state.shine.gifts, '0');
+});
+
+test('仅有加成时显示总数，有明确背包编号的同色成体仍列入库存', () => {
+  const effects = activeColors([0, 1, 0, 0, 0]);
+  const empty = sampledDisplay({ pieces: [], effects }, { effects }).display;
+  assert.equal(empty.used, 1);
+  assert.equal(empty.unnamed, 1);
+  assert.deepEqual(empty.entries, []);
+  const held = displayPiece(1, { slot: 0 });
+  const heldOnly = sampledDisplay({ pieces: [held], effects }).display;
+  assert.equal(heldOnly.used, 1);
+  assert.equal(heldOnly.unnamed, 1);
+  assert.equal(heldOnly.entries[0].uid, held.uid);
+  assert.ok(!heldOnly.entries[0].unnumbered && !heldOnly.entries[0].locationUnknown);
+  const unlocated = sampledDisplay({ pieces: [{ ...held, uid: '0' }] }).display;
+  assert.equal(unlocated.entries[0].locationUnknown, true);
+  assert.equal(unlocated.used, 0);
+  const wrongBonus = sampledDisplay({ pieces: [looseAdult(3, 3, 73, 1)], effects }).display;
+  assert.equal(wrongBonus.effectConflict, true);
+  assert.equal(wrongBonus.used, 1);
+  assert.deepEqual(wrongBonus.effects, []);
+});
+
+test('无位号的两份回包时间或品种相互矛盾时，只显示双方一致的加成数量', () => {
+  const effects = activeColors([0, 1, 0, 0, 0]);
+  const one = looseAdult(2, 2, 72);
+  for (const other of [looseAdult(5, 2, 92), { ...one, placed_at_ms: String(now - 10000) }]) {
+    const view = sampledDisplay({ effects, pieces: [one] }, { effects, pieces: [other] }).display;
+    assert.equal(view.used, 1);
+    assert.equal(view.unnamed, 1);
+    assert.equal(view.readOnly, true);
+    assert.equal(view.effects[0].count, 1);
+    assert.deepEqual(view.entries, []);
+  }
+});

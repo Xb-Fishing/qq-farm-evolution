@@ -443,7 +443,7 @@ const harvests = computed(() => animals.value.filter((row: any) => row.canHarves
 function isRaisedShine(row: any) {
   return !row.shineConflict && (row.shineCubId || row.mutation?.mutation_type === 2)
 }
-const storedShine = computed(() => shine.value?.display?.entries?.filter((row: any) => row.known && !row.slot).length || 0)
+const storedShine = computed(() => shine.value?.display?.entries?.filter((row: any) => row.known && !row.slot && !row.unnumbered && !row.locationUnknown).length || 0)
 function displayedShineCount(count: number, placed = false) {
   const display = shine.value?.display
   if (!display || !Number.isSafeInteger(count) || count < 0)
@@ -1051,7 +1051,7 @@ defineExpose({ refresh })
             <span v-if="shine.display.readOnly" class="rounded-full bg-amber-500/10 px-2.5 py-1 text-xs text-amber-900 dark:text-amber-200">部分记录 · 只读</span>
             <span v-else class="text-sm tabular-nums opacity-75">闪耀装扮 {{ shine.display.used }} / {{ shine.display.limit }}</span>
           </h4>
-          <div v-if="shine.display.entries.length" class="mt-2 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+          <div v-if="shine.display.entries.length || shine.display.used" class="mt-2 flex flex-wrap items-center gap-2 text-xs tabular-nums">
             <span class="inline-flex items-center gap-1 rounded-lg bg-violet-500/10 px-2 py-1 font-medium text-violet-800 dark:text-violet-200">
               <span class="i-carbon-box" aria-hidden="true" />已入库 {{ displayedShineCount(storedShine) }}
             </span>
@@ -1070,10 +1070,19 @@ defineExpose({ refresh })
               <dd class="font-semibold tabular-nums">{{ displaySlots(shine.display.slotSources.scene) }}</dd>
             </div>
           </dl>
-          <div v-if="shine.display.effects.length" class="mt-2 flex flex-wrap gap-2">
-            <span v-for="effect in shine.display.effects" :key="effect.name" class="rounded-full bg-teal-500/10 px-3 py-1 text-xs">{{ effect.name }} +{{ effect.value / 100 }}% · {{ effect.count }} 件</span>
+          <p v-if="shine.display.effectConflict" class="mt-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs leading-relaxed">
+            加成与摆放记录不一致。只统计能核实的展示位，已暂停自动补齐和放置。
+          </p>
+          <p v-else-if="shine.display.unnamed" class="mt-3 rounded-lg bg-teal-600/8 px-3 py-2 text-xs leading-relaxed">
+            加成已生效，其中 {{ shine.display.unnamed }} 件缺少动物明细。已计入展示数量，未分配位号。
+          </p>
+          <div v-if="shine.display.effects.length" aria-label="当前展示加成" class="mt-2 flex flex-wrap gap-2">
+            <span v-for="effect in shine.display.effects" :key="effect.name" class="rounded-full bg-teal-500/10 px-3 py-1 text-xs">
+              <strong v-if="effect.colorName" class="mr-1">{{ effect.colorName }}</strong>
+              {{ effect.name }} +{{ effect.value / 100 }}% · {{ effect.count }} 件
+            </span>
           </div>
-          <p v-if="!shine.display.entries.length" class="mt-3 text-sm opacity-75">
+          <p v-if="!shine.display.entries.length && !shine.display.unnamed && !shine.display.effectConflict" class="mt-3 text-sm opacity-75">
             {{ shine.display.readOnly ? '展示位没有可核实的成体，已暂停自动补齐和放置。' : '收获闪耀动物后，装扮会出现在这里。' }}
           </p>
           <div v-for="(entry, idx) in shine.display.entries" :key="entry.uid || (entry.slot + '-' + idx)" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
@@ -1085,15 +1094,16 @@ defineExpose({ refresh })
               <p v-if="entry.known === false" class="mt-1 text-xs opacity-80">展示位未返回成色</p>
               <p v-else class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
             </div>
-            <div v-if="entry.slot" class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1 sm:block sm:w-auto sm:text-right">
-              <strong class="text-teal-700 dark:text-teal-300">已放置 · {{ entry.slot }} 号位</strong>
+            <div v-if="entry.slot || entry.unnumbered" class="w-full flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 sm:block sm:w-auto sm:text-right">
+              <strong class="text-teal-700 dark:text-teal-300">已放置 · {{ entry.slot ? `${entry.slot} 号位` : '未返回位号' }}</strong>
               <p v-if="entry.placedAt" class="text-xs tabular-nums opacity-75 sm:mt-1">{{ placedLabel(entry.placedAt) }}（北京）</p>
             </div>
+            <strong v-else-if="entry.locationUnknown" class="text-xs text-amber-800 dark:text-amber-200">未返回位置</strong>
             <strong v-else-if="shine.display.readOnly" class="rounded-lg bg-teal-600/10 px-2.5 py-1 text-xs text-teal-800 dark:text-teal-200">已入库</strong>
             <BaseButton v-else class="w-full sm:w-auto" variant="secondary" :disabled="!entry.known || ranch.blocked || !!ranch.quote || shine.display.used >= shine.display.limit" @click="ranch.prepare('displayShine', { uid: entry.uid })">
               放置装扮
             </BaseButton>
-            <section v-if="entry.slot && entry.production" class="min-w-0 w-full rounded-xl bg-teal-500/8 px-3 py-2.5 tabular-nums dark:bg-teal-400/10" :aria-label="entry.slot + ' 号位产出'">
+            <section v-if="(entry.slot || entry.unnumbered) && entry.production" class="min-w-0 w-full rounded-xl bg-teal-500/8 px-3 py-2.5 tabular-nums dark:bg-teal-400/10" :aria-label="entry.slot ? `${entry.slot} 号位产出` : `${entry.name}展示产出`">
               <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
                 <strong class="inline-flex items-center gap-1.5 text-teal-800 dark:text-teal-200">
                   <span class="i-fas-box-open text-xs" aria-hidden="true" />展示产出 × {{ entry.production.count }}

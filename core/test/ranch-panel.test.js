@@ -2558,3 +2558,41 @@ test('部分装扮按来源显示展示位编号，三位都能确认时报告�
   assert.equal(button(f.root, '放置装扮'), undefined);
   assert.equal(f.posts.length, 0);
 });
+
+test('加成独立于背包，无位号的展示保留满产信息，无法确定位置的动物不混入库存', async t => {
+  const f = fixture();
+  t.after(() => h.render(null, f.root));
+  await h.flush();
+  const entries = ['闪耀兔子', '闪耀火鸡', '闪耀火鸡'].map((name, i) => ({
+    name, slot: 0, uid: String(i + 1), known: true, score: i + 80,
+  }));
+  f.store.state = { ...state(), level: 32, animals: [], shine: {
+    unlocked: true, remaining: { pine: 1, pineTotal: 3, coupons: 0 }, animals: [], gifts: '0',
+    display: { used: 3, limit: 3, unnamed: 3, readOnly: true, entries, available: [],
+      effects: [{ name: '牧场经验', colorName: '紫晶', value: 400, count: 2 },
+        { name: '生长提速', colorName: '蓝晶', value: 200, count: 1 }],
+      slotSources: { panel: [], scene: [] } },
+  } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /展示中3已入库≥3/);
+  assert.match(text(), /已放置3.*其中3件缺少动物明细/);
+  assert.match(text(), /紫晶牧场经验\+4%·2件.*蓝晶生长提速\+2%·1件/);
+  assert.doesNotMatch(text(), /已放置·|展示产出×|可领礼包/);
+  const display = f.store.state.shine.display;
+  display.unnamed = 2;
+  display.entries.push({ name: '闪耀鸭', slot: 0, unnumbered: true, known: true, score: 88,
+    production: { count: 2, nextAt: null, intervalMs: 14400000 } });
+  display.entries.push({ name: '闪耀鹅', slot: 0, locationUnknown: true, known: true, score: 71 });
+  await h.flush();
+  assert.match(text(), /展示中3已入库≥3/);
+  assert.match(text(), /闪耀鸭.*已放置·未返回位号.*展示产出×2.*产出已满.*闪耀鹅.*未返回位置/);
+  assert.doesNotMatch(text(), /0号位|已入库≥4|已入库≥5/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  Object.assign(display, { entries: [], effectConflict: true, effects: [], used: 0, unnamed: 0 });
+  await h.flush();
+  assert.match(text(), /加成与摆放记录不一致/);
+  assert.doesNotMatch(text(), /可领礼包|已放置0|0号位|已入库0/);
+  assert.equal(f.posts.length, 0);
+});
