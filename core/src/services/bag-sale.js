@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const golden = require('./golden-fruit-sale');
 const { isRanchCanBalance } = require('../config/ranch-cans');
 const {
   MAX_JOURNAL_TARGETS, AUTO_SALE_LOCK_COOLDOWN_MS, digest, fail, decimalOf, commerceAccountKey,
@@ -24,6 +25,8 @@ function materialPrice(id, info) {
 function getSaleQualification(itemId) {
   const config = require('../config/gameConfig');
   const info = config.getItemById(Number(itemId));
+  const reviewed = golden.quote(Number(itemId), info, config, () => require('../utils/utils').getServerClockSnapshot?.());
+  if (reviewed) return reviewed;
   if (info?.catalogOnly || isRanchCanBalance(itemId)) return { sellable: false, priceId: 0, price: '' };
   const direct = /^(\d+):(\d+)$/.exec(String(info?.sells || ''));
   const conditional = Boolean(info?.sell_cond && !info?.sells);
@@ -43,11 +46,13 @@ function materialUnitPrice(price, mutants) {
 
 function bagItemQuote(id, stacks, reviewStamp) {
   const qualification = getSaleQualification(id);
+  const goldBean = qualification.priceId === 1005 && /^104\d{4}$/.test(String(id)) && !!qualification.price;
   const material = qualification.priceId === 1001 && require('../gameConfig/MilkTeaActivity.json').fruitItemIds.includes(Number(id));
   return { id: String(id), ...qualification, ...(reviewStamp && { reviewStamp }), stacks: stacks.filter(row => String(row.id) === String(id)).map(row => ({
     uid: decimalOf(row.uidDec ?? row.uid) || '0', count: decimalOf(row.countDec ?? row.count),
     locked: row.locked === true || row.is_locked === true,
     mutants: (row.mutantTypes || row.mutant_types || []).map(decimalOf).sort(),
+    ...(goldBean && golden.prices(qualification.price, qualification.extraGold, row.mutantTypes ?? row.mutant_types)),
     ...(material && { unitPrice: materialUnitPrice(qualification.price, row.mutantTypes ?? row.mutant_types) }),
   })).sort((a, b) => a.uid.localeCompare(b.uid)) };
 }
@@ -85,10 +90,14 @@ async function verifyBagSale(result, group, before, owner, readBag) {
   if (!Array.isArray(result?.sell_items) || result.sell_items.length || !result.get_items?.length) return false;
   const proceeds = new Map();
   for (const row of group) {
-    const { priceId, price } = getSaleQualification(row.id);
+    const { priceId, price, extraGold } = getSaleQualification(row.id);
     if (!priceId || !price || price === '0') return false;
     const prior = before.get(bagTarget(row));
     if (!prior || prior.unitPrice === null) return false;
+    if (extraGold) {
+      if (!prior.goldPrice) return false;
+      proceeds.set('1001', (proceeds.get('1001') || 0n) + BigInt(prior.goldPrice) * BigInt(row.count));
+    }
     const unit = prior.unitPrice ?? price;
     proceeds.set(String(priceId), (proceeds.get(String(priceId)) || 0n) + BigInt(unit) * BigInt(row.count));
   }
@@ -169,6 +178,7 @@ async function withAutomaticBagSale(task, readBag) {
       if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');
       const group = stacks.map(({ id, uid, count }) => ({ id, uid, count }));
       const before = new Map(stacks.map(row => [bagTarget(row), { count: row.count,
+        ...(row.golden && golden.prices(row.beanPrice, row.extraGold, row.mutantTypes)),
         ...(row.materialPrice && { unitPrice: materialUnitPrice(row.materialPrice, row.mutantTypes) }) }]));
       return guardedWrite(owner, group.map(bagTarget), { items: group }, crypto.randomUUID(),
         send, result => verifyBagSale(result, group, before, owner, readBag), invalidate,

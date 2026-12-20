@@ -8,7 +8,8 @@ const props = withDefaults(defineProps<{
   title?: string
   itemName: string
   unitPrice: string | number | null
-  saleLots?: { count: string, price: string | null }[]
+  saleLots?: { count: string, price: string | null, gold?: string | null }[]
+  extraGold?: string
   currencyLabel: string
   balance?: string | number | null
   maxQuantity?: string | number
@@ -50,6 +51,12 @@ const total = computed(() => {
   if (props.mode === 'sell' && props.saleLots && count !== null)
     return estimateSale(props.saleLots, count)
   return count === null || price === null ? '未知' : (BigInt(count) * BigInt(price)).toLocaleString('zh-CN')
+})
+const goldTotal = computed(() => {
+  const count = exactDecimal(quantity.value)
+  if (props.mode !== 'sell' || !props.extraGold || !props.saleLots || count === null)
+    return null
+  return estimateSale(props.saleLots.map(row => ({ count: row.count, price: row.gold ?? null })), count)
 })
 const pieces = computed(() => {
   const count = exactDecimal(quantity.value)
@@ -117,6 +124,7 @@ onUnmounted(() => {
       </p>
       <p class="text-sm">
         {{ saleLots ? '每件基础价' : mode === 'sell' ? '预计单件收入' : '每份单价' }}：{{ isFree ? '免费' : `${exactText(unitPrice)} ${currencyLabel}` }}
+        <span v-if="mode === 'sell' && extraGold"> + {{ exactText(extraGold) }} 金币</span>
       </p>
       <p v-if="mode === 'buy'" class="text-sm">
         每份 {{ exactText(itemCount) }} 件 · 本次共 {{ pieces }} 件
@@ -147,10 +155,11 @@ onUnmounted(() => {
         请输入不超过当前上限的正整数。
       </p>
       <p v-if="saleLots && valid" class="text-sm text-teal-700 dark:text-teal-300">
-        {{ total === null ? '含未识别的变异，收入以成交为准' : '按出售顺序逐堆计算，已计入售价加成' }}
+        {{ total === null || (extraGold && goldTotal === null) ? '含未识别的变异，收入以成交为准' : '按出售顺序逐堆计算，已计入售价加成' }}
       </p>
-      <p v-if="total !== null" class="break-words text-base font-semibold">
+      <p v-if="total !== null && (!extraGold || goldTotal !== null)" class="break-words text-base font-semibold">
         {{ mode === 'sell' ? '预计收入' : '总消耗' }}：{{ isFree ? '免费' : `${total} ${currencyLabel}` }}
+        <span v-if="goldTotal !== null" class="text-teal-700 tabular-nums dark:text-teal-300"> + {{ goldTotal }} 金币</span>
       </p>
       <p v-if="mode === 'buy' && !isFree" class="text-sm text-gray-600 dark:text-gray-300">
         余额：{{ exactText(balance) }} {{ currencyLabel }}

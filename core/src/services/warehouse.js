@@ -142,19 +142,19 @@ function toSellItem(raw, exactMaterial = false) {
 
 const { isRanchCanBalance } = require('../config/ranch-cans');
 
-function assertBagItemActionable(itemId) {
+function assertBagItemActionable(itemId, selling = false) {
   if (Object.hasOwn(require('./friend-item-catalog.json'), String(itemId)))
     throw new Error('互动道具请在好友页指定目标农场');
   if (isRanchCanBalance(itemId)) {
     throw Object.assign(new Error('牧场罐头容器是时长余额，请在牧场使用'), { code: 'BAG_BALANCE_ONLY' });
   }
-  if (getItemById(itemId)?.catalogOnly) {
+  if (getItemById(itemId)?.catalogOnly && !(selling && require('./bag-sale').getSaleQualification(itemId).goldenName)) {
     throw Object.assign(new Error('该物品仅用于目录展示，暂无背包操作'), { code: 'BAG_ITEM_CATALOG_ONLY' });
   }
 }
 
 async function sellItems(items, guard, automaticScope) {
-  for (const item of items) assertBagItemActionable(item?.id);
+  for (const item of items) assertBagItemActionable(item?.id, true);
   const materialIds = require('../gameConfig/MilkTeaActivity.json').fruitItemIds;
   const includesMaterials = items.some(item => materialIds.includes(toNum(item?.id)));
   // Guarded sales invalidate the cache only while their connection still owns the operation.
@@ -370,7 +370,8 @@ function getGoldFromItems(items) {
  */
 function deriveGoldGainFromSellReply(reply, prevGold) {
   // 尝试 get_items 字段
-  const getItemsGold = getGoldFromItems(reply && reply.get_items || []);
+  const getItemsGold = (reply?.get_items || []).reduce((sum, item) =>
+    isGoldItem(toNum(item.id)) ? sum + Math.max(0, toNum(item.count)) : sum, 0);
   if (getItemsGold > 0) {
     return { gain: getItemsGold, nextKnownGold: prevGold };
   }
@@ -521,6 +522,26 @@ async function getBagDetail() {
     if (holds.length) item.saleHolds = holds;
     item.saleQuoteFingerprint = quoteFingerprint(quote);
     item.sellable = !journal.unavailable && quote.sellable && quote.price !== '' && quote.priceId > 0 && BigInt(quote.price) > 0n;
+    if (item.goldenFruit && quote.sellable && quote.priceId === 1005 && quote.price) {
+      if (quote.goldenName) item.name = quote.goldenName;
+      item.priceId = 1005;
+      item.priceDec = quote.price;
+      item.price = Number(quote.price);
+      item.priceUnit = '金豆豆';
+      if (quote.extraGold) item.extraGold = quote.extraGold;
+      const prices = new Map(quote.stacks.map(stack => [stack.uid, stack]));
+      for (const row of originalItems) {
+        if (row.id !== item.id) continue;
+        const batch = prices.get(row.uidDec);
+        row.salePriceDec = batch?.unitPrice ?? null;
+        if (quote.extraGold) row.saleGoldDec = batch?.goldPrice ?? null;
+      }
+    } else if (item.goldenFruit && !quote.sellable) {
+      item.priceId = 0;
+      item.priceDec = '0';
+      item.price = 0;
+      item.priceUnit = '';
+    }
     if (quote.sellable && getItemById(item.id)?.sell_cond && quote.priceId === 1001) {
       item.priceId = quote.priceId;
       item.priceDec = quote.price;
@@ -621,18 +642,23 @@ async function runAutomaticFruitSale(sale, scope) {
       continue;
     }
     const info = getItemById(Number(id));
-    if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false) continue;
+    if (!count || count === '0' || isRanchCanBalance(id)) continue;
+    const golden = isGoldenFruitItem(id, info);
+    const quote = golden && getSaleQualification(id);
+    if ((info?.catalogOnly || info?.auto_sell === false) && !quote?.goldenName) continue;
     const material = info?.sell_cond && !info.sells ? getSaleQualification(id) : null;
     if (material && !material.sellable) continue;
     if (id === '40017') continue; // Reserved for the seasonal brewing recipe.
-    const golden = isGoldenFruitItem(id, info);
     if (golden) {
-      if (scope === 'normal' || !info || info.sell_cond) continue;
-      const { sellable, priceId, price } = getSaleQualification(id);
+      if (scope === 'normal' || !info || (info.sell_cond && !quote.extraGold)) continue;
+      const { sellable, priceId, price } = quote;
       if (!sellable || priceId !== 1005 || !price || BigInt(price) <= 0n) continue;
     } else if (scope === 'golden' || !isFruitItemId(id)) continue;
     const explicitlyOpen = ['locked', 'is_locked'].some(field => Object.hasOwn(item, field) && item[field] === false);
-    fruits.push({ id, uid, count, key, explicitlyOpen, golden, ...(material && { materialPrice: material.price, mutantTypes: item.mutant_types ?? item.mutantTypes }) });
+    fruits.push({ id, uid, count, key, explicitlyOpen, golden,
+      ...(golden && { beanPrice: quote.price, extraGold: quote.extraGold, goldenName: quote.goldenName }),
+      ...(material && { materialPrice: material.price }),
+      ...((material || golden) && { mutantTypes: item.mutant_types ?? item.mutantTypes }) });
   }
 
   const observedTargets = Array.isArray(bag?.item_bag?.items)
@@ -677,6 +703,13 @@ async function runAutomaticFruitSale(sale, scope) {
     try {
       const reply = await sellItems(batch, send => {
         assertCanSell();
+        for (const row of batch) {
+          if (!row.golden) continue;
+          const current = getSaleQualification(row.id);
+          if (!current.sellable || current.priceId !== 1005 || current.price !== row.beanPrice
+            || current.extraGold !== row.extraGold || current.goldenName !== row.goldenName)
+            throw Object.assign(new Error('黄金果实出售条件已变化'), { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true });
+        }
         if (batch.some(row => row.materialPrice && getSaleQualification(row.id).price !== row.materialPrice))
           throw Object.assign(new Error('森野果实出售条件已变化'), { code: 'COMMERCE_PAUSED', isLocalRequestRejection: true });
         return sale.sell(batch, () => {
@@ -684,7 +717,7 @@ async function runAutomaticFruitSale(sale, scope) {
           return send();
         }, invalidatePanelBagCache);
       }, scope);
-      if (batch.some(fruit => !fruit.golden)) {
+      if (batch.some(fruit => !fruit.golden || fruit.extraGold)) {
         soldOrdinaryFruit = true;
         const { gain, nextKnownGold } = deriveGoldGainFromSellReply(reply, derivedGold);
         derivedGold = nextKnownGold;
@@ -698,7 +731,7 @@ async function runAutomaticFruitSale(sale, scope) {
         }
       }
       for (const fruit of batch) {
-        const name = fruit.golden ? getItemById(Number(fruit.id))?.name : getFruitName(Number(fruit.id));
+        const name = fruit.golden ? (fruit.goldenName || getItemById(Number(fruit.id))?.name) : getFruitName(Number(fruit.id));
         soldLabels.push(`${name || getFruitName(Number(fruit.id))}x${fruit.count}`);
         soldTotalCount += BigInt(fruit.count);
       }

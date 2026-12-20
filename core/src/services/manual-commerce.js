@@ -281,6 +281,11 @@ async function guardedBagSale(request) {
       const reply = await guardedWrite(owner, group.map(bagTarget), { items: group, quotes }, `${request.operationId}_${index}`,
         () => warehouse.sellItems(group, send => {
           if (!owner.valid()) throw Object.assign(fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER'), { isLocalRequestRejection: true });
+          for (const row of group) {
+            if (!before.get(bagTarget(row))?.goldPrice) continue;
+            if (!getSaleQualification(row.id).extraGold)
+              throw Object.assign(fail('活动果实售价已变化，请刷新', 'COMMERCE_QUOTE_CHANGED'), { isLocalRequestRejection: true });
+          }
           return send();
         }),
         result => verifyBagSale(result, group, before, owner, warehouse.getBag), invalidate, { manualBagSale: true });

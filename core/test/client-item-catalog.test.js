@@ -116,7 +116,7 @@ test('real Bag codec displays every catalog addition without enabling transactio
     assert.equal(item.catalogOnly, true);
     assert.equal(item.sellable, false);
     assert.equal(item.usable, false);
-    assert.equal(item.priceUnit, '');
+    assert.equal(item.priceUnit, item.id === 1046084 ? '金豆豆' : '');
     assert.equal(config.isSeedItem(item.id), false);
     assert.equal(config.getPlantBySeedId(item.id), undefined);
   }

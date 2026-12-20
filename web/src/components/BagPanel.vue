@@ -92,7 +92,8 @@ const saleStacks = computed(() => {
     const count = exactDecimal(row.countDec ?? row.count)
     if (held.has(key) || row.reservedForCraft === true || !count || count === '0' || row.locked === true || row.is_locked === true)
       return []
-    return [{ id: Number(row.id), count, uid, key, price: row.salePriceDec === undefined ? undefined : exactDecimal(row.salePriceDec) }]
+    return [{ id: Number(row.id), count, uid, key, price: row.salePriceDec === undefined ? undefined : exactDecimal(row.salePriceDec),
+      gold: row.saleGoldDec === undefined ? undefined : exactDecimal(row.saleGoldDec) }]
   })
   return stacks.filter(row => targets.get(row.key) === 1)
 })
@@ -132,8 +133,12 @@ function handleSellClick(item: any) {
   if (!canSell(item) || saleBusy.value)
     return
   const stock = saleStock.value.get(Number(item.id))!.toString()
-  const lots = item.afterEventSale
-    ? saleStacks.value.filter(row => row.id === Number(item.id)).map(row => ({ count: row.count, price: row.price === undefined ? item.priceDec : row.price }))
+  const lots = item.afterEventSale || item.goldenFruit
+    ? saleStacks.value.filter(row => row.id === Number(item.id)).map(row => ({
+        count: row.count,
+        price: row.price === undefined ? item.priceDec : row.price,
+        ...(item.extraGold && { gold: row.gold ?? null }),
+      }))
     : undefined
   saleSelection.value = { item: { ...item }, lots, account: String(currentAccountId.value), generation, stock, operationId: newOperationId() }
 }
@@ -283,6 +288,12 @@ function handleBatchSellClick() {
   const missing = new Set<string>()
   for (const row of chosen) {
     const item = byId.get(row.id)
+    if (item?.extraGold) {
+      if (row.gold == null)
+        missing.add('金币')
+      else
+        totals.set('金币', (totals.get('金币') || 0n) + BigInt(row.count) * BigInt(row.gold))
+    }
     const unit = row.price === undefined ? exactDecimal(item?.priceDec ?? item?.price) : row.price
     if (unit === null) {
       missing.add(String(item?.priceUnit || '金币'))
@@ -529,7 +540,11 @@ useIntervalFn(loadBag, 60000)
           <div class="mb-2 flex flex-col items-center gap-0.5 text-xs text-gray-400">
             <span v-if="item.uid">UID: {{ item.uid }}</span>
             <span>
-              <template v-if="item.afterEventSale">
+              <template v-if="item.goldenFruit && item.priceId === 1005 && item.price > 0">
+                <span class="block font-semibold tabular-nums text-amber-700 dark:text-amber-300">每个 {{ item.price }} 金豆豆起</span>
+                <span v-if="item.extraGold" class="block font-medium tabular-nums text-teal-700 dark:text-teal-300">另加 {{ Number(item.extraGold).toLocaleString('zh-CN') }} 金币</span>
+              </template>
+              <template v-else-if="item.afterEventSale">
                 <span class="font-medium text-teal-700 dark:text-teal-300">活动已结束</span>
                 <span class="block text-slate-600 tabular-nums dark:text-slate-300">基础价 · 每个 {{ Number(item.price).toLocaleString('zh-CN') }} 金币</span>
                 <span v-if="item.materialGuardUnavailable" class="block text-amber-700 dark:text-amber-200">预留记录读取失败，已保留</span>
@@ -553,7 +568,7 @@ useIntervalFn(loadBag, 60000)
     <p v-if="bagStore.error" role="alert" class="text-sm text-red-600 dark:text-red-300">
       {{ bagStore.error }}
     </p>
-    <PurchaseQuantityModal :show="!!saleSelection" mode="sell" title="确认出售" :item-name="saleSelection?.item.name || ''" :unit-price="saleSelection?.item.priceDec ?? null" :sale-lots="saleSelection?.lots" :currency-label="saleSelection?.item.priceUnit || '金币'" :max-quantity="saleSelection?.stock || '0'" :loading="saleBusy" @confirm="confirmSale" @close="!saleBusy && (saleSelection = null)" @cancel="!saleBusy && (saleSelection = null)" />
+    <PurchaseQuantityModal :show="!!saleSelection" mode="sell" title="确认出售" :item-name="saleSelection?.item.name || ''" :unit-price="saleSelection?.item.priceDec ?? null" :sale-lots="saleSelection?.lots" :extra-gold="saleSelection?.item.extraGold" :currency-label="saleSelection?.item.priceUnit || '金币'" :max-quantity="saleSelection?.stock || '0'" :loading="saleBusy" @confirm="confirmSale" @close="!saleBusy && (saleSelection = null)" @cancel="!saleBusy && (saleSelection = null)" />
     <ConfirmModal
       :show="confirmModal.show"
       :title="confirmModal.title"

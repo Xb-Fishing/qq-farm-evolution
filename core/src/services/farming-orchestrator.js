@@ -505,7 +505,8 @@ async function harvestOwnAtMaturity() {
 /** Deferred optional work runs only after quiet, outside the own-only request scope. */
 async function flushOwnPriorityDeferred({ saleOnly = false } = {}) {
   if (ownQuietPriority.isActive() || getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
-  if (ownQuietState.salePending) {
+  if (ownQuietState.salePending && !ownQuietState.pending.length && !ownQuietState.refreshNeeded
+    && !ownQuietState.uncertainHarvest.length) {
     ownQuietState.salePending = false;
     networkEvents.emit('farmHarvested', { deferred: true });
   }

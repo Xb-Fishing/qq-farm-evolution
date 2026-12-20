@@ -667,7 +667,7 @@ test('automatic scope selects exact real-catalog stacks and displays receipt gol
   for (const [scope, expected] of [[undefined, [normal]], ['invalid', [normal]], ['normal', [normal]],
     ['golden', [golden]], ['both', [normal, golden]]]) {
     const f = fixture(t, [normal, golden,
-      stock(1046038, '1'), stock(1040530, '2', '5', { locked: true }),
+      stock(1046038, '1', '5', { locked: true }), stock(1040530, '2', '5', { locked: true }),
       stock(1040526, '3'), stock(1040526, '3'),
       stock(1049999, '4'), stock(204003, '5'), stock(204005, '6'), stock(7001, '7'),
       stock(40529, '8'), stock(204011, '9'), stock(1032, '10')]);
@@ -985,4 +985,110 @@ test('回执省略售出清单时，变异价与库存都须逐堆一致，手�
     await f.warehouse.sellAllFruits();
     assert.equal(Object.keys(f.claims()).length, 1);
   }
+});
+
+const pumpkinEnd = Date.parse('2026-05-28T00:00:00+08:00');
+const goldenPrices = new Map([
+  [1040108, 3], [1040264, 3], [1046032, 3], [1041251, 3],
+  [1041050, 6], [1041404, 6], [1041037, 6], [1041353, 6], [1041380, 6], [1040129, 6],
+  [1040375, 6], [1049003, 30], [1046038, 6], [1046084, 6], [1041032, 30],
+  [1040416, 60], [1049001, 6],
+]);
+
+test('补全黄金果实旧条目和两种冬花，已有售价的荷花及两种南瓜与同一出售范围一致', async t => {
+  const stocks = [...goldenPrices.keys()].map((id, i) => stock(id, String(300 + i), '2'));
+  for (const scope of ['normal', 'golden', 'both']) {
+    const f = fixture(t, [...stocks, stock(1040002, '498'), stock(1046084, '499', '9', { locked: true }),
+      stock(1046038, '501'), stock(1046038, '501'), stock(67004, '502'), stock(300001, '503')]);
+    Object.assign(f.state, { scope, serverTimeMs: pumpkinEnd });
+    const detail = await f.warehouse.getBagDetail();
+    for (const row of stocks) {
+      const x = detail.items.find(item => item.id === row.id);
+      assert.equal(x.category, 'fruit');
+      assert.equal(x.goldenFruit, true);
+      assert.equal(x.sellable, true, row.id);
+      assert.equal(x.usable, false);
+      assert.equal(x.priceId, 1005);
+      assert.equal(x.priceUnit, '金豆豆');
+      assert.equal(x.priceDec, String(goldenPrices.get(row.id)));
+      assert.equal(x.name, config.getPlantByFruitId(row.id).name);
+    }
+    await assert.rejects(f.warehouse.useItem(1046084, 1, 499), { code: 'BAG_ITEM_CATALOG_ONLY' });
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells.flat(), scope === 'normal' ? [] : stocks);
+    assert.deepEqual(f.claims(), {});
+  }
+});
+
+test('黄金南瓜使用结束后的两种货币，零点前、时钟缺失或普通范围不发单', async t => {
+  const rows = [stock(1040416, uidA, '2'), stock(1049001, uidB, '3')];
+  for (const time of [0, pumpkinEnd - 1, pumpkinEnd, pumpkinEnd + 1]) {
+    const f = fixture(t, rows);
+    Object.assign(f.state, { serverTimeMs: time, scope: 'golden', onlyProceeds: true,
+      saleRewards: [{ id: 1001, count: 40000 }, { id: 1005, count: 138 }, { id: 1001, count: 12000 }],
+      onSell: () => { f.state.bag = []; } });
+    const info = await f.warehouse.getBagDetail();
+    for (const item of info.items) {
+      assert.equal(item.sellable, time >= pumpkinEnd);
+      assert.equal(item.extraGold, time >= pumpkinEnd ? (item.id === 1040416 ? '20000' : '4000') : undefined);
+      assert.equal(item.priceId, time >= pumpkinEnd ? 1005 : 0);
+    }
+    await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells.flat(), time >= pumpkinEnd ? rows : []);
+    assert.deepEqual(f.claims(), {});
+    if (time >= pumpkinEnd) {
+      assert.equal(f.state.saleEvents[0].gold, 52000);
+      assert.equal(f.state.saleEvents[0].goldBean, '138');
+    }
+  }
+});
+
+test('黄金果实单堆与合并回执逐币种核对，数量变异不重复放大，领取资料变更即失效', async t => {
+  for (const manual of [true, false]) {
+    const f = fixture(t, [stock(1046038, uidA, '8', { mutant_types: [5, 1] }), stock(1046084, uidB, '5', { mutant_types: [4, 5] })]);
+    Object.assign(f.state, { scope: 'golden', onlyProceeds: true, saleRewards: [{ id: 1005, count: 174 }],
+      onSell: () => { f.state.bag = []; } });
+    const detail = await f.warehouse.getBagDetail();
+    assert.deepEqual(detail.originalItems.map(x => x.salePriceDec), ['18', '6']);
+    const items = [stock(1046038, uidA, '8'), stock(1046084, uidB, '5')];
+    if (manual) {
+      const req = { items, operationId: 'winter_golden_sale', quotes: Object.fromEntries(detail.items.map(x => [x.id, x.saleQuoteFingerprint])) };
+      f.state.bag[0].mutant_types = [5];
+      await assert.rejects(f.manual.guardedBagSale(req), { code: 'COMMERCE_QUOTE_CHANGED' });
+      f.state.bag[0].mutant_types = [5, 1];
+      await f.manual.guardedBagSale(req);
+    } else await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells, [items]);
+    assert.deepEqual(f.claims(), {});
+  }
+  for (const gain of [[1005, 60], [1001, 20000], [1017, 10]]) {
+    const f = fixture(t, [stock(1040416, uidC, '1')]);
+    Object.assign(f.state, { scope: 'golden', serverTimeMs: pumpkinEnd, onlyProceeds: true,
+      saleRewards: [{ id: gain[0], count: gain[1] }], onSell: () => { f.state.bag = []; } });
+    await f.warehouse.sellAllFruits();
+    assert.equal(Object.keys(f.claims()).length, 1);
+    assert.equal(f.state.saleEvents.length, 0);
+  }
+});
+
+test('黄金库存沿用巡田，登录读取、开启和切换范围各自只触发一次复核', () => {
+  const { reviewStock, quote, prices } = require('../src/services/golden-fruit-sale');
+  const both = { sell: true, sell_fruit_scope: 'both' };
+  const normal = { sell: true, sell_fruit_scope: 'normal' };
+  const off = { ...both, sell: false };
+  const fruit = stock(1041032, uidA);
+  assert(reviewStock(both, null, [fruit]));
+  assert(!reviewStock(both, null, [{ ...fruit, is_locked: true }]));
+  assert(!reviewStock(both, null, [stock(40001, uidB)]));
+  assert(!reviewStock(normal, null, [fruit]));
+  assert(!reviewStock(off, null, [fruit]));
+  assert(reviewStock(both, off));
+  assert(reviewStock(both, normal));
+  assert(!reviewStock(both, { ...both }));
+  assert(!reviewStock(off, both));
+  for (const change of [{ type: 4 }, { asset_name: 'unexpected' }, { name: '普通' }, { sells: '1005:999' }])
+    assert.equal(quote(1046084, { ...config.getItemById(1046084), ...change }, config).sellable, false);
+  assert.equal(prices('6', null, [5, 3, 15]).unitPrice, '48');
+  assert.equal(prices('6', null, [5, 5]).unitPrice, null);
+  assert.equal(prices('6', null, [5, 8888]).unitPrice, null);
 });

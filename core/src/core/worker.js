@@ -1427,6 +1427,7 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
         refreshFarmCheckLoop(3000);
         refreshFriendCheckLoop(12000);
         const auto = getAutomation();
+        if (require('../services/golden-fruit-sale').reviewStock(auto, prevAuto)) deferOwnHarvestSale();
         const stealEnabled = auto.friend !== false && !!auto.friend_steal;
         resetUnifiedSchedule({
             farm: !nextFarmRunAt || CONFIG.farmCheckIntervalMin !== farmCheckIntervalMin || CONFIG.farmCheckIntervalMax !== farmCheckIntervalMax,
@@ -2584,6 +2585,7 @@ async function onLoginReady() {
     try {
         const bag = await getBag();
         const items = getBagItems(bag);
+        if (require('../services/golden-fruit-sale').reviewStock(getAutomation(), null, items)) deferOwnHarvestSale();
         let couponCount = 0;
         for (const item of items || []) {
             if (toNum(item && item.id) === 1002) {
