@@ -7,7 +7,7 @@ const props = defineProps<{
   level: number
   gold: number
   coupon: number
-  diamond: number
+  diamond: number | null
   goldBean: number
 }>()
 
@@ -69,7 +69,7 @@ const resourcePills = [
         :class="item.class"
       >
         <span :class="item.icon" />
-        <span>{{ item.label }} {{ formatCurrencyAmount(item.value(), item.currency) }}</span>
+        <span>{{ item.label }} {{ item.value() == null ? '—' : formatCurrencyAmount(item.value()!, item.currency) }}</span>
       </div>
       <div class="h-8 flex items-center rounded-lg bg-gray-50 px-3 text-xs text-gray-700 dark:bg-gray-900/40 dark:text-gray-300">
         Lv.{{ level }} {{ accountName || L.none }}

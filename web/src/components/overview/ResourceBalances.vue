@@ -5,7 +5,7 @@ import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/ut
 interface Balances {
   gold?: number
   coupon?: number
-  diamond?: number
+  diamond?: number | null
   goldBean?: number
 }
 interface InventoryItem { id: number | string, count?: number, hoursText?: string }
@@ -19,7 +19,7 @@ const props = defineProps<{
   inventoryError?: string
 }>()
 
-function resource(label: string, icon: string, tone: string, value: number | undefined, format: (n: number) => string, gain = 0) {
+function resource(label: string, icon: string, tone: string, value: number | null | undefined, format: (n: number) => string, gain = 0) {
   const known = value != null && Number.isFinite(Number(value))
   return {
     label,

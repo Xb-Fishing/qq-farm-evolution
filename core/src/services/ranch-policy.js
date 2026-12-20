@@ -92,6 +92,13 @@ function slotEnabled(policy, slot) {
   return !['place', 'buy'].includes(action) || (!fixedOwnedByStock(policy, action) && fixedConfigured(policy, action));
 }
 
+// Zero follows the current game's quota. A positive value is an optional
+// account-wide budget, shared by all targets and retained across restarts.
+function mosquitoAllowed(policy, usage) {
+  const cap = policy.mosquitoDailyLimit;
+  return Number.isSafeInteger(cap) && cap >= 0 && (cap === 0 || BigInt(usage.mosquito || 0) < BigInt(cap));
+}
+
 function actionSlot(action, index) {
   return index === undefined ? SLOTS.find(row => row.action === action) : SLOTS[index];
 }
@@ -137,8 +144,10 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
         throw new Error('集市货币保留量须填写非负整数');
       if (key === 'smartFeedThreshold' && !Number.isSafeInteger(value[key]))
         throw new Error('智能供草的补草阈值必须为非负整数');
+      if (key === 'mosquitoDailyLimit' && !Number.isSafeInteger(value[key]))
+        throw new Error('放蚊子次数必须是非负整数');
       const n = Number(value[key]);
-      if (!Number.isSafeInteger(n) || n < 0 || n > 1000000000) throw new Error('自动化数量或额度无效');
+      if (!Number.isSafeInteger(n) || n < 0 || (key !== 'mosquitoDailyLimit' && n > 1000000000)) throw new Error('自动化数量或额度无效');
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
   }
@@ -164,9 +173,8 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       result.canRefillReserve = result[keys.items];
     }
   }
-  if (result.friendMosquito && (!result.mosquitoTarget || !Number.isInteger(value.mosquitoDailyLimit)
-    || result.mosquitoDailyLimit < 1 || result.mosquitoDailyLimit > 3))
-    throw new Error('请指定牧场好友，并设置每天放蚊子 1 至 3 次');
+  if (result.friendMosquito && !result.mosquitoTarget)
+    throw new Error('请指定放蚊子的牧场好友');
   const upgrades = upgradeTargets(result);
   if (new Set(upgrades.map(row => row.facilityId)).size !== upgrades.length) throw new Error('同一设施只能选择一次');
   if (result.upgradeEnabled && (!slotEnabled(result, upgradeSlot)
@@ -491,7 +499,7 @@ function allowance(policy, plan, raw, usage, slot, now) {
     && plan.costItems.every(row => row.id === model.EGG_ITEM);
   if (currentSlot.key === 'sellProducts') return plan.productSale === true && plan.costItems.length > 0;
   if (plan.action === 'placeMosquito') return plan.payload.host_gid === policy.mosquitoTarget
-    && plan.count === 1 && !plan.costItems.length && BigInt(usage.mosquito || 0) < BigInt(policy.mosquitoDailyLimit);
+    && plan.count === 1 && !plan.costItems.length && mosquitoAllowed(policy, usage);
   if (currentSlot.friend) return !!plan.payload.host_gid && plan.costItems.length === 0;
   if (currentSlot.feed || currentSlot.type || plan.action === 'buy' || plan.action === 'addGrass') {
     const state = model.normalizeState(raw, now);
@@ -629,5 +637,5 @@ function inspectAction(policy, state, slot, usage) {
   return {};
 }
 
-module.exports = { DEFAULT_POLICY, SLOTS, STOCK_SHOP, FEED_SHOP, FEED_GOODS, targetTypes, normalizePolicy, dayKey, allowance, chooseAction,
+module.exports = { DEFAULT_POLICY, SLOTS, STOCK_SHOP, FEED_SHOP, FEED_GOODS, targetTypes, normalizePolicy, dayKey, mosquitoAllowed, allowance, chooseAction,
   upgradeTargets, chooseStock, chooseSmartFeed, feedDemand, inspectAction, slotEnabled, isAutomaticActionEnabled, upgradeActions };

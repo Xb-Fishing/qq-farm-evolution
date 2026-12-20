@@ -16,6 +16,7 @@ watch(() => props.automation?.revision, () => {
         marketDungReserve: value.policy.marketDungReserve ?? 0,
         marketTicketReserve: value.policy.marketTicketReserve ?? 0,
         marketPineReserve: value.policy.marketPineReserve ?? 0,
+        mosquitoDailyLimit: value.policy.mosquitoDailyLimit ?? 0,
         smartFeed: value.policy.smartFeed === true,
         smartFeedThreshold: value.policy.smartFeedThreshold ?? 0,
         mallGift: value.policy.mallGift === true,
@@ -40,6 +41,12 @@ watch(() => props.automation?.revision, () => {
       }
     : {}
 }, { immediate: true })
+const followMosquitoQuota = computed({
+  get: () => draft.value.mosquitoDailyLimit === 0,
+  set: (follow: boolean) => {
+    draft.value.mosquitoDailyLimit = follow ? 0 : (props.automation?.policy?.mosquitoDailyLimit || 1)
+  },
+})
 const opened = ref(false)
 watch([opened, () => draft.value.shopId], ([open, id]) => {
   if (open && id)
@@ -556,14 +563,22 @@ const routineActions = [
               <span>好友 GID</span>
               <input v-model.trim="draft.mosquitoTarget" inputmode="numeric" required pattern="[1-9][0-9]{0,18}" maxlength="19" placeholder="填写一位好友的 GID">
             </label>
-            <label class="automation-field">
+            <label v-if="!followMosquitoQuota" class="automation-field">
               <span>每日上限（次）</span>
-              <input v-model.number="draft.mosquitoDailyLimit" type="number" min="1" max="3" step="1" required>
+              <input v-model.number="draft.mosquitoDailyLimit" type="number" min="1" step="1" required>
             </label>
           </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-teal-500/8 px-3 py-2.5 text-sm">
+            <label class="inline-flex min-h-9 cursor-pointer items-center gap-2 font-medium">
+              <input v-model="followMosquitoQuota" type="checkbox" class="h-4 w-4 accent-teal-600">
+              按游戏剩余次数
+            </label>
+            <span class="text-xs tabular-nums text-teal-800 dark:text-teal-200">今日已用 {{ automation.usage?.mosquito || 0 }} 次</span>
+          </div>
           <p class="automation-note">
-            保存并启用后，利用帮助时段每次放一只，遵守黑名单、静默时段和游戏剩余次数。更换目标不会重置当日用量。
+            {{ followMosquitoQuota ? '自动跟随游戏总额度。' : '达到自定上限或游戏额度就停止。' }}每次帮助时放一只，单个栏舍已有 3 只会跳过。遵守黑名单和静默时段，换好友不重置用量。
           </p>
+          <p v-if="automation.mosquitoRemaining != null" class="automation-note tabular-nums">上次放置后，游戏剩余 {{ automation.mosquitoRemaining }} 次</p>
           <p v-if="automation.mosquitoPending" class="automation-note" role="status">
             上次放蚊子结果未确认，已暂停捣乱。再次访问原好友牧场时会核对新增的蚊子。
           </p>

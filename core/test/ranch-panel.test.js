@@ -1837,7 +1837,11 @@ test('ranch mischief is opt-in and saves only the chosen friend and daily limit 
   input('自动在指定好友牧场放蚊子').props['onUpdate:modelValue'](true);
   await h.flush();
   input('好友 GID').props['onUpdate:modelValue']('73');
-  input('每日上限（次）').props['onUpdate:modelValue'](2);
+  assert.equal(input('每日上限（次）'), undefined);
+  input('按游戏剩余次数').props['onUpdate:modelValue'](false);
+  await h.flush();
+  assert.equal(input('每日上限（次）').props.max, undefined);
+  input('每日上限（次）').props['onUpdate:modelValue'](8);
   await h.flush();
   form.props.onSubmit({ preventDefault() {} });
   await h.flush();
@@ -1845,7 +1849,7 @@ test('ranch mischief is opt-in and saves only the chosen friend and daily limit 
   assert.equal(saved.config.headers['x-account-id'], 'account-a');
   assert.equal(saved.body.friendMosquito, true);
   assert.equal(saved.body.mosquitoTarget, '73');
-  assert.equal(saved.body.mosquitoDailyLimit, 2);
+  assert.equal(saved.body.mosquitoDailyLimit, 8);
 });
 
 test('罐头加速和补罐分别选择，关闭策略时清除补罐授权，切号不带入未保存的设置', async () => {
@@ -2408,4 +2412,23 @@ test('展示位缓存只余两秒，按剩余时间读一次；满产不假设�
   await h.flush();
   assert.equal(reads, 1);
   assert.equal(f.posts.length, 0);
+});
+
+test('每日上限切回跟随游戏，保留原好友和今天的占用量', async () => {
+  const f = fixture({ friendMosquito: true, mosquitoTarget: '73', mosquitoDailyLimit: 2 });
+  await h.flush();
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  const input = text => h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === text)
+    .flatMap(el => h.findAll(el, node => node.tag === 'input'))[0];
+  assert.ok(input('每日上限（次）'));
+  input('按游戏剩余次数').props['onUpdate:modelValue'](true);
+  await h.flush();
+  assert.equal(input('每日上限（次）'), undefined);
+  assert.match(h.textOf(form), /自动跟随游戏总额度/);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const saved = f.posts.find(row => row.url.endsWith('/automation'));
+  assert.equal(saved.body.mosquitoDailyLimit, 0);
+  assert.equal(saved.body.mosquitoTarget, '73');
+  assert.equal(saved.body.friendMosquito, true);
 });

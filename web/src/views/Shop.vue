@@ -251,7 +251,7 @@ onUnmounted(() => {
 <template>
   <section aria-label="商城" class="space-y-4">
     <div class="rounded-xl bg-white p-4 text-gray-900 shadow-sm space-y-5 dark:bg-gray-800 dark:text-gray-100">
-      <ShopAccountHeader :account-name="currentAccount?.name" :level="level" :gold="Number(gold || 0)" :coupon="Number(coupon || 0)" :diamond="Number(diamond || 0)" :gold-bean="Number(bean || 0)" />
+      <ShopAccountHeader :account-name="currentAccount?.name" :level="level" :gold="Number(gold || 0)" :coupon="Number(coupon || 0)" :diamond="diamond == null ? null : Number(diamond)" :gold-bean="Number(bean || 0)" />
       <ShopTabToolbar v-model:tab="tab" :ascending="ascending" :loading="loading" :disabled="!currentAccountId || busy" @toggle-ascending="ascending = !ascending" @refresh="refresh" />
       <p v-if="!currentAccountId" class="py-6 text-center">
         请先选择账号。

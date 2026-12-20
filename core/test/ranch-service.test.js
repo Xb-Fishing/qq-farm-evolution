@@ -123,9 +123,10 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
           reply = await f.onCan(method, request);
         } else if (method === 'PutHazard') {
           assert.deepEqual(request, { host_gid: '73', ranch_inst_id: '51', count: '1', op_id: '11003' });
-          const hazard = { hazard_id: '37', owner: String(gid), hazard_type: 1 };
+          const hazard = { hazard_id: String(36 + writes), owner: String(gid), hazard_type: 1 };
           f.friendRanches[0].hazards.push(hazard);
-          reply = { actual_count: '1', remaining_times: '1', hazards: [hazard], rewards: [] };
+          const op = f.opTimes.find(x => x.op_id === '11003');
+          reply = { actual_count: '1', remaining_times: String(Number(op.remaining_times) - 1), hazards: [hazard], rewards: [] };
         } else if (method === 'ClientReportProgress') {
           assert.deepEqual(request, { task_id: '300008', progress: '1' });
           f.tasks.find(task => task.id === request.task_id).progress = request.progress;
@@ -4344,10 +4345,10 @@ async function mosquitoFixture(extra = {}) {
   return f;
 }
 
-test('ranch mischief requires an explicit target and daily budget and uses the existing help opportunity', async () => {
+test('ranch mischief requires an explicit target and uses the existing help opportunity', async () => {
   const blank = fixture();
   assert.equal((await blank.service.getAutomation()).data.policy.friendMosquito, false);
-  for (const bad of [{}, { mosquitoTarget: '73' }, { mosquitoTarget: '73', mosquitoDailyLimit: 4 },
+  for (const bad of [{}, ...[-1, 1.2, '', '0', null, true, Number.MAX_SAFE_INTEGER + 1].map(mosquitoDailyLimit => ({ mosquitoTarget: '73', mosquitoDailyLimit })),
     { mosquitoTarget: '0', mosquitoDailyLimit: 1 }]) {
     assert.equal((await blank.service.setAutomation({ enabled: true, friendMosquito: true, ...bad })).ok, false);
   }
@@ -5060,4 +5061,53 @@ test('等级进度跨连接、过期、经验变化、任务消失或执行前�
     assert.equal(result.ok, false);
     assert.equal(f.writes, 0);
   }
+});
+
+test('按游戏剩余额度可超过三次，满栏暂停，换日和重启按回执核对总量', async () => {
+  const f = await mosquitoFixture({ mosquitoDailyLimit: 0 });
+  const op = f.opTimes[0];
+  Object.assign(op, { times_limit: '8', used_times: '3', remaining_times: '5' });
+  const attempt = async () => {
+    f.advance(601000);
+    await f.make().automate('help');
+  };
+  const complete = async () => {
+    const before = f.writes;
+    await attempt();
+    assert.equal(f.writes, before + 1);
+    op.used_times = String(Number(op.used_times) + 1);
+    op.remaining_times = String(Number(op.remaining_times) - 1);
+    const state = (await f.make().getAutomation()).data;
+    assert.equal(state.mosquitoRemaining, op.remaining_times);
+  };
+  for (let i = 0; i < 3; i++) await complete();
+  await attempt();
+  assert.equal(f.writes, 3, '共用同一窝舍的三只还在，不能再放');
+  f.friendRanches[0].hazards = [];
+  await complete();
+  await complete();
+  assert.equal(f.writes, 5);
+  await attempt();
+  assert.equal(f.writes, 5, '剩余次数耗尽，即使窝舍有空位也不能放');
+  Object.assign(op, { used_times: '7', remaining_times: '1' });
+  await attempt();
+  assert.equal(f.writes, 5, '清空后仍然不能复用当天过期的额度');
+  f.advance(86400000);
+  assert.equal((await f.make().getAutomation()).data.mosquitoRemaining, undefined);
+  await complete();
+  assert.equal((await f.make().getAutomation()).data.usage.mosquito, '1');
+});
+
+test('指定好友默认使用游戏额度，保留更低的自定次数并拒绝过期的次数信息', async () => {
+  const f = await mosquitoFixture({ mosquitoDailyLimit: undefined });
+  assert.equal((await f.service.getAutomation()).data.policy.mosquitoDailyLimit, 0);
+  await f.service.automate('help');
+  assert.equal(f.writes, 1);
+  f.friendRanches[0].hazards = [];
+  f.advance(601000);
+  await f.make().automate('help');
+  assert.equal(f.writes, 1, '相同额度未被重复使用');
+  assert.equal((await f.make().getAutomation()).data.usage.mosquito, '1');
+  const manual = await mosquitoFixture({ mosquitoDailyLimit: 7 });
+  assert.equal((await manual.make().getAutomation()).data.policy.mosquitoDailyLimit, 7);
 });

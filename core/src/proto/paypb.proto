@@ -1,0 +1,8 @@
+syntax = "proto3";
+package gamepb.paypb;
+
+// Only the absolute diamond balance is used for display.
+message GetRechargeInfoRequest { string source = 1; }
+message RechargeInfo { int64 balance = 1; }
+message GetRechargeInfoReply { repeated RechargeInfo recharge_infos = 1; }
+message RechargeInfoNotify { RechargeInfo info = 1; }

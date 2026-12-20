@@ -308,12 +308,17 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (state.day !== policyTools.dayKey(now())) { state.day = policyTools.dayKey(now()); state.usage = {}; }
     return state;
   }
+  function mosquitoReceipt(data, day) {
+    const record = data.mosquitoReceipt;
+    if (record?.day === day && record.actor === String(network.getUserState().gid)) return record;
+  }
   function getAutomation() {
     updateOwner();
     const data = read();
     const state = autoState(data);
     const ownsForage = data.forageOwner === String(network.getUserState().gid);
     return { ...state, ...(ownsForage && { forage: data.forage, forageOrderPending: data.forageOrder?.day === state.day }),
+      mosquitoRemaining: mosquitoReceipt(data, state.day)?.remaining,
       mosquitoPending: !!data.mosquitoHold, upgradePending: upgradePending(data), canPending: !!canHold(data),
       targetTypes: policyTools.targetTypes, friendMaturities: patrol.upcoming() };
   }
@@ -1159,7 +1164,15 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         }
         if (plan.action === 'placeMosquito') {
           if (data.mosquitoHold) throw error('RANCH_AUTOMATION_PAUSED', '上次放蚊子结果未确认');
-          state.usage.mosquito = String(Number(state.usage.mosquito || 0) + 1);
+          const proof = plan.friendOffers[0];
+          const last = mosquitoReceipt(data, state.day);
+          // Reject a replayed quota even if a cleaned room is empty again.
+          // Only a larger server allowance may increase the remaining budget.
+          if (BigInt(state.usage.mosquito || 0) >= BigInt(proof.total)
+            || (last && BigInt(proof.remaining) >= BigInt(last.remaining)
+              && BigInt(proof.total) <= BigInt(last.total)))
+            throw error('RANCH_AUTOMATION_PAUSED', '本次放蚊子额度与上次回执不符');
+          state.usage.mosquito = String(BigInt(state.usage.mosquito || 0) + 1n);
           data.mosquitoHold = { id, ...plan.friendOffers[0] };
         }
         data.automation = state;
@@ -1348,9 +1361,14 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         }
         if (plan.action === 'placeMosquito' && data.mosquitoHold?.id === id
           && ['not_sent', 'confirmed'].includes(result.outcome)) {
+          if (result.outcome === 'confirmed') {
+            const { actor, total, remaining } = data.mosquitoHold;
+            data.mosquitoReceipt = { actor, total, remaining, day: admittedQuote.autoReservation.day };
+          } else if (data.automation?.day === admittedQuote.autoReservation.day) {
+            const used = BigInt(data.automation.usage.mosquito || 0);
+            data.automation.usage.mosquito = String(used > 0n ? used - 1n : 0n);
+          }
           delete data.mosquitoHold;
-          if (result.outcome === 'not_sent' && data.automation?.day === admittedQuote.autoReservation.day)
-            data.automation.usage.mosquito = String(Math.max(0, Number(data.automation.usage.mosquito) - 1));
         }
         const reservedQuote = plan.upgradeTarget || plan.canTarget || orderKey ? admittedQuote : quote;
         const settleCan = plan.canTarget && ['confirmed', 'rejected'].includes(result.outcome);
@@ -2096,7 +2114,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         if (help && !cleaningTurn && state.policy.friendMosquito && now() >= mosquitoRetryAt && canVisitFriend(state.policy.mosquitoTarget)
           && !manualReviewOwns(data, { friend: true })) {
           const reason = data.mosquitoHold ? 'mosquito_pending'
-            : Number(state.usage.mosquito || 0) >= state.policy.mosquitoDailyLimit ? 'mosquito_limit' : '';
+            : !policyTools.mosquitoAllowed(state.policy, state.usage) ? 'mosquito_limit' : '';
           if (!reason) return await automateMosquito(state, markOperationNotSent);
           noteAutoStatus(SLOTS.find(slot => slot.key === 'friendMosquito'), reason, state.revision);
         }

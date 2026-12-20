@@ -63,6 +63,7 @@ async function performLoad() {
         getResourcePath('proto', 'notifypb.proto'),
         getResourcePath('proto', 'taskpb.proto'),
         getResourcePath('proto', 'itempb.proto'),
+        getResourcePath('proto', 'paypb.proto'),
         getResourcePath('proto', 'emailpb.proto'),
         getResourcePath('proto', 'mallpb.proto'),
         getResourcePath('proto', 'redpacketpb.proto'),
@@ -284,6 +285,9 @@ async function performLoad() {
     resolved.InteractRecordsRequest = newRoot.lookupType('gamepb.interactpb.InteractRecordsRequest');
     resolved.InteractRecordsReply = newRoot.lookupType('gamepb.interactpb.InteractRecordsReply');
     resolved.ItemNotify = newRoot.lookupType('gamepb.itempb.ItemNotify');
+    resolved.GetRechargeInfoRequest = newRoot.lookupType('gamepb.paypb.GetRechargeInfoRequest');
+    resolved.GetRechargeInfoReply = newRoot.lookupType('gamepb.paypb.GetRechargeInfoReply');
+    resolved.RechargeInfoNotify = newRoot.lookupType('gamepb.paypb.RechargeInfoNotify');
     resolved.GoodsUnlockNotify = newRoot.lookupType('gamepb.shoppb.GoodsUnlockNotify');
     resolved.TaskInfoNotify = newRoot.lookupType('gamepb.taskpb.TaskInfoNotify');
 

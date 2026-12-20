@@ -51,7 +51,7 @@ const animalsById = new Map(metadata.animals.map(animal => [String(animal.id), a
 const MOSQUITO = 1;
 // The ranch facility config assigns a limit of three to both base profiles.
 // Higher levels of the same coop or shed use their matching base profile.
-const MOSQUITO_LIMIT = 3;
+const MOSQUITO_PER_FACILITY = 3;
 const ranchModules = new Map([['MODULE_TYPE_RANCH_COOP', 6], ['MODULE_TYPE_RANCH_SHED', 7]]);
 const facilityModules = new Map(metadata.facilities
     .map(facility => [facility.facility_id, ranchModules.get(facility.module_type)])
@@ -71,7 +71,7 @@ function remainingTimes(action, reply) {
     if (used > limit || remaining > limit - used)
         fail('RANCH_RESPONSE_MISMATCH', '牧场互动次数未确认');
     if (remaining === 0n) fail('RANCH_INTERACTION_LIMIT', '当前牧场互动次数不足');
-    return (remaining - 1n).toString();
+    return { remaining: String(remaining - 1n), total: String(limit) };
 }
 
 function verifiedRanches(entry, detail) {
@@ -136,7 +136,7 @@ function plan(action, { entry, detail, host, self, times }) {
     const actor = positiveId(self, '当前账号');
     if (hostId === actor) fail('RANCH_INVALID_ARGUMENT', '请选择好友牧场');
     verifyEntry(entry, hostId);
-    const remaining = remainingTimes(action, times);
+    const { remaining, total } = remainingTimes(action, times);
     const ranches = verifiedRanches(entry, detail);
     const label = action === 'placeMosquito' ? '在好友牧场放一只蚊子' : '照料好友牧场的动物';
     for (const { ranch, ranchId, facility } of ranches) {
@@ -154,7 +154,8 @@ function plan(action, { entry, detail, host, self, times }) {
                 || facility.module_type !== ranch.husbandry_type + 5
                 || facilityModules.get(facility.facility_id) !== facility.module_type) continue;
             const hazards = hazardsById(ranch.hazards);
-            if (mosquitoCount(hazards) >= MOSQUITO_LIMIT) continue;
+            if (mosquitoCount(hazards) >= MOSQUITO_PER_FACILITY) continue;
+            proof.total = total;
             proof.husbandryType = ranch.husbandry_type;
             proof.hazardIds = [...hazards.keys()].sort();
             payload = { ranch_inst_id: ranchId, host_gid: hostId, op_id: OP_IDS[action], count: '1' };
@@ -188,7 +189,7 @@ function mosquitoRewards(reply, proof, afterDetail) {
     if (reply.actual_count !== '1' || ranch?.husbandry_type !== proof.husbandryType) return null;
     const receiptHazards = hazardsById(reply.hazards);
     const currentHazards = hazardsById(ranch.hazards);
-    if (mosquitoCount(receiptHazards) > MOSQUITO_LIMIT || mosquitoCount(currentHazards) > MOSQUITO_LIMIT) return null;
+    if (mosquitoCount(receiptHazards) > MOSQUITO_PER_FACILITY || mosquitoCount(currentHazards) > MOSQUITO_PER_FACILITY) return null;
     const addedByActor = hazards => [...hazards].filter(([id, hazard]) => !proof.hazardIds.includes(id)
         && hazard.hazard_type === MOSQUITO && hazard.owner === proof.actor);
     const placed = addedByActor(receiptHazards);
