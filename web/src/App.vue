@@ -2,6 +2,7 @@
 import { onMounted } from 'vue'
 import { RouterView } from 'vue-router'
 import ToastContainer from '@/components/ToastContainer.vue'
+import { reconnecting, retrySession } from '@/router/panel-session'
 import { useAppStore } from '@/stores/app'
 
 const appStore = useAppStore()
@@ -13,7 +14,19 @@ onMounted(() => {
 
 <template>
   <div class="app-root h-screen w-screen overflow-hidden" :style="{ color: 'var(--theme-text)' }">
-    <RouterView />
+    <section v-if="reconnecting" role="status" aria-live="polite" class="grid h-full place-content-center justify-items-center gap-3 p-6 text-center">
+      <span aria-hidden="true" class="i-fas-signal text-2xl text-emerald-600" />
+      <h1 class="text-lg font-semibold">
+        正在重新连接管理面板
+      </h1>
+      <p class="text-sm opacity-75">
+        已保留登录状态，连接恢复后会自动打开原页面。
+      </p>
+      <button class="min-h-11 rounded-xl bg-emerald-700 px-5 text-white" @click="retrySession">
+        立即重试
+      </button>
+    </section>
+    <RouterView v-else />
     <ToastContainer />
   </div>
 </template>

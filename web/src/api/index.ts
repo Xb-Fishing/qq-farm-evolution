@@ -76,7 +76,9 @@ api.interceptors.response.use((response) => {
       // A response from the previous panel session must not sign out its successor.
       const headers = error.config?.headers
       const sent = headers?.get?.('x-admin-token') ?? headers?.['x-admin-token'] ?? ''
-      if (headers && sent !== tokenRef.value)
+      // An expired game QR code or an upstream 401 belongs to its own request.
+      const ended = error.response.data?.code === 'ADMIN_SESSION_INVALID'
+      if (!ended || !sent || sent !== tokenRef.value || error.config?.url === '/api/logout')
         return Promise.reject(error)
       if (!window.location.pathname.includes('/login')) {
         tokenRef.value = ''

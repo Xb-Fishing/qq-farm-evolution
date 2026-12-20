@@ -97,7 +97,16 @@ function apiHarness(pathname, search) {
 test('api 401 拦截器：清 token 并带站内 return URL 跳登录，不产生外跳', async () => {
   const h = apiHarness('/wx-login-help', '?accountId=301');
   assert.ok(typeof h.errorHandler === 'function');
-  const rejection = h.errorHandler({ response: { status: 401, data: {} } });
+  const original = h.tokenRef.value;
+  assert.ok(original);
+  for (const [sent, data] of [[original, {}], [original, { error: 'QQ 扫码会话已失效' }],
+    ['other-device', { code: 'ADMIN_SESSION_INVALID' }]]) {
+    await assert.rejects(h.errorHandler({ config: { headers: { 'x-admin-token': sent } }, response: { status: 401, data } }));
+    assert.equal(h.tokenRef.value, original);
+    assert.equal(h.windowStub.location.href, '');
+  }
+  const rejection = h.errorHandler({ config: { headers: { 'x-admin-token': h.tokenRef.value } },
+    response: { status: 401, data: { ok: false, code: 'ADMIN_SESSION_INVALID' } } });
   assert.ok(rejection && typeof rejection.then === 'function', '拦截器必须继续拒绝以终止调用方');
   await rejection.catch(() => {});
   assert.equal(h.tokenRef.value, '', '会话过期必须清空 token');
@@ -109,7 +118,8 @@ test('api 401 拦截器：清 token 并带站内 return URL 跳登录，不产�
 
 test('api 401 拦截器：已在登录页时不改写地址', async () => {
   const h = apiHarness('/login', '');
-  await h.errorHandler({ response: { status: 401, data: {} } }).catch(() => {});
+  await h.errorHandler({ config: { headers: { 'x-admin-token': h.tokenRef.value } },
+    response: { status: 401, data: { ok: false, code: 'ADMIN_SESSION_INVALID' } } }).catch(() => {});
   assert.equal(h.windowStub.location.href, '');
 });
 

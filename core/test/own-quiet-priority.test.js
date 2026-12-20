@@ -586,3 +586,55 @@ test('提前收获只公布本次确认的作物种类，不携带相邻地块�
   assert.equal(event.items, undefined);
   assert.equal(h.calls.filter(row => row[0] === 'Harvest').length, 1);
 });
+
+function workerStrike(h, override = {}) {
+  const text = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
+  const from = text.indexOf('async function runOwnHarvestStrike() {');
+  const to = text.indexOf('\n}', from);
+  assert(from > 0 && to > from);
+  let active = false;
+  const ctx = {
+    loginReady: true, friendSyncPaused: false, ownHarvestStrikeRunning: false, harvestSellRunning: false,
+    ownHarvestRetryAttempt: 0, lastOwnHarvestFailureLogAt: 0, OWN_HARVEST_RESERVE_MS: 10000,
+    ownHarvestDueAt: () => base * 1000, getAutomation: () => ({ ...h.flags, sell: true }),
+    getWs: () => ({ readyState: 1 }), harvestOwnAtMaturity: () => h.strike(),
+    armOwnHarvestGuard() {}, armStealWake() {}, scheduleOwnHarvestRetry() {}, log() {},
+    pauseRemainMsNow: () => h.quietRemaining, ownHarvestIsImminent: () => false,
+    __farmSessionBridge: { setOwnHarvestActive(value) { active = value; } },
+    flushOwnPriorityDeferred(options) {
+      assert.equal(active, false);
+      assert.equal(priority.isActive(), false);
+      assert.equal(ctx.ownHarvestStrikeRunning, false);
+      return h.farm.flushOwnPriorityDeferred(options);
+    },
+    ...override,
+  };
+  return vm.runInNewContext(text.slice(from, to + 2) + '\nrunOwnHarvestStrike()', ctx);
+}
+
+test('到点收获与补种结束立即释放出售，不等下一轮巡田，延后施肥仍留在原队列', async () => {
+  const h = harness(); h.quiet(0);
+  await workerStrike(h);
+  assert.deepEqual(h.calls.map(row => row[0]), ['AllLands', 'Harvest', 'AllLands', 'Plant', 'AllLands', 'Sell']);
+  await h.farm.flushOwnPriorityDeferred();
+  assert.equal(h.calls.at(-1)[0], 'Fertilize');
+  assert.equal(h.calls.filter(row => row[0] === 'Sell').length, 1);
+});
+
+test('收获结束仍在静默、上一笔出售未完成、临近成熟或关闭出售时不提前发起新交易', async () => {
+  for (const setup of [
+    h => { h.quiet(30000); return {}; },
+    () => ({ harvestSellRunning: true }),
+    () => ({ ownHarvestIsImminent: () => true }),
+    () => ({ getAutomation: () => ({ farm: true, harvest: true, sell: false }) }),
+    () => ({ getAutomation: () => ({ farm: true, harvest: true, sell: true, friend_steal: true }), stealIsDue: () => true }),
+  ]) {
+    const h = harness(); h.quiet(0);
+    await workerStrike(h, setup(h));
+    assert.equal(h.calls.some(row => row[0] === 'Sell'), false);
+    assert.equal(quietCapsule(h).salePending, true);
+  }
+  const h = harness(); h.quiet(0); h.incomplete(true);
+  await workerStrike(h);
+  assert.equal(h.calls.some(row => row[0] === 'Sell'), false);
+});

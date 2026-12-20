@@ -4,21 +4,25 @@ const { getDataFile } = require('../config/runtime-paths');
 const { isPanelOwner } = require('../models/user-store');
 
 const SESSIONS_FILE = getDataFile('admin-sessions.json');
-// 会话上限，超出按先进先出淘汰最旧的
+// Keep short-lived administrative checks out of the persistent device limit.
 const MAX_SESSIONS = 20;
+const MAX_TEMPORARY = 8;
+const TEMPORARY_LIFETIME = 10 * 60 * 1000;
 
 function createAdminSessionManager({ logger, getIo }) {
-  const adminTokens = new Set();
+  const temporary = new Map();
   const adminSessions = new Map();
 
-  // ── 会话持久化（重启不掉线，FIFO 淘汰）──
   function persistSessions() {
+    const file = SESSIONS_FILE + '.' + crypto.randomUUID() + '.tmp';
     try {
       const list = [...adminSessions.entries()]
-        .map(([token, user]) => ({ token, user }))
-        .slice(-MAX_SESSIONS);
-      fs.writeFileSync(SESSIONS_FILE, JSON.stringify(list));
+        .filter(([token]) => !temporary.has(token))
+        .map(([token, user]) => ({ token, user }));
+      fs.writeFileSync(file, JSON.stringify(list), { flag: 'wx', mode: 0o600 });
+      fs.renameSync(file, SESSIONS_FILE);
     } catch (err) {
+      try { fs.unlinkSync(file); } catch { /* No temporary file. */ }
       logger.warn('会话持久化写入失败', { error: err.message });
     }
   }
@@ -27,7 +31,6 @@ function createAdminSessionManager({ logger, getIo }) {
     const raw = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
     for (const item of (Array.isArray(raw) ? raw : []).slice(-MAX_SESSIONS)) {
       if (item?.token && isPanelOwner(item.user)) {
-        adminTokens.add(item.token);
         adminSessions.set(item.token, item.user);
       }
     }
@@ -44,6 +47,7 @@ function createAdminSessionManager({ logger, getIo }) {
     return res.status(401).json({
       ok: false,
       error: 'Unauthorized',
+      code: 'ADMIN_SESSION_INVALID',
     });
   }
 
@@ -54,24 +58,36 @@ function createAdminSessionManager({ logger, getIo }) {
     });
   }
 
-  function createAdminSession(user) {
+  function createAdminSession(user, { temporarySession = false } = {}) {
     if (!isPanelOwner(user)) return null;
     const token = generateAdminToken();
-    // FIFO：超过上限先淘汰最旧的会话
-    while (adminSessions.size >= MAX_SESSIONS) {
-      const oldest = adminSessions.keys().next().value;
-      invalidateAdminSessionAndDisconnect(oldest);
+    if (temporarySession) {
+      if (temporary.size >= MAX_TEMPORARY)
+        invalidateAdminSessionAndDisconnect(temporary.keys().next().value);
+      const timer = setTimeout(() => invalidateAdminSessionAndDisconnect(token), TEMPORARY_LIFETIME);
+      timer.unref?.();
+      temporary.set(token, timer);
+      adminSessions.set(token, user);
+      return token;
     }
-    adminTokens.add(token);
+    if (adminSessions.size - temporary.size >= MAX_SESSIONS) {
+      const oldest = [...adminSessions.keys()].find(key => !temporary.has(key));
+      adminSessions.delete(oldest);
+      disconnectAdminTokenSockets(oldest);
+    }
     adminSessions.set(token, user);
     persistSessions();
     return token;
   }
 
   function invalidateAdminSession(token) {
-    adminTokens.delete(token);
-    adminSessions.delete(token);
-    persistSessions();
+    if (!adminSessions.delete(token)) return;
+    if (temporary.has(token)) {
+      clearTimeout(temporary.get(token));
+      temporary.delete(token);
+    } else {
+      persistSessions();
+    }
   }
 
   function disconnectAdminTokenSockets(token) {
@@ -113,6 +129,9 @@ function createAdminSessionManager({ logger, getIo }) {
       return sendUnauthorized(res);
     req.adminToken = token;
     req.currentUser = adminSessions.get(token);
+    // Persist recent-use order on the next change, not on every status poll.
+    adminSessions.delete(token);
+    adminSessions.set(token, req.currentUser);
     next();
   }
 
@@ -125,7 +144,7 @@ function createAdminSessionManager({ logger, getIo }) {
   }
 
   function hasToken(token) {
-    return adminTokens.has(token) && isPanelOwner(adminSessions.get(token));
+    return adminSessions.has(token) && isPanelOwner(adminSessions.get(token));
   }
 
   function getSession(token) {

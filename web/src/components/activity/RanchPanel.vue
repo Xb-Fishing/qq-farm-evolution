@@ -265,9 +265,12 @@ function costLabel(cost: any) {
   return `${cost.name} × ${cost.count}${missing > 0n ? `（还差 ${missing}）` : ''}`
 }
 function taskFacility(task: any) {
-  if (!task.upgradeFacilityModuleType || task.claimed || task.canClaim)
+  if (!task.upgradeFacilityModuleType || !task.unlocked || task.claimed || task.canClaim)
     return
-  return facilities.value.find((row: any) => row.active && row.moduleType === task.upgradeFacilityModuleType && row.level < task.upgradeFacilityLevel)
+  const eligible = facilities.value.filter((row: any) => row.active && row.moduleType === task.upgradeFacilityModuleType)
+  if (eligible.some((row: any) => row.level >= task.upgradeFacilityLevel))
+    return
+  return eligible.sort((a: any, b: any) => b.level - a.level)[0]
 }
 async function openFacility(task: any) {
   const facilityId = taskFacility(task)?.id
@@ -1125,22 +1128,30 @@ defineExpose({ refresh })
         <p v-if="ranch.state.tasks?.length === 0" class="text-sm text-gray-500">
           当前没有牧场任务。
         </p>
-        <article v-for="task in ranch.state.tasks || []" :key="task.id" class="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-900">
-          <div class="min-w-0 flex-1">
-            <p>{{ task.desc }}</p><p class="mt-1 text-sm text-gray-500">
-              {{ task.progress }} / {{ task.total }} · {{ task.claimed ? '已领取' : task.unlocked ? '已解锁' : '未解锁' }}
-            </p><p class="text-sm">
+        <article v-for="task in ranch.state.tasks || []" :key="task.id" class="ranch-objective mb-2 flex flex-wrap items-center gap-3 rounded-xl border border-gray-200 bg-white p-3.5 shadow-sm dark:border-gray-700 dark:bg-gray-900">
+          <div class="min-w-0 flex-auto">
+            <div class="flex flex-wrap items-center justify-between gap-1">
+              <p class="font-semibold">
+                {{ task.desc }}
+              </p>
+              <span class="text-sm tabular-nums" :class="task.unlocked && !task.claimed ? 'text-emerald-700 dark:text-emerald-300' : 'opacity-75'">
+                {{ task.claimed ? '已领取' : !task.unlocked ? '未解锁' : task.progress + ' / ' + task.total }}
+              </span>
+            </div>
+            <progress v-if="(task.ranchLevelTarget || task.upgradeFacilityLevel) && task.unlocked && !task.claimed" :aria-label="task.desc" class="mt-1.5 block h-1.5 w-full accent-[var(--theme-primary)]" :value="Number(task.progress)" :max="task.ranchLevelTarget || task.upgradeFacilityLevel" />
+            <p v-if="task.rewards.length" class="mt-2 flex items-center gap-1.5 text-sm text-gray-600 dark:text-gray-300">
+              <span aria-hidden="true" class="i-fas-gift shrink-0 text-amber-600 dark:text-amber-400" />
               {{ task.rewards.map((row: any) => `${row.name} × ${row.count}`).join('、') }}
             </p>
           </div>
-          <BaseButton v-if="taskFacility(task)" :disabled="ranch.loading || ranch.preparing || ranch.operating" @click="openFacility(task)">
+          <BaseButton v-if="task.canClaim" :disabled="ranch.blocked" @click="ranch.prepare('claimTasks', { taskId: task.id, double: false })">
+            领取
+          </BaseButton>
+          <BaseButton v-else-if="taskFacility(task)" variant="secondary" :disabled="ranch.loading || ranch.preparing || ranch.operating" @click="openFacility(task)">
             前往{{ taskFacility(task).name }}升级
           </BaseButton>
-          <BaseButton v-if="task.id === '300006' && task.desc === '出售鸡蛋' && task.unlocked && !task.claimed && !task.canClaim" :disabled="ranch.blocked || !saleItems.some((row: any) => row.id === '1060001')" @click="ranch.prepare('sell', { taskId: task.id })">
+          <BaseButton v-else-if="task.id === '300006' && task.desc === '出售鸡蛋' && task.unlocked && !task.claimed" :disabled="ranch.blocked || !saleItems.some((row: any) => row.id === '1060001')" @click="ranch.prepare('sell', { taskId: task.id })">
             出售任务所需鸡蛋
-          </BaseButton>
-          <BaseButton :disabled="ranch.blocked || !task.canClaim" @click="ranch.prepare('claimTasks', { taskId: task.id, double: false })">
-            领取
           </BaseButton>
         </article>
       </template>
@@ -1159,6 +1170,17 @@ defineExpose({ refresh })
 .ranch-panel {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.ranch-objective > div {
+  flex-basis: 14rem;
+}
+.ranch-objective :deep(button) {
+  flex: 1 0 auto;
+}
+@media (min-width: 640px) {
+  .ranch-objective :deep(button) {
+    flex-grow: 0;
+  }
 }
 .ranch-card {
   transition: transform 0.18s ease, box-shadow 0.18s ease;

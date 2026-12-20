@@ -11,6 +11,9 @@ interface DailyEarnings {
 interface RanchSnapshot {
   level?: number
   levelCub?: string
+  levelCap?: number
+  levelFromTask?: boolean
+  levelState?: string
   exp?: string
   currentExp?: string | null
   neededExp?: string | null
@@ -44,14 +47,20 @@ const progress = computed(() => {
       <div class="col-span-2">
         <dt class="text-xs text-gray-500 dark:text-gray-400">
           牧场经验
+          <span v-if="snapshot?.levelCap" class="ml-1 inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200">
+            <span aria-hidden="true" class="i-fas-award" />
+            上限 {{ snapshot.levelCap }} 级
+          </span>
         </dt>
         <dd v-if="progress" class="mt-1">
           <strong class="tabular-nums">{{ progress.current }} / {{ progress.needed }}</strong>
           <progress aria-label="升到下一级的牧场经验" class="block h-1.5 max-w-sm w-full accent-[var(--theme-primary)]" :value="Number(progress.current)" :max="Number(progress.needed)" />
         </dd>
         <dd v-else-if="snapshot?.level && snapshot.neededExp === null && snapshot.exp != null" class="mt-1">
-          <strong class="tabular-nums">至少 {{ snapshot.level }} 级 · 累计经验 {{ snapshot.exp }}</strong>
-          <span v-if="snapshot.levelCub" class="mt-1 block text-xs opacity-75">根据已解锁的{{ snapshot.levelCub }}确认</span>
+          <strong v-if="snapshot.levelState === 'max'" class="tabular-nums">{{ snapshot.level }} 级已满级 · 累计经验 {{ snapshot.exp }}</strong>
+          <strong v-else class="tabular-nums">至少 {{ snapshot.level }} 级 · 累计经验 {{ snapshot.exp }}</strong>
+          <span v-if="snapshot.levelFromTask" class="mt-1 block text-xs opacity-75">根据牧场成长任务进度确认</span>
+          <span v-else-if="snapshot.levelCub" class="mt-1 block text-xs opacity-75">根据已解锁的{{ snapshot.levelCub }}确认</span>
         </dd>
         <dd v-else>
           —

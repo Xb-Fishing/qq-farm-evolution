@@ -5012,3 +5012,52 @@ test('九到十级托管按真实升级量级预留金券，超预算不启动�
     assert.equal(f.calls.filter(method => method === 'UpgradeBuilding').length, 1);
   }
 });
+
+function activeLevelGoal(goal, id, at) {
+  return { id: String(id), group: '2001', task_type: 4, desc: '等级提升至' + goal + '级',
+    is_unlocked: true, total_progress: String(goal), progress: String(at) };
+}
+
+test('两档幼崽之间由成长进度确认牧草机和棚升级，每次报价及执行均重新读取', async () => {
+  for (const [facility, mark, required, goal, id] of [[7001008, 69, 70, 70, 300134], [6002008, 72, 73, 74, 300140],
+    [7001009, 79, 80, 80, 300147], [6002009, 82, 83, 84, 300153]]) {
+    const f = advancedRanch(mark, facility);
+    f.tasks.push(activeLevelGoal(goal, id, required));
+    const show = await f.service.getState('overview');
+    assert(show.ok, show.error);
+    assert.equal(show.data.level, required);
+    const preview = (await f.service.getState('animals')).data;
+    assert.equal(preview.level, required);
+    assert.equal(preview.tasks, null);
+    assert(preview.facilities.find(row => row.id === f.upgradeInput.facilityId).upgrade.canStart);
+    const quote = await f.service.prepare('upgrade', f.upgradeInput);
+    assert(quote.ok, quote.error);
+    const outcome = await f.service.execute(quote.data.id);
+    assert(outcome.ok && outcome.data.outcome === 'confirmed', outcome.error || outcome.data?.outcome);
+    assert.equal(f.calls.filter(m => m === 'TaskInfo').length, 3);
+    assert.equal(f.readLevels(), 1);
+    await f.service.execute(quote.data.id);
+    assert.equal(f.writes, 1);
+    assert.equal(f.calls.at(-1), 'PlayerSceneLogin');
+  }
+});
+
+test('等级进度跨连接、过期、经验变化、任务消失或执行前回退均不扣金券', async () => {
+  for (const invalidate of [f => f.reconnect('89'), f => f.advance(61000), f => f.upgradeExp++,
+    f => f.tasks.pop(), f => { f.tasks[0].is_unlocked = false; }, f => { f.tasks[0].progress = '82'; },
+    f => { f.tasks[0].desc = '棚升至10级'; }]) {
+    const f = advancedRanch(82, 6002009);
+    f.tasks.push(activeLevelGoal(84, 300153, 83));
+    const show = async () => (await f.service.getState('animals')).data;
+    assert.equal((await show()).level, 82);
+    assert.equal((await show()).level, 83);
+    assert.equal((await show()).level, 83);
+    assert.equal(f.calls.filter(m => m === 'TaskInfo').length, 1);
+    const quote = await f.service.prepare('upgrade', f.upgradeInput);
+    assert(quote.ok, quote.error);
+    invalidate(f);
+    const result = await f.service.execute(quote.data.id);
+    assert.equal(result.ok, false);
+    assert.equal(f.writes, 0);
+  }
+});

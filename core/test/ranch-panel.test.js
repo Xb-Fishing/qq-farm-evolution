@@ -126,6 +126,11 @@ test('the ranch tab distinguishes balances, progress and daily receipts, includi
   show({ ...snap, level: 82, levelCub: '安哥拉兔', exp: '8100000', currentExp: null, neededExp: null });
   assert.match(h.textOf(root), /至少\s*82\s*级.*8100000.*根据已解锁的安哥拉兔确认/s);
   assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
+  show({ ...snap, level: 83, levelCap: 90, levelFromTask: true, exp: '8100000', currentExp: null, neededExp: null });
+  assert.match(h.textOf(root).replace(/\s+/g, ''), /上限90级至少83级.*根据牧场成长任务进度确认/);
+  show({ ...snap, level: 90, levelCap: 90, levelFromTask: true, levelState: 'max', exp: '9000000', currentExp: null, neededExp: null });
+  assert.match(h.textOf(root).replace(/\s+/g, ''), /90级已满级.*9000000/);
+  assert.doesNotMatch(h.textOf(root), /至少/);
   show(null);
   assert.doesNotMatch(h.textOf(root), /8100000|安哥拉兔|5222000|9007199254740993|2026-12-10/);
   assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
@@ -2307,5 +2312,31 @@ test('松果及点券为零时展示成体，缺项只读且同一次浏览仅�
   t.mock.timers.tick(130000);
   await h.flush();
   assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
+});
+
+test('牧场任务入口按解锁和完成状态定位棚或牧草机，切换页面不提交升级', async () => {
+  const f = fixture();
+  await h.flush();
+  const facility = { id: '42', name: '牧草机', active: true, moduleType: 8, level: 3, maxLevel: 10, capacity: 10 };
+  const task = { desc: '牧草机升至4级', id: '300057', upgradeFacilityModuleType: 8, upgradeFacilityLevel: 4,
+    progress: '3', total: '4', unlocked: true, claimed: false, canClaim: false, rewards: [] };
+  const target = { desc: '等级提升至90级', id: '300159', ranchLevelTarget: 90,
+    progress: '89', total: '90', unlocked: true, claimed: false, canClaim: false, rewards: [] };
+  const shed = { ...facility, id: '48', moduleType: 7, level: 9, name: '棚' };
+  const upgrade = { ...task, id: '300152', desc: '棚升至10级', upgradeFacilityModuleType: 7, upgradeFacilityLevel: 10,
+    progress: '9', total: '10', unlocked: false };
+  let stock = { ...state(), facilities: [facility, shed], tasks: [task, target, upgrade] };
+  f.read(async () => ({ data: { ok: true, data: stock } }));
+  h.click(button(f.root, '牧场任务')); await h.flush();
+  assert.equal(button(f.root, '前往棚升级'), undefined);
+  assert(h.findAll(f.root, node => node.tag === 'progress').some(node => Number(node.props.max) === 90 && Number(node.props.value) === 89));
+  h.click(button(f.root, '前往牧草机升级')); await h.flush();
+  assert.equal(f.store.view, 'animals');
+  stock = { ...stock, tasks: [{ ...task, canClaim: true }, { ...upgrade, unlocked: true }] };
+  h.click(button(f.root, '牧场任务')); await h.flush();
+  assert.equal(button(f.root, '前往牧草机升级'), undefined);
+  h.click(button(f.root, '前往棚升级')); await h.flush();
+  assert.equal(f.store.view, 'animals');
   assert.equal(f.posts.length, 0);
 });

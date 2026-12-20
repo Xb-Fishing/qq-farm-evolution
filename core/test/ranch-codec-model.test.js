@@ -270,7 +270,7 @@ test('complete upgrade requires the same eligible facility and a known elapsed t
     assert.equal(model.normalizeState(raw, NOW).facilities[0].upgrade.status, 'not_available');
 });
 
-test('only the reviewed coop upgrade task has a facility navigation target', () => {
+test('早期鸡窝升级任务仍能定位窝，其他类型的任务没有升级入口', () => {
     const raw = fixture();
     raw.tasks.task_info.growth_tasks.push({ id: '300018', task_type: 4, is_unlocked: true, total_progress: '2', progress: '1', rewards: [] });
     const tasks = model.normalizeState(raw, NOW).tasks;
@@ -571,4 +571,70 @@ test('经验表以外由本人的整组解锁条件给出等级下界，无货�
     assert.equal(lower.level, last.level - 1);
     assert.equal(lower.levelState, 'known');
     assert.equal(BigInt(lower.neededExp) - BigInt(lower.currentExp), 1n);
+});
+
+test('窝、棚、牧草机的 2 至 10 级任务分别指向对应建筑，不改变牧场主等级', () => {
+    const raw = fixture();
+    raw.bag.virtual_items.push({ id: '1102', count: '9000000' });
+    const rows = raw.tasks.task_info.growth_tasks = [];
+    for (const [name, moduleType, ids] of [
+        ['窝', 6, [300018, 300035, 300052, 300071, 300090, 300102, 300116, 300131, 300144]],
+        ['棚', 7, [300055, 300062, 300069, 300081, 300096, 300109, 300126, 300139, 300152]],
+        ['牧草机', 8, [300023, 300039, 300057, 300076, 300093, 300106, 300121, 300136, 300149]],
+    ]) {
+        ids.forEach((id, i) => {
+            rows[0] = { id: String(id), group: '2001', task_type: 4, desc: name + (i % 2 ? '升级至' : '升至') + (i + 2) + '级',
+                total_progress: String(i + 2), progress: String(i + 1), is_unlocked: true };
+            const state = model.normalizeState(raw, NOW);
+            const task = state.tasks.find(t => t.id === String(id));
+            assert.equal(state.level, 65);
+            assert.equal(state.levelCap, 90);
+            assert.deepEqual([task.upgradeFacilityModuleType, task.upgradeFacilityLevel, task.ranchLevelTarget], [moduleType, i + 2, undefined]);
+        });
+    }
+    const valid = rows[0];
+    for (const patch of [{ desc: '棚升至10级' }, { task_type: 5 }, { group: '2002' }, { total_progress: '11' }, { id: '300150' }]) {
+        rows[0] = { ...valid, ...patch };
+        assert(!model.taskList(raw.tasks).some(x => x.upgradeFacilityModuleType || x.ranchLevelTarget));
+    }
+});
+
+test('成长任务只按已解锁的有效进度抬高下界，90 级单独显示满级', () => {
+    const raw = fixture();
+    const exp = { id: '1102', count: '9000000' };
+    raw.bag.virtual_items.push(exp);
+    const levelTask = (id, goal) => ({ id: String(id), group: '2001', task_type: 4, desc: '等级提升至' + goal + '级',
+        total_progress: String(goal), progress: String(goal - 1), is_unlocked: true });
+    const show = (...tasks) => {
+        raw.tasks.task_info.growth_tasks = tasks;
+        return model.normalizeState(raw, NOW);
+    };
+    const ids = [300129, 300132, 300134, 300137, 300140, 300142, 300145, 300147, 300150, 300153, 300155, 300157, 300159];
+    ids.forEach((id, i) => {
+        const target = 66 + 2 * i;
+        const task = levelTask(id, target);
+        const before = show(task);
+        assert.equal(before.level, target - 1);
+        assert.equal(before.levelState, 'minimum');
+        const done = show({ ...task, progress: String(target) });
+        assert.equal(done.level, target);
+        assert.equal(done.levelFromTask, true);
+        assert.equal(done.levelState, target === 90 ? 'max' : 'minimum');
+        assert.equal(done.currentExp, null);
+        assert.equal(done.neededExp, null);
+    });
+    const row = levelTask(300159, 90);
+    for (const patch of [{ is_claimed: true }, { is_unlocked: false }, { progress: '91' }, { task_type: 5 },
+        { group: '3001' }, { total_progress: '89' }, { desc: '牧草机升至10级' }, { id: '300160' }])
+        assert.equal(show({ ...row, ...patch }).level, 65);
+    assert.equal(show(row, levelTask(300157, 88)).level, 65);
+    delete raw.shop;
+    raw.cubUnlocks = { last: { level: 82, name: '安哥拉兔' }, next: { level: 85 } };
+    assert.equal(show(row).level, 82);
+    assert.equal(show(levelTask(300153, 84)).level, 83);
+    assert.equal(show(levelTask(300150, 82)).level, 82);
+    exp.count = '5222000';
+    assert.equal(show(row).level, 65);
+    exp.count = '461545';
+    assert.equal(show(row).level, 32);
 });

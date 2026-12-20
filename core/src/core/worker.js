@@ -949,8 +949,10 @@ async function runOwnHarvestStrike() {
     ownHarvestStrikeRunning = true;
     const sessionBridge = globalThis.__farmSessionBridge;
     sessionBridge?.setOwnHarvestActive?.(true);
+    let saleReady = false;
     try {
         const outcome = await harvestOwnAtMaturity();
+        saleReady = outcome?.saleReady === true;
         if (outcome?.requestFarmPatrol && unifiedSchedulerRunning) {
             // Use ordinary scheduling for ranch stock reads, respecting quiet and friend deadlines.
             const patrolAt = Date.now() + 1000;
@@ -988,6 +990,13 @@ async function runOwnHarvestStrike() {
     } finally {
         sessionBridge?.setOwnHarvestActive?.(false);
         ownHarvestStrikeRunning = false;
+        // The ordinary farm patrol can be many minutes away. Only release
+        // the pending sale after replant confirmation and both guards end.
+        if (saleReady && loginReady && !friendSyncPaused && !harvestSellRunning
+            && getAutomation().sell && pauseRemainMsNow() <= 0 && !ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)
+            && !(autoConfig.friend !== false && autoConfig.friend_steal && (stealIsDue() || stealIsImminent(1500)))) {
+            await flushOwnPriorityDeferred({ saleOnly: true });
+        }
     }
 }
 
@@ -2532,8 +2541,8 @@ function bindWorkerReadyEvents() {
         if (require('../services/qingmei-activity').onHarvested?.(event) === true
             && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
         if (event.quietPriority || pauseRemainMsNow() > 0) { deferOwnHarvestSale(); return; }
-        if (harvestSellRunning) return;
         if (!getAutomation().sell) return;
+        if (harvestSellRunning) { deferOwnHarvestSale(); return; }
         harvestSellRunning = true;
         try {
             await sellAllFruits();

@@ -33,7 +33,7 @@ const cubTotal = computed(() => cubs.value.reduce((n, row) => n + Number(row.cou
 const grass = computed(() => snapshot.value?.grass ?? '—')
 const level = computed(() => {
   const value = snapshot.value?.level || 0
-  return value && snapshot.value?.neededExp === null ? String(value) + '+' : value
+  return value && snapshot.value?.neededExp === null && snapshot.value.levelState !== 'max' ? String(value) + '+' : value
 })
 watchEffect(() => {
   const data = snapshot.value

@@ -5,6 +5,7 @@ const { createAutomationStatus, automaticLabel, automationLog, automationTarget,
 const crypto = require('node:crypto');
 const codec = require('./ranch-codec');
 const model = require('./ranch-model');
+const growth = require('./ranch-growth');
 const market = require('./ranch-market');
 const forage = require('./ranch-forage');
 const dailyEarnings = require('./ranch-daily-earnings');
@@ -572,17 +573,45 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   }
   // A fresh entry with embedded cells leaves room for one read in the
   // existing scene budget. No extra scene switch, purchase, or timer.
-  let unlockMemo;
+  let unlockMemo, growthMemo;
   async function readUnlocks(raw, assertCurrent, { forUpgrade, refresh } = {}) {
-    if (raw.shopId === '5' || !model.needsUnlocks(raw.bag, forUpgrade)) return;
+    if (!model.needsUnlocks(raw.bag, forUpgrade)) return;
     const exp = model.balance(raw.bag, '1102').total;
     const key = origin();
     const at = now();
-    if (!forUpgrade && unlockMemo?.key === key && unlockMemo.exp === exp
-      && at >= unlockMemo.at && at - unlockMemo.at < 60000) {
-      raw.cubUnlocks = unlockMemo.value;
+    const current = memo => memo?.key === key && memo.exp === exp && at >= memo.at && at - memo.at < 60000;
+    const marks = current(unlockMemo) ? unlockMemo.value : null;
+    const remember = tasks => {
+      const value = model.taskList(tasks).filter(row => row.ranchLevelTarget);
+      growthMemo = { key, exp, at, value };
+      return value;
+    };
+    if (raw.tasks) remember(raw.tasks);
+    const recent = current(growthMemo) ? growthMemo.value : null;
+    if (!forUpgrade) {
+      if (!raw.tasks && recent) raw.recentGrowth = recent;
+      if (raw.shopId === '5') return;
+      if (current(unlockMemo)) raw.cubUnlocks = marks;
+    }
+    // Between two shop thresholds a growth task can prove the next
+    // upgrade. Cached progress can select a read but never pay for it.
+    const floor = marks?.last?.level;
+    const gate = forUpgrade && model.upgradeLevel(forUpgrade);
+    const confirm = forUpgrade && gate > floor && growth.confirmedLevel(recent, marks) >= gate;
+    const gap = refresh && marks && !recent && raw.cells.facilities.some(row => {
+      const required = model.upgradeLevel(row);
+      return required > floor && required < marks.next?.level;
+    });
+    if (raw.embeddedCells && (confirm || gap)) {
+      growthMemo = undefined;
+      const reply = await rpc('tasks', { global_scene_id: 2 });
+      assertCurrent();
+      if (key !== origin()) throw error('RANCH_STATE_CHANGED', '牧场连接已变化，请重新读取');
+      const fresh = remember(reply);
+      if (growth.confirmedLevel(fresh, marks)) raw.recentGrowth = fresh;
       return;
     }
+    if (!forUpgrade && current(unlockMemo)) return;
     if (!forUpgrade && !refresh) return;
     // Preparation and execution must independently confirm any higher gate.
     unlockMemo = undefined;

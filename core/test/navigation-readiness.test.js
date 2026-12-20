@@ -113,3 +113,57 @@ test('ordinary render failures, foreign destinations and unavailable retry stora
     assert.equal(recovery.recoverRouteChunk(error, '/activity', { getItem() { throw new Error('blocked'); } }, replace), false);
     assert.equal(reloads, 0);
 });
+
+function validationFixture(t, get) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'window', previous);
+        else delete globalThis.window;
+    });
+    return evaluate(fs.readFileSync(path.join(root, 'web/src/router/panel-session.ts'), 'utf8'),
+        { axios: { default: { get } }, vue });
+}
+
+test('面板断网、升级、网关登录页不会清空会话，恢复后只验证一次', async t => {
+    const token = vue.ref('device-a');
+    const results = [new Error('timeout'), { response: { status: 503 } }, { response: { status: 401, data: '<html>' } },
+        { data: '<html>' }, { data: { ok: true, data: { valid: true } } }];
+    let calls = 0;
+    const session = validationFixture(t, async (url, config) => {
+        assert.equal(url, '/api/auth/validate');
+        assert.equal(config.headers['x-admin-token'], token.value);
+        const row = results[calls++];
+        if (row.response || row instanceof Error) throw row;
+        return row;
+    });
+    const pending = session.ensurePanelSession(token);
+    assert.equal(pending, session.ensurePanelSession(token));
+    for (let i = 1; i < results.length; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(calls, i);
+        assert.equal(token.value, 'device-a');
+        assert.equal(session.reconnecting.value, true);
+        if (i % 2) window.dispatchEvent(new Event('online'));
+        else session.retrySession();
+    }
+    assert.equal(await pending, true);
+    assert.equal(session.reconnecting.value, false);
+    assert.equal(await session.ensurePanelSession(token), true);
+    assert.equal(calls, results.length);
+});
+
+test('旧会话的延迟拒绝不会踢掉另一个窗口中新登录的账号，撤销当前会话才清除', async t => {
+    const token = vue.ref('old');
+    const session = validationFixture(t, async (_, config) => {
+        const value = config.headers['x-admin-token'];
+        if (value === 'old') token.value = 'new';
+        if (value === 'new') return { data: { ok: true, data: { valid: true } } };
+        throw { response: { status: 401, data: { code: 'ADMIN_SESSION_INVALID' } } };
+    });
+    assert.equal(await session.ensurePanelSession(token), true);
+    assert.equal(token.value, 'new');
+    token.value = 'revoked';
+    assert.equal(await session.ensurePanelSession(token), false);
+    assert.equal(token.value, '');
+});

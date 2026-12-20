@@ -1,5 +1,6 @@
 'use strict';
 const market = require('./ranch-market');
+const growth = require('./ranch-growth');
 const shine = require('./ranch-shine');
 
 const manual = require('../gameConfig/RanchManual.json');
@@ -160,7 +161,7 @@ function taskList(reply) {
         result.set(id, { id, category: row.task_type === 5 ? 'daily' : 'growth', desc: row.desc || `任务${id}`, total, progress,
             unlocked: row.is_unlocked === true, claimed: row.is_claimed === true,
             canClaim: row.is_unlocked === true && row.is_claimed !== true && BigInt(total) > 0n && BigInt(progress) >= BigInt(total),
-            ...(id === '300018' && row.task_type === 4 ? { upgradeFacilityModuleType: 6, upgradeFacilityLevel: 2 } : {}),
+            ...growth.objective(row, id, total),
             rewards: (row.rewards || []).map(itemDto) });
     }
     return [...result.values()];
@@ -176,8 +177,12 @@ const chartEnd = manual.levels.at(-1);
 function needsUnlocks(bag, facility) {
     if (BigInt(balance(bag, '1102').total) <= BigInt(chartEnd.exp)) return false;
     if (!facility) return true;
+    return upgradeLevel(facility) > chartEnd.level;
+}
+
+function upgradeLevel(facility) {
     const { next } = upgradeConfigs(facility);
-    return Number(/^RANCH_LEVEL:(\d+)$/.exec(next?.upgrade_conditions || '')?.[1]) > chartEnd.level;
+    return Number(/^RANCH_LEVEL:(\d+)$/.exec(next?.upgrade_conditions || '')?.[1]) || null;
 }
 
 // A complete run of unlocked, level-gated cub offers establishes a minimum
@@ -320,8 +325,14 @@ function normalizeState(raw, nowMs = Date.now()) {
     const next = manual.levels.find(row => row.level === chart?.level + 1);
     const shop = shopCards(raw, nowMs);
     const unlocks = shop?.shopId === '5' ? shop.unlocks : raw.cubUnlocks;
-    const extra = chart === chartEnd && BigInt(exp) > BigInt(chartEnd.exp) && unlocks?.last?.level > chartEnd.level;
-    const level = extra ? unlocks.last : chart;
+    const tasks = taskList(raw.tasks);
+    const advanced = chart === chartEnd && BigInt(exp) > BigInt(chartEnd.exp);
+    const byCub = advanced && unlocks?.last?.level > chartEnd.level;
+    const floor = byCub ? unlocks.last : chart;
+    const taskLevel = advanced && growth.confirmedLevel(tasks ?? raw.recentGrowth, unlocks);
+    const byTask = taskLevel && taskLevel > floor.level;
+    const level = byTask ? { level: taskLevel } : floor;
+    const levelState = !level ? 'unavailable' : next ? 'known' : level.level === growth.levelCap ? 'max' : 'minimum';
     const ownFacilities = raw.cells.facilities.filter(row => facilityTypes.has(row.module_type)).map(row => {
         const id = positiveId(row.instance_id);
         const config = facilities.get(String(row.facility_id));
@@ -369,8 +380,8 @@ function normalizeState(raw, nowMs = Date.now()) {
         husbandryType: cubAnimal(item.id) ? (cubAnimal(item.id).husbandry_type === '窝' ? 1 : 2) : null,
         sellPrices: (item.show?.sells || []).map(itemDto), canSell: physicalItems.has(item) && salePrices(item).length > 0,
         product: item.item_detail?.ranch_product || null }));
-    const state = { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState: !level ? 'unavailable' : next ? 'known' : 'minimum',
-        ...(extra && { levelCub: level.name }),
+    const state = { unlocked: true, sceneId: 2, serverTime: nowMs, level: level?.level ?? null, levelState, levelCap: growth.levelCap,
+        ...(byTask ? { levelFromTask: true } : byCub && { levelCub: level.name }),
         exp, currentExp: next && chart ? (BigInt(exp) - BigInt(chart.exp)).toString() : null,
         neededExp: next && chart ? (BigInt(next.exp) - BigInt(chart.exp)).toString() : null,
         facilities: ownFacilities, animals: ownFacilities.flatMap(row => row.ranch?.animals || []), inventory, bag: inventory,
@@ -382,7 +393,7 @@ function normalizeState(raw, nowMs = Date.now()) {
         ...(raw.shineView && { shine: shine.summarize(raw, level?.level, nowMs, balance) }),
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
-        shop, tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
+        shop, tasks, tasksState: raw.tasks ? 'known' : 'unavailable' };
     if (state.market?.status === 'open') {
         state.market.wallets = state.currencies.filter(row => Object.hasOwn(market.CURRENCIES, row.id))
             .map(({ id, available, locked, expired }) => ({ id, available, locked, expired }));
@@ -593,5 +604,5 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
     return plan;
 }
 
-module.exports = { cubUnlocks, needsUnlocks, cubAnimal, giantCub, decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
+module.exports = { cubUnlocks, needsUnlocks, upgradeLevel, cubAnimal, giantCub, decimal, positiveId, positiveCount, balance, itemDto, normalizeState, planAction, selectedFacility, metadata, taskList,
     eggSaleTask, automaticSaleItems, EGG_SALE_TASK, EGG_ITEM, ranchDay, nextRanchDay, mallGiftOffer, dailyMallLimit, mallGiftReward };

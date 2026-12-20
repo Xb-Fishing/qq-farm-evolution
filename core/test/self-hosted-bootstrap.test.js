@@ -221,12 +221,18 @@ function composeAvailable() {
     }
 }
 
-test('compose 转发管理员初始化变量，未设置时为空值且不阻塞启动', { skip: !composeAvailable() }, () => {
+test('compose 默认只映射面板端口，保留数据挂载和重启策略，转发可选初始化变量', { skip: !composeAvailable() }, () => {
     const composeFile = path.join(ROOT, 'docker-compose.yml');
     const isolatedEnvFile = path.join(freshDir('compose-config'), '.env');
     fs.writeFileSync(isolatedEnvFile, '');
     const composeArgs = ['compose', '--env-file', isolatedEnvFile, '-f', composeFile, 'config'];
     const baseEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
+
+    const rendered = JSON.parse(execFileSync('docker', [...composeArgs, '--format', 'json'], { env: baseEnv }));
+    const panel = rendered.services['qq-farm-bot'];
+    assert.deepEqual(panel.ports.map(port => [Number(port.published), port.target, port.protocol]), [[3007, 3007, 'tcp']]);
+    assert(panel.volumes.some(v => v.type === 'bind' && v.target === '/app/core/data'));
+    assert.equal(panel.restart, 'unless-stopped');
 
     const forwarded = execFileSync('docker', composeArgs, {
         env: { ...baseEnv, FARM_ADMIN_USERNAME: 'synthetic-bootstrap-admin', FARM_ADMIN_PASSWORD: 'synthetic-bootstrap-pass' },
@@ -237,4 +243,76 @@ test('compose 转发管理员初始化变量，未设置时为空值且不阻塞
     const unset = execFileSync('docker', composeArgs, { env: baseEnv }).toString();
     assert.match(unset, /FARM_ADMIN_USERNAME: ""/);
     assert.match(unset, /FARM_ADMIN_PASSWORD: ""/);
+});
+
+function sessionFixtureSecret() {
+    return 'Session_' + require('node:crypto').randomBytes(14).toString('hex') + '7';
+}
+
+test('高频临时检查不挤掉浏览器，持久设备按最近使用保留，重启与主动退出一致', (t) => {
+    const dir = freshDir('session-limit');
+    const owner = { username: 'ownerfixture', role: 'admin' };
+    loadStore(dir, { FARM_ADMIN_USERNAME: owner.username, FARM_ADMIN_PASSWORD: sessionFixtureSecret() });
+    const store = require(SESSION_MANAGER_PATH);
+    const logger = { info() {}, warn() {} };
+    const sockets = new Map();
+    const manager = store.createAdminSessionManager({ logger, getIo: () => ({ sockets: { sockets } }) });
+    const saved = Array.from({ length: 20 }, () => manager.createAdminSession(owner));
+    const file = path.join(dir, 'admin-sessions.json');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const checks = Array.from({ length: 55 }, () => manager.createAdminSession(owner, { temporarySession: true }));
+    assert(saved.every(token => manager.hasToken(token)));
+    assert.equal(checks.filter(token => manager.hasToken(token)).length, 8);
+    assert.deepEqual(readJson(dir, 'admin-sessions.json').map(item => item.token), saved);
+    let next = 0;
+    manager.requireAdminToken({ headers: { 'x-admin-token': saved[0] } }, {}, () => next++);
+    assert.equal(next, 1);
+    manager.createAdminSession(owner);
+    assert(manager.hasToken(saved[0]));
+    assert(!manager.hasToken(saved[1]));
+    const restarted = store.createAdminSessionManager({ logger });
+    assert(restarted.hasToken(saved[0]));
+    assert(!restarted.hasToken(saved[1]));
+    assert(!checks.some(token => restarted.hasToken(token)));
+    assert.equal(readJson(dir, 'admin-sessions.json').length, 20);
+    let closed = 0;
+    sockets.set(1, { data: { adminToken: checks.at(-1) }, disconnect() { closed++; } });
+    t.mock.timers.tick(600000);
+    assert.equal(closed, 1);
+    assert(!checks.some(token => manager.hasToken(token)));
+    restarted.invalidateAdminSessionAndDisconnect(saved[0]);
+    const after = store.createAdminSessionManager({ logger });
+    assert(!after.hasToken(saved[0]));
+    assert(after.hasToken(saved[2]));
+    const response = { status(code) { assert.equal(code, 401); return this; }, json(body) { assert.equal(body.code, 'ADMIN_SESSION_INVALID'); } };
+    after.requireAdminToken({ headers: { 'x-admin-token': saved[0] } }, response, () => assert.fail('session already revoked'));
+});
+
+test('临时会话同样验证口令，改密成功撤销全部旧设备，失败保留原登录', () => {
+    const dir = freshDir('session-revoke');
+    const username = 'sessionfixture';
+    const password = sessionFixtureSecret();
+    const userStore = loadStore(dir, { FARM_ADMIN_USERNAME: username, FARM_ADMIN_PASSWORD: password });
+    const logger = { info() {}, warn() {} };
+    const manager = require(SESSION_MANAGER_PATH).createAdminSessionManager({ logger });
+    const handlers = new Map();
+    require('../src/controllers/admin-auth-routes').registerAdminAuthRoutes({
+        app: { post: (route, ...all) => handlers.set(route, all.at(-1)) }, logger, userStore, ...manager,
+    });
+    const invoke = (route, body, currentUser) => {
+        const res = { status(code) { this.code = code; return this; }, json(data) { this.data = data; } };
+        handlers.get('/api/' + route)({ body, headers: {}, currentUser }, res);
+        return res.data;
+    };
+    assert.equal(invoke('login', { username, password: sessionFixtureSecret(), temporarySession: true }).ok, false);
+    const device = invoke('login', { username, password }).data.token;
+    const temp = invoke('login', { username, password, temporarySession: true }).data.token;
+    assert.deepEqual(readJson(dir, 'admin-sessions.json').map(row => row.token), [device]);
+    const change = oldPassword => invoke('user/change-password', { oldPassword, newPassword: sessionFixtureSecret() }, manager.getSession(device));
+    assert(!change(sessionFixtureSecret()).ok);
+    assert(manager.hasToken(device) && manager.hasToken(temp));
+    assert(change(password).ok);
+    assert(!manager.hasToken(device) && !manager.hasToken(temp));
+    assert.deepEqual(readJson(dir, 'admin-sessions.json'), []);
 });
