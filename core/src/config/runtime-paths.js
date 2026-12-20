@@ -33,38 +33,46 @@ function getDataDir() {
     return path.join(getAppRootForWritable(), 'data');
 }
 
+function ensurePrivateMode(target, info, mode) {
+    // Windows 的 chmod 只能更改写权限，不能用 POSIX 的组权限判断是否需要重写。
+    const mask = process.platform === 'win32' ? 0o200 : 0o7777;
+    if ((info.mode & mask) !== (mode & mask)) fs.chmodSync(target, mode);
+}
+
 /** 确保数据目录存在 */
 function ensureDataDir() {
     const dir = getDataDir();
     if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     }
-    try { fs.chmodSync(dir, 0o700); } catch {}
+    try {
+        const info = fs.statSync(dir);
+        if (info.isDirectory()) ensurePrivateMode(dir, info, 0o700);
+    } catch {}
     return dir;
 }
 
 /**
  * 运行数据包含登录凭据、管理会话、日志和抓包 CA，启动时统一收紧权限。
- * 不跟随符号链接，避免越过 FARM_DATA_DIR 修改其他位置。
+ * 逐项检查，权限正确时避免重写历史记录。不跟随数据目录内的符号链接。
  */
 function secureRuntimeDataTree() {
     const root = ensureDataDir();
     const pending = [root];
     while (pending.length > 0) {
         const current = pending.pop();
-        let entries;
         try {
-            fs.chmodSync(current, 0o700);
-            entries = fs.readdirSync(current, { withFileTypes: true });
+            if (current !== root) {
+                const info = fs.lstatSync(current);
+                if (!info.isFile() && !info.isDirectory()) continue;
+                ensurePrivateMode(current, info, info.isFile() ? 0o600 : 0o700);
+                if (info.isFile()) continue;
+            }
+            for (const name of fs.readdirSync(current)) {
+                pending.push(path.join(current, name));
+            }
         } catch {
-            continue;
-        }
-        for (const entry of entries) {
-            const target = path.join(current, entry.name);
-            try {
-                if (entry.isDirectory()) pending.push(target);
-                else if (entry.isFile()) fs.chmodSync(target, 0o600);
-            } catch {}
+            // 其他进程可能正在清理历史记录，继续检查同级文件。
         }
     }
     return root;
