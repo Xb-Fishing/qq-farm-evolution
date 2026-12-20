@@ -42,6 +42,7 @@ const REPLY_BY_METHOD = {
   TaskInfo: 'TaskInfoReply',
   ClaimTaskReward: 'ClaimTaskRewardReply',
   ClaimAllRewardsV2: 'ClaimAllRewardsV2Reply',
+  GetIllustratedLevelListV2: 'GetIllustratedLevelListV2Reply',
   Bag: 'BagReply',
 };
 
@@ -86,9 +87,11 @@ function installHarness(opts = {}) {
 
   require.cache[PATHS.network] = { exports: {
     isConnected: () => opts.connected !== false,
+    getUserState: () => ({ gid: opts.gid || 42 }), getWs: () => opts.socket || events,
     networkEvents: events,
     sendMsgAsync: async (service, method, body) => {
-      const entry = { service, method, request: method === 'ClaimTaskReward' ? types.ClaimTaskRewardRequest.decode(body) : null };
+      const entry = { service, method, request: method === 'ClaimTaskReward' ? types.ClaimTaskRewardRequest.decode(body)
+        : /^(?:GetIllustratedLevelListV2|ClaimAllRewardsV2)$/.test(method) ? types.IllustratedTypeRequest.decode(body) : null };
       sent.push(entry);
       const out = opts.send ? opts.send(entry) : null;
       if (out instanceof Error) throw out;
@@ -324,4 +327,103 @@ test('capsule-restored legacy pending list with duplicate rows is consumed with 
     h.restore();
     delete process.env.FARM_SESSION_BUSINESS;
   }
+});
+
+function farmLevels(status, changes = {}) {
+  const level = { level: 3, point_condition: 12, rewards: [{ id: 1002, count: 70 }],
+    can_claim: status === 'ready', claimed: status === 'done' };
+  const body = { current_level: 3, total_progress: 13, level_list: [level], ...changes };
+  return { body: types.GetIllustratedLevelListV2Reply.encode(body).finish() };
+}
+
+test('农场图鉴不按巡田频率空领，两个分页分别核对等级和实际回执，不把下一档预览算作收入', async () => {
+  let redeemed = false;
+  const h = installHarness({ send(entry) {
+    if (entry.method === 'TaskInfo') return { body: encodeTaskInfoReply({}) };
+    if (entry.method === 'GetIllustratedLevelListV2')
+      return farmLevels(entry.request.type === 1 ? 'empty' : redeemed ? 'done' : 'ready');
+    if (entry.method === 'ClaimAllRewardsV2') {
+      redeemed = true;
+      return { body: types.ClaimAllRewardsV2Reply.encode({
+        items: [{ id: 1002, count: 70 }], bonus_items: [{ id: 1002, count: 999 }],
+        claimed_level_ids: [3], current_level: 3,
+      }).finish() };
+    }
+  } });
+  try {
+    enable(); disableQuiet();
+    for (let i = 0; i < 7; i++) await h.service.checkAndClaimTasks();
+    assert.equal(h.sent.filter(x => x.method === 'TaskInfo').length, 7);
+    assert.deepEqual(h.sent.filter(x => x.method !== 'TaskInfo').map(x => [x.method, x.request?.type]), [
+      ['GetIllustratedLevelListV2', 1], ['GetIllustratedLevelListV2', 2], ['ClaimAllRewardsV2', 2], ['GetIllustratedLevelListV2', 2],
+    ]);
+    const [entry] = byEvent(h, '图鉴奖励', { result: 'ok' });
+    assert.match(entry.message, /变异图鉴.*点券70$/);
+    assert.equal(h.operations.length, 1);
+  } finally { h.restore(); }
+});
+
+test('图鉴自动领取在切号、静默或等级列表异常时不派发，清空任务不会恢复旧账号资格', async () => {
+  for (const reason of ['account', 'socket', 'quiet', 'duplicate', 'condition']) {
+    const opts = { send(entry) {
+      if (entry.method === 'TaskInfo') return { body: encodeTaskInfoReply({}) };
+      if (entry.method !== 'GetIllustratedLevelListV2') return;
+      if (reason === 'account') opts.gid = 99;
+      if (reason === 'socket') opts.socket = {};
+      if (reason === 'quiet') pause(true);
+      const changes = reason === 'duplicate' ? { level_list: [{ level: 1 }, { level: 1 }] }
+        : reason === 'condition' ? { total_progress: 2 } : {};
+      return farmLevels('ready', changes);
+    } };
+    const h = installHarness(opts);
+    try {
+      enable(); disableQuiet();
+      await h.service.checkAndClaimTasks();
+      assert.equal(h.sent.filter(x => x.method === 'ClaimAllRewardsV2').length, 0, reason);
+      assert.equal(h.operations.length, 0);
+    } finally { h.restore(); }
+  }
+});
+
+test('图鉴领取回执丢失或错位，原等级核实前不重发，不替其他图鉴领，也不重复计入', async () => {
+  for (const reason of ['timeout', 'amount', 'level', 'lag']) {
+    let done = false;
+    let calls = 0;
+    const h = installHarness({ send(entry) {
+      if (entry.method === 'TaskInfo') return { body: encodeTaskInfoReply({}) };
+      if (entry.method === 'GetIllustratedLevelListV2') return farmLevels(entry.request.type === 2 ? 'empty' : done ? 'done' : 'ready');
+      if (entry.method === 'ClaimAllRewardsV2') {
+        calls++;
+        if (reason === 'timeout') throw Error('timeout');
+        return { body: types.ClaimAllRewardsV2Reply.encode({ items: [{ id: 1002, count: reason === 'amount' ? 5 : 70 }],
+          claimed_level_ids: [reason === 'level' ? 2 : 3] }).finish() };
+      }
+    } });
+    try {
+      enable(); disableQuiet();
+      for (done of [false, false, true]) {
+        h.service.cleanupTaskSystem();
+        await h.service.checkAndClaimTasks();
+      }
+      assert.equal(calls, 1);
+      assert.equal(h.operations.length, 0);
+      assert.equal(byEvent(h, '图鉴奖励', { result: 'reconciled' }).length, 1);
+    } finally { h.restore(); }
+  }
+});
+
+test('农场图鉴明确未派发的请求可在下一轮重新读资格，回执丢失则保留原等级', async () => {
+  const { checkBook } = require('../src/services/farm-illustrated-rewards');
+  let count = 0;
+  const state = {};
+  const options = {
+    active: () => true, read: async () => types.GetIllustratedLevelListV2Reply.decode(farmLevels('ready').body),
+    claim: async () => { count++; throw Object.assign(Error('fixture'), { isLocalRequestRejection: count === 1 }); },
+  };
+  await assert.rejects(checkBook(state, options), /fixture/);
+  assert.equal(state.pending, undefined);
+  await assert.rejects(checkBook(state, options), /fixture/);
+  assert.deepEqual(state.pending, [3]);
+  await checkBook(state, options);
+  assert.equal(count, 2);
 });

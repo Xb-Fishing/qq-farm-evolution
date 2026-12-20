@@ -7,6 +7,7 @@ import "corepb.proto";
 
 service IllustratedService {
   rpc GetIllustratedListV2(GetIllustratedListV2Request) returns (GetIllustratedListV2Reply);
+  rpc GetIllustratedLevelListV2(IllustratedTypeRequest) returns (GetIllustratedLevelListV2Reply);
   rpc ClaimAllRewardsV2(ClaimAllRewardsV2Request) returns (ClaimAllRewardsV2Reply);
 }
 
@@ -43,8 +44,29 @@ message ClaimAllRewardsV2Request {
     bool only_claimable = 1;
 }
 
+message IllustratedTypeRequest {
+    int32 type = 1;
+}
+
+message IllustratedLevelInfoV2 {
+    int32 level = 1;
+    int32 point_condition = 2;
+    repeated corepb.Item rewards = 3;
+    bool can_claim = 4;
+    bool claimed = 5;
+}
+
+message GetIllustratedLevelListV2Reply {
+    int32 current_level = 1;
+    int32 total_progress = 2;
+    repeated IllustratedLevelInfoV2 level_list = 3;
+}
+
 message ClaimAllRewardsV2Reply {
     repeated corepb.Item items = 1;
+    repeated int32 claimed_level_ids = 2;
+    int32 current_level = 3;
+    // Field 4 describes the next level, not the proceeds of this claim.
     repeated corepb.Item bonus_items = 4;
 }
 

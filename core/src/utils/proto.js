@@ -186,6 +186,8 @@ async function performLoad() {
     resolved.ClaimShareRewardReply = newRoot.lookupType('gamepb.sharepb.ClaimShareRewardReply');
     resolved.GetIllustratedListV2Request = newRoot.lookupType('gamepb.illustratedpb.GetIllustratedListV2Request');
     resolved.GetIllustratedListV2Reply = newRoot.lookupType('gamepb.illustratedpb.GetIllustratedListV2Reply');
+    resolved.IllustratedTypeRequest = newRoot.lookupType('gamepb.illustratedpb.IllustratedTypeRequest');
+    resolved.GetIllustratedLevelListV2Reply = newRoot.lookupType('gamepb.illustratedpb.GetIllustratedLevelListV2Reply');
     resolved.ClaimAllRewardsV2Request = newRoot.lookupType('gamepb.illustratedpb.ClaimAllRewardsV2Request');
     resolved.ClaimAllRewardsV2Reply = newRoot.lookupType('gamepb.illustratedpb.ClaimAllRewardsV2Reply');
     resolved.CoreItem = newRoot.lookupType('corepb.Item');

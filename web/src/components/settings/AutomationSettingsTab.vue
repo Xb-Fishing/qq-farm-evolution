@@ -146,7 +146,12 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.farm" label="农场巡查（浇水/除草/除虫）" />
         <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
         <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
-        <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
+        <div class="min-w-0 space-y-1">
+          <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
+          <p v-if="settings.automation.task" class="text-xs text-gray-500 leading-5 dark:text-gray-400">
+            自动领取作物和变异图鉴的免费等级奖励
+          </p>
+        </div>
         <div class="min-w-0 space-y-2">
           <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（护卫不足 6 小时补 1 份背包狗粮）" />
           <div v-if="settings.automation.dog_auto_feed" class="rounded-xl bg-amber-50 p-3 dark:bg-amber-900/20">

@@ -8,9 +8,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   claimDailyReward = require('./business-state').wrapBusinessFunction('services/task.js:claimDailyReward', claimDailyReward);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
-  claimAllIllustratedRewards = require('./business-state').wrapBusinessFunction('services/task.js:claimAllIllustratedRewards', claimAllIllustratedRewards);
-  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
-  getTicketBalanceFromBag = require('./business-state').wrapBusinessFunction('services/task.js:getTicketBalanceFromBag', getTicketBalanceFromBag);
+  readIllustratedLevels = require('./business-state').wrapBusinessFunction('services/task.js:readIllustratedLevels', readIllustratedLevels);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   checkAndClaimActives = require('./business-state').wrapBusinessFunction('services/task.js:checkAndClaimActives', checkAndClaimActives);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
@@ -28,7 +26,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
  * 功能：
  * - 扫描并领取每日/成长/主线任务
  * - 处理每日/每周活跃奖励
- * - 领取图鉴奖励（点券）
+ * - 核对并领取作物与变异图鉴的等级奖励
  * - 响应任务推送通知进行实时领取
  */
 const { isAutomationOn, getPauseRemainMs } = require('../models/store');
@@ -43,6 +41,7 @@ const { summarizeRewards } = require('./item-amounts');
 // ---- 状态 ----
 
 let checking = false;
+let books = {};
 let pendingTaskClaim = null;
 let taskSystemInitialized = false;
 let taskClaimDoneDateKey = '';
@@ -119,38 +118,12 @@ async function claimDailyReward(type, pointIds) {
   return types.ClaimDailyRewardReply.decode(body);
 }
 
-async function claimAllIllustratedRewards() {
-  if (!types.ClaimAllRewardsV2Request || !types.ClaimAllRewardsV2Reply) {
-    return { items: [], bonus_items: [] };
-  }
-  const request = types.ClaimAllRewardsV2Request.encode(
-    types.ClaimAllRewardsV2Request.create({ only_claimable: true })
-  ).finish();
-  const { body } = await sendMsgAsync(
-    'gamepb.illustratedpb.IllustratedService',
-    'ClaimAllRewardsV2',
-    request
-  );
-  return types.ClaimAllRewardsV2Reply.decode(body);
-}
-
-/**
- * 从背包获取点券余额（物品 ID=500）
- */
-async function getTicketBalanceFromBag() {
-  try {
-    const { getBag, getBagItems } = require('./warehouse');
-    const bag = await getBag();
-    const items = getBagItems(bag);
-    for (const item of items || []) {
-      if (toNum(item && item.id) === 500) {
-        return Math.max(0, toNum(item && item.count));
-      }
-    }
-    return 0;
-  } catch {
-    return 0;
-  }
+async function readIllustratedLevels(type, claim = false) {
+  if (type !== 1 && type !== 2) throw new Error('农场图鉴类型无效');
+  const request = types.IllustratedTypeRequest.encode({ type }).finish();
+  const { body } = await sendMsgAsync('gamepb.illustratedpb.IllustratedService',
+    claim ? 'ClaimAllRewardsV2' : 'GetIllustratedLevelListV2', request);
+  return (claim ? types.ClaimAllRewardsV2Reply : types.GetIllustratedLevelListV2Reply).decode(body);
 }
 
 // ---- 任务格式化 ----
@@ -311,31 +284,51 @@ async function checkAndClaimActives(actives) {
 // ---- 图鉴奖励处理 ----
 
 async function checkAndClaimIllustratedRewards() {
+  const { getWs, getUserState } = require('../utils/network');
+  const socket = getWs?.();
+  const owner = String(getUserState?.()?.gid || '');
+  if (!socket || !/^[1-9]\d*$/.test(owner)) return false;
+  if (books.owner !== owner) books = { owner, crop: {}, mutant: {} };
+  const scope = books;
+  const day = getDateKey();
+  const active = () => scope === books && isConnected() && getWs() === socket
+    && String(getUserState()?.gid) === owner && isAutomationOn('task') && getPauseRemainMs() <= 0 && day === getDateKey();
+  const now = Date.now();
+  if (!active() || scope.checking || (scope.day === day && now >= scope.at && now - scope.at < 60000)) return false;
+  Object.assign(scope, { day, at: now, checking: true });
+  let claimed = false;
   try {
-    if (getPauseRemainMs() > 0) return false;
-    const beforeTicket = await getTicketBalanceFromBag();
-    if (getPauseRemainMs() > 0) return false;
-    const reply = await claimAllIllustratedRewards();
-    const allItems = [
-      ...(Array.isArray(reply && reply.items) ? reply.items : []),
-      ...(Array.isArray(reply && reply.bonus_items) ? reply.bonus_items : []),
-    ];
-    const afterTicket = await getTicketBalanceFromBag();
-    const ticketGain = Math.max(0, afterTicket - beforeTicket);
-
-    if (ticketGain <= 0) return false;
-
-    log('任务', `领取成功: 点券${ticketGain}`, {
-      module: 'task', event: '图鉴奖励', result: 'ok', scope: 'illustrated', count: allItems.length,
-    });
-
-    taskClaimDoneDateKey = getDateKey();
-    taskClaimLastAt = Date.now();
-    recordOperation('taskClaim', 1);
-    return true;
-  } catch {
-    return false;
-  }
+    for (const [type, key, name] of [[1, 'crop', '作物'], [2, 'mutant', '变异']]) {
+      if (!active()) break;
+      const state = scope[key];
+      const pending = !!state.pending;
+      let result;
+      try {
+        result = await require('./farm-illustrated-rewards').checkBook(state, {
+          active, read: () => readIllustratedLevels(type), claim: () => readIllustratedLevels(type, true),
+        });
+      } catch (error) {
+        if (active() && !state.pending && !isTransientError(error))
+          logWarn('任务', name + '图鉴等级读取失败', { module: 'task', event: '图鉴查询', result: 'error', scope: key });
+      }
+      if (!active()) break;
+      if (!pending && state.pending)
+        logWarn('任务', name + '图鉴领取回执不完整，将先核对原等级', { module: 'task', event: '图鉴奖励', result: 'unknown', scope: key });
+      if (!result) continue;
+      if (result.reconciled) {
+        log('任务', name + '图鉴原领取等级已确认', { module: 'task', event: '图鉴奖励', result: 'reconciled', scope: key });
+        continue;
+      }
+      log('任务', name + '图鉴领取成功：' + summarizeRewards(result.items, getItemById), {
+        module: 'task', event: '图鉴奖励', result: 'ok', scope: key, count: result.count,
+      });
+      taskClaimDoneDateKey = day;
+      taskClaimLastAt = Date.now();
+      recordOperation('taskClaim', 1);
+      claimed = true;
+    }
+    return claimed;
+  } finally { scope.checking = false; }
 }
 
 // ---- 任务领取 ----
@@ -513,6 +506,7 @@ function initTaskSystem() {
 function cleanupTaskSystem() {
   taskSystemInitialized = false;
   pendingTaskClaim = null;
+  books = { owner: books.owner, crop: { ...books.crop }, mutant: { ...books.mutant } };
   networkEvents.off('taskInfoNotify', onTaskInfoNotify);
   networkEvents.off('ranchSceneRestored', onRanchSceneRestored);
   taskScheduler.clearAll();
@@ -651,11 +645,12 @@ function bindTaskSessionState() {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState } = require('./business-state');
-  registerDataState('services/task.js', () => ({ checking, taskClaimDoneDateKey, taskClaimLastAt, pendingTaskClaim, taskSystemInitialized }), value => {
+  registerDataState('services/task.js', () => ({ checking, books, taskClaimDoneDateKey, taskClaimLastAt, pendingTaskClaim, taskSystemInitialized }), value => {
       checking = value.checking;
+      books = value.books || {};
       taskClaimDoneDateKey = value.taskClaimDoneDateKey;
       taskClaimLastAt = value.taskClaimLastAt;
       pendingTaskClaim = value.pendingTaskClaim;
       taskSystemInitialized = value.taskSystemInitialized;
-  }, { idle: () => !checking, bind: bindTaskSessionState, });
+  }, { idle: () => !checking && !books.checking, bind: bindTaskSessionState, });
 }
