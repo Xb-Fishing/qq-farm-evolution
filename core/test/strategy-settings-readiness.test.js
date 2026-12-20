@@ -267,7 +267,6 @@ function createStrategyHarness({ running = false, accountId = null } = {}) {
     Object.assign(controls, useStrategySettingsFn({
       currentAccountId,
       currentAccountRunning,
-      getAutomationSettings: () => ({ automation: {} }),
       showAlert: () => {},
     }));
   });
@@ -438,6 +437,7 @@ test('composable：离线仍可编辑并保存策略，不触发读取、不清�
 
     const saved = apiState.postBodies.find(entry => entry.url === '/api/settings/save');
     assert.ok(saved, '应保存策略设置');
+    assert.equal(apiState.postBodies.some(entry => entry.url === '/api/automation'), false);
     assert.deepEqual(saved.body.bagSeedPriority, [22, 11, 33], '保存载荷保留离线编辑的优先序');
     assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [22, 11, 33], '保存后本地优先序不被清空');
   });

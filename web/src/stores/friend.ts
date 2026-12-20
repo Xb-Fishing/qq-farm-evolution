@@ -76,6 +76,7 @@ export const useFriendStore = defineStore('friend', () => {
   // 状态或触发过期错误提示。同一代次内的多个在途写只按服务端意图版本
   // （opSeq）裁决：较早发起但携带较新服务端版本的响应仍正常应用。
   const autoBadList = ref<BlacklistItem[]>([])
+  const autoBadTarget = ref('')
   const interactRecords = ref<any[]>([])
   const interactLoading = ref(false)
   const interactError = ref('')
@@ -102,6 +103,7 @@ export const useFriendStore = defineStore('friend', () => {
     watchlistReqSeq++
     accountEpoch++
     autoBadList.value = []
+    autoBadTarget.value = ''
     interactRecords.value = []
     interactError.value = ''
     knownFriendGids.value = []
@@ -550,6 +552,7 @@ export const useFriendStore = defineStore('friend', () => {
         return
       if (res.data.ok) {
         autoBadList.value = res.data.data || []
+        autoBadTarget.value = String(res.data.target ?? '')
       }
     }
     catch { /* 名单拉取失败不阻塞好友页 */ }
@@ -569,6 +572,7 @@ export const useFriendStore = defineStore('friend', () => {
         return { ok: false, error: '', stale: true }
       if (res.data.ok) {
         autoBadList.value = res.data.data || []
+        autoBadTarget.value = String(res.data.target ?? '')
         return { ok: true, stale: false }
       }
       return { ok: false, error: res.data.error || '设置失败', stale: false }
@@ -738,6 +742,7 @@ export const useFriendStore = defineStore('friend', () => {
     watchlistMeta,
     watchlistNotify,
     autoBadList,
+    autoBadTarget,
     interactRecords,
     interactLoading,
     interactError,

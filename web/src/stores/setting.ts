@@ -161,6 +161,7 @@ export interface SettingsState {
   fertilizerBuyNormalCount: number
   fertilizerBuyNormalThresholdHours: number
   fertilizerBuyCheckIntervalMinutes: number
+  friendBadTarget?: string
   goldenBugKeepCount: number
   goldenBugRoundLimit: number
 }
@@ -331,6 +332,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.fertilizerBuyNormalCount = d.fertilizerBuyNormalCount ?? 10
         settings.value.fertilizerBuyNormalThresholdHours = d.fertilizerBuyNormalThresholdHours ?? 10
         settings.value.fertilizerBuyCheckIntervalMinutes = d.fertilizerBuyCheckIntervalMinutes ?? 30
+        settings.value.friendBadTarget = d.friendBadTarget === undefined ? '' : String(d.friendBadTarget)
         settings.value.goldenBugKeepCount = d.goldenBugKeepCount ?? 0
         settings.value.goldenBugRoundLimit = d.goldenBugRoundLimit ?? 24
         settings.value.bagSeedLandRule = d.bagSeedLandRule ?? { enabled: false, landTypes: ['blue'], fillEmpty: false }
@@ -409,6 +411,15 @@ export const useSettingStore = defineStore('setting', () => {
         const automationPayload = Object.fromEntries(
           Object.entries(automationSnapshot).filter(([key]) => !key.startsWith('milk_tea_')),
         )
+        if (settingsSnapshot.friendBadTarget !== undefined && automationPayload.friend_bad !== undefined) {
+          automationPayload.friend_bad_control = {
+            friend: automationPayload.friend === true,
+            friend_bad: automationPayload.friend_bad === true,
+            target: settingsSnapshot.friendBadTarget,
+          }
+          delete automationPayload.friend
+          delete automationPayload.friend_bad
+        }
         if (automationPayload.sell !== undefined && automationPayload.sell_fruit_scope !== undefined) {
           const { sell, sell_fruit_scope: scope } = automationPayload
           delete automationPayload.sell

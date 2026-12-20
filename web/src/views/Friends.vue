@@ -5,10 +5,10 @@ import { storeToRefs } from 'pinia'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import FriendItems from '@/components/friends/FriendItems.vue'
 import FriendsFriendList from '@/components/friends/FriendsFriendList.vue'
 import FriendsPageHeader from '@/components/friends/FriendsPageHeader.vue'
 import FriendsSyncSettings from '@/components/friends/FriendsSyncSettings.vue'
-import FriendItems from '@/components/friends/FriendItems.vue'
 import FriendsTabs from '@/components/friends/FriendsTabs.vue'
 import { useAccountStore } from '@/stores/account'
 import { useFriendStore } from '@/stores/friend'
@@ -39,6 +39,7 @@ const {
   watchlistMeta,
   watchlistNotify,
   autoBadList,
+  autoBadTarget,
   interactRecords,
   interactLoading,
   interactError,
@@ -1116,6 +1117,7 @@ async function handleBatchAddKnownFriendGids() {
             :blacklist-gid-set="blacklistGidSet"
             :watchlist-gid-set="watchlistGidSet"
             :auto-bad-gid-set="autoBadGidSet"
+            :auto-bad-target="autoBadTarget"
             :known-friend-gid-set="knownFriendGidSet"
             :delete-disabled="friendDeletionDisabled"
             :expanded-friends="expandedFriends"

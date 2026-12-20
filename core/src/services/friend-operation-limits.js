@@ -202,9 +202,8 @@ function getBadOperationUsedCount() {
 function getBadRemainingTimes() {
   // 服务端 shared(10003) 可能设比 bot cap 更小的 day_times_limit：
   // 取 bot 总剩余与 shared 剩余的较小值，避免分项仍有余额时误判可继续。
-  const botRemaining = BAD_DAILY_LIMIT - getBadOperationUsedCount();
-  const sharedRemaining = getRemainingTimes(BAD_SHARED_OPERATION_ID, BAD_DAILY_LIMIT);
-  return Math.max(0, Math.min(botRemaining, sharedRemaining));
+  const sharedLimit = operationLimits.get(BAD_SHARED_OPERATION_ID)?.dayTimesLimit || BAD_DAILY_LIMIT;
+  return Math.max(0, Math.min(BAD_DAILY_LIMIT, sharedLimit) - getBadOperationUsedCount());
 }
 
 function canOperateBad() {
@@ -490,12 +489,22 @@ async function putPlantItems(gid, landIds, RequestType, ReplyType, rpcMethod) {
  * Detailed version of putPlantItems that returns failure details.
  * Returns: { ok: number, failed: [{landId, reason}] }
  */
-async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMethod) {
+async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMethod, guard) {
   let ok = 0;
   const failed = [];
   const ids = Array.isArray(landIds) ? landIds : [];
 
-  for (const landId of ids) {
+  const operationId = rpcMethod === 'PutInsects' ? PUT_BUG_OPERATION_ID : PUT_WEED_OPERATION_ID;
+  const canContinue = () => getBadRemainingTimes() > 0 && getRemainingTimes(operationId, BAD_DAILY_LIMIT) > 0
+    && (!guard || guard());
+
+  checkDailyReset();
+  const date = lastResetDate;
+  for (const [index, landId] of ids.entries()) {
+    checkDailyReset();
+    if (date !== lastResetDate || !canContinue()) break;
+    const usedBefore = getBadOperationUsedCount();
+    const bugBefore = getOperationDayTimes(PUT_BUG_OPERATION_ID);
     try {
       const payload = RequestType.encode(
         RequestType.create({
@@ -511,7 +520,15 @@ async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMe
         );
         return ReplyType.decode(body);
       });
-      updateOperationLimits(reply.operation_limits);
+      // Count a confirmed write even if this reply omits the shared counter.
+      // A reply that already includes it must never be counted twice.
+      checkDailyReset();
+      if (date === lastResetDate) {
+        localBadOperationCount = Math.max(localBadOperationCount + 1, usedBefore + 1);
+        updateOperationLimits(reply.operation_limits);
+        const bug = operationLimits.get(PUT_BUG_OPERATION_ID);
+        if (operationId === PUT_BUG_OPERATION_ID && bug) bug.dayTimes = Math.max(bug.dayTimes, bugBefore + 1);
+      }
       ok++;
     } catch (err) {
       const msg = (err && err.message) ? err.message : '未知错误';
@@ -527,9 +544,10 @@ async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMe
           error: msg,
           detailed: true,
         });
+        if (guard) return { ok, failed, aborted: true };
       }
     }
-    if (ok > 0) {
+    if (ok > 0 && (!guard || (index + 1 < ids.length && canContinue()))) {
       await require('../utils/utils').randomDelay(500, 1000);
     }
   }
@@ -551,16 +569,12 @@ async function putWeeds(gid, landIds) {
   return ok;
 }
 
-async function putInsectsDetailed(gid, landIds) {
-  const result = await putPlantItemsDetailed(gid, landIds, types.PutInsectsRequest, types.PutInsectsReply, 'PutInsects');
-  recordBadOperationSuccess(result.ok);
-  return result;
+async function putInsectsDetailed(gid, landIds, guard) {
+  return putPlantItemsDetailed(gid, landIds, types.PutInsectsRequest, types.PutInsectsReply, 'PutInsects', guard);
 }
 
-async function putWeedsDetailed(gid, landIds) {
-  const result = await putPlantItemsDetailed(gid, landIds, types.PutWeedsRequest, types.PutWeedsReply, 'PutWeeds');
-  recordBadOperationSuccess(result.ok);
-  return result;
+async function putWeedsDetailed(gid, landIds, guard) {
+  return putPlantItemsDetailed(gid, landIds, types.PutWeedsRequest, types.PutWeedsReply, 'PutWeeds', guard);
 }
 
 // ===== Exports =====

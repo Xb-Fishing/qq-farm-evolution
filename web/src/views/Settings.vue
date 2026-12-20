@@ -188,7 +188,6 @@ const {
 } = useStrategySettings({
   currentAccountId,
   currentAccountRunning,
-  getAutomationSettings: () => localAutomationSettings.value,
   showAlert,
 })
 

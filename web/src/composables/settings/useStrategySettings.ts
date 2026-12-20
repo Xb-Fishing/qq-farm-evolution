@@ -14,10 +14,6 @@ interface BagSeedItem {
   plantSize: number
 }
 
-interface AutomationSettingsSnapshot {
-  automation: Record<string, unknown>
-}
-
 type AlertType = 'primary' | 'danger'
 
 const analyticsSortByMap: Record<string, string> = {
@@ -30,13 +26,11 @@ const analyticsSortByMap: Record<string, string> = {
 export function useStrategySettings({
   currentAccountId,
   currentAccountRunning,
-  getAutomationSettings,
   showAlert,
 }: {
   currentAccountId: Ref<string | number | null | undefined>
   /** 当前账号严格运行态：账号缺失、未运行或无选择均为 false，由调用方从既有账号列表派生 */
   currentAccountRunning: Ref<boolean>
-  getAutomationSettings: () => AutomationSettingsSnapshot
   showAlert: (message: string, type?: AlertType) => void
 }) {
   const settingStore = useSettingStore()
@@ -444,12 +438,8 @@ export function useStrategySettings({
       return
     strategySaving.value = true
     try {
-      const fullSettings = {
-        ...settings.value,
-        ...localStrategySettings.value,
-        automation: getAutomationSettings().automation,
-      }
-      const res = await settingStore.saveSettings(String(currentAccountId.value), fullSettings)
+      // Saving planting rules must not enable an unsaved friend action.
+      const res = await settingStore.saveSettings(String(currentAccountId.value), localStrategySettings.value)
       if (res.ok) {
         showAlert('策略设置已保存', 'primary')
       }

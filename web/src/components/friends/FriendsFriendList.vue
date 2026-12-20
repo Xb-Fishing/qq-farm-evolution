@@ -11,6 +11,7 @@ const props = defineProps<{
   blacklistGidSet: Set<number>
   watchlistGidSet: Set<number>
   autoBadGidSet: Set<number>
+  autoBadTarget?: string
   knownFriendGidSet: Set<number>
   deleteDisabled: boolean
   expandedFriends: Set<string>
@@ -38,6 +39,10 @@ const emit = defineEmits<{
 }>()
 
 const currentPage = defineModel<number>('currentPage', { required: true })
+
+function excludedFromBad(gid: number) {
+  return Boolean(props.autoBadTarget && props.autoBadTarget !== String(gid))
+}
 
 function goToPage(page: number) {
   currentPage.value = Math.max(1, Math.min(page, props.totalPages))
@@ -101,7 +106,10 @@ function formatLastLogin(at: unknown) {
               {{ formatActiveAgo(friend.activeAt) }}活跃
             </span>
             <span v-if="watchlistGidSet.has(Number(friend.gid))" class="rounded bg-yellow-100 px-1.5 py-0.5 text-xs text-yellow-600 dark:bg-yellow-900/30 dark:text-yellow-400">重点监控</span>
-            <span v-if="autoBadGidSet.has(Number(friend.gid))" class="rounded bg-purple-100 px-1.5 py-0.5 text-xs text-purple-600 dark:bg-purple-900/30 dark:text-purple-400">在线捣乱</span>
+            <span v-if="autoBadGidSet.has(Number(friend.gid))" class="rounded bg-purple-100 px-1.5 py-0.5 text-xs text-purple-600 dark:bg-purple-900/30 dark:text-purple-400">
+              {{ excludedFromBad(friend.gid) ? '范围外 · 已暂停' : '在线捣乱' }}
+            </span>
+            <span v-if="autoBadTarget === String(friend.gid)" class="rounded bg-blue-100 px-1.5 py-0.5 text-xs text-blue-700 dark:bg-blue-900/30 dark:text-blue-300">指定捣乱对象</span>
             <span v-if="Number(friend?.dogId) === 90021" class="rounded bg-red-100 px-1.5 py-0.5 text-xs text-red-600 dark:bg-red-900/30 dark:text-red-400">护主犬</span>
           </div>
           <div class="mt-1 flex flex-wrap items-center gap-2 text-xs text-gray-400">
@@ -182,6 +190,7 @@ function formatLastLogin(at: unknown) {
           {{ watchlistGidSet.has(Number(friend.gid)) ? ' 已重点' : ' 重点监控' }}
         </button>
         <button
+          v-if="!excludedFromBad(friend.gid) || autoBadGidSet.has(Number(friend.gid))"
           class="rounded px-3 py-2 text-sm transition"
           :class="autoBadGidSet.has(Number(friend.gid))
             ? 'bg-purple-100 text-purple-700 hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-400 dark:hover:bg-purple-900/50'
@@ -190,7 +199,7 @@ function formatLastLogin(at: unknown) {
           @click="emit('toggleAutoBad', friend, $event)"
         >
           <span :class="autoBadGidSet.has(Number(friend.gid)) ? 'i-carbon-misuse-alt' : 'i-carbon-misuse'" />
-          {{ autoBadGidSet.has(Number(friend.gid)) ? ' 已开启捣乱' : ' 在线捣乱' }}
+          {{ excludedFromBad(friend.gid) ? ' 移出在线名单' : autoBadGidSet.has(Number(friend.gid)) ? ' 已开启捣乱' : ' 在线捣乱' }}
         </button>
         <button
           class="rounded px-3 py-2 text-sm transition"

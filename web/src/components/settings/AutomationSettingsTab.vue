@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { SellFruitScope } from '@/stores/setting'
 import { computed, ref } from 'vue'
+import FriendBadTarget from '@/components/settings/FriendBadTarget.vue'
 import ScheduledRipenCard from '@/components/settings/ScheduledRipenCard.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
@@ -51,6 +52,7 @@ interface AutomationSettings {
   fertilizerBuyNormalCount: number
   fertilizerBuyNormalThresholdHours: number
   fertilizerBuyCheckIntervalMinutes: number
+  friendBadTarget?: string
   goldenBugKeepCount: number
   goldenBugRoundLimit: number
 }
@@ -454,6 +456,15 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.friend_golden_bug" label="自动放黄金虫" />
         <BaseSwitch v-model="settings.automation.friend_help_exp_limit" label="经验满只帮护主犬" />
       </div>
+
+      <FriendBadTarget
+        v-if="!templateMode && currentAccountId && settings.friendBadTarget !== undefined
+          && ((settings.automation.friend && settings.automation.friend_bad) || settings.friendBadTarget)"
+        :key="String(currentAccountId)"
+        v-model="settings.friendBadTarget"
+        :account-id="String(currentAccountId)"
+        :disabled="saving"
+      />
 
       <div v-if="settings.automation.friend && settings.automation.friend_golden_bug" class="grid grid-cols-1 gap-3 rounded bg-amber-50 p-3 text-sm md:grid-cols-2 dark:bg-amber-900/20">
         <BaseInput

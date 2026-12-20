@@ -6,6 +6,7 @@ const visits = require('../../src/services/friend-visit');
 const limits = require('../../src/services/friend-operation-limits');
 const utils = require('../../src/utils/utils');
 // Only game I/O and delays are stubbed; configuration and IPC use the real paths.
+network.isConnected = () => true;
 network.getUserState = () => ({ gid: 1 });
 friendApi.getAllFriends = async () => ({ game_friends: [301, 302, 303].map(gid => ({ gid })) });
 farmApi.getAllLands = async () => ({ operation_limits: [{ id: limits.BAD_SHARED_OPERATION_ID, day_times: 0, day_times_lt: 100 }] });

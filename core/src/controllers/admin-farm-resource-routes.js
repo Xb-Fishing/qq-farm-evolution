@@ -1,3 +1,4 @@
+const { validFriendBadControl } = require("../models/friend-bad-target");
 const { getLevelExpProgress } = require("../config/gameConfig");
 
 function sendMissingAccount(res, statusCode = 400) {
@@ -71,9 +72,21 @@ function registerAdminFarmResourceRoutes({
       return res.status(410).json({ ok: false, code: "ACTIVITY_RETIRED", error: "奶茶活动已结束，自动化设置不再开放" });
     }
 
+    const patch = req.body || {};
+    const scoped = Object.hasOwn(patch, "friend_bad_control");
+    if (Object.hasOwn(patch, "friendBadTarget") || (scoped && (
+      Object.hasOwn(patch, "friend") || Object.hasOwn(patch, "friend_bad")
+      || !validFriendBadControl(patch.friend_bad_control)
+    ))) {
+      return res.status(400).json({ ok: false, error: "请选择有效的捣乱范围" });
+    }
+
     try {
       let result = null;
-      for (const [key, value] of Object.entries(req.body)) {
+      if (scoped)
+        result = await provider.setAutomation(accountId, "friend_bad_control", patch.friend_bad_control);
+      for (const [key, value] of Object.entries(patch)) {
+        if (key === "friend_bad_control") continue;
         result = await provider.setAutomation(accountId, key, value);
       }
       res.json({ ok: true, data: result || {} });

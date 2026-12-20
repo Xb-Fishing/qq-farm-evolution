@@ -90,7 +90,11 @@ function actual(file, name) {
   return source.slice(begin, end + 2);
 }
 function scope(values, functions) {
-  const sandbox = { Date, process, getPauseRemainMs: store.getPauseRemainMs, ...values };
+  const sandbox = { Date, process, getPauseRemainMs: store.getPauseRemainMs,
+    getFriendBadTarget: store.getFriendBadTarget, friendReadLifecycleSeq: 1, toNum: Number,
+    isConnected: () => true, ...values };
+  if (functions.some(([, name]) => name === 'runBadOnceOnStartup'))
+    functions.unshift(['services/friend-orchestrator.js', 'createBadRound']);
   vm.createContext(sandbox);
   vm.runInContext(functions.map(([file, name]) => actual(file, name)).join('\n'), sandbox);
   return sandbox;

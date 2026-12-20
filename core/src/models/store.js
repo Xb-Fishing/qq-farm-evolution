@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { configuredClientVersion } = require('../runtime/client-runtime-version');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
+const { normalizeFriendBadTarget, validFriendBadControl } = require('./friend-bad-target');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
 const { parsePauseUntilMs, normalizePauseUntil, getDailyQuietRemainMs } = require('../utils/pause-until');
 const {
@@ -421,6 +422,7 @@ const DEFAULT_ACCOUNT_CONFIG = {
     plantingStrategy: 'max_exp',
     preferredSeedId: 0,
     prioritize2x2Crops: false,
+    friendBadTarget: '',
     friendBadRetryDate: '',
     intervals: DEFAULT_INTERVALS,
     friendQuietHours: DEFAULT_QUIET_HOURS,
@@ -713,6 +715,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         watchlistFriendGids: watchlistFriendGids.map(Number).filter(n => Number.isFinite(n) && n > 0),
         // 显式深拷贝：避免多账号/多次克隆共享同一 nested intents 引用
         watchlistResetMeta: cloneWatchlistResetMeta(config.watchlistResetMeta),
+        friendBadTarget: normalizeFriendBadTarget(config.friendBadTarget),
         autoBadFriendGids: autoBadFriendGids.map(Number).filter(n => Number.isFinite(n) && n > 0),
         plantingStrategy: ALLOWED_PLANTING_STRATEGIES.includes(String(config.plantingStrategy || ''))
             ? String(config.plantingStrategy) : DEFAULT_ACCOUNT_CONFIG.plantingStrategy,
@@ -848,6 +851,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.prioritize2x2Crops !== undefined && input.prioritize2x2Crops !== null) {
         cfg.prioritize2x2Crops = input.prioritize2x2Crops === true;
     }
+    cfg.friendBadTarget = normalizeFriendBadTarget(input.friendBadTarget);
     cfg.friendBadRetryDate = /^\d{4}-\d{2}-\d{2}$/.test(String(input.friendBadRetryDate || ''))
         ? String(input.friendBadRetryDate) : '';
 
@@ -1358,6 +1362,7 @@ function getConfigSnapshot(accountId) {
         plantingStrategy: cfg.plantingStrategy,
         preferredSeedId: cfg.preferredSeedId,
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
+        friendBadTarget: cfg.friendBadTarget,
         friendBadRetryDate: readFriendBadRetryDate(accountId) ?? String(cfg.friendBadRetryDate || ''),
         requestPolicy: { ...cfg.requestPolicy },
         intervals: { ...cfg.intervals },
@@ -1438,6 +1443,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.prioritize2x2Crops !== undefined && patch.prioritize2x2Crops !== null) {
         cfg.prioritize2x2Crops = patch.prioritize2x2Crops === true;
     }
+    if (patch.friendBadTarget !== undefined) cfg.friendBadTarget = normalizeFriendBadTarget(patch.friendBadTarget);
     if (patch.friendBadRetryDate !== undefined && patch.friendBadRetryDate !== null) {
         const retryDate = String(patch.friendBadRetryDate || '');
         cfg.friendBadRetryDate = /^\d{4}-\d{2}-\d{2}$/.test(retryDate) ? retryDate : '';
@@ -1532,6 +1538,27 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
 }
 
 function setAutomation(key, value, accountId) {
+    if (key === 'friend_bad_control') {
+        if (!validFriendBadControl(value) || !resolveAccountId(accountId)) throw new Error('请选择有效的捣乱范围');
+        const previous = getAccountConfigSnapshot(accountId);
+        const { friend, friend_bad, target } = value;
+        const resume = friend_bad && !previous.automation.friend_bad;
+        const patch = { automation: { friend, friend_bad }, friendBadTarget: target };
+        if (resume) patch.friendBadRetryDate = '';
+        // Publish one snapshot. A failed save cannot enable the old target.
+        applyConfigSnapshot(patch, { accountId, persist: false });
+        let saved = false;
+        try {
+            saveGlobalConfig({ throwOnError: true });
+            saved = true;
+            if (resume) saveFriendBadRetryDate('', accountId, { required: true });
+        } catch (error) {
+            setAccountConfigSnapshot(accountId, previous, false);
+            if (saved) saveGlobalConfig({ throwOnError: true });
+            throw error;
+        }
+        return getConfigSnapshot(accountId);
+    }
     // Publish the sale switch and scope together so no worker sees a newly
     // enabled switch paired with the previously saved sale scope.
     if (key === 'sell_fruit_control' || key === 'sell_fruit_scope') {
@@ -1822,6 +1849,10 @@ function setWatchlistConfig(accountId, gids, intentGids) {
         throw err;
     }
     return getConfigSnapshot(id);
+}
+
+function getFriendBadTarget(accountId) {
+    return getAccountConfigSnapshot(accountId).friendBadTarget;
 }
 
 function getAutoBadFriendGids(accountId) {
@@ -2594,6 +2625,7 @@ module.exports = {
     setWatchlistConfig,
     readWatchlistStateMirror,
     writeWatchlistStateMirror,
+    getFriendBadTarget,
     getAutoBadFriendGids,
     setAutoBadFriendGids,
     getStealDelaySeconds,

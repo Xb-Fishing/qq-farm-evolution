@@ -1,5 +1,5 @@
-import type { SellFruitScope } from '@/stores/setting'
 import type { Ref } from 'vue'
+import type { SellFruitScope } from '@/stores/setting'
 import { storeToRefs } from 'pinia'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
@@ -84,6 +84,7 @@ export function useAutomationSettings({
     fertilizerBuyNormalCount: 10,
     fertilizerBuyNormalThresholdHours: 10,
     fertilizerBuyCheckIntervalMinutes: 30,
+    friendBadTarget: undefined as string | undefined,
     goldenBugKeepCount: 0,
     goldenBugRoundLimit: 24,
   })
@@ -100,10 +101,11 @@ export function useAutomationSettings({
     saveEpoch++
   })
   const automationSaving = ref(false)
-  watch(currentAccountId, () => {
+  watch(() => String(currentAccountId.value ?? ''), () => {
     saveEpoch++
     automationSaving.value = false
-  })
+    localAutomationSettings.value.friendBadTarget = undefined
+  }, { flush: 'sync' })
   const autoCodeRefreshing = ref(false)
 
   const fertilizerLandTypeOptions = [
@@ -182,6 +184,7 @@ export function useAutomationSettings({
       localAutomationSettings.value.fertilizerBuyNormalCount = settings.value.fertilizerBuyNormalCount ?? 10
       localAutomationSettings.value.fertilizerBuyNormalThresholdHours = settings.value.fertilizerBuyNormalThresholdHours ?? 10
       localAutomationSettings.value.fertilizerBuyCheckIntervalMinutes = settings.value.fertilizerBuyCheckIntervalMinutes ?? 30
+      localAutomationSettings.value.friendBadTarget = settings.value.friendBadTarget
       localAutomationSettings.value.goldenBugKeepCount = settings.value.goldenBugKeepCount ?? 0
       localAutomationSettings.value.goldenBugRoundLimit = settings.value.goldenBugRoundLimit ?? 24
       localAutoCodeRefresh.value = {
@@ -203,6 +206,11 @@ export function useAutomationSettings({
       return
     if (!currentAccountId.value)
       return
+    const target = localAutomationSettings.value.friendBadTarget
+    if (target === undefined)
+      return showAlert('未读到当前账号的自动控制，请重新加载', 'danger')
+    if (target && (!Number.isSafeInteger(Number(target)) || Number(target) <= 0 || String(Number(target)) !== target))
+      return showAlert('请选择一位好友，或切回自动选择', 'danger')
     const accountId = String(currentAccountId.value)
     const epoch = ++saveEpoch
     const active = () => !disposed && epoch === saveEpoch && String(currentAccountId.value) === accountId
@@ -219,6 +227,7 @@ export function useAutomationSettings({
         fertilizerBuyNormalCount: localAutomationSettings.value.fertilizerBuyNormalCount,
         fertilizerBuyNormalThresholdHours: localAutomationSettings.value.fertilizerBuyNormalThresholdHours,
         fertilizerBuyCheckIntervalMinutes: localAutomationSettings.value.fertilizerBuyCheckIntervalMinutes,
+        friendBadTarget: target,
         goldenBugKeepCount: localAutomationSettings.value.goldenBugKeepCount,
         goldenBugRoundLimit: localAutomationSettings.value.goldenBugRoundLimit,
       }

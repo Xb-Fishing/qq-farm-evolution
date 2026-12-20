@@ -137,7 +137,7 @@ function makeHarness(t, options = {}) {
     getFriendBlacklist: () => [], getPlantBlacklist: () => [], getWatchlistFriendGids: () => state.priorities,
     getWatchlistResetMeta: () => ({}), getAutoAcceptFriendMinLevel: () => 0,
     getKnownFriendGids: () => state.known, applyConfigSnapshot: patch => { if (patch.knownFriendGids) state.known = patch.knownFriendGids; },
-    getFriendBadRetryDate: () => '', readFriendDogInfoCache: () => ({ 81999: {} }),
+    getFriendBadTarget: () => '', getFriendBadRetryDate: () => '', readFriendDogInfoCache: () => ({ 81999: {} }),
     getPauseRemainMs: () => state.pause, getFriendQuietHours: () => ({ enabled: state.quiet, start: '00:00', end: '00:00' }), removeFriendFromCache: () => {},
   };
   const utils = { ...realUtils, log: (tag, message, meta) => state.logs.push({ tag, message, ...meta }),

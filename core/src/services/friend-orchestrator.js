@@ -31,6 +31,7 @@ const { CONFIG } = require('../config/config');
 const {
   isAutomationOn,
   getFriendBlacklist,
+  getFriendBadTarget,
   getWatchlistFriendGids,
   getAutoAcceptFriendMinLevel,
   getKnownFriendGids,
@@ -84,7 +85,7 @@ const {
 const { setOperationLimitsCallback } = require('./farm');
 const { createScheduler } = require('./scheduler');
 const {
-  getAllFriends, getNextFarmSummaryPageAt, resetFarmSummaryScan,
+  getAllFriends, getRosterSnapshot, getNextFarmSummaryPageAt, resetFarmSummaryScan,
   batchGetBasicInfo,
   briefGetBasicInfo,
   extractReplyFriends,
@@ -563,6 +564,40 @@ async function visitLinkedFarm(target, userState, accountId, roundSeq, owner) {
   return tally.steal > 0;
 }
 
+// Capture the scope before the first asynchronous read. Re-check live switches,
+// account and exclusions before Enter and before each subsequent write.
+function createBadRound(accountId, myGid, seq) {
+  const target = getFriendBadTarget(accountId);
+  const current = () => seq === friendReadLifecycleSeq && isConnected()
+    && (process.env.FARM_ACCOUNT_ID || '') === accountId && toNum(getUserState().gid) === myGid
+    && isAutomationOn('friend') && isAutomationOn('friend_bad') && !isFriendBadPaused()
+    && getFriendBadTarget(accountId) === target;
+  const allowed = gid => Number.isSafeInteger(gid) && gid > 0 && gid !== myGid
+    && (!target || String(gid) === target) && !getFriendBlacklist(accountId).includes(gid);
+  const guard = (gid, beforeRead = false) => current() && allowed(gid)
+    && (!target || beforeRead || getRosterSnapshot()?.gids.includes(gid))
+    && (!target || (getPauseRemainMs(accountId) <= 0 && !inFriendQuietHours()
+      && !ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS) && !getBreakerState().active));
+  const candidates = (friends, blacklist) => {
+    const seen = new Set();
+    const rows = [];
+    for (const friend of friends) {
+      const gid = toNum(friend.gid);
+      if (!Number.isSafeInteger(gid) || gid <= 0 || gid === myGid || blacklist.has(gid) || seen.has(gid)) continue;
+      if (target && String(gid) !== target) continue;
+      seen.add(gid);
+      // A summary only ranks automatic candidates. The selected friend's
+      // individual plots and CheckCanOperate still decide both actions.
+      if (!target && ['steal_plant_num', 'dry_num', 'weed_num', 'insect_num']
+        .some(key => toNum(friend.plant?.[key]) > 0)) continue;
+      rows.push({ gid, name: friend.remark || friend.name || 'GID:' + gid, level: toNum(friend.level) });
+      if (target) break;
+    }
+    return rows.sort((a, b) => b.level - a.level);
+  };
+  return { target, current, guard, candidates };
+}
+
 // ===== Main friend check routine =====
 
 /**
@@ -580,6 +615,12 @@ async function checkFriends(options = {}) {
   const defer = until => { options.onDeferred?.(until); return false; };
   const onlySteal = options.onlySteal || false;
   const onlyBad = options.onlyBad || false;
+  const badRound = !onlySteal && !onlyHelp && (onlyBad || isAutomationOn('friend_bad'))
+    ? createBadRound(accountId, toNum(userState.gid), roundSeq) : null;
+  if (onlyBad) {
+    checkDailyReset();
+    if (!badRound?.current() || !canOperateBad() || (badRound.target && !badRound.guard(Number(badRound.target), true))) return false;
+  }
   const ignoreExpLimit = options.ignoreExpLimit || false;
   // 哨兵预进门会话（{ gid, enteredAt, enterReply, epochAtSend }）：目标已提前
   // Enter 驻留，偷取时复用 Enter 回复跳过重复 Enter，直接分析+偷；
@@ -594,7 +635,7 @@ async function checkFriends(options = {}) {
     : null;
 
   if (ownHarvestIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return defer();
-  await bootstrapFriendDogInfoCacheIfNeeded();
+  if (!onlyBad) await bootstrapFriendDogInfoCacheIfNeeded();
   if (roundSeq !== friendReadLifecycleSeq) return false;
   if (ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return defer();
   if (getPauseRemainMs(accountId) > 0) return false;
@@ -612,7 +653,7 @@ async function checkFriends(options = {}) {
   // 与在线捣乱调度互斥：对方在途进门时全量巡查让出（防同时 Enter 串农场）。
   // 惰性 require 规避循环依赖，但不吞异常——函数缺失必须当场暴露。
   if (!userState.gid || !shouldRun) return false;
-  if (isCheckingFriends) return defer();
+  if (isCheckingFriends || (onlyBad && watchlistVisitInFlight)) return defer();
   if (require('./friend-auto-bad').isAutoBadRunning()) return defer();
   // 每日静默已由入口的统一暂停门覆盖；此处保持帮助/捣乱的独立复查。
   if (inFriendQuietHours() && !doSteal) return false;
@@ -715,7 +756,7 @@ async function checkFriends(options = {}) {
     const allFriendsReply = await getAllFriends(false, (observation) => {
       summaryObservation = observation;
       settleSummaryReadGate(roundSeq, observation);
-    }, undefined, { paged: true });
+    }, undefined, { paged: !(onlyBad && badRound.target) });
     summaryReadPending = false;
     if (roundSeq !== friendReadLifecycleSeq) {
       // 迟到旧代响应：不派发动作、不写新代状态（既有结构保持原语义）
@@ -911,44 +952,18 @@ async function checkFriends(options = {}) {
 
     // Bad (put weeds/insects)
     if (roundSeq !== friendReadLifecycleSeq) return false;
-    if (doBad && getPauseRemainMs(accountId) <= 0 && !isFriendBadPaused()) {
+    if (doBad && badRound?.current() && getPauseRemainMs(accountId) <= 0 && !inFriendQuietHours()) {
       log('好友', '开始自动放虫放草', {
         module: 'friend',
         event: '开始自动放虫放草',
       });
 
-      const badCandidates = [];
-      const badVisited = new Set();
-
-      for (const friend of rawFriends) {
-        const gid = toNum(friend.gid);
-        if (gid === userState.gid) continue;
-        if (badVisited.has(gid)) continue;
-        if (blacklist.has(gid)) continue;
-
-        const name = friend.remark || friend.name || `GID:${gid}`;
-        const plant = friend.plant;
-        const stealNum = plant ? toNum(plant.steal_plant_num) : 0;
-        const dryNum = plant ? toNum(plant.dry_num) : 0;
-        const weedNum = plant ? toNum(plant.weed_num) : 0;
-        const insectNum = plant ? toNum(plant.insect_num) : 0;
-
-        // Target friends with empty farms (no crops, no issues)
-        if (stealNum === 0 && dryNum === 0 && weedNum === 0 && insectNum === 0) {
-          const level = toNum(friend.level);
-          badCandidates.push({ gid, name, level });
-        }
-        badVisited.add(gid);
-      }
-
-      badCandidates.sort((a, b) => b.level - a.level);
-
-      const topCount = Math.min(20, badCandidates.length);
-      const topTargets = badCandidates.slice(0, topCount);
+      const badCandidates = badRound.candidates(rawFriends, blacklist);
+      const topTargets = badCandidates.slice(0, 20);
 
       if (topTargets.length > 0) {
         log('好友',
-          `找到 ${badCandidates.length} 个可捣乱的好友，处理等级最高的前${topTargets.length}个`,
+          badRound.target ? '本次只对指定好友放虫放草' : `找到 ${badCandidates.length} 个可捣乱的好友，处理等级最高的前${topTargets.length}个`,
           {
             module: 'friend',
             event: '放虫放草好友列表',
@@ -961,6 +976,8 @@ async function checkFriends(options = {}) {
           if (roundSeq !== friendReadLifecycleSeq) return false;
           if (getPauseRemainMs(accountId) > 0) break;
           const target = topTargets[i];
+          const guard = () => badRound.guard(target.gid);
+          if (!guard()) break;
           if (!canOperateBad()) {
             log('好友', '放虫放草次数已用完，停止执行', {
               module: 'friend',
@@ -971,10 +988,11 @@ async function checkFriends(options = {}) {
 
           try {
             visited++;
-            const result = await visitFriend(target, tally, userState.gid, userState.accountId);
+            const result = await visitFriend(target, tally, userState.gid, accountId,
+              { onlyBad: onlyBad || !!badRound.target, guard });
             applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: roundSeq });
             if (roundSeq !== friendReadLifecycleSeq) return false;
-            if (trackBadVisitResult(result, target, { source: 'friend_check' })) {
+            if (trackBadVisitResult(result, target, { source: 'friend_check' }) || result?.retryNeeded) {
               break;
             }
           } catch (err) {
@@ -987,7 +1005,8 @@ async function checkFriends(options = {}) {
               break;
             }
           }
-          if (stealIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
+          if (i + 1 === topTargets.length || !canOperateBad() || !badRound.current()
+            || stealIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) break;
           await randomDelay(500, 1500);
         }
       }
@@ -1296,12 +1315,14 @@ async function runBadOnceOnStartup(force = false) {
 
   const accountId = process.env.FARM_ACCOUNT_ID || '';
   const label = force ? '开启自动捣乱后立即执行' : '启动时放虫放草';
+  const badRound = createBadRound(accountId, toNum(userState.gid), friendReadLifecycleSeq);
+  if (!badRound.current() || (badRound.target && !badRound.guard(Number(badRound.target), true))) return;
 
   try {
     checkDailyReset();
     if (canOperateBad() && !getOperationLimits()[BAD_SHARED_OPERATION_ID]) {
       const { operation_limits: limits } = await require('./farm-api').getAllLands();
-      if (getPauseRemainMs(accountId) > 0) return;
+      if (!badRound.current() || getPauseRemainMs(accountId) > 0) return;
       // The farm read normally updates the cache through its registered callback.
       if (!getOperationLimits()[BAD_SHARED_OPERATION_ID]) updateOperationLimits(limits);
     }
@@ -1314,12 +1335,18 @@ async function runBadOnceOnStartup(force = false) {
       return;
     }
 
+    if (badRound.target) {
+      // Use the normal visit lock. A missing target never falls through to top 20.
+      if (await checkFriends({ onlyBad: true }) && badRound.current()) badExecutedOnStartup = true;
+      return;
+    }
+
     log('好友', `========== ${label}开始 ==========`, {
       module: 'friend',
       event: `${label}开始`,
     });
     const allFriendsReply = await getAllFriends();
-    if (getPauseRemainMs(accountId) > 0) return;
+    if (!badRound.current() || getPauseRemainMs(accountId) > 0) return;
     const rawFriends = extractReplyFriends(allFriendsReply);
 
     if (rawFriends.length === 0) {
@@ -1331,33 +1358,8 @@ async function runBadOnceOnStartup(force = false) {
     }
 
     const blacklist = new Set(getFriendBlacklist(accountId));
-    const badCandidates = [];
-    const badVisited = new Set();
-
-    for (const friend of rawFriends) {
-      const gid = toNum(friend.gid);
-      if (gid === userState.gid) continue;
-      if (badVisited.has(gid)) continue;
-      if (blacklist.has(gid)) continue;
-
-      const name = friend.remark || friend.name || `GID:${gid}`;
-      const plant = friend.plant;
-      const stealNum = plant ? toNum(plant.steal_plant_num) : 0;
-      const dryNum = plant ? toNum(plant.dry_num) : 0;
-      const weedNum = plant ? toNum(plant.weed_num) : 0;
-      const insectNum = plant ? toNum(plant.insect_num) : 0;
-
-      if (stealNum === 0 && dryNum === 0 && weedNum === 0 && insectNum === 0) {
-        const level = toNum(friend.level);
-        badCandidates.push({ gid, name, level });
-      }
-      badVisited.add(gid);
-    }
-
-    badCandidates.sort((a, b) => b.level - a.level);
-
-    const topCount = Math.min(20, badCandidates.length);
-    const topTargets = badCandidates.slice(0, topCount);
+    const badCandidates = badRound.candidates(rawFriends, blacklist);
+    const topTargets = badCandidates.slice(0, 20);
 
     log('好友',
       `找到 ${badCandidates.length} 个可捣乱的好友，处理等级最高的前${topTargets.length}个`,
@@ -1398,10 +1400,12 @@ async function runBadOnceOnStartup(force = false) {
 
       try {
         const visitSeq = friendReadLifecycleSeq;
-        const result = await visitFriend(target, tally, userState.gid, accountId);
+        const guard = () => badRound.guard(target.gid);
+        if (!guard()) break;
+        const result = await visitFriend(target, tally, userState.gid, accountId, { guard });
         applyStealVisitResult(target.gid, result, Date.now(), { lifecycleSeq: visitSeq });
         processedCount++;
-        if (trackBadVisitResult(result, target, { source: 'startup_bad' })) {
+        if (trackBadVisitResult(result, target, { source: 'startup_bad' }) || result?.retryNeeded) {
           break;
         }
       } catch (err) {
@@ -1419,10 +1423,10 @@ async function runBadOnceOnStartup(force = false) {
           break;
         }
       }
-      await randomDelay(500, 1500);
+      if (i + 1 < topTargets.length && canOperateBad() && badRound.current()) await randomDelay(500, 1500);
     }
 
-    if (getPauseRemainMs(accountId) <= 0) badExecutedOnStartup = true;
+    if (badRound.current() && getPauseRemainMs(accountId) <= 0) badExecutedOnStartup = true;
 
     const summary = [];
     if (tally.putBug > 0) summary.push(`放虫${tally.putBug}`);

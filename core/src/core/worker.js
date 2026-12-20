@@ -53,6 +53,7 @@ const {
 const { getLevelExpProgress } = require('../config/gameConfig');
 const {
     getAutomation,
+    getFriendBadTarget,
     getPreferredSeed,
     getConfigSnapshot,
     applyConfigSnapshot,
@@ -1398,6 +1399,7 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
     } catch { /* Configuration application does not depend on its status log. */ }
     const accountId = process.env.FARM_ACCOUNT_ID || '';
 
+    const prevBadTarget = getFriendBadTarget(accountId);
     applyConfigSnapshot(config || {}, {
         persist: false,
         accountId
@@ -1472,10 +1474,12 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
                 workerScheduler.setTimeoutTask('fertilizer_immediate_after_save', 1000, onTimer_fertilizer_immediate_after_save);
             }
 
-            // 好友捣乱从关变开 → 立即执行
-            const prevBad = !!(prevAuto && prevAuto.friend_bad);
-            const newBad = !!(newAuto && newAuto.friend_bad);
-            if (!prevBad && newBad) {
+            const prevBad = !!(prevAuto?.friend && prevAuto.friend_bad);
+            const newBad = !!(newAuto?.friend && newAuto.friend_bad);
+            const target = getFriendBadTarget(accountId);
+            if (!newBad || (prevBadTarget && !target)) {
+                workerScheduler.clear('friend_bad_immediate');
+            } else if (!prevBad || target !== prevBadTarget) {
                 workerScheduler.setTimeoutTask('friend_bad_immediate', 3000, onTimer_friend_bad_immediate);
             }
 

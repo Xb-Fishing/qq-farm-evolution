@@ -88,6 +88,7 @@ function createRuntimeState(deps) {
             prioritize2x2Crops: store.getPrioritize2x2Crops(accountId),
             intervals: store.getIntervals(accountId),
             friendQuietHours: store.getFriendQuietHours(accountId),
+            friendBadTarget: config.friendBadTarget,
             friendBlacklist: store.getFriendBlacklist(accountId),
             watchlistFriendGids: store.getWatchlistFriendGids(accountId),
             watchlistResetMeta: store.getWatchlistResetMeta

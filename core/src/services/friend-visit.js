@@ -525,10 +525,9 @@ async function doFriendOperation(gid, opType) {
  * Tracks per-operation counts in the `tally` object.
  * Returns: { acted, entered }
  */
-async function visitFriend(friend, tally, myGid, accountId) {
+async function visitFriend(friend, tally, myGid, accountId, { onlyBad = false, guard = () => true } = {}) {
   const { gid, name } = friend;
-  const diagnosticTrace = visitTrace(gid);
-  let stopVisit = false;
+  if (!guard()) return { acted: false, entered: false };
   const govWarnSeq = captureGovernedWarnSeq();
   let enterReply;
 
@@ -556,6 +555,17 @@ async function visitFriend(friend, tally, myGid, accountId) {
     return { acted: false, entered: false };
   }
 
+  try {
+    if (!guard()) return { acted: false, entered: true };
+    return await handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply });
+  } finally {
+    await leaveFriendFarm(gid);
+  }
+}
+
+async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply }) {
+  const diagnosticTrace = visitTrace(gid);
+  let stopVisit = false;
   // 好友实时在场信号（2026-09-22 调研，外部参考仓库逆向 field 6/17）：进门
   // 回包自带"好友此刻在不在农场"与最后上线时刻，统一走 friend-activity
   // 的 noteEnterPresence（at_home / last_online 进活跃表）。
@@ -573,9 +583,8 @@ async function visitFriend(friend, tally, myGid, accountId) {
   if (lands.length === 0) {
     inspectFriendLands(gid, name, []);
     unwatchFriend(gid);
-    await leaveFriendFarm(gid);
     return { acted: false, entered: true, ripeAtMs: 0,
-      stealSettled: !!isAutomationOn('friend_steal') && Array.isArray(enterReply.lands) };
+      stealSettled: !onlyBad && !!isAutomationOn('friend_steal') && Array.isArray(enterReply.lands) };
   }
 
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
@@ -585,7 +594,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
   const actionLogs = [];
 
   // ---- Steal first (highest priority vs water/weed/bug) ----
-  const stealEnabled = !!isAutomationOn('friend_steal');
+  const stealEnabled = !onlyBad && !!isAutomationOn('friend_steal');
   let stealSettled = stealEnabled && !analysis.stealable.length;
   if (stealEnabled && analysis.stealable.length > 0 && !capacityRetryAt()) {
     const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
@@ -619,10 +628,10 @@ async function visitFriend(friend, tally, myGid, accountId) {
   }
 
   // ---- Help (weed / bug / water) ----
-  const helpEnabled = !!isAutomationOn('friend_help');
+  const helpEnabled = !onlyBad && !!isAutomationOn('friend_help');
   const expLimitEnabled = !!isAutomationOn('friend_help_exp_limit');
 
-  if (!expLimitEnabled) setCanGetHelpExp(true);
+  if (!onlyBad && !expLimitEnabled) setCanGetHelpExp(true);
 
   if (helpEnabled && !stopVisit) {
     // Skip help if exp limit is reached and we haven't been overridden
@@ -692,22 +701,20 @@ async function visitFriend(friend, tally, myGid, accountId) {
   let putWeedCount = 0;
   const badFailedMsgs = [];
 
-  if (badEnabled && !stopVisit && getBadRemainingTimes() > 0) {
+  if (badEnabled && !stopVisit && guard() && getBadRemainingTimes() > 0) {
     const hasBugTarget = analysis.canPutBug.length > 0 && getRemainingTimes(PUT_BUG_OPERATION_ID, BAD_DAILY_LIMIT) > 0;
     const hasWeedTarget = analysis.canPutWeed.length > 0 && getRemainingTimes(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT) > 0;
     const canPutBug = hasBugTarget ? await checkCanOperateRemote(gid, PUT_BUG_OPERATION_ID) : null;
     if (canPutBug?.deferred === true) stopVisit = true;
-    const canPutWeed = !stopVisit && hasWeedTarget ? await checkCanOperateRemote(gid, PUT_WEED_OPERATION_ID) : null;
-    if (canPutWeed?.deferred === true) stopVisit = true;
 
     // Put insects
-    if (!stopVisit && canPutBug?.canOperate && getBadRemainingTimes() > 0) {
+    if (!stopVisit && canPutBug?.canOperate && guard() && getBadRemainingTimes() > 0) {
       const remainingBug = Math.min(
         getRemainingTimes(PUT_BUG_OPERATION_ID, BAD_DAILY_LIMIT),
         getBadRemainingTimes()
       );
       const targets = analysis.canPutBug.slice(0, remainingBug);
-      const result = await putInsectsDetailed(gid, targets);
+      const result = await putInsectsDetailed(gid, targets, guard);
       reportPrecheckOutcome(canPutBug, '放虫', targets.length, result.ok);
       const okCount = result.ok;
       badFailedMsgs.push(...(result.failed || []).map(f => `放虫#${f.landId}:${f.reason}`));
@@ -717,17 +724,21 @@ async function visitFriend(friend, tally, myGid, accountId) {
         putBugCount += okCount;
         badCount += okCount;
       }
-      await randomDelay(500, 1500);
+      if (result.aborted) stopVisit = true;
+      if (!stopVisit && hasWeedTarget && getBadRemainingTimes() > 0 && guard()) await randomDelay(500, 1500);
     }
 
     // Put weeds
-    if (!stopVisit && canPutWeed?.canOperate && getBadRemainingTimes() > 0) {
+    const canPutWeed = !stopVisit && hasWeedTarget && getBadRemainingTimes() > 0 && guard()
+      ? await checkCanOperateRemote(gid, PUT_WEED_OPERATION_ID) : null;
+    if (canPutWeed?.deferred === true) stopVisit = true;
+    if (!stopVisit && canPutWeed?.canOperate && guard() && getBadRemainingTimes() > 0) {
       const remainingWeed = Math.min(
         getRemainingTimes(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT),
         getBadRemainingTimes()
       );
       const targets = analysis.canPutWeed.slice(0, remainingWeed);
-      const result = await putWeedsDetailed(gid, targets);
+      const result = await putWeedsDetailed(gid, targets, guard);
       reportPrecheckOutcome(canPutWeed, '放草', targets.length, result.ok);
       const okCount = result.ok;
       badFailedMsgs.push(...(result.failed || []).map(f => `放草#${f.landId}:${f.reason}`));
@@ -737,7 +748,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
         putWeedCount += okCount;
         badCount += okCount;
       }
-      await randomDelay(500, 1500);
+      if (result.aborted) stopVisit = true;
     }
   }
 
@@ -755,7 +766,6 @@ async function visitFriend(friend, tally, myGid, accountId) {
     });
   }
 
-  await leaveFriendFarm(gid);
   return {
     acted: actionLogs.length > 0,
     retryNeeded: stopVisit,
@@ -1321,7 +1331,8 @@ async function placeAutoBadItems(gid, analysis, tally, impl = {}) {
         return;
       }
       try {
-        const put = await putFn(gid, targets);
+        const put = await putFn(gid, targets, guard);
+        if (put?.aborted) result.aborted = true;
         reportPrecheckOutcome(canOp, kind === 'bug' ? '放虫' : '放草', targets.length, put?.ok || 0);
         if (put && put.ok > 0) {
           result[kind] += put.ok;
@@ -1336,11 +1347,12 @@ async function placeAutoBadItems(gid, analysis, tally, impl = {}) {
     } catch {
       result.reasons.push(`${kind}_error`);
     }
-    await randomDelay(500, 1500);
+    if (kind === 'bug' && !result.aborted && analysis?.canPutWeed?.length && badRemaining() > 0
+      && remainingFor(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT) > 0) await randomDelay(500, 1500);
   };
 
   await place('bug', analysis && analysis.canPutBug, PUT_BUG_OPERATION_ID, putInsects, 'putBug');
-  await place('weed', analysis && analysis.canPutWeed, PUT_WEED_OPERATION_ID, putWeeds, 'putWeed');
+  if (!result.aborted) await place('weed', analysis && analysis.canPutWeed, PUT_WEED_OPERATION_ID, putWeeds, 'putWeed');
 
   log('好友', `在线自动捣乱 → 放虫${result.bug}/放草${result.weed}${result.reasons.length ? `（${result.reasons.join(',')}）` : ''}`, {
     module: 'friend',

@@ -39,6 +39,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
  */
 
 const {
+  getFriendBadTarget,
   getAutoBadFriendGids,
   getFriendBlacklist,
   getPauseRemainMs,
@@ -52,7 +53,7 @@ const {
   ownHarvestIsImminent,
   gaussianInt,
 } = require('../utils/behavior');
-const { inFriendQuietHours } = require('./friend-api');
+const { inFriendQuietHours, getRosterSnapshot } = require('./friend-api');
 const { getBadRemainingTimes, getRemainingTimes, PUT_BUG_OPERATION_ID, PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT } = require('./friend-operation-limits');
 const autoBadQuota = require('./friend-auto-bad-quota');
 const friendActivity = require('./friend-activity');
@@ -174,7 +175,12 @@ let unsubscribePresence = null;
 // 生产依赖（core/test 注入替身用；字段即调度必须遵守的守卫全集）
 const deps = {
   now: () => Date.now(),
-  gids: () => (getAutoBadFriendGids(process.env.FARM_ACCOUNT_ID || '') || []).map(toNum).filter(Boolean),
+  gids: () => {
+    const accountId = process.env.FARM_ACCOUNT_ID || '';
+    const target = getFriendBadTarget(accountId);
+    if (target && !getRosterSnapshot()?.gids.includes(Number(target))) return [];
+    return getAutoBadFriendGids(accountId).map(toNum).filter(id => id && (!target || String(id) === target));
+  },
   myGid: () => getUserState().gid,
   connected: () => isConnected(),
   badRemaining: () => getBadRemainingTimes(),

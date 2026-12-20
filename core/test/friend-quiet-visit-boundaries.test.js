@@ -60,7 +60,7 @@ test.mock.method(scheduler, 'createScheduler', scope => ({
 }));
 
 const utils = require('../src/utils/utils');
-test.mock.method(utils, 'randomDelay', async () => {});
+test.mock.method(utils, 'randomDelay', async (...args) => state.delays.push(args));
 test.mock.method(utils, 'log', (_tag, _message, meta) => state?.logs.push(meta));
 test.mock.method(utils, 'logWarn', (_tag, _message, meta) => state?.logs.push(meta));
 
@@ -93,6 +93,7 @@ test.mock.method(network, 'sendMsgAsync', async (_service, method, payload) => {
   const gid = Number(request.host_gid);
   if (gid !== first && gid !== second) state.unexpected.push({ method, gid });
   state.rpc.push({ method, gid, at: Date.now(), landIds: request.land_ids?.map(Number) });
+  state.onRequest?.(method, gid);
   if (gid === first && state.crossAt === method) {
     state.crossAt = null;
     await Promise.resolve();
@@ -115,11 +116,14 @@ test.mock.method(network, 'sendMsgAsync', async (_service, method, payload) => {
           begin_time: Math.floor(quietStart / 1000) - 30 }],
       },
     }];
+    if (lands.length && state.extraLand) lands.push({ ...lands[0], id: 2 });
     return response('VisitEnterReply', { lands });
   }
   if (method === 'CheckCanOperate') {
     return response('CheckCanOperateReply', { can_operate: true, can_steal_num: 1 });
   }
+  if (method === 'PutInsects' && state.returnLimit)
+    return response('PutInsectsReply', { operation_limits: [state.returnLimit] });
   if (method === 'Harvest') state.harvested.add(gid);
   return method === 'Leave' ? {} : response(`${method}Reply`, {});
 });
@@ -127,6 +131,8 @@ test.mock.method(network, 'sendMsgAsync', async (_service, method, payload) => {
 const friendApi = require('../src/services/friend-api');
 test.mock.method(friendApi, 'getAllFriends', async (_force, observe) => {
   state.summaries++;
+  state.onSummary?.();
+  if (state.publishRoster) friendApi.recordRosterReply(state.summary);
   if (state.summaryPending) await state.summaryPending;
   observe?.({ ok: true });
   return { game_friends: state.summary };
@@ -143,6 +149,7 @@ test.mock.method(warehouse, 'sellAllFruits', async () => {
 });
 
 const store = require('../src/models/store');
+const limits = require('../src/services/friend-operation-limits');
 const watch = require('../src/services/fertilizer-watch');
 const behavior = require('../src/utils/behavior');
 const orchestrator = require('../src/services/friend-orchestrator');
@@ -154,10 +161,12 @@ test.before(async () => {
 test.beforeEach(t => {
   state = {
     now: quietStart - 1, land: 'mature', harvested: new Set(), rpc: [], logs: [],
-    stats: [], sales: 0, summaries: 0, summary: [], unexpected: [],
+    stats: [], sales: 0, summaries: 0, summary: [], unexpected: [], delays: [],
   };
   t.mock.method(Date, 'now', () => state.now);
   configure();
+  patchBad({ friendBadTarget: '', friendBlacklist: [], autoBadFriendGids: [] });
+  limits.checkDailyReset();
 });
 test.afterEach(() => {
   orchestrator.stopFriendCheckLoop();
@@ -373,4 +382,157 @@ test('重点访问在途停止时释放占用和旧任务，重新进轮后正�
   await pumpWatchlist();
   assert.deepEqual(enterGids(), [first, first, second]);
   assert.deepEqual(state.stats, [['steal', 1], ['steal', 1]]);
+});
+
+function patchBad(patch) {
+  store.applyConfigSnapshot(patch, { accountId, persist: false });
+}
+
+function selectBad(gid = second) {
+  state.publishRoster = true;
+  state.land = 'dry';
+  state.summary = friends({});
+  state.summary[1].plant = { dry_num: 1 };
+  configure({}, { friend_help: true, friend_bad: true });
+  patchBad({ friendBadTarget: String(gid) });
+  limits.updateOperationLimits([{ id: 10003, day_times: 0, day_times_lt: 100 }]);
+}
+
+test('开启捣乱只进所选低等级好友，摘要有干旱也核对土地，不串入帮忙或偷菜', async () => {
+  selectBad();
+  state.summary.push(state.summary[1]);
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.deepEqual(enterGids(), [second]);
+  assert.deepEqual(state.rpc.map(x => x.method),
+    ['Enter', 'CheckCanOperate', 'PutInsects', 'CheckCanOperate', 'PutWeeds', 'Leave']);
+  assert.deepEqual(state.delays, [[500, 1500]], '仅虫和草之间保留动作间隔');
+  assert.equal(state.sales, 0);
+});
+
+test('指定好友缺失、被拉黑、自己或异常编号都不会回退到等级最高的人', async () => {
+  selectBad();
+  patchBad({ friendBlacklist: [second] });
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.equal(state.summaries, 0);
+  patchBad({ friendBlacklist: [] });
+  state.summary.pop();
+  for (const target of [second, myGid, 'invalid', '01', false, [], -42, '9e3', null]) {
+    patchBad({ friendBadTarget: target });
+    await orchestrator.checkFriends({ onlyBad: true });
+  }
+  assert.equal(state.summaries, 1);
+  assert.deepEqual(state.rpc, []);
+});
+
+test('普通和指定两种模式在好友列表返回前换人都停止本轮', async () => {
+  for (const target of ['', second]) {
+    selectBad(target);
+    state.onSummary = () => patchBad({ friendBadTarget: String(first) });
+    await orchestrator.runBadOnceOnStartup(true);
+  }
+  assert.deepEqual(state.rpc, []);
+  assert.equal(state.summaries, 2);
+});
+
+for (const [method, action, reason = '改变范围'] of [
+  ['Enter', () => patchBad({ friendBadTarget: '' })],
+  ['PutInsects', () => friendApi.recordRosterReply([state.summary[0]]), '删除好友'],
+  ['CheckCanOperate', () => patchBad({ friendBlacklist: [second] })],
+  ['PutInsects', () => patchBad({ friendBadTarget: String(first) })],
+]) {
+  test(`指定捣乱在 ${method} 期间${reason}，剩余地块与下一种操作都停止，仍离场`, async () => {
+    selectBad();
+    state.extraLand = true;
+    state.onRequest = name => { if (name === method) action(); };
+    await orchestrator.checkFriends({ onlyBad: true });
+    assert.deepEqual(enterGids(), [second]);
+    assert.equal(state.rpc.at(-2).method, method);
+    assert.equal(state.rpc.at(-1).method, 'Leave');
+    assert.deepEqual(state.delays, []);
+  });
+}
+
+test('在线自动名单同样受范围限制，清除指定不会增删已有名单', () => {
+  const online = require('../src/services/friend-auto-bad').__depsForTests;
+  selectBad();
+  assert.deepEqual(online.gids(), []);
+  patchBad({ autoBadFriendGids: [first, second] });
+  friendApi.recordRosterReply([]);
+  assert.deepEqual(online.gids(), []);
+  friendApi.recordRosterReply(state.summary);
+  assert.deepEqual(online.gids(), [second]);
+  patchBad({ friendBadTarget: 'broken' });
+  assert.deepEqual(online.gids(), []);
+  patchBad({ friendBadTarget: '' });
+  assert.deepEqual(online.gids(), [first, second]);
+});
+
+test('两块地的首笔回包已耗尽共享额度，立即离场，次轮不再读取好友', async () => {
+  selectBad();
+  state.extraLand = true;
+  state.returnLimit = { id: 10003, day_times: 20, day_times_lt: 20 };
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.deepEqual(state.rpc.map(x => x.method), ['Enter', 'CheckCanOperate', 'PutInsects', 'Leave']);
+  assert.deepEqual(state.delays, []);
+  assert.equal(limits.getBadRemainingTimes(), 0);
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.equal(state.summaries, 1);
+});
+
+test('共享额度剩一且首次回包省略次数，只消耗一次，不重复计算或超发', async () => {
+  selectBad();
+  limits.updateOperationLimits([{ id: 10003, day_times: 49, day_times_lt: 50 }]);
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.deepEqual(state.rpc.map(x => x.method), ['Enter', 'CheckCanOperate', 'PutInsects', 'Leave']);
+  assert.equal(limits.getBadOperationUsedCount(), 50);
+  assert.equal(limits.getBadRemainingTimes(), 0);
+});
+
+test('单项额度剩一且省略次数时只放一只虫，仍可用共享剩余放草', async () => {
+  selectBad();
+  state.extraLand = true;
+  limits.updateOperationLimits([{ id: 10004, day_times: 6, day_times_lt: 7 }]);
+  const before = limits.getBadRemainingTimes();
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.deepEqual(state.rpc.filter(row => row.method.startsWith('Put')).map(row => row.method),
+    ['PutInsects', 'PutWeeds', 'PutWeeds']);
+  assert.equal(limits.getBadRemainingTimes(), before - 3);
+  assert.equal(limits.getRemainingTimes(10004), 0);
+  assert.deepEqual(state.delays, [[500, 1500], [500, 1000]]);
+});
+
+test('指定好友回包前进入静默或任务停止时，跳过后续操作且只离开一次', async () => {
+  for (const stop of [false, true]) {
+    state.now = quietStart - 1;
+    selectBad();
+    state.rpc = [];
+    state.onRequest = method => {
+      if (method !== 'CheckCanOperate') return;
+      if (stop) orchestrator.stopFriendCheckLoop();
+      else state.now = quietStart;
+    };
+    await orchestrator.runBadOnceOnStartup(true);
+    assert.deepEqual(state.rpc.map(row => row.method), ['Enter', 'CheckCanOperate', 'Leave']);
+  }
+});
+
+test('已发放虫未收到回包时不重放，也不继续下一种动作或下一位好友', async () => {
+  selectBad('');
+  state.summary = friends({});
+  state.extraLand = true;
+  limits.updateOperationLimits([{ id: 10004, day_times: 0, day_times_lt: 100 }]);
+  state.onRequest = method => { if (method === 'PutInsects') throw new Error('synthetic interrupted reply'); };
+  await orchestrator.checkFriends({ onlyBad: true });
+  assert.deepEqual(state.rpc.map(row => row.method), ['Enter', 'CheckCanOperate', 'PutInsects', 'Leave']);
+});
+
+test('指定对象有多个地块时暂停开关立即生效，不再放草', async () => {
+  selectBad();
+  state.extraLand = true;
+  limits.updateOperationLimits([{ id: 10004, day_times: 0, day_times_lt: 100 }]);
+  state.onRequest = method => {
+    if (method === 'PutInsects') patchBad({ automation: { friend_bad: false } });
+  };
+  await orchestrator.runBadOnceOnStartup(true);
+  assert.deepEqual(state.rpc.map(row => row.method), ['Enter', 'CheckCanOperate', 'PutInsects', 'Leave']);
 });
