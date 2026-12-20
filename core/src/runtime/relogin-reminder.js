@@ -1,3 +1,4 @@
+const { isHttpReminder, prepareDelivery, DeliveryConfigError } = require('../services/offline-delivery');
 const { sleep } = require('../utils/utils');
 
 function createReloginReminderService(deps) {
@@ -240,8 +241,9 @@ function createReloginReminderService(deps) {
 
   async function sendPushooReminder(cfg, accountId, accountName, reason, offlineMs) {
     const channel = String(cfg.channel || '').trim().toLowerCase();
-    const endpoint = String(cfg.endpoint || '').trim();
-    const token = String(cfg.token || '').trim();
+    const delivery = prepareDelivery(cfg);
+    const endpoint = String(delivery.endpoint || '').trim();
+    const token = String(delivery.token || '').trim();
     const baseTitle = String(cfg.title || '账号下线提醒').trim();
     const title = accountName ? `${baseTitle  } ${  accountName}` : baseTitle;
     let content = String(cfg.msg || '账号下线').trim();
@@ -250,12 +252,8 @@ function createReloginReminderService(deps) {
       log('错误', `下线提醒配置不完整: channel=${  channel  }, title=${  title  }, content=${  content}`);
       return;
     }
-    if (channel !== 'webhook' && !token) {
+    if (!isHttpReminder(channel) && !token) {
       log('错误', '下线提醒配置不完整: token=未设置');
-      return;
-    }
-    if (channel === 'webhook' && !endpoint) {
-      log('错误', 'Webhook 渠道未设置接口地址');
       return;
     }
 
@@ -264,7 +262,12 @@ function createReloginReminderService(deps) {
     if (minutes > 0) content += `\n离线时长: ${  minutes  } 分钟`;
     content = await appendReloginContent(content, cfg.reloginUrlMode, accountId, accountName);
 
-    const ret = await sendPushooMessage({ channel, endpoint, token, title, content });
+    const ret = await sendPushooMessage({
+      channel, endpoint, token, title, content,
+      goCqHttpBotQq: delivery.goCqHttpBotQq,
+      goCqHttpTarget: delivery.goCqHttpTarget,
+      webhookTokenMode: delivery.webhookTokenMode,
+    });
     if (ret && ret.ok) log('系统', `下线提醒发送成功: ${  accountName || accountId}`);
     else log('错误', `下线提醒发送失败: ${  ret && ret.msg ? ret.msg : 'unknown'}`);
   }
@@ -275,7 +278,12 @@ function createReloginReminderService(deps) {
       const accountName = String(params.accountName || '').trim();
       const reason = String(params.reason || 'unknown');
       const offlineMs = Number(params.offlineMs) || 0;
-      const username = resolveUsername(accountId, params.username);
+      const owner = accountId && typeof getAccounts === 'function' ? findAccount(accountId) : null;
+      if (params.username && owner && owner.username !== params.username) {
+        log('系统', '游戏账号归属已变更，跳过旧会话的下线提醒');
+        return;
+      }
+      const username = resolveUsername(accountId, owner?.username || params.username);
 
       log('系统',
         `触发下线提醒: 账号=${  accountName || accountId  }, 原因=${  reason}`,
@@ -290,7 +298,7 @@ function createReloginReminderService(deps) {
         } catch { /* 判定异常按不跳过处理 */ }
       }
 
-      const cfg = store.getOfflineReminder ? store.getOfflineReminder(username) : null;
+      const cfg = store.getOfflineReminder ? store.getOfflineReminder(username, accountId) : null;
       if (!cfg) {
         log('错误', `未找到下线提醒配置: 用户=${  username || '(空)'}`);
         return;
@@ -308,7 +316,7 @@ function createReloginReminderService(deps) {
         await sendPushooReminder(cfg, accountId, accountName, reason, offlineMs);
       }
     } catch (err) {
-      log('错误', `下线提醒发送异常: ${  err.message}`);
+      log('错误', err instanceof DeliveryConfigError ? err.message : '下线提醒发送异常，请检查推送渠道与凭据');
     }
   }
 

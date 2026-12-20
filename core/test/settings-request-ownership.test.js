@@ -69,3 +69,29 @@ test('未指定目标时在发起请求时绑定当时的账号和面板会话',
   assert.equal(f.configs[0].headers.get('x-account-id'), 'synthetic-A');
   assert.equal(f.configs[0].headers.get('x-admin-token'), 'synthetic-authorization');
 });
+
+test('下线提醒保存和测试在发送前切号均取消，不把旧凭据带到新账号', async () => {
+  for (const probe of [true, false]) {
+    const f = fixture();
+    Object.assign(f.store.settings, { offlineAccountId: 'synthetic-A', offlineLoadedFor: 'synthetic-A' });
+    const pending = f.store.saveOfflineConfig({
+      scope: 'account', accountId: 'synthetic-A', channel: 'smtp', title: '账号离线',
+    }, probe);
+    await f.entered;
+    f.selected.value = 'synthetic-B';
+    f.storageSelected.value = 'synthetic-B';
+    f.release();
+    await assert.rejects(pending, /所选账号已变化/);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('恢复默认只发范围和原账号，不回传默认提醒中的凭据', async () => {
+  const f = fixture({ delay: false });
+  Object.assign(f.store.settings, { offlineAccountId: 'synthetic-A', offlineLoadedFor: 'synthetic-A' });
+  const result = await f.store.saveOfflineConfig({
+    scope: 'inherit', accountId: 'synthetic-A', channel: 'smtp', smtpPass: 'unused',
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(f.writes, [{ account: 'synthetic-A', body: { accountId: 'synthetic-A', scope: 'inherit' } }]);
+});

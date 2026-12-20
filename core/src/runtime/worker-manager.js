@@ -719,7 +719,7 @@ function createWorkerManager(deps) {
                         offlineMs: offlineDuration
                     });
                     addAccountLog('offline_reminder',
-                        `账号 ${  wrk.name  } 已离线 ${  offlineMinutes  } 分钟，已发送下线提醒`,
+                        `账号 ${  wrk.name  } 已离线 ${  offlineMinutes  } 分钟，已触发下线提醒`,
                         accountId, wrk.name, { reason: 'offline', offlineMs: offlineDuration });
                 }
 

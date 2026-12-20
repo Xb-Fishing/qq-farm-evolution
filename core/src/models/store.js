@@ -562,6 +562,9 @@ function normalizeOfflineReminder(raw) {
 
     return {
         channel,
+        goCqHttpBotQq: String(input.goCqHttpBotQq ?? '').trim(),
+        goCqHttpTarget: String(input.goCqHttpTarget || '').trim(),
+        webhookTokenMode: input.webhookTokenMode === 'bearer' ? 'bearer' : 'body',
         reloginUrlMode,
         endpoint,
         token,
@@ -783,6 +786,7 @@ const globalConfig = {
     ui: { theme: 'light' },
     offlineReminder: { ...DEFAULT_OFFLINE_REMINDER },
     userOfflineReminders: {},
+    accountOfflineReminders: {},
     adminPasswordHash: '',
     announcement: { content: '', showOnce: true, updatedAt: 0 },
     announcementReadRecords: {},
@@ -1040,7 +1044,8 @@ function setAccountConfigSnapshot(accountId, config, save = true) {
 function removeAccountConfig(accountId) {
     const id = resolveAccountId(accountId);
     if (!id) return;
-    if (globalConfig.accountConfigs[id]) {
+    if (globalConfig.accountConfigs[id] || Object.hasOwn(globalConfig.accountOfflineReminders, id)) {
+        delete globalConfig.accountOfflineReminders[id];
         delete globalConfig.accountConfigs[id];
         saveGlobalConfig();
     }
@@ -1107,6 +1112,7 @@ function loadGlobalConfig() {
                 }
             }
         }
+        globalConfig.accountOfflineReminders = normalizeAccountReminders(data.accountOfflineReminders);
         if (data.offlineReminder && typeof data.offlineReminder === 'object') {
             const adminReminder = normalizeOfflineReminder(data.offlineReminder);
             if (!globalConfig.userOfflineReminders.admin) {
@@ -1277,6 +1283,7 @@ function sanitizeGlobalConfigBeforeSave() {
         cleanReminders[id] = normalizeOfflineReminder(val);
     }
     globalConfig.userOfflineReminders = cleanReminders;
+    globalConfig.accountOfflineReminders = normalizeAccountReminders(globalConfig.accountOfflineReminders);
 
     const rawProtocols = globalConfig.userDeviceProtocols && typeof globalConfig.userDeviceProtocols === 'object'
         ? globalConfig.userDeviceProtocols : {};
@@ -1932,32 +1939,73 @@ function setUITheme(theme) {
     return applyConfigSnapshot({ ui: { theme: raw === 'light' ? 'light' : 'dark' } });
 }
 
-function getOfflineReminder(username) {
+// Keep push credentials outside reusable automation plans and worker snapshots.
+// An override belongs to the pair (game account, panel owner). Deletion timing
+// remains a separate panel-user setting and is never copied into an override.
+function normalizeAccountReminders(input) {
+    const result = Object.create(null);
+    if (input && typeof input === 'object') {
+        for (const [id, value] of Object.entries(input)) {
+            if (id && typeof value?.username === 'string' && value.username && value.config) {
+                result[id] = { username: value.username, config: normalizeOfflineReminder({ ...value.config, offlineDeleteSec: 0 }) };
+            }
+        }
+    }
+    return result;
+}
+
+function getAccountOfflineReminder(username, accountId) {
+    const entry = globalConfig.accountOfflineReminders[String(accountId || '')];
+    return username && entry?.username === username ? normalizeOfflineReminder(entry.config) : null;
+}
+
+function getOfflineReminder(username, accountId) {
     if (!username) return normalizeOfflineReminder(globalConfig.offlineReminder);
-    const userReminder = globalConfig.userOfflineReminders && globalConfig.userOfflineReminders[username];
-    if (userReminder) return normalizeOfflineReminder(userReminder);
-    return normalizeOfflineReminder({});
+    const override = accountId && getAccountOfflineReminder(username, accountId);
+    return override || normalizeOfflineReminder(globalConfig.userOfflineReminders?.[username] || {});
+}
+
+function persistReminders(patch) {
+    const before = Object.fromEntries(Object.keys(patch).map(key => [key, globalConfig[key]]));
+    Object.assign(globalConfig, patch);
+    try {
+        saveGlobalConfig({ throwOnError: true });
+    } catch (err) {
+        Object.assign(globalConfig, before);
+        throw err;
+    }
 }
 
 function setOfflineReminder(config, username) {
-    if (!username) {
-        const current = normalizeOfflineReminder(globalConfig.offlineReminder);
-        globalConfig.offlineReminder = normalizeOfflineReminder({ ...current, ...config || {} });
-        saveGlobalConfig();
-        return getOfflineReminder();
-    }
-    if (!globalConfig.userOfflineReminders) globalConfig.userOfflineReminders = {};
-    const current = normalizeOfflineReminder(globalConfig.userOfflineReminders[username] || {});
-    globalConfig.userOfflineReminders[username] = normalizeOfflineReminder({ ...current, ...config || {} });
-    saveGlobalConfig();
+    const next = normalizeOfflineReminder({ ...getOfflineReminder(username), ...config });
+    persistReminders(username
+        ? { userOfflineReminders: { ...globalConfig.userOfflineReminders, [username]: next } }
+        : { offlineReminder: next });
     return getOfflineReminder(username);
 }
 
-function deleteUserOfflineReminder(username) {
-    if (globalConfig.userOfflineReminders && globalConfig.userOfflineReminders[username]) {
-        delete globalConfig.userOfflineReminders[username];
-        saveGlobalConfig();
+function setAccountOfflineReminder(config, username, accountId) {
+    const id = String(accountId || '');
+    const owner = id && username && getAccounts().accounts.find(account => String(account.id) === id);
+    if (!owner || owner.username !== username) throw new Error('只能修改本人游戏账号的提醒');
+    const updates = { ...globalConfig.accountOfflineReminders };
+    if (config === null) delete updates[id];
+    else {
+        const previous = getAccountOfflineReminder(username, id);
+        updates[id] = { username, config: normalizeOfflineReminder({ ...previous, ...config, offlineDeleteSec: 0 }) };
     }
+    persistReminders({ accountOfflineReminders: updates });
+    return getAccountOfflineReminder(username, id);
+}
+
+function deleteUserOfflineReminder(username) {
+    const users = { ...globalConfig.userOfflineReminders };
+    const updates = { ...globalConfig.accountOfflineReminders };
+    delete users[username];
+    for (const [id, entry] of Object.entries(updates)) {
+        if (entry.username === username) delete updates[id];
+    }
+    persistReminders({ userOfflineReminders: users, accountOfflineReminders: updates });
 }
 
 
@@ -2087,6 +2135,7 @@ function addOrUpdateAccount(account, options = {}) {
     const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     let accountId = '';
     let created = false;
+    let ownerChanged = false;
     const nextAvatar = account.avatar || account.avatarUrl || account.avatar_url;
     const nextOpenId = account.openId || account.open_id;
 
@@ -2095,6 +2144,7 @@ function addOrUpdateAccount(account, options = {}) {
         const idx = data.accounts.findIndex(a => a.id === account.id);
         if (idx >= 0) {
             const previous = data.accounts[idx];
+            ownerChanged = account.username !== undefined && previous.username !== account.username;
             const rebound = ['username', 'platform', 'wxid'].some(key => account[key] !== undefined
                 && String(account[key] || '') !== String(previous[key] || ''));
             const credentialGeneration = options.newAuthorization === true || rebound || !validGeneration(previous.credentialGeneration)
@@ -2151,6 +2201,11 @@ function addOrUpdateAccount(account, options = {}) {
         });
     }
 
+    if ((created || ownerChanged) && Object.hasOwn(globalConfig.accountOfflineReminders, accountId)) {
+        const updates = { ...globalConfig.accountOfflineReminders };
+        delete updates[accountId];
+        persistReminders({ accountOfflineReminders: updates });
+    }
     saveAccounts(data);
     if (accountId) {
         const username = String(account.username || '').trim();
@@ -2640,6 +2695,8 @@ module.exports = {
     getUI,
     setUITheme,
     getOfflineReminder,
+    getAccountOfflineReminder,
+    setAccountOfflineReminder,
     setOfflineReminder,
     deleteUserOfflineReminder,
     getAccounts,

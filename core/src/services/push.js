@@ -1,3 +1,4 @@
+const { isHttpReminder, sendHttpReminder } = require('./offline-delivery');
 const nodemailer = require('nodemailer');
 
 let pushoo = null;
@@ -72,28 +73,18 @@ function parsePushResult(result) {
  * @returns {{ ok, code, msg, raw }}
  */
 async function sendPushooMessage(payload = {}) {
+  const channel = assertRequiredText('推送渠道', payload.channel).toLowerCase();
+  const title = assertRequiredText('推送标题', payload.title);
+  const content = assertRequiredText('推送内容', payload.content);
+
+  if (isHttpReminder(channel)) {
+    return sendHttpReminder({ ...payload, channel, title, content }, parsePushResult);
+  }
   if (!pushoo) {
     throw new Error('缺少 pushoo 依赖，请在 core 目录执行 npm install');
   }
 
-  const channel = assertRequiredText('推送渠道', payload.channel).toLowerCase();
-  const endpoint = String(payload.endpoint || '').trim();
-  const rawToken = String(payload.token || '').trim();
-  const token = channel === 'webhook' ? rawToken : assertRequiredText('推送 token', rawToken);
-  const title = assertRequiredText('推送标题', payload.title);
-  const content = assertRequiredText('推送内容', payload.content);
-
-  const request = { title, content };
-  if (token) request.token = token;
-  if (channel === 'webhook') {
-    request.options = {
-      webhook: {
-        url: assertRequiredText('Webhook 地址', endpoint),
-        method: 'POST',
-      },
-    };
-  }
-
+  const request = { title, content, token: assertRequiredText('推送 token', payload.token) };
   const result = await pushoo(channel, request);
   return parsePushResult(result);
 }

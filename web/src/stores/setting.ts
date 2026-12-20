@@ -102,6 +102,9 @@ export interface KickoutReloginConfig {
 }
 
 export interface OfflineConfig {
+  goCqHttpBotQq: string
+  goCqHttpTarget: string
+  webhookTokenMode: string
   channel: string
   reloginUrlMode: string
   endpoint: string
@@ -118,7 +121,11 @@ export interface OfflineConfig {
   emailContent: string
 }
 
+export type ReminderScope = 'user' | 'account' | 'inherit'
+
 export interface OfflineConfigSavePayload extends OfflineConfig {
+  scope: ReminderScope
+  accountId: string
   confirmed?: boolean
   confirmText?: string
 }
@@ -153,6 +160,9 @@ export interface SettingsState {
   autoCodeRefresh: AutoCodeRefreshConfig
   ui: UIConfig
   offlineReminder: OfflineConfig
+  offlineAccountReminder: OfflineConfig | null
+  offlineAccountId: string
+  offlineLoadedFor: string | null
   stealDelaySeconds: number
   plantOrderRandom: boolean
   plantDelaySeconds: number
@@ -166,8 +176,11 @@ export interface SettingsState {
   goldenBugRoundLimit: number
 }
 
-function createDefaultOfflineReminder(): OfflineConfig {
+export function createDefaultOfflineReminder(): OfflineConfig {
   return {
+    goCqHttpBotQq: '',
+    goCqHttpTarget: '',
+    webhookTokenMode: 'body',
     channel: 'smtp',
     reloginUrlMode: 'none',
     endpoint: '',
@@ -227,6 +240,9 @@ export const useSettingStore = defineStore('setting', () => {
     autoCodeRefresh: createDefaultAutoCodeRefresh(),
     ui: {},
     offlineReminder: createDefaultOfflineReminder(),
+    offlineAccountReminder: null,
+    offlineAccountId: '',
+    offlineLoadedFor: null,
     stealDelaySeconds: 0,
     plantOrderRandom: false,
     plantDelaySeconds: 0,
@@ -267,6 +283,9 @@ export const useSettingStore = defineStore('setting', () => {
       autoCodeRefresh: createDefaultAutoCodeRefresh(),
       ui: {},
       offlineReminder: createDefaultOfflineReminder(),
+      offlineAccountReminder: null,
+      offlineAccountId: '',
+      offlineLoadedFor: null,
       stealDelaySeconds: 0,
       plantOrderRandom: false,
       plantDelaySeconds: 0,
@@ -324,6 +343,11 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.ui = d.ui || {}
         settings.value.autoAcceptFriendMinLevel = d.autoAcceptFriendMinLevel ?? 0
         settings.value.offlineReminder = normalizeOfflineReminder(d.offlineReminder)
+        settings.value.offlineAccountId = String(d.offlineAccountId || '')
+        settings.value.offlineAccountReminder = d.offlineAccountReminder && settings.value.offlineAccountId === requestedId
+          ? normalizeOfflineReminder(d.offlineAccountReminder)
+          : null
+        settings.value.offlineLoadedFor = requestedId
         settings.value.stealDelaySeconds = d.stealDelaySeconds ?? 0
         settings.value.plantOrderRandom = d.plantOrderRandom ?? false
         settings.value.plantDelaySeconds = d.plantDelaySeconds ?? 0
@@ -445,19 +469,45 @@ export const useSettingStore = defineStore('setting', () => {
     }
   }
 
-  async function saveOfflineConfig(config: OfflineConfigSavePayload) {
-    loading.value = true
-    try {
-      const { data } = await api.post('/api/settings/offline-reminder', config)
-      if (data && data.ok) {
-        settings.value.offlineReminder = normalizeOfflineReminder(config)
-        return { ok: true }
-      }
-      return { ok: false, error: '保存失败' }
+  async function fetchOfflineDefaults() {
+    const requestId = ++fetchRequestId
+    const { data } = await api.get('/api/settings', { headers: { 'x-account-id': '' } })
+    if (requestId !== fetchRequestId || !isCurrentAccount('') || !data?.ok)
+      return
+    settings.value.offlineReminder = normalizeOfflineReminder(data.data?.offlineReminder)
+    settings.value.offlineAccountId = ''
+    settings.value.offlineAccountReminder = null
+    settings.value.offlineLoadedFor = ''
+  }
+
+  async function saveOfflineConfig(config: OfflineConfigSavePayload, test = false) {
+    const { accountId, scope } = config
+    const active = () => isCurrentAccount(accountId) && settings.value.offlineLoadedFor === accountId
+      && (scope === 'user' || (!!accountId && settings.value.offlineAccountId === accountId))
+    if (!active())
+      return { ok: false, error: '所选账号已变化，请重新选择提醒范围' }
+    const payload = scope === 'inherit' ? { accountId, scope } : { ...config }
+    const { data } = await api.post(`/api/settings/offline-reminder${test ? '/test' : ''}`, payload, {
+      headers: { 'x-account-id': accountId },
+      transformRequest: [(body: unknown, headers: Record<string, string>) => {
+        if (!active())
+          throw new Error('所选账号已变化，已取消发送')
+        headers['x-account-id'] = accountId
+        headers['Content-Type'] = 'application/json'
+        return JSON.stringify(body)
+      }],
+    })
+    if (!active())
+      return { ok: false, stale: true }
+    if (!data?.ok)
+      return { ok: false, error: data?.error || '请求失败' }
+    if (!test) {
+      if (scope === 'user')
+        settings.value.offlineReminder = normalizeOfflineReminder(data.data)
+      else
+        settings.value.offlineAccountReminder = scope === 'inherit' ? null : normalizeOfflineReminder(data.data)
     }
-    finally {
-      loading.value = false
-    }
+    return { ok: true }
   }
 
   async function saveAutoCodeRefresh(accountId: string, config: AutoCodeRefreshConfig) {
@@ -508,6 +558,7 @@ export const useSettingStore = defineStore('setting', () => {
     fetchSettings,
     saveSettings,
     saveOfflineConfig,
+    fetchOfflineDefaults,
     saveAutoCodeRefresh,
     runAutoCodeRefresh,
   }

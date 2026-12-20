@@ -1,3 +1,7 @@
+const {
+  DeliveryConfigError, isHttpReminder, prepareDelivery,
+} = require("../services/offline-delivery");
+
 function requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAccount }) {
   const accountId = getAccountIdFromRequest(req);
   if (!accountId) {
@@ -11,12 +15,63 @@ function requireAccountAccess(req, res, { getAccountIdFromRequest, canAccessAcco
   return accountId;
 }
 
-function getOfflineReminderConfig(store, currentUser, body) {
-  const saved =
-    store.getOfflineReminder && currentUser
-      ? store.getOfflineReminder(currentUser.username)
-      : {};
-  return { ...(saved || {}), ...(body || {}) };
+function displayReminder(config) {
+  if (!config) return null;
+  try { return prepareDelivery(config); } catch { return config; }
+}
+
+function ownsReminderAccount(store, username, id) {
+  return !!(username && id && store.getAccounts?.().accounts?.some(
+    account => String(account.id) === id && account.username === username,
+  ));
+}
+
+function reminderInput(req, res, deps) {
+  const { store, getAccountIdFromRequest, canAccessAccount } = deps;
+  const username = req.currentUser?.username;
+  if (!username) {
+    res.status(401).json({ ok: false, error: "未登录" });
+    return null;
+  }
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const scope = body.scope ?? "user";
+  if (!["account", "user", "inherit"].includes(scope)) {
+    res.status(400).json({ ok: false, error: "下线提醒范围无效" });
+    return null;
+  }
+  const accountId = String(getAccountIdFromRequest(req) || "");
+  if (body.accountId != null && String(body.accountId) !== accountId) {
+    res.status(409).json({ ok: false, error: "已切换账号，请重新选择提醒范围" });
+    return null;
+  }
+  if (scope !== "user" && (!accountId || !canAccessAccount(req, accountId)
+    || !ownsReminderAccount(store, username, accountId))) {
+    res.status(403).json({ ok: false, error: "只能配置本人游戏账号的提醒" });
+    return null;
+  }
+  if (scope === "inherit") return { scope, accountId, username };
+  const saved = displayReminder(scope === "user"
+    ? store.getOfflineReminder?.(username) : store.getAccountOfflineReminder(username, accountId));
+  const config = { ...saved, ...body };
+  // A previous channel or destination must not supply credentials to a new URL.
+  if (saved && (saved.channel !== config.channel || saved.endpoint !== config.endpoint)) {
+    for (const key of ["token", "endpoint", "goCqHttpTarget", "goCqHttpBotQq"]) {
+      if (!Object.hasOwn(body, key)) config[key] = "";
+    }
+  }
+  if (scope === "account") config.offlineDeleteSec = 0;
+  if (body.offlineDeleteSec !== undefined && scope === "user" &&
+      (!Number.isSafeInteger(Number(body.offlineDeleteSec)) || Number(body.offlineDeleteSec) < 0)) {
+    res.status(400).json({ ok: false, error: "离线删除秒数须为非负整数" });
+    return null;
+  }
+  try {
+    return { username, scope, accountId, config: prepareDelivery(config) };
+  } catch (error) {
+    if (!(error instanceof DeliveryConfigError)) throw error;
+    res.status(400).json({ ok: false, error: error.message });
+    return null;
+  }
 }
 
 async function sendOfflineReminderTest(config) {
@@ -51,15 +106,15 @@ async function sendOfflineReminderTest(config) {
   const titleBase = String(config.title || "账号下线提醒").trim();
   const msgBase = String(config.msg || "账号下线").trim();
   if (!channel) return { error: "推送渠道不能为空" };
-  if (channel === "webhook" && !endpoint) {
-    return { error: "Webhook 渠道需要填写接口地址" };
-  }
-  if (channel !== "webhook" && !token) {
+  if (!isHttpReminder(channel) && !token) {
     return { error: "推送 token 不能为空" };
   }
 
   const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
   return sendPushooMessage({
+    goCqHttpBotQq: config.goCqHttpBotQq,
+    goCqHttpTarget: config.goCqHttpTarget,
+    webhookTokenMode: config.webhookTokenMode,
     channel,
     endpoint,
     token,
@@ -82,6 +137,7 @@ function buildSettingsPayload(store, accountId, currentUser) {
     emailContent: "",
   };
 
+  const reminderOwner = ownsReminderAccount(store, currentUser?.username, String(accountId || ""));
   return {
     requestPolicy: accountConfig.requestPolicy,
     intervals: accountId ? store.getIntervals(accountId) : {},
@@ -161,8 +217,11 @@ function buildSettingsPayload(store, accountId, currentUser) {
     ui: store.getUI(),
     offlineReminder:
       store.getOfflineReminder && currentUser
-        ? store.getOfflineReminder(currentUser.username)
+        ? displayReminder(store.getOfflineReminder(currentUser.username))
         : offlineReminderDefault,
+    offlineAccountId: reminderOwner ? String(accountId) : "",
+    offlineAccountReminder: reminderOwner && store.getAccountOfflineReminder
+      ? displayReminder(store.getAccountOfflineReminder(currentUser.username, accountId)) : null,
   };
 }
 
@@ -330,59 +389,41 @@ function registerAdminSettingsRoutes({
 
   app.post("/api/settings/offline-reminder", async (req, res) => {
     try {
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const currentUser = req.currentUser;
-      if (!currentUser) {
-        return res.status(401).json({ ok: false, error: "未登录" });
+      const input = reminderInput(req, res, { store, getAccountIdFromRequest, canAccessAccount });
+      if (!input) return;
+      const { username, scope, accountId, config } = input;
+      if (scope !== "user") {
+        const data = store.setAccountOfflineReminder(scope === "inherit" ? null : config, username, accountId);
+        return res.json({ ok: true, data });
       }
-      if (
-        Number(body.offlineDeleteSec || 0) > 0 &&
-        !requireDangerConfirmation(req, res, "ENABLE_OFFLINE_DELETE")
-      ) {
-        return;
-      }
-
-      const data = store.setOfflineReminder
-        ? store.setOfflineReminder(body, currentUser.username)
-        : {};
-      if (Number(body.offlineDeleteSec || 0) > 0) {
+      const deleting = Number(config.offlineDeleteSec || 0) > 0;
+      if (deleting && !requireDangerConfirmation(req, res, "ENABLE_OFFLINE_DELETE")) return;
+      const data = store.setOfflineReminder(config, username);
+      if (deleting) {
         logger.warn("更新下线提醒离线删除设置", {
-          user: currentUser.username,
-          offlineDeleteSec: Number(body.offlineDeleteSec || 0),
-          channel: String(body.channel || ""),
-          confirmation: "ENABLE_OFFLINE_DELETE",
+          user: username, offlineDeleteSec: Number(config.offlineDeleteSec),
+          channel: data.channel, confirmation: "ENABLE_OFFLINE_DELETE",
         });
       }
-      res.json({ ok: true, data: data || {} });
-    } catch (error) {
-      res.status(500).json({ ok: false, error: error.message });
+      res.json({ ok: true, data });
+    } catch {
+      res.status(500).json({ ok: false, error: "下线提醒设置保存失败" });
     }
   });
 
   app.post("/api/settings/offline-reminder/test", async (req, res) => {
     try {
-      const currentUser = req.currentUser;
-      const body = req.body && typeof req.body === "object" ? req.body : {};
-      const config = getOfflineReminderConfig(store, currentUser, body);
-      const result = await sendOfflineReminderTest(config);
-      if (!result) {
-        return res
-          .status(400)
-          .json({ ok: false, error: "发送失败：无返回结果" });
+      const input = reminderInput(req, res, { store, getAccountIdFromRequest, canAccessAccount });
+      if (!input) return;
+      const result = await sendOfflineReminderTest(input.config || store.getOfflineReminder(input.username));
+      if (result?.error) return res.status(400).json({ ok: false, error: result.error });
+      if (!result?.ok) {
+        const detail = isHttpReminder(input.config?.channel) && result?.msg;
+        return res.status(400).json({ ok: false, error: detail || "发送失败，请检查渠道和凭据" });
       }
-      if (result.error) {
-        return res.status(400).json({ ok: false, error: result.error });
-      }
-      if (result.ok === false) {
-        return res.status(400).json({
-          ok: false,
-          error: result.msg || "发送失败",
-          data: result,
-        });
-      }
-      res.json({ ok: true, data: result, message: result.msg || "发送成功" });
-    } catch (error) {
-      res.status(500).json({ ok: false, error: error.message });
+      res.json({ ok: true, message: "发送成功" });
+    } catch {
+      res.status(500).json({ ok: false, error: "测试发送失败，请检查渠道和凭据" });
     }
   });
 

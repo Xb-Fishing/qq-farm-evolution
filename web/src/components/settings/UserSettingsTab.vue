@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NeedsRescanAccount, WxLoginReminderConfig } from '@/composables/settings/useWxLoginReminder'
+import type { OfflineConfigSavePayload } from '@/stores/setting'
 import DeviceProtocolCard from '@/components/settings/DeviceProtocolCard.vue'
 import OfflineReminderCard from '@/components/settings/OfflineReminderCard.vue'
 import PasswordChangeCard from '@/components/settings/PasswordChangeCard.vue'
@@ -24,23 +25,6 @@ interface PasswordForm {
   old: string
   new: string
   confirm: string
-}
-
-interface OfflineReminderConfig {
-  channel: string
-  reloginUrlMode: string
-  endpoint: string
-  token: string
-  title: string
-  msg: string
-  offlineDeleteSec: number
-  smtpHost: string
-  smtpPort: number
-  smtpUser: string
-  smtpPass: string
-  senderName: string
-  recipientEmail: string
-  emailContent: string
 }
 
 defineProps<{
@@ -74,7 +58,7 @@ const emit = defineEmits<{
 const deviceProtocolForm = defineModel<DeviceProtocolConfig>('deviceProtocolForm', { required: true })
 const selectedDevicePreset = defineModel<string>('selectedDevicePreset', { required: true })
 const passwordForm = defineModel<PasswordForm>('passwordForm', { required: true })
-const offlineConfig = defineModel<OfflineReminderConfig>('offlineConfig', { required: true })
+const offlineConfig = defineModel<OfflineConfigSavePayload>('offlineConfig', { required: true })
 const wxReminderConfig = defineModel<WxLoginReminderConfig>('wxReminderConfig', { required: true })
 </script>
 
