@@ -2153,6 +2153,30 @@ test('品种收集按当前授权展示进度、费用和停止原因，旧策�
   assert.equal(f.posts.length, 0);
 });
 
+test('闪耀培育目标在窄屏使用短选项，选项外显示是否继续消耗预算', async () => {
+  const f = fixture({ enabled: true, shineResearch: true, shineCollectSet: false, shineAnimal: '' });
+  await h.flush();
+  const goal = () => h.findAll(f.root, node => node.props['aria-label'] === '闪耀培育目标')[0];
+  const description = () => h.findAll(f.root, node => node.props.id && node.props.id === goal().props['aria-describedby']);
+  const options = h.findAll(goal(), node => node.tag === 'option');
+  assert.equal(options.length, 6);
+  const continuous = options.find(node => node.props.value === '');
+  assert.equal(h.textOf(continuous).trim(), '持续培育');
+  assert.equal(description().length, 1);
+  assert.match(h.textOf(description()[0]), /幼崽.*在养/);
+  assert.match(h.textOf(description()[0]), /集齐后.*预算.*继续/);
+  goal().props.onChange({ target: { value: 'collect' } });
+  await h.flush();
+  assert.equal(description().length, 1);
+  assert.match(h.textOf(description()[0]), /只培育缺少的品种/);
+  assert.doesNotMatch(h.textOf(description()[0]), /集齐后.*继续/);
+  goal().props.onChange({ target: { value: '60004' } });
+  await h.flush();
+  assert.equal(goal().props['aria-describedby'], undefined);
+  assert.equal(description().length, 0);
+  assert.equal(f.posts.length, 0);
+});
+
 test('推荐设置保留品种和正数限额，确认后只保存互斥的培育目标', async () => {
   for (const [value, target, collect] of [['60004', '60004', false], ['collect', '', true], ['', '', false]]) {
     const f = fixture({ shineAnimal: '60003', shineTicketLimit: 3751, shinePineLimit: 2000 });
@@ -2347,6 +2371,46 @@ test('牧场任务入口按解锁和完成状态定位棚或牧草机，切换�
   assert.equal(button(f.root, '前往牧草机升级'), undefined);
   h.click(button(f.root, '前往棚升级')); await h.flush();
   assert.equal(f.store.view, 'animals');
+  assert.equal(f.posts.length, 0);
+});
+
+test('闪耀兔子从生产期转入成熟期，保留已完成产次和供草状态', async t => {
+  const f = fixture();
+  t.after(() => { h.render(null, f.root); });
+  await h.flush();
+  const rabbit = {
+    id: 3, ranchId: '11', slot: 1, name: '闪耀兔子', animalId: '60004',
+    shineCubId: '67004', shineFromScene: true, stage: 3, producing: true,
+    produceCount: 1, maxProduceCount: 2, canProduce: false, canHarvest: false,
+  };
+  const animals = [rabbit];
+  f.store.state = {
+    ...state(), level: 26, animals,
+    facilities: [{ active: true, id: '11', moduleType: 6, ranch: { husbandryType: 1, capacity: 1, count: 1, animals, openSlots: 0 } }],
+    shine: {
+      unlocked: true, animals: [], remaining: { pine: 3, coupons: 3, pineTotal: 3 },
+      display: { used: 0, limit: 3, readOnly: true, effects: [], entries: [], available: [] },
+    },
+  };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  const update = async values => {
+    Object.assign(f.store.state.animals[0], values);
+    await h.flush();
+  };
+  assert.match(text(), /闪耀兔子1号窝位生产期.*生产1\/2/);
+  await update({ stage: 4, producing: false, grassBlocked: true, produceCount: 2 });
+  assert.match(text(), /闪耀兔子1号窝位成熟期·牧草受限.*生产2\/2/);
+  assert.equal(button(f.root, '开始生产 × 1'), undefined);
+  await update({ stage: 5, canHarvest: true, grassBlocked: false });
+  assert.match(text(), /闪耀兔子1号窝位可收获.*生产2\/2/);
+  for (const invalid of [{ produceCount: null }, { produceCount: -1 }, { produceCount: 3 }, { produceCount: 2, maxProduceCount: 0 }]) {
+    await update(invalid);
+    assert.doesNotMatch(text(), /生产(?:null|-?\d+)\//);
+  }
+  await update({ stage: 2, canHarvest: false, maxProduceCount: 2 });
+  assert.doesNotMatch(text(), /生产2\/2/);
   assert.equal(f.posts.length, 0);
 });
 

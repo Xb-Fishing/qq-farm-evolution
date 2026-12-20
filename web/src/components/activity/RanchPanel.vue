@@ -500,6 +500,9 @@ const shineStock = computed(() => {
   }
 })
 // Shelf slots are local to one facility. A second coop can reuse the same number.
+function shineSlotKey(animal: { ranchId: string, slot: number }) {
+  return `${animal.ranchId}-${animal.slot}`
+}
 const shineShelves = computed(() => {
   const result = new Map<string, string>()
   for (const animal of shineStock.value.raised) {
@@ -511,7 +514,7 @@ const shineShelves = computed(() => {
       continue
     const detail = (shelf.products || []).filter((item: any) => Number(item.count) > 0)
       .map((item: any) => item.name + ' × ' + item.count).join('、')
-    result.set(animal.ranchId + '-' + animal.slot, detail || '可收取')
+    result.set(shineSlotKey(animal), detail || '可收取')
   }
   return result
 })
@@ -594,6 +597,12 @@ const shineAdvice = computed(() => {
     return '下一轮开放前仍可放养、收获和查看已有动物。'
   return '在培育所获得幼崽，放入窝舍养至成熟。收获后可放置装扮。'
 })
+function hasShineProgress(animal: any) {
+  const { stage, produceCount, maxProduceCount } = animal
+  return [3, 4, 5].includes(stage)
+    && Number.isSafeInteger(maxProduceCount) && maxProduceCount > 0
+    && Number.isSafeInteger(produceCount) && produceCount >= 0 && produceCount <= maxProduceCount
+}
 function shinePhase(animal: any) {
   if (animal.canHarvest || animal.canProduce || animal.grassBlocked)
     return stage(animal)
@@ -1083,12 +1092,12 @@ defineExpose({ refresh })
                 <span v-if="animal.shineFromScene && animal.slot > 0" class="rounded-md bg-teal-600/10 px-1.5 py-0.5 font-medium text-teal-800 dark:text-teal-200">{{ animal.slot }} 号窝位</span>
               </span>
               <span class="tabular-nums">{{ shinePhase(animal) }}</span>
-              <div v-if="animal.stage === 3 || shineShelves.has(animal.ranchId + '-' + animal.slot)" class="w-full flex flex-wrap items-center justify-between gap-1.5 tabular-nums">
-                <span v-if="animal.stage === 3 && animal.maxProduceCount && animal.produceCount != null" class="opacity-80">
+              <div v-if="hasShineProgress(animal) || shineShelves.has(shineSlotKey(animal))" class="w-full flex flex-wrap items-center justify-between gap-1.5 tabular-nums">
+                <span v-if="hasShineProgress(animal)" class="opacity-80">
                   生产 {{ animal.produceCount }}/{{ animal.maxProduceCount }}
                 </span>
-                <span v-if="shineShelves.has(animal.ranchId + '-' + animal.slot)" class="rounded-md bg-teal-500/10 px-2 py-1 font-medium text-teal-800 dark:text-teal-200">
-                  货架可收 · {{ shineShelves.get(animal.ranchId + '-' + animal.slot) }}
+                <span v-if="shineShelves.has(shineSlotKey(animal))" class="rounded-md bg-teal-500/10 px-2 py-1 text-teal-800 font-medium dark:text-teal-200">
+                  货架可收 · {{ shineShelves.get(shineSlotKey(animal)) }}
                 </span>
               </div>
             </li>

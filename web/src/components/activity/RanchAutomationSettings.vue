@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import AutomationSections from '@/components/ui/AutomationSections.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 
 const props = defineProps<{ automation: any, state: any, shops: Record<string, any>, loading: boolean, optionsError: string, saving: boolean, policyError: string }>()
 const emit = defineEmits<{ save: [policy: Record<string, any>], retryPolicy: [], load: [shopId: string, force?: boolean] }>()
 const draft = ref<Record<string, any>>({})
+const shineGoalNoteId = useId()
 const section = ref('daily')
 const baseline = ref('')
 const dirty = computed(() => !!props.automation && JSON.stringify(draft.value) !== baseline.value)
@@ -882,17 +883,25 @@ defineExpose({ showShine, showFeed })
           </div>
           <div v-if="draft.shineResearch" class="grid mt-4 gap-3 sm:grid-cols-2">
             <label class="grid gap-1 text-sm">培育目标
-              <select aria-label="闪耀培育目标" :value="draft.shineCollectSet ? 'collect' : draft.shineAnimal" @change="changeShineGoal">
+              <select
+                aria-label="闪耀培育目标"
+                :aria-describedby="draft.shineCollectSet || !draft.shineAnimal ? shineGoalNoteId : undefined"
+                :value="draft.shineCollectSet ? 'collect' : draft.shineAnimal"
+                @change="changeShineGoal"
+              >
                 <option value="collect">收集四种 · 集齐即停</option>
-                <option value="">持续培育 · 优先补齐在养品种</option>
+                <option value="">持续培育</option>
                 <option value="60002">鸭 · 1080 金券</option>
                 <option value="60003">鹅 · 2712 金券</option>
                 <option value="60004">兔子 · 4068 金券</option>
                 <option value="60005">火鸡 · 5640 金券</option>
               </select>
             </label>
-            <p v-if="draft.shineCollectSet" class="automation-note sm:col-span-2">
+            <p v-if="draft.shineCollectSet" :id="shineGoalNoteId" class="automation-note sm:col-span-2">
               幼崽、在养动物和装扮都算已拥有。只培育缺少的品种，先选金券消耗少的。余额或额度不足时保留材料。
+            </p>
+            <p v-else-if="!draft.shineAnimal" :id="shineGoalNoteId" class="automation-note sm:col-span-2">
+              优先补齐没有幼崽、也没有在养动物的品种。同等条件下先选金券花费少的。集齐后仍会在预算内继续培育。
             </p>
             <label v-for="[key, name] in shineLimits" :key="key" class="grid gap-1 text-sm">{{ name }}
               <input v-model.number="draft[key]" type="number" min="0" max="1000000000" step="1" required>
