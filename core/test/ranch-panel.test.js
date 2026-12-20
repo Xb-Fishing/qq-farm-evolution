@@ -2340,3 +2340,72 @@ test('牧场任务入口按解锁和完成状态定位棚或牧草机，切换�
   assert.equal(f.store.view, 'animals');
   assert.equal(f.posts.length, 0);
 });
+
+test('在养和入库分开，次数耗尽、窝舍满与部分装扮均不隐藏窝舍的闪耀兔子', async t => {
+  const f = fixture();
+  t.after(() => { h.render(null, f.root); });
+  await h.flush();
+  const animals = [
+    { id: 3, ranchId: '11', animalId: '60004', slot: 1, name: '闪耀兔子', stage: 1, mutation: { mutation_type: 0 },
+      shineCubId: '67004', shineFromScene: true, infantReadyAtMs: '1797708122590' },
+    { id: 4, ranchId: '11', slot: 2, name: '兔子', canProduce: true },
+  ];
+  const entries = ['闪耀兔子', '闪耀火鸡', '闪耀火鸡'].map((name, i) => ({
+    name, slot: 0, uid: String(91 + i), known: true, score: 300 + i,
+  }));
+  f.store.state = { ...state(), level: 26, animals, serverTime: 1797704534000, facilities: [
+    { active: true, id: '11', moduleType: 6, ranch: { husbandryType: 1, capacity: 2, count: 2, animals, openSlots: 0 } },
+  ], shine: { unlocked: true, animals: [], remaining: { pine: 0, coupons: 0, pineTotal: 3, resetAt: 1797739200000 },
+    display: { used: 0, limit: 3, readOnly: true, effects: [], entries, available: [] } } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /待放养0在养闪耀1窝舍空位0.*闪耀兔子1号窝位幼崽期/);
+  assert.match(text(), /已入库3已放置0装扮不计入在养数量/);
+  assert.equal(button(f.root, '开始生产 × 1'), undefined);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  f.store.state.animals[0].shineConflict = true;
+  await h.flush();
+  assert.match(text(), /在养闪耀—.*窝舍记录不完整/);
+  assert.doesNotMatch(text(), /1号窝位|在养闪耀0/);
+  assert.equal(f.posts.length, 0);
+});
+
+test('展示位缓存只余两秒，按剩余时间读一次；满产不假设礼包到账', async t => {
+  const f = fixture();
+  await h.flush();
+  t.after(() => { h.render(null, f.root); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0, reads = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const start = Date.UTC(2026, 11, 18, 9);
+  const display = full => ({ ...state(), animals: [], serverTime: start + (full ? 41000 : 0), shine: {
+    unlocked: true, animals: [], gifts: '0',
+    nextChange: full ? undefined : { at: start + 38000, remainingMs: 2000 },
+    display: { available: [], effects: [], used: 1, limit: 3, entries: [
+      { name: '闪耀鸭', uid: '', slot: 1, known: true, score: 560,
+        production: { count: full ? 2 : 1, nextAt: full ? null : start + 38000, intervalMs: 14400000 } },
+    ] },
+  } });
+  f.read(async () => { reads++; return { data: { ok: true, data: display(true) } }; });
+  f.store.state = display(false);
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /展示产出×100:00:02/);
+  elapsed = 3999;
+  t.mock.timers.tick(3999);
+  await h.flush();
+  assert.equal(reads, 0);
+  elapsed++;
+  t.mock.timers.tick(1);
+  await h.flush();
+  assert.equal(reads, 1);
+  assert.match(text(), /展示产出×2产出已满/);
+  assert.match(text(), /背包内的闪耀礼包×0/);
+  elapsed += 15000000;
+  t.mock.timers.tick(15000000);
+  await h.flush();
+  assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
+});

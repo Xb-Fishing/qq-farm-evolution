@@ -85,6 +85,7 @@ message AnimalDetail {
     int64 expected_produce_exp = 23;
     repeated ItemEntry expected_produce_sells = 24;
     int64 mature_ready_at_ms = 25;
+    int64 shine_cub_item_id = 27;
     AnimalMutationView mutation = 30;
 }
 message AnimalMutationView {

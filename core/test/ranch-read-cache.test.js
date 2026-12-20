@@ -508,3 +508,33 @@ test('闪耀阶段缓存只对本页、本账号、本店生效，预览不产�
   }
   assert.equal(f.actions.length + f.cancellations.length, 0);
 });
+
+test('展示位先到时，缓存提前失效，满产后恢复成长计时；空窝同样刷新', async t => {
+  let now = 3000;
+  t.mock.method(Date, 'now', () => now);
+  const base = 1797711722590;
+  const load = id => {
+    const full = now >= 41000;
+    const timer = { count: full ? 2 : 1, nextAt: full ? null : base + 38000, intervalMs: 14400000 };
+    return { ok: true, data: { serverTime: base + now - 3000, shine: {
+      unlocked: true, gifts: '0', display: { entries: [{ slot: 1, production: timer }, { slot: 0, production: { nextAt: base + 900 } }] },
+    }, animals: id === 'fixture-a' ? [{ shineCubId: '67004', infantReadyAtMs: String(base + 10800000) }] : [] } };
+  };
+  const f = registerFixture(t, load);
+  const read = (id = 'fixture-a') => f.state(id, { view: 'shine' });
+  const first = await read();
+  assert.deepEqual(first.body.data.shine.nextChange, { at: base + 38000, remainingMs: 38000 });
+  now += 36000;
+  for (const id of ['fixture-a', 'fixture-b'])
+    assert.equal((await read(id)).body.data.shine.nextChange.remainingMs, 2000);
+  now += 2000;
+  const [fresh, other, empty] = await Promise.all([read(), read(), read('fixture-b')]);
+  assert.equal(f.reads.length, 4);
+  for (const response of [fresh, other, empty]) {
+    assert.equal(response.body.data.shine.display.entries[0].production.count, 2);
+    assert.equal(response.body.data.shine.gifts, '0');
+  }
+  assert.equal(fresh.body.data.shine.nextChange.at, base + 10800000);
+  assert.equal(empty.body.data.shine.nextChange, undefined);
+  assert.equal((await read()).body.upstreamCached, true);
+});

@@ -314,16 +314,29 @@ function summarize(raw, level, now, balance) {
 }
 
 // 来源只由放养回执和实扣库存共同确认。服务端的变异类型保持原值。
-function markCub(animal, sources) {
-  if (!Array.isArray(sources) || ![0, 2].includes(animal.mutation?.mutation_type)) return;
-  const source = sources.find(row => row.id === animal.id && row.ranchId === animal.ranchId
+// The current coop identifies the cub even while the mutation type is zero.
+// Missing field: keep the legacy evidence path. A contradictory identity
+// must not be replaced by a previous occupant or counted as a missing breed.
+function sceneCub(detail) {
+  const id = String(detail?.shine_cub_item_id ?? 0);
+  if (id === '0') return;
+  const breed = byCub(id);
+  return breed && breed.animalId === String(detail.animal_id)
+    && [0, 2].includes(detail.mutation?.mutation_type ?? 0) ? breed : null;
+}
+function markCub(animal, sources, detail) {
+  const current = sceneCub(detail);
+  if (current === null) animal.shineConflict = true;
+  if (animal.shineConflict || ![0, 2].includes(animal.mutation?.mutation_type ?? 0)) return;
+  const source = Array.isArray(sources) && sources.find(row => row.id === animal.id && row.ranchId === animal.ranchId
     && row.animalId === animal.animalId && row.slot === animal.slot
     && (!animal.growReadyAtMs || !row.growReadyAtMs || row.growReadyAtMs === animal.growReadyAtMs));
-  const breed = byCub(source?.itemId);
+  const breed = current || byCub(source?.itemId);
   if (breed && breed.animalId === animal.animalId) {
     animal.shineCubId = breed.itemId;
+    if (current) animal.shineFromScene = true;
     animal.name = '闪耀' + breed.name;
-    return source;
+    if (source && source.itemId === breed.itemId) return source;
   }
 }
 function observePlacements(data, snapshot, owner, placement) {
@@ -470,6 +483,7 @@ function stockStage(state, breed) {
 function collection(state) {
   const display = state.shine?.display;
   if (!display || display.readOnly || display.entries.some(row => !row.known)
+    || state.animals.some(row => row.shineConflict)
     || state.facilities.some(f => (f.active && f.moduleType === 6 && !f.ranch)
       || (f.ranch && f.ranch.animals?.length !== f.ranch.count))) return null;
   const rows = breeds.map(breed => {
@@ -542,4 +556,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, openSlots };

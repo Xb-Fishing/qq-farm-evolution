@@ -361,7 +361,8 @@ function normalizeState(raw, nowMs = Date.now()) {
                         infantReadyAtMs: optionalTime(animal.infant_ready_at_ms, '动物阶段时间'), growReadyAtMs: optionalTime(animal.grow_ready_at_ms, '动物阶段时间'),
                         produceReadyAtMs: optionalTime(animal.produce_ready_at_ms, '动物阶段时间'), matureReadyAtMs: optionalTime(animal.mature_ready_at_ms, '动物阶段时间'),
                         mutation: animal.mutation || null };
-                    shine.markCub(dto, raw.shinePlacements);
+                    shine.markCub(dto, raw.shinePlacements, animal);
+                    if (dto.shineConflict && mutationType === 2) dto.name = cfg?.name || `动物${animalId}`;
                     return dto;
                 }),
                 shelves: (ranch.shelves || []).map(shelf => ({ slot: shelf.slot_index, remaining: decimal(shelf.total_remain), canCollect: shelf.can_collect === true,

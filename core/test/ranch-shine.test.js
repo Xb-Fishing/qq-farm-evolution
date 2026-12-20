@@ -90,7 +90,7 @@ function setup() {
         result = { quota: quota(), obtained: [{ id: String(id), count: '1' }] };
       } else if (method === 'PlaceAnimal') {
         f.bag[67002]--;
-        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', slot_index: 1, stage: f.baby ? 1 : 2, grow_ready_at_ms: String(f.clock + 7200000), mutation: { mutation_type: f.type ?? 2 } });
+        f.animals.push({ ranch_inst_id: '11', animal_inst_id: 7, animal_id: '60002', slot_index: 1, stage: f.baby ? 1 : 2, grow_ready_at_ms: String(f.clock + 7200000), ...(f.placedDetail || { mutation: { mutation_type: f.type ?? 2 } }) });
         result = { op_results: [{ kind: 1, target_id: '7', facility_inst_id: '11' }] };
       } else if (method === 'PlaceDecor') {
         f.slot = 1;
@@ -809,4 +809,96 @@ test('图鉴回执必须逐级、逐物品一致，超时或状态滞后不重�
   f.error = undefined;
   for (let i = 0; i < 4; ++i) { f.clock += 300000; await f.api.automate(); }
   assert.equal(f.writes.length, 1);
+});
+
+// Construct field 27 independent of the production schema. The adjacent flag
+// and the mutation submessage alone do not identify an individual shine cub.
+function coopAnimal(n, slot = 1, type = 0, item = 67000 + n, flag = 1) {
+  const { Writer } = require('protobufjs/minimal');
+  const data = Writer.create().uint32(8).int64(11).uint32(16).int32(slot)
+    .uint32(24).int32(70 + slot).uint32(32).int64(60000 + n).uint32(40).int32(1)
+    .uint32(80).int64(now + 4320000);
+  if (flag) data.uint32(208).int32(flag);
+  if (item) data.uint32(216).int64(item);
+  if (type !== null)
+    data.uint32(242).bytes(Writer.create().uint32(8).int32(type).uint32(64).bool(true).finish());
+  const row = codec.decode('AnimalDetail', data.finish());
+  if (row.mutation == null) delete row.mutation;
+  return row;
+}
+
+test('窝舍独立标识四种闪耀幼崽，不依赖面板放养、剩余次数或变异类型', async () => {
+  const f = setup();
+  f.animals = [2, 3, 4, 5].map((n, i) => coopAnimal(n, i + 1, [0, 2, 0, null][i]));
+  f.used = 3;
+  f.paid = 3;
+  for (const view of ['animals', 'shine', 'animals', 'shine']) {
+    f.api = f.make();
+    const state = result(await f.api.getState(view));
+    assert.deepEqual(state.animals.map(x => x.name), ['闪耀鸭', '闪耀鹅', '闪耀兔子', '闪耀火鸡']);
+    assert.deepEqual(state.animals.map(x => x.shineCubId), ['67002', '67003', '67004', '67005']);
+    assert.deepEqual(state.animals.map(x => x.mutation?.mutation_type), [0, 2, 0, undefined]);
+    assert(state.animals.every(x => x.shineFromScene));
+    assert.equal(state.facilities[0].ranch.openSlots, 0);
+    if (view === 'shine') {
+      assert.deepEqual(state.shine.collection.rows.map(x => x.status), ['stored', 'raising', 'raising', 'raising']);
+      assert.equal(state.shine.collection.count, 4);
+    }
+    for (const row of f.animals) { row.stage = Math.min(3, row.stage + 1); row.grow_ready_at_ms = String(f.clock + 12000); }
+  }
+  assert.deepEqual(f.writes, []);
+});
+
+test('已有闪耀鹅和鸭时补齐只选择新物种，空位换上普通鹅、巨大鹅不会继承', async () => {
+  const f = setup();
+  const shine = require('../src/services/ranch-shine');
+  const next = async () => {
+    const state = result(await f.api.getState('shine'));
+    return shine.inspect(policy.normalizePolicy(collectSet), state, 'research');
+  };
+  f.animals = [coopAnimal(3)];
+  assert.equal((await next()).selected.input.animalId, '60004');
+  f.animals.push(coopAnimal(4, 2, 0, 67004, 0), coopAnimal(5, 3, 0, 67005, 0));
+  assert.equal((await next()).reason, 'shine_complete');
+  assert.equal((await next()).reason, 'shine_complete');
+  for (const type of [0, 1, null]) {
+    f.animals[0] = coopAnimal(3, 1, type, 0);
+    const state = result(await f.api.getState('animals'));
+    assert.equal(state.animals[0].shineCubId, undefined);
+    assert.equal(state.animals[0].name, type === 1 ? '巨大鹅' : '鹅');
+    assert.equal((await next()).selected.input.animalId, '60003');
+  }
+  assert.deepEqual(f.writes, []);
+});
+
+test('闪耀幼崽编号和品种或变异冲突时，拒用旧来源并保留预算', async () => {
+  const shine = require('../src/services/ranch-shine');
+  for (const [type, id] of [[0, 67004], [1, 67003], [2, 67002], [0, 67099]]) {
+    const f = setup();
+    f.animals = [coopAnimal(3, 1, type, id)];
+    const state = result(await f.api.getState('shine'));
+    const row = state.animals[0];
+    assert.equal(row.shineConflict, true);
+    assert.equal(row.shineCubId, undefined);
+    assert(!row.name.includes('闪耀'));
+    assert.equal(shine.markCub(row, [{ ...row, itemId: '67003' }]), undefined);
+    assert.equal(state.shine.collection, null);
+    assert.equal(shine.inspect(policy.normalizePolicy(collectSet), state, 'research').reason, 'shine_collection_unavailable');
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('放养比对服务端幼崽编号，编号冲突时不接受空变异或已变异回执', async () => {
+  for (const [type, id, expected] of [[null, '67002', 'confirmed'], [0, '67002', 'confirmed'],
+    [0, '67003', 'unknown'], [2, '67003', 'unknown'], [1, '67002', 'unknown']]) {
+    const f = setup();
+    f.bag[67002] = 1;
+    f.baby = true;
+    f.placedDetail = { shine_cub_item_id: id, ...(type != null && { mutation: { mutation_type: type } }) };
+    const q = result(await f.api.prepare('place', { ranchId: '11', itemId: '67002', count: 1 }));
+    const x = result(await f.api.execute(q.id));
+    assert.equal(x.outcome, expected);
+    assert.equal(result(await f.api.execute(q.id)).replayed, true);
+    assert.equal(f.writes.length, 1);
+  }
 });

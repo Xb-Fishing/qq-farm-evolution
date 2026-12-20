@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const model = require('./ranch-model');
 const market = require('./ranch-market');
+const shine = require('./ranch-shine');
 const social = require('./ranch-social');
 const friends = require('./ranch-friend');
 const cans = require('./ranch-task-cans');
@@ -110,9 +111,12 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
           || !animal || String(animal.animal_id) !== target.animal_id
           || prior?.animals.some(value => String(value.animal_inst_id) === String(row.target_id)))
           unknown('放养回执与新增动物或目标栏舍不匹配，请核对结果');
+        const currentCub = shine.sceneCub(animal);
+        if (currentCub === null || (currentCub && currentCub.itemId !== target.shine_cub_item_id))
+          unknown('窝舍返回的幼崽与放养目标不匹配，请核对库存');
         if (target.shine_cub_item_id && animal.mutation?.mutation_type !== 2) {
           // 幼年期可暂时返回 0。仅接受空位中的新幼崽，下面还会逐笔核对闪耀幼崽实扣。
-          const baby = animal.mutation?.mutation_type === 0 && animal.stage === 1
+          const baby = (animal.mutation?.mutation_type === 0 || currentCub) && animal.stage === 1
             && animal.slot_index > 0 && Number(animal.grow_ready_at_ms) > now
             && String(model.cubAnimal(target.shine_cub_item_id)?.id) === target.animal_id
             && current.animals.length === prior.animals.length + plan.count
