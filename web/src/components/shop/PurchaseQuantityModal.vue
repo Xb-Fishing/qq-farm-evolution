@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
-import { exactDecimal, exactText } from '@/utils/commerce-quantity'
+import { estimateSale, exactDecimal, exactText } from '@/utils/commerce-quantity'
 
 const props = withDefaults(defineProps<{
   show: boolean
   title?: string
   itemName: string
   unitPrice: string | number | null
+  saleLots?: { count: string, price: string | null }[]
   currencyLabel: string
   balance?: string | number | null
   maxQuantity?: string | number
@@ -46,6 +47,8 @@ const valid = computed(() => {
 const total = computed(() => {
   const count = exactDecimal(quantity.value)
   const price = exactDecimal(props.unitPrice)
+  if (props.mode === 'sell' && props.saleLots && count !== null)
+    return estimateSale(props.saleLots, count)
   return count === null || price === null ? '未知' : (BigInt(count) * BigInt(price)).toLocaleString('zh-CN')
 })
 const pieces = computed(() => {
@@ -113,7 +116,7 @@ onUnmounted(() => {
         {{ itemName }}
       </p>
       <p class="text-sm">
-        {{ mode === 'sell' ? '预计单件收入' : '每份单价' }}：{{ isFree ? '免费' : `${exactText(unitPrice)} ${currencyLabel}` }}
+        {{ saleLots ? '每件基础价' : mode === 'sell' ? '预计单件收入' : '每份单价' }}：{{ isFree ? '免费' : `${exactText(unitPrice)} ${currencyLabel}` }}
       </p>
       <p v-if="mode === 'buy'" class="text-sm">
         每份 {{ exactText(itemCount) }} 件 · 本次共 {{ pieces }} 件
@@ -143,7 +146,10 @@ onUnmounted(() => {
       <p v-else-if="!valid && !loading" role="alert" class="text-sm text-red-600 dark:text-red-300">
         请输入不超过当前上限的正整数。
       </p>
-      <p class="break-words text-base font-semibold">
+      <p v-if="saleLots && valid" class="text-sm text-teal-700 dark:text-teal-300">
+        {{ total === null ? '含未识别的变异，收入以成交为准' : '按出售顺序逐堆计算，已计入售价加成' }}
+      </p>
+      <p v-if="total !== null" class="break-words text-base font-semibold">
         {{ mode === 'sell' ? '预计收入' : '总消耗' }}：{{ isFree ? '免费' : `${total} ${currencyLabel}` }}
       </p>
       <p v-if="mode === 'buy' && !isFree" class="text-sm text-gray-600 dark:text-gray-300">

@@ -30,7 +30,7 @@ const QUOTE_TTL_MS = 60000;
 const socketOrigins = new WeakMap();
 const EXPIRED_MESSAGE = '本次确认已到期，请重新核对数量和费用';
 // Scene entry, possible AllCells fallback, view reads, and two restoration attempts.
-const READ_CALLS = { shine: 7, lab: 6, exhibit: 6, animals: 5, overview: 7, tasks: 6, shop: 7, market: 7, mallGift: 7 };
+const READ_CALLS = { album: 6, shine: 7, lab: 6, exhibit: 6, animals: 5, overview: 7, tasks: 6, shop: 7, market: 7, mallGift: 7 };
 const { createMallGiftReview, MALL_GIFT_SLOT } = require('./ranch-mall-gift');
 const { reviewDelay, CLEAN_CHECK_LIMIT, CLEAN_DEFER_MS, QUICK_REVIEWS } = require('./ranch-receipt-policy');
 const STEAL_VISIT_CALLS = 8;
@@ -639,6 +639,10 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       throw error('RANCH_RESPONSE_MISMATCH', '牧场地块信息未完整提供');
     const bag = await loadRanchBag();
     const raw = { cells, bag, embeddedCells };
+    if (view === 'album') {
+      raw.album = require('./ranch-shine').active(model.normalizeState(raw, now()).level)
+        ? await rpc('ranchBook', { type: 102 }) : null;
+    }
     if (['shine', 'lab', 'exhibit'].includes(view)) {
       raw.shineView = true;
       const placements = read().shinePlacements;

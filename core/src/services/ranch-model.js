@@ -390,6 +390,7 @@ function normalizeState(raw, nowMs = Date.now()) {
             const wallet = balance(raw.bag, id, raw.market ? nowMs : undefined);
             return { ...itemDto({ id, count: wallet.total }), ...wallet };
         }),
+        ...(raw.album !== undefined && { album: shine.album(raw.album, metadata.animals, itemDto, fail) }),
         ...(raw.shineView && { shine: shine.summarize(raw, level?.level, nowMs, balance) }),
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),

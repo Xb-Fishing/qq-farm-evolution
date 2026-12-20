@@ -45,6 +45,10 @@ function setup() {
         f.closed = false;
         result = { facility: { instance_id: '20', facility_id: 8001001, module_type: 10, state: 1 } };
       }
+      else if (method === 'GetIllustratedListV2') {
+        (f.bookRequests ||= []).push(input);
+        result = f.book;
+      }
       else if (method === 'GetLabInfo') result = { quotas: [quota()] };
       else if (method === 'GetRanchDecorPanel') {
         if (f.malformedDecor) return { body: Buffer.from([10, 128]) };
@@ -605,6 +609,61 @@ test('同次进场的闪耀展示可独立回读，旧副本不能开出放置�
     assert.equal(shine.collection(snapshot), null);
     assert.equal(shine.inspect(policy.normalizePolicy(collectSet), snapshot, 'research').reason, 'shine_collection_unavailable');
     assert.equal((await f.api.prepare('displayShine', { uid })).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('五色图鉴只在牧场主动查看，历史颜色、当前展示和产出相互独立', async () => {
+  const f = setup();
+  f.book = { type: 102, current_level: 2, total_progress: 7, next_level_progress: 15, has_claimable_reward: true,
+    list: [
+      { fruit_id: 2060002, shine: { collected_colors: 2, colors: [
+        { color: 5, count: 1, tier: 1, score: 42 }, { color: 1, count: 2, tier: 2, score: 3151 },
+      ] } },
+      { fruit_id: 2060003, shine: {} },
+      { fruit_id: 2060004, unlocked: true },
+    ] };
+  const initial = result(await f.api.getState('shine'));
+  assert.equal(initial.album, undefined);
+  assert.equal(f.bookRequests, undefined);
+  assert.equal(initial.shine.display.used, 0);
+  const state = result(await f.api.getState('album'));
+  assert.deepEqual(f.bookRequests, [{ type: 102, rarity: 0 }]);
+  assert.equal(state.shine, undefined);
+  assert.equal(state.album.canClaim, true);
+  assert.equal(state.album.level, 2);
+  assert.equal(state.album.points, 7);
+  assert.equal(state.album.next, 15);
+  const [duck, goose] = state.album.entries;
+  assert.equal(state.album.entries.length, 2);
+  assert.equal(duck.name, '鸭');
+  assert.equal(duck.collected, 2);
+  assert.deepEqual(duck.shades.map(s => s.count), [2, 0, 0, 0, 1]);
+  assert.deepEqual(duck.shades[0], { color: 1, name: '黄金', count: 2, tier: '流光', score: 3151 });
+  assert.equal(goose.collected, 0);
+  assert.equal(goose.shades.length, 5);
+  assert.deepEqual(f.writes, []);
+});
+
+test('图鉴等级不足不请求，错误类型和冲突的颜色明细不能编造成零进度', async () => {
+  const low = setup();
+  low.bag[1102] = 0;
+  assert.equal(result(await low.api.getState('album')).album.unlocked, false);
+  assert.equal(low.bookRequests, undefined);
+  const item = { fruit_id: 2060002, shine: { colors: [{ color: 1, count: 1 }] } };
+  for (const book of [
+    { type: 101 }, { type: 102, total_progress: -1 },
+    { type: 102, list: [item, item] },
+    { type: 102, list: [{ ...item, shine: { colors: [{ color: 1 }, { color: 1 }] } }] },
+    { type: 102, list: [{ ...item, shine: { colors: [{ color: 6 }] } }] },
+    { type: 102, list: [{ ...item, shine: { colors: [{ color: 1, count: -1 }] } }] },
+    { type: 102, list: [{ ...item, shine: { ...item.shine, collected_colors: 4 } }] },
+  ]) {
+    const f = setup();
+    f.book = book;
+    const reply = await f.api.getState('album');
+    assert.equal(reply.ok, false);
+    assert.equal(reply.code, 'RANCH_RESPONSE_MISMATCH');
     assert.deepEqual(f.writes, []);
   }
 });

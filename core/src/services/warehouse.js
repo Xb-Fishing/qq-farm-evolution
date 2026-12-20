@@ -529,7 +529,9 @@ async function getBagDetail() {
       item.afterEventSale = true;
       const materials = originalItems.filter(row => row.id === item.id);
       const free = availableMaterials(materials);
+      const unitPrices = new Map(quote.stacks.map(stack => [stack.uid, stack.unitPrice]));
       for (const row of materials) {
+        row.salePriceDec = unitPrices.get(row.uidDec) ?? null;
         if (!free?.has(row)) row.reservedForCraft = true;
       }
       if (!free?.size) item.sellable = false;
@@ -630,7 +632,7 @@ async function runAutomaticFruitSale(sale, scope) {
       if (!sellable || priceId !== 1005 || !price || BigInt(price) <= 0n) continue;
     } else if (scope === 'golden' || !isFruitItemId(id)) continue;
     const explicitlyOpen = ['locked', 'is_locked'].some(field => Object.hasOwn(item, field) && item[field] === false);
-    fruits.push({ id, uid, count, key, explicitlyOpen, golden, ...(material && { materialPrice: material.price }) });
+    fruits.push({ id, uid, count, key, explicitlyOpen, golden, ...(material && { materialPrice: material.price, mutantTypes: item.mutant_types ?? item.mutantTypes }) });
   }
 
   const observedTargets = Array.isArray(bag?.item_bag?.items)

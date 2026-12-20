@@ -51,6 +51,46 @@ const integer = n => Number.isSafeInteger(n) && n >= 0;
 // the server-side building activation, even when a full quota was returned.
 const active = level => Number.isInteger(level) && level >= 26;
 
+// Type 102 records historical colors per product, even after an animal has
+// left the display. It never establishes current ownership or gift production.
+function album(book, animals, itemDto, fail) {
+  if (book === null) return { unlocked: false };
+  if (book?.type !== 102 || !Array.isArray(book.list)
+    || ![book.total_progress, book.current_level, book.next_level_progress].every(integer))
+    fail('RANCH_RESPONSE_MISMATCH', '当前牧场未返回闪耀图鉴');
+  const byProduct = new Map(animals.map(row => [row.product_item?.id, row]));
+  const seen = new Set();
+  const entries = [];
+  for (const row of book.list) {
+    if (!row?.shine) continue;
+    const id = row.fruit_id;
+    if (!integer(id) || !id || seen.has(id) || !Array.isArray(row.shine.colors))
+      fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴条目无法对应');
+    seen.add(id);
+    const found = new Map();
+    for (const cell of row.shine.colors) {
+      if (!colors[cell?.color] || found.has(cell.color) || ![cell.count, cell.score, cell.tier].every(integer))
+        fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴的颜色或数量异常');
+      found.set(cell.color, cell);
+    }
+    const animal = byProduct.get(id);
+    const breed = breeds.find(species => species.animalId === String(animal?.id));
+    const item = itemDto({ id: String(id), count: '1' });
+    const shades = colors.slice(1).map((name, index) => {
+      const color = index + 1;
+      const cell = found.get(color);
+      return { color, name, count: cell?.count || 0, score: cell?.score || 0, tier: tiers[cell?.tier] || '' };
+    });
+    const collected = shades.filter(shade => shade.count > 0).length;
+    if (row.shine.collected_colors && row.shine.collected_colors !== collected)
+      fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴的颜色数与明细不符');
+    entries.push({ id: String(id), name: animal?.name || item.name, image: cubImage(breed) || item.image || '',
+      shades, collected });
+  }
+  return { unlocked: true, level: book.current_level, points: book.total_progress, next: book.next_level_progress,
+    canClaim: book.has_claimable_reward === true, entries };
+}
+
 function building(raw) {
   const labs = raw?.cells?.facilities?.filter(f => f.module_type === 10 && String(f.facility_id) === '8001001');
   const row = labs?.length === 1 && labs[0];
@@ -502,4 +542,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, openSlots };

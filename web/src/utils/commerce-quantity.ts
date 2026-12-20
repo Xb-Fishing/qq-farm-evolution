@@ -59,6 +59,24 @@ export function allocateSale(stacks: any[], itemId: number, selected: string) {
     throw new Error('可出售库存已变化，请刷新')
   return items
 }
+// Keep the same stack order as allocateSale, including a partial final stack.
+export function estimateSale(lots: { count: string, price: string | null }[], selected: string): string | null {
+  let left = BigInt(selected)
+  let amount = 0n
+  for (const lot of lots) {
+    if (left === 0n)
+      break
+    const price = exactDecimal(lot.price)
+    const count = exactDecimal(lot.count)
+    if (price === null || count === null)
+      return null
+    const take = left < BigInt(count) ? left : BigInt(count)
+    amount += take * BigInt(price)
+    left -= take
+  }
+  return left === 0n ? amount.toLocaleString('zh-CN') : null
+}
+
 export function newOperationId() {
   return globalThis.crypto?.randomUUID?.() || `operation_${Date.now()}_${Math.random().toString(36).slice(2)}`
 }

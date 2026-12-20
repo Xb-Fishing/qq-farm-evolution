@@ -253,7 +253,7 @@ async function guardedBagSale(request) {
         warehouse.invalidatePanelBagCache();
         throw fail('所选果实已锁定、数量不足或堆栈已变化，请刷新背包', 'COMMERCE_STALE');
       }
-      before.set(bagTarget(item), matches[0].count);
+      before.set(bagTarget(item), matches[0]);
     }
     const groups = [];
     for (const item of items) {

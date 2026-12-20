@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import RanchAlbum from '@/components/activity/RanchAlbum.vue'
 import RanchAutomationSettings from '@/components/activity/RanchAutomationSettings.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -877,6 +878,7 @@ defineExpose({ refresh })
           </BaseButton>
         </div>
       </template>
+      <RanchAlbum v-else-if="ranch.view === 'album'" :album="ranch.state.album" :busy="ranch.operating || ranch.preparing || ranch.acknowledging" @back="refresh('shine')" />
       <section v-else-if="ranch.view === 'shine'" class="space-y-5" aria-label="闪耀培育所">
         <header class="rounded-2xl bg-gradient-to-br from-teal-900 via-teal-800 to-emerald-700 p-5 text-white">
           <div class="flex flex-wrap items-center justify-between gap-3">
@@ -911,6 +913,12 @@ defineExpose({ refresh })
           </template>
           <p v-else class="mt-3 text-sm">未读到有效的本轮次数，培育暂停。</p>
         </header>
+        <button v-if="shine?.unlocked" type="button" class="flex min-h-12 w-full items-center gap-2 rounded-xl border border-teal-600/20 bg-teal-500/5 px-4 text-left text-sm font-semibold hover:bg-teal-500/10" :disabled="ranch.operating || ranch.preparing || ranch.acknowledging || ranch.loading" @click="refresh('album')">
+          <span class="i-carbon-book text-lg text-teal-600 dark:text-teal-300" aria-hidden="true" />
+          五色图鉴
+          <span class="ml-auto text-xs font-normal opacity-75">查看收集进度</span>
+          <span class="i-carbon-chevron-right" aria-hidden="true" />
+        </button>
         <div v-if="shine?.unlocked" class="rounded-2xl border border-teal-500/20 bg-teal-500/5 p-4">
           <div class="grid grid-cols-3 divide-x divide-teal-600/15 text-center text-xs">
             <div>待放养<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.cubs }}</strong></div>

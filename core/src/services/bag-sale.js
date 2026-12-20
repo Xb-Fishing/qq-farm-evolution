@@ -36,12 +36,19 @@ function getSaleQualification(itemId) {
   return { sellable, priceId: direct ? Number(direct[1]) : Number(info?.price_id || 0),
     price: decimalOf(direct ? direct[2] : info?.price) };
 }
+function materialUnitPrice(price, mutants) {
+  const { priceFactor } = require('./fruit-batches').describeFruitBatch({}, { mutantTypes: mutants });
+  return priceFactor ? (BigInt(price) * BigInt(priceFactor)).toString() : null;
+}
+
 function bagItemQuote(id, stacks, reviewStamp) {
   const qualification = getSaleQualification(id);
+  const material = qualification.priceId === 1001 && require('../gameConfig/MilkTeaActivity.json').fruitItemIds.includes(Number(id));
   return { id: String(id), ...qualification, ...(reviewStamp && { reviewStamp }), stacks: stacks.filter(row => String(row.id) === String(id)).map(row => ({
     uid: decimalOf(row.uidDec ?? row.uid) || '0', count: decimalOf(row.countDec ?? row.count),
     locked: row.locked === true || row.is_locked === true,
     mutants: (row.mutantTypes || row.mutant_types || []).map(decimalOf).sort(),
+    ...(material && { unitPrice: materialUnitPrice(qualification.price, row.mutantTypes ?? row.mutant_types) }),
   })).sort((a, b) => a.uid.localeCompare(b.uid)) };
 }
 function bagSalePanelState() {
@@ -80,7 +87,10 @@ async function verifyBagSale(result, group, before, owner, readBag) {
   for (const row of group) {
     const { priceId, price } = getSaleQualification(row.id);
     if (!priceId || !price || price === '0') return false;
-    proceeds.set(String(priceId), (proceeds.get(String(priceId)) || 0n) + BigInt(price) * BigInt(row.count));
+    const prior = before.get(bagTarget(row));
+    if (!prior || prior.unitPrice === null) return false;
+    const unit = prior.unitPrice ?? price;
+    proceeds.set(String(priceId), (proceeds.get(String(priceId)) || 0n) + BigInt(unit) * BigInt(row.count));
   }
   for (const credit of result.get_items) {
     const id = decimalOf(credit.id);
@@ -95,7 +105,7 @@ async function verifyBagSale(result, group, before, owner, readBag) {
     return group.every(row => {
       const matches = bag.item_bag.items.filter(item => decimalOf(item.id) === row.id && decimalOf(item.uid ?? 0) === row.uid);
       const left = matches.length ? decimalOf(matches[0].count) : '0';
-      const count = before.get(bagTarget(row));
+      const count = before.get(bagTarget(row))?.count;
       return matches.length <= 1 && !!left && !!count && BigInt(count) - BigInt(left) === BigInt(row.count);
     });
   } catch { return false; }
@@ -158,7 +168,8 @@ async function withAutomaticBagSale(task, readBag) {
     sell(stacks, send, invalidate) {
       if (!owner.valid()) throw fail('账号连接已变化，已停止后续出售', 'COMMERCE_OWNER');
       const group = stacks.map(({ id, uid, count }) => ({ id, uid, count }));
-      const before = new Map(group.map(row => [bagTarget(row), row.count]));
+      const before = new Map(stacks.map(row => [bagTarget(row), { count: row.count,
+        ...(row.materialPrice && { unitPrice: materialUnitPrice(row.materialPrice, row.mutantTypes) }) }]));
       return guardedWrite(owner, group.map(bagTarget), { items: group }, crypto.randomUUID(),
         send, result => verifyBagSale(result, group, before, owner, readBag), invalidate,
         { automaticSale: true, explicitlyOpen: stacks[0].explicitlyOpen });

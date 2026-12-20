@@ -63,7 +63,7 @@ function fixture(t, bag, platform = process.platform) {
       if (state.onSell) await state.onSell();
       if (state.badReply) return { body: Buffer.alloc(0) };
       if (!state.saleRewards) wallet.gold += 10;
-      const soldItems = state.sellReplyUid === undefined
+      const soldItems = state.onlyProceeds ? [] : state.sellReplyUid === undefined
         ? items : items.map(item => ({ ...item, uid: state.sellReplyUid }));
       if (state.extraSaleRow) soldItems.push(state.extraSaleRow);
       return { body: types.SellReply.encode({ sell_items: soldItems, get_items: state.saleRewards || [{ id: 1001, count: 10 }] }).finish() };
@@ -925,4 +925,64 @@ test('有异议的首批回执不重放，也不发送后续的同品种果实',
   await f.warehouse.sellAllFruits();
   assert.deepEqual(f.state.sells, [[stacks[0], stacks[2]]]);
   assert.deepEqual(Object.keys(f.claims()).sort(), ['bag:40525:' + uidA, 'bag:40527:' + uidC]);
+});
+
+test('活动外售价逐堆计算。数量加成只体现在库存，售价加成进入单次和批量估价', async t => {
+  const f = fixture(t, [
+    stock(40526, uidA, '4', { mutant_types: [4, 1] }),
+    stock(40526, uidB, '10', { mutant_types: [14] }),
+    stock(40526, uidC, '3', { mutant_types: [15, 14] }),
+    stock(40526, '123', '99', { mutant_types: [3], locked: true }),
+  ]);
+  f.state.serverTimeMs = materialSaleStart;
+  const { items, originalItems } = await f.warehouse.getBagDetail();
+  assert.equal(items[0].priceDec, '5000');
+  assert.deepEqual(originalItems.map(row => row.salePriceDec), ['15000', '5000', '20000', '10000']);
+  const page = mountBagPanel();
+  try {
+    page.items.value = items;
+    page.originalItems.value = originalItems;
+    const { panel } = page;
+    panel.handleSellClick(panel.filteredItems[0]);
+    assert.equal(panel.saleSelection.stock, '17');
+    assert.deepEqual(panel.saleSelection.lots, [
+      { price: '15000', count: '4' }, { price: '5000', count: '10' }, { price: '20000', count: '3' },
+    ]);
+    panel.toggleBatchMode();
+    panel.selectAllSellable();
+    panel.handleBatchSellClick();
+    assert.match(panel.confirmModal.message, /170,000 金币/);
+    assert.deepEqual(panel.confirmModal.selectedItems, [stock(40526, uidA, '4'), stock(40526, uidB, '10'), stock(40526, uidC, '3')]);
+    assert.equal(page.calls.filter(([type]) => type === 'sell').length, 0);
+  } finally { page.unmount(); }
+});
+
+test('回执省略售出清单时，变异价与库存都须逐堆一致，手动确认不得沿用旧变异', async t => {
+  for (const manual of [false, true]) {
+    const original = stock(40526, uidA, '6', { mutant_types: [14, 15] });
+    const f = fixture(t, [original]);
+    const qty = manual ? '4' : '6';
+    Object.assign(f.state, { serverTimeMs: materialSaleStart, onlyProceeds: true,
+      saleRewards: [{ id: 1001, count: 20000 * Number(qty) }],
+      onSell() { f.state.bag = manual ? [{ ...original, count: '2' }] : []; } });
+    if (manual) {
+      const detail = await f.warehouse.getBagDetail();
+      const req = { operationId: 'manual_material_variation', items: [stock(40526, uidA, qty)],
+        quotes: { 40526: detail.items[0].saleQuoteFingerprint } };
+      f.state.bag = [stock(40526, uidA, '6', { mutant_types: [14] })];
+      await assert.rejects(f.manual.guardedBagSale(req), { code: 'COMMERCE_QUOTE_CHANGED' });
+      assert.equal(f.state.sells.length, 0);
+      f.state.bag = [original];
+      await f.manual.guardedBagSale(req);
+    } else await f.warehouse.sellAllFruits();
+    assert.deepEqual(f.state.sells, [[stock(40526, uidA, qty)]]);
+    assert.deepEqual(f.claims(), {});
+  }
+  for (const [traits, reward, empty] of [[[15], 30000, true], [[15], 120000, false], [[8888], 30000, true], [[3, 3], 30000, true]]) {
+    const f = fixture(t, [stock(40526, uidA, '6', { mutant_types: traits })]);
+    Object.assign(f.state, { serverTimeMs: materialSaleStart, onlyProceeds: true,
+      saleRewards: [{ id: 1001, count: reward }], onSell() { if (empty) f.state.bag = []; } });
+    await f.warehouse.sellAllFruits();
+    assert.equal(Object.keys(f.claims()).length, 1);
+  }
 });
