@@ -2,12 +2,41 @@ const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-act
 const { ranchDay } = require('../services/ranch-model');
 const RANCH_VIEWS = ['shine', 'album', 'animals', 'overview', 'shop', 'market', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
+const PASTURE_VIEWS = new Set(['animals', 'overview', 'shine']);
 // 这些失败发生在发送前的本地闸门（农场收获优先、请求预算、场景占用/恢复中），
 // 没有上游读。面板按 5s 重试时若复用 60s 片段缓存，会一直返回同一条错误，
 // 牧场页表现为"不能用"——因此它们只返回本次结果，不进入负缓存。
 const TRANSIENT_READ_CODES = new Set(['RANCH_FARM_PRIORITY', 'RANCH_BUDGET_BUSY', 'RANCH_BUSY',
   'RANCH_FARM_BUSY', 'RANCH_SCENE_RECOVERING']);
 const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
+
+function raisedShine(animal) {
+  return animal && !animal.shineConflict && (animal.shineCubId || animal.mutation?.mutation_type === 2);
+}
+
+// The game can pause growth before the last grass is consumed. Only a
+// positive machine reading and an occupied pen with its own server deadline
+// justify another read. Never sum shared grass reported by multiple pens.
+function nextFeedChange(data, view) {
+  const now = data?.serverTime;
+  const rows = data?.facilities;
+  if (!Number.isSafeInteger(now) || now <= 0 || !Array.isArray(rows) || !Array.isArray(data.animals)
+    || !data.animals.length || (view === 'shine' && (!data.shine?.unlocked || !data.animals.some(raisedShine)))) return 0;
+  if (!rows.some(row => row?.active === true && row.moduleType === 8
+    && Number.isSafeInteger(row.feed?.count) && row.feed.count > 0)) return 0;
+  let next = Infinity;
+  for (const row of rows) {
+    const room = row?.ranch;
+    if (row?.active !== true || ![6, 7].includes(row.moduleType)
+      || !Number.isSafeInteger(room?.count) || room.count < 1) continue;
+    const grass = room.grass;
+    if (typeof grass?.amount !== 'string' || !/^[1-9]\d*$/.test(grass.amount)) continue;
+    const raw = grass.emptyAtMs;
+    const at = typeof raw === 'string' && /^[1-9]\d{0,15}$/.test(raw) ? Number(raw) : raw;
+    if (Number.isSafeInteger(at) && at > now && at - now <= 7 * 86400000) next = Math.min(next, at);
+  }
+  return Number.isFinite(next) ? next : 0;
+}
 
 // A stage boundary expires only the affected read. It never grants a harvest,
 // starts production or turns a partial message into an eligible animal.
@@ -26,8 +55,7 @@ function nextShineChange(data) {
       next = Math.min(next, at);
   }
   for (const animal of data.animals) {
-    if (animal?.shineConflict || (!animal?.shineCubId && animal?.mutation?.mutation_type !== 2)
-      || animal.canHarvest || animal.canProduce || animal.grassBlocked) continue;
+    if (!raisedShine(animal) || animal.canHarvest || animal.canProduce || animal.grassBlocked) continue;
     for (const deadline of [animal.infantReadyAtMs, animal.growReadyAtMs, animal.deliveringUntilMs,
       animal.produceReadyAtMs, animal.matureReadyAtMs]) {
       const at = Number(deadline);
@@ -35,6 +63,17 @@ function nextShineChange(data) {
     }
   }
   return Number.isFinite(next) ? next : 0;
+}
+
+// Each connection can enter the pasture once. Queue only cache misses,
+// scoped to this account generation. A failed view does not block another.
+async function readPasture(entry, load) {
+  const prior = entry.pastureRead;
+  const start = () => load(true);
+  const current = prior ? prior.then(start, start) : load(false);
+  entry.pastureRead = current;
+  try { return await current; }
+  finally { if (entry.pastureRead === current) delete entry.pastureRead; }
 }
 
 function registerAdminRanchRoutes(context) {
@@ -142,13 +181,13 @@ function registerAdminRanchRoutes(context) {
     if (entry?.scope !== scope || entry.revision !== revision) {
       clearScope(id, entry);
       if (!scope) return unavailable(res);
-      entry = { scope, revision, shineWindows: new Map() };
+      entry = { scope, revision, changeWindows: new Map() };
       readScopes.set(id, entry);
     }
     const key = stateKey(id, scope, view, shop);
-    const window = view === 'shine' && entry.shineWindows.get(shop);
+    const window = entry.changeWindows.get(key);
     if (window && (Date.now() >= window.until || Date.now() < window.receivedAt)) {
-      entry.shineWindows.delete(shop);
+      entry.changeWindows.delete(key);
       activityReader.clear(key);
     }
     const giftDay = ['overview', 'mallGift'].includes(view) ? ranchDay(Date.now()) : null;
@@ -167,8 +206,15 @@ function registerAdminRanchRoutes(context) {
       return false;
     }
     try {
-      const result = await activityReader.read(key, async () => {
-        // The cache dispatches the loader in a later microtask.
+      const pasture = PASTURE_VIEWS.has(view);
+      const load = async (waited = false) => {
+        // Check again after any queue wait, before acquiring the scene.
+        if (waited) {
+          const running = await provider.isAccountRunning(id);
+          const status = provider.getStatus(id);
+          if (!running || !status?.connection?.connected || (status.ranchStateRevision || 0) !== revision)
+            clearScope(id, entry);
+        }
         if (!currentScope()) throw new Error('牧场连接已变化');
         if (!currentGiftDay()) throw new Error('牧场礼包已切换日期');
         if (!stillAuthorized(req, id)) {
@@ -177,7 +223,8 @@ function registerAdminRanchRoutes(context) {
         }
         try { return await provider.getRanchState(id, view, shop); }
         finally { currentScope(); }
-      });
+      };
+      const result = await activityReader.read(key, () => pasture ? readPasture(entry, load) : load());
       if (result.value?.ok === false && TRANSIENT_READ_CODES.has(result.value.code)) activityReader.clear(key);
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (!currentScope()) return unavailable(res);
@@ -188,30 +235,35 @@ function registerAdminRanchRoutes(context) {
       const recoveryRequired = result.value?.ok === true
         ? result.value.data?.sceneRecoveryRequired : result.value?.sceneRecoveryRequired;
       if (recoveryRequired === true) activityReader.clear(key);
-      const data = result.value?.data;
-      if (view === 'shine' && result.value?.ok === true && !recoveryRequired) {
-        const at = nextShineChange(data);
+      const response = { ...result.value, upstreamCached: result.upstreamCached };
+      const data = response.data;
+      // The animals tab uses the overview. Overlay both the daily gift
+      // receipt and the feed clock without changing the cached result.
+      if (giftDay && data?.mallGift && provider.getStatus(id)?.ranchClaimedGiftDay === giftDay)
+        response.data = { ...data, mallGift: { ...data.mallGift, status: 'claimed' } };
+      if (pasture && result.value?.ok === true && !recoveryRequired) {
+        const feedAt = nextFeedChange(data, view);
+        const shineAt = view === 'shine' ? nextShineChange(data) : 0;
+        const at = feedAt && shineAt ? Math.min(feedAt, shineAt) : feedAt || shineAt;
         if (at) {
           // Base the countdown on elapsed server time even on a cached read.
           // Do not mutate a shared snapshot or restart its clock on a cache hit.
-          let timer = entry.shineWindows.get(shop);
+          let timer = entry.changeWindows.get(key);
           if (!timer || timer.serverTime !== data.serverTime || timer.at !== at) {
             const receivedAt = Date.now();
             timer = { serverTime: data.serverTime, at, receivedAt, until: receivedAt + (at - data.serverTime) };
-            entry.shineWindows.set(shop, timer);
+            entry.changeWindows.set(key, timer);
           }
-          const nextChange = { at, remainingMs: Math.max(0, timer.until - Date.now()) };
-          return respond(res, { ...result.value, upstreamCached: result.upstreamCached,
-            data: { ...data, shine: { ...data.shine, nextChange } } });
+          const elapsed = Math.max(0, Date.now() - timer.receivedAt);
+          const clock = deadline => ({ at: deadline, remainingMs: Math.max(0, deadline - timer.serverTime - elapsed) });
+          response.data = { ...response.data };
+          if (feedAt) response.data.feedChange = clock(feedAt);
+          if (view === 'shine') response.data.shine = { ...data.shine, nextChange: clock(at) };
+        } else {
+          entry.changeWindows.delete(key);
         }
-        entry.shineWindows.delete(shop);
       }
-      if (giftDay && data?.mallGift && provider.getStatus(id)?.ranchClaimedGiftDay === giftDay) {
-        // An automatic claim can complete while the 60-second shop listing is cached.
-        return respond(res, { ...result.value, upstreamCached: result.upstreamCached,
-          data: { ...data, mallGift: { ...data.mallGift, status: 'claimed' } } });
-      }
-      return respond(res, { ...result.value, upstreamCached: result.upstreamCached });
+      return respond(res, response);
     } catch (error) {
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (!currentScope()) return unavailable(res);

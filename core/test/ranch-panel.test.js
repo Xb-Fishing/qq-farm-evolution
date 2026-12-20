@@ -2894,3 +2894,106 @@ test('自种只代表需要牧草，不冒充已播种。种子预算为零时�
   assert.match(text(), /今日购种预算已用完/);
   assert.equal(f.posts.length, 0);
 });
+
+function pastureView(empty = false) {
+  const ends = Date.UTC(2026, 10, 2, 21, 4, 3);
+  const animals = [{ id: 1, ranchId: '10', name: '闪耀鹅', slot: 1, shineCubId: '67003', stage: 3,
+    grassBlocked: true, produceCount: 1, maxProduceCount: 2, producing: true }];
+  const clock = empty ? undefined : { at: ends, remainingMs: 3000 };
+  return {
+    ...state(), grass: '0', serverTime: empty ? ends + 2000 : ends - 40000, level: 26, animals, feedChange: clock,
+    facilities: [
+      { id: '10', name: '窝', active: true, moduleType: 6, ranch: { capacity: 1, count: 1, husbandryType: 1, animals, shelves: [], hazards: [] } },
+      { id: '11', name: '牧草机', active: true, moduleType: 8, capacity: 400, feed: { count: empty ? 0 : 15, status: 2, remainingSec: empty ? '0' : '40' } },
+    ],
+    shine: { unlocked: true, animals: [], nextChange: clock, display: { used: 0, limit: 3, effects: [], entries: [], available: [] } },
+  };
+}
+
+test('供草两页按缓存扣过的耗尽时间只读一次，明确自种零预算和实际余量', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const view of ['animals', 'shine']) {
+    const f = fixture({ enabled: true, smartFeed: true, growGrass: true, grassSeedDailyGold: 0 });
+    t.after(() => h.render(null, f.root));
+    await h.flush();
+    const reads = [];
+    f.read(async (_url, config) => {
+      reads.push(config.params.view);
+      return { data: { ok: true, data: pastureView(true) } };
+    });
+    f.store.state = pastureView();
+    f.store.view = view;
+    await h.flush();
+    const text = () => h.textOf(f.root).replace(/\s/g, '');
+    assert.match(text(), /预计.*05:04:03.*耗尽/);
+    assert.match(text(), /只用库存种子.*不购种.*不买成品牧草/);
+    assert.ok(button(f.root, '查看供草设置'));
+    assert.doesNotMatch(text(), /补种中|牧草机已空|购买成功/);
+    t.mock.timers.tick(2999); await h.flush();
+    assert.equal(reads.length, 0);
+    t.mock.timers.tick(3001); await h.flush();
+    assert.deepEqual(reads, [view === 'animals' ? 'overview' : view]);
+    assert.doesNotMatch(text(), /05:04:03/);
+    assert.match(text(), view === 'animals' ? /牧草机0\/400/ : /牧草机余量0份/);
+    t.mock.timers.tick(120000); await h.flush();
+    assert.deepEqual(reads, [view === 'animals' ? 'overview' : view]);
+    assert.equal(f.posts.length, 0);
+    h.render(null, f.root);
+  }
+});
+
+test('供草读数不覆盖确认框、切换中的账号或退出后的页面，取消确认后恢复单次读取', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['quote', 'change', 'switch', 'remove', 'save', 'old']) {
+    const f = fixture();
+    await h.flush();
+    let count = 0;
+    f.read(async () => {
+      count++;
+      return { data: { ok: true, data: mode === 'old' ? pastureView() : pastureView(true) } };
+    });
+    f.store.state = pastureView();
+    await h.flush();
+    if (mode === 'quote') f.store.quote = { id: 'existing', label: '确认中', costItems: [], expectedRewards: [] };
+    if (mode === 'change') f.store.view = 'shop';
+    if (mode === 'switch') f.mount('account-b');
+    if (mode === 'remove') h.render(null, f.root);
+    if (mode === 'save') f.store.savingAutomation = true;
+    await h.flush();
+    count = 0;
+    t.mock.timers.tick(10000); await h.flush();
+    assert.equal(count, mode === 'old' ? 1 : 0, mode);
+    if (mode === 'quote') {
+      assert.equal(f.store.quote.id, 'existing');
+      f.store.quote = null;
+    }
+    if (mode === 'save') f.store.savingAutomation = false;
+    await h.flush(); t.mock.timers.tick(180000); await h.flush();
+    assert.equal(count, ['quote', 'old', 'save'].includes(mode) ? 1 : 0, mode);
+    assert.equal(f.posts.length, 0, mode);
+    h.render(null, f.root);
+  }
+});
+
+test('供草提示以已保存策略为准，实际清零、预算用完和金券补草分开显示', async t => {
+  const f = fixture({ enabled: true, growGrass: true, smartFeed: true, grassSeedDailyGold: 500 });
+  t.after(() => h.render(null, f.root));
+  await h.flush(); f.store.state = pastureView(true);
+  const text = () => h.textOf(h.findAll(f.root, node => node.props['data-feed-status'] != null)[0] || f.root).replace(/\s/g, '');
+  await h.flush();
+  assert.match(text(), /牧草机已空/);
+  assert.match(text(), /每日购种上限500金币/);
+  f.store.automation.usage = { 'forage:1001': '500' }; await h.flush();
+  assert.match(text(), /今日购种预算已用完/);
+  f.store.automation.forageOrderPending = true; await h.flush();
+  assert.match(text(), /正在核对购种记录/);
+  Object.assign(f.store.automation.policy, { growGrass: false, smartFeedThreshold: 20 }); await h.flush();
+  assert.match(text(), /20份.*金券/);
+  assert.doesNotMatch(text(), /正在核对购种记录/);
+  f.store.automation.policy.enabled = false; await h.flush();
+  assert.match(text(), /牧场自动化已暂停/);
+  assert.doesNotMatch(text(), /余量不超过20份时先用背包牧草/);
+  f.store.state.facilities[1].feed.status = 0; await h.flush();
+  assert.doesNotMatch(text(), /牧草机已空/);
+  assert.equal(f.posts.length, 0);
+});

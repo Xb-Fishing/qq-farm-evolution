@@ -593,3 +593,199 @@ test('闪耀次数重置时间无效、过期或超出计时范围时忽略，�
   nextAt = due + 3000;
   assert.equal((await read()).at, due);
 });
+
+function grassSnapshot(now, ends, amount = 12) {
+  const animals = [{ ranchId: '8', shineCubId: '67003', grassBlocked: true, stage: 3 }];
+  const room = { id: '8', moduleType: 6, active: true, ranch: { count: 1, animals, grass: { amount: String(amount), emptyAtMs: ends } } };
+  const machine = { id: '1', moduleType: 8, active: true, capacity: 50, feed: { count: amount, status: 2 } };
+  return { serverTime: now, animals, facilities: [room, machine], shine: {
+    unlocked: true, display: { entries: [{ slot: 1, production: { nextAt: now + 7200000 } }] },
+  } };
+}
+
+test('供草已受限但机器尚有余草，耗尽时两页各合并为一次只读刷新，随后接续展示计时', async t => {
+  const start = Date.UTC(2026, 10, 4, 0);
+  let elapsed = 0;
+  t.mock.method(Date, 'now', () => 10000 + elapsed);
+  const f = registerFixture(t, () => ({ ok: true, data: grassSnapshot(start + elapsed, String(start + 35000), elapsed < 35000 ? 12 : 0) }));
+  const read = async view => (await f.state('fixture-a', { view })).body;
+  const views = ['animals', 'shine'];
+  const first = await Promise.all(views.map(read));
+  for (const item of first)
+    assert.deepEqual(item.data.feedChange, { at: start + 35000, remainingMs: 35000 });
+  assert.deepEqual(first[1].data.shine.nextChange, first[1].data.feedChange);
+  assert.equal(first[0].data.shine.nextChange, undefined);
+  elapsed = 33700;
+  for (const view of views) {
+    const item = await read(view);
+    assert.equal(item.upstreamCached, true);
+    assert.equal(item.data.feedChange.remainingMs, 1300);
+  }
+  assert.equal(first[1].data.feedChange.remainingMs, 35000);
+  elapsed = 35000;
+  const fresh = await Promise.all([...views, ...views].map(read));
+  assert.equal(f.reads.length, 4);
+  for (const item of fresh) {
+    assert.equal(item.data.facilities[1].feed.count, 0);
+    assert.equal(item.data.feedChange, undefined);
+  }
+  assert.equal(fresh[1].data.shine.nextChange.remainingMs, 7200000);
+  assert.equal((await read('animals')).upstreamCached, true);
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});
+
+test('多栏共享草量与展示同一时刻不重复失效，按页面、商店和账号隔离', async t => {
+  let elapsed = 0;
+  t.mock.method(Date, 'now', () => 9000 + elapsed);
+  const f = registerFixture(t, (id, view, shop) => {
+    const early = id === 'fixture-a' && shop === '5';
+    const data = grassSnapshot(30000 + elapsed, 50000);
+    const extra = { id: '9', moduleType: 7, active: true, ranch: { count: 1, grass: { amount: '12', emptyAtMs: early ? '34000' : '42000' } } };
+    data.facilities.push(extra, { ...extra, id: '10' });
+    if (early) data.shine.display.entries[0].production.nextAt = 34000;
+    return { ok: true, data };
+  });
+  const read = async (id, view, shopId) => (await f.state(id, { view, shopId })).body;
+  const first = await read('fixture-a', 'shine', '5');
+  assert.equal(first.data.feedChange.at, 34000);
+  assert.deepEqual(first.data.feedChange, first.data.shine.nextChange);
+  assert.equal((await read('fixture-a', 'shine', '6')).data.shine.nextChange.at, 42000);
+  assert.equal((await read('fixture-b', 'animals', '5')).data.feedChange.at, 42000);
+  assert.equal((await read('fixture-a', 'shop', '5')).data.feedChange, undefined);
+  elapsed = 4000;
+  const [second, duplicate] = await Promise.all([read('fixture-a', 'shine', '5'), read('fixture-a', 'shine', '5')]);
+  assert.equal(second.data.shine.nextChange.at, 50000);
+  assert.equal(duplicate.data.feedChange.at, 50000);
+  assert.equal((await read('fixture-a', 'shine', '6')).upstreamCached, true);
+  assert.equal((await read('fixture-b', 'animals', '5')).upstreamCached, true);
+  assert.equal((await read('fixture-a', 'shop', '5')).upstreamCached, true);
+  assert.equal(f.reads.length, 5);
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});
+
+test('空栏、停机、空机、过期或非法的耗尽时间不触发补读，展示较早时仍优先展示', async t => {
+  let input;
+  const f = registerFixture(t, () => ({ ok: true, data: input }));
+  f.status.revisions = { 'fixture-a': 0 };
+  async function read(change) {
+    input = grassSnapshot(10000, '15000');
+    change(input.facilities[0], input.facilities[1], input);
+    f.status.revisions['fixture-a']++;
+    return (await f.state('fixture-a', { view: 'shine' })).body.data;
+  }
+  for (const mutate of [
+    room => { room.active = false; }, room => { room.ranch.count = 0; }, room => { room.ranch.grass.amount = '0'; },
+    (_, machine) => { machine.active = false; }, (_, machine) => { machine.feed.count = 0; },
+    (_, machine) => { machine.feed.count = '12'; }, (_, machine) => { machine.feed = null; },
+    (_, __, data) => { data.facilities = []; }, (_, __, data) => { data.animals = []; },
+    ...[null, 0, 10000, 9999, 10001 + 7 * 86400000, '2e4', '15000.0', ' 15000', [15000], true]
+      .map(time => room => { room.ranch.grass.emptyAtMs = time; }),
+  ]) {
+    const data = await read(mutate);
+    assert.equal(data.feedChange, undefined);
+    assert.equal(data.shine.nextChange.remainingMs, 7200000);
+  }
+  const first = await read((_, __, data) => { data.shine.display.entries[0].production.nextAt = 12000; });
+  assert.equal(first.shine.nextChange.at, 12000);
+  assert.equal(first.feedChange.at, 15000);
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});
+
+test('动物页实际使用的总览同时保留牧草计时和本日礼包回执，商城本身不增加定时器', async t => {
+  const { ranchDay } = require('../src/services/ranch-model');
+  const start = Date.UTC(2026, 10, 5, 8);
+  let now = start;
+  t.mock.method(Date, 'now', () => now);
+  const f = registerFixture(t, () => ({ ok: true, data: {
+    ...grassSnapshot(now, String(start + 31000), now >= start + 31000 ? 0 : 12),
+    mallGift: { status: 'ready' },
+  } }));
+  const read = async view => (await f.state('fixture-a', { view })).body;
+  const first = await read('overview');
+  assert.equal(first.data.feedChange.remainingMs, 31000);
+  assert.equal(first.data.mallGift.status, 'ready');
+  f.status.claimed = ranchDay(now);
+  now += 30000;
+  const cached = await read('overview');
+  assert.equal(cached.upstreamCached, true);
+  assert.equal(cached.data.feedChange.remainingMs, 1000);
+  assert.equal(cached.data.mallGift.status, 'claimed');
+  assert.equal(first.data.mallGift.status, 'ready');
+  const gift = await read('mallGift');
+  assert.equal(gift.data.feedChange, undefined);
+  assert.equal(gift.data.mallGift.status, 'claimed');
+  now += 1000;
+  const result = await read('overview');
+  assert.equal(result.data.feedChange, undefined);
+  assert.equal(result.data.mallGift.status, 'claimed');
+  assert.equal(result.data.facilities[1].feed.count, 0);
+  assert.equal(f.reads.length, 3);
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});
+
+test('同一账号的总览和闪耀页共用场景，分别排队读取；同页合并且其他账号不等待', async t => {
+  const first = deferred();
+  const started = deferred();
+  let busy = false;
+  const f = registerFixture(t, async (id, view) => {
+    if (id === 'fixture-a' && view === 'overview') {
+      busy = true;
+      started.resolve();
+      await first.promise;
+      busy = false;
+    } else if (id === 'fixture-a' && busy) {
+      return { ok: false, code: 'RANCH_BUSY' };
+    }
+    return { ok: true, data: { view, serverTime: Date.now() } };
+  });
+  const one = f.state('fixture-a', { view: 'overview' });
+  await started.promise;
+  const second = f.state('fixture-a', { view: 'shine' });
+  const joined = f.state('fixture-a', { view: 'shine' });
+  const third = f.state('fixture-a', { view: 'animals' });
+  try {
+    const separate = await f.state('fixture-b', { view: 'shine' });
+    assert.equal(separate.status, 200);
+    assert.equal(f.reads.length, 2);
+  } finally { first.resolve(); }
+  const rows = await Promise.all([one, second, joined, third]);
+  assert.deepEqual(rows.map(row => row.status), [200, 200, 200, 200]);
+  assert.deepEqual(rows.map(row => row.body.data.view), ['overview', 'shine', 'shine', 'animals']);
+  assert.equal(rows[2].body.upstreamCached, true);
+  assert.equal(f.reads.length, 4);
+  assert.equal(f.actions.length + f.cancellations.length, 0);
+});
+
+test('等待另一页结束时账号或权限变化，不再发出旧读取；前一页失败不锁住后续查询', async t => {
+  for (const mode of ['auth', 'connection', 'owner', 'stopped', 'revision', 'failure']) {
+    const first = deferred();
+    const busy = deferred();
+    const f = registerFixture(t, async (id, view) => {
+      if (view === 'shine') { busy.resolve(); return first.promise; }
+      return success;
+    });
+    const firstRead = f.state('fixture-a', { view: 'shine' });
+    await busy.promise;
+    const other = f.state('fixture-a', { view: 'animals' });
+    await new Promise(resolve => setImmediate(resolve));
+    if (mode === 'auth') f.status.authorized = false;
+    if (mode === 'connection') f.status.connected = false;
+    if (mode === 'owner') f.scopes.set('fixture-a', 'other worker');
+    if (mode === 'stopped') f.status.running = false;
+    if (mode === 'revision') f.status.revisions = { 'fixture-a': 3 };
+    if (mode === 'failure') first.reject(new Error('simulated read failure'));
+    else first.resolve(success);
+    const [, settled] = await Promise.all([firstRead, other]);
+    if (mode === 'failure') {
+      assert.equal(settled.status, 200);
+      assert.equal(f.reads.length, 2);
+      continue;
+    }
+    assert.equal(f.reads.length, 1, mode);
+    assert.equal(settled.status, mode === 'auth' ? 403 : 409, mode);
+    Object.assign(f.status, { connected: true, authorized: true, running: true });
+    assert.equal((await f.state('fixture-a', { view: 'animals' })).status, 200);
+    assert.equal(f.reads.length, 2, mode);
+    assert.equal(f.actions.length + f.cancellations.length, 0);
+  }
+});
