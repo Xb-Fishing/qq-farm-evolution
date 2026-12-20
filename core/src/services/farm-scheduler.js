@@ -21,21 +21,52 @@ const {
 const { checkAndBuyFertilizerBoth } = require('./mall');
 
 let fertilizerBuyCheckTimer = null;
+let lastPlan = null;
+let checkRunning = false;
 const sessionFertilizerScheduler = globalThis.process?.env?.FARM_SESSION_BUSINESS === '1'
   ? require('./scheduler').createScheduler('farm-fertilizer') : null;
 
-/** 启动化肥自动购买检测定时器 */
+function clearPurchaseInterval() {
+  sessionFertilizerScheduler?.clear('fertilizer_buy_check');
+  if (fertilizerBuyCheckTimer) clearInterval(fertilizerBuyCheckTimer);
+  fertilizerBuyCheckTimer = null;
+}
+
+async function runPurchaseCheck(changes) {
+  if (checkRunning) return;
+  checkRunning = true;
+  try {
+    await checkFertilizerBuyOnce(changes);
+  } finally {
+    checkRunning = false;
+  }
+}
+
+/** 初次登录只恢复原计划，在线开启时只检查新授权的肥料。 */
 function startFertilizerBuyCheckTimer() {
-  if (sessionFertilizerScheduler) sessionFertilizerScheduler.clear('fertilizer_buy_check');
-  else if (fertilizerBuyCheckTimer) clearInterval(fertilizerBuyCheckTimer);
-
-  if (!isAutomationOn('fertilizer_buy_organic') && !isAutomationOn('fertilizer_buy_normal')) return;
-
+  const previous = lastPlan;
+  const organic = isAutomationOn('fertilizer_buy_organic');
+  const normal = isAutomationOn('fertilizer_buy_normal');
   const intervalMinutes = getFertilizerBuyCheckIntervalMinutes();
   const intervalMs = intervalMinutes * 60 * 1000;
+  const active = sessionFertilizerScheduler
+    ? sessionFertilizerScheduler.has('fertilizer_buy_check')
+    : fertilizerBuyCheckTimer !== null;
+  lastPlan = { organic, normal, intervalMs };
+  if (!organic && !normal) {
+    if (active) clearPurchaseInterval();
+    return;
+  }
 
-  if (sessionFertilizerScheduler) sessionFertilizerScheduler.setIntervalTask('fertilizer_buy_check', intervalMs, checkFertilizerBuyOnce, { preventOverlap: false });
-  else fertilizerBuyCheckTimer = setInterval(() => { checkFertilizerBuyOnce(); }, intervalMs);
+  const buyOrganic = !!previous && !previous.organic && organic;
+  const buyNormal = !!previous && !previous.normal && normal;
+  if (buyOrganic || buyNormal) void runPurchaseCheck({ buyOrganic, buyNormal });
+
+  // 保留未改动的计时，频繁保存其他设置不能无限推迟下一次检查。
+  if (active && previous?.intervalMs === intervalMs) return;
+  if (active) clearPurchaseInterval();
+  if (sessionFertilizerScheduler) sessionFertilizerScheduler.setIntervalTask('fertilizer_buy_check', intervalMs, runPurchaseCheck, { preventOverlap: true });
+  else fertilizerBuyCheckTimer = setInterval(runPurchaseCheck, intervalMs);
 
   log('农场', `化肥自动购买检测定时器已启动，间隔 ${intervalMinutes} 分钟`, {
     module: 'farm',
@@ -47,11 +78,8 @@ function startFertilizerBuyCheckTimer() {
 
 /** 停止化肥自动购买检测定时器 */
 function stopFertilizerBuyCheckTimer() {
-  sessionFertilizerScheduler?.clear('fertilizer_buy_check');
-  if (fertilizerBuyCheckTimer) {
-    clearInterval(fertilizerBuyCheckTimer);
-    fertilizerBuyCheckTimer = null;
-  }
+  lastPlan = null;
+  clearPurchaseInterval();
   log('农场', '化肥自动购买检测定时器已停止', {
     module: 'farm',
     event: '购买化肥计时器',
@@ -60,15 +88,15 @@ function stopFertilizerBuyCheckTimer() {
 }
 
 /** 执行一次化肥购买检测 */
-async function checkFertilizerBuyOnce() {
+async function checkFertilizerBuyOnce(changes) {
   if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
   if (!isAutomationOn('fertilizer_buy_organic') && !isAutomationOn('fertilizer_buy_normal')) return;
 
   try {
     const config = {
       automatic: true,
-      buyOrganic: isAutomationOn('fertilizer_buy_organic'),
-      buyNormal: isAutomationOn('fertilizer_buy_normal'),
+      buyOrganic: changes?.buyOrganic !== false && isAutomationOn('fertilizer_buy_organic'),
+      buyNormal: changes?.buyNormal !== false && isAutomationOn('fertilizer_buy_normal'),
       organicCount: getFertilizerBuyOrganicCount(),
       organicThresholdHours: getFertilizerBuyOrganicThresholdHours(),
       normalCount: getFertilizerBuyNormalCount(),
@@ -90,4 +118,4 @@ module.exports = {
   stopFertilizerBuyCheckTimer
 };
 
-if (sessionFertilizerScheduler) sessionFertilizerScheduler.bindIntervalTask('fertilizer_buy_check', checkFertilizerBuyOnce);
+if (sessionFertilizerScheduler) sessionFertilizerScheduler.bindIntervalTask('fertilizer_buy_check', runPurchaseCheck);

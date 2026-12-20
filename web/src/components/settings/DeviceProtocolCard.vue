@@ -30,10 +30,17 @@ const emit = defineEmits<{
 
 const form = defineModel<DeviceProtocolConfig>('form', { required: true })
 const selectedPreset = defineModel<string | number>('selectedPreset', { required: true })
+
+function handleUserAgent(event: Event) {
+  const input = event.target as HTMLTextAreaElement
+  // 换行由界面折行处理，保存的请求头保持为单行。
+  input.value = input.value.replace(/[\r\n]/g, '')
+  form.value.userAgent = input.value
+}
 </script>
 
 <template>
-  <div class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+  <div class="auto-block">
     <h4 class="mb-3 flex items-center gap-2 text-base text-gray-900 font-bold dark:text-gray-100">
       <div class="i-carbon-mobile" />
       设备协议配置
@@ -44,7 +51,7 @@ const selectedPreset = defineModel<string | number>('selectedPreset', { required
       <p>加载中...</p>
     </div>
 
-    <div v-else class="space-y-3">
+    <fieldset v-else :disabled="saving" class="min-w-0 space-y-3">
       <div class="rounded-lg bg-gray-50 p-3 dark:bg-gray-700/40">
         <BaseSwitch
           v-model="form.enabled"
@@ -62,12 +69,17 @@ const selectedPreset = defineModel<string | number>('selectedPreset', { required
         @update:model-value="emit('applyPreset', $event)"
       />
 
-      <BaseInput
-        v-model="form.userAgent"
-        label="协议头 (User-Agent，可留空)"
-        type="text"
-        placeholder="手机 QQ 预设留空，不发送此请求头"
-      />
+      <label class="grid min-w-0 gap-1.5 text-sm">
+        协议头 (User-Agent，可留空)
+        <textarea
+          :value="form.userAgent"
+          class="protocol-agent"
+          :spellcheck="false"
+          rows="3"
+          placeholder="手机 QQ 预设留空，不发送此请求头"
+          @input="handleUserAgent"
+        />
+      </label>
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         <BaseInput
@@ -127,7 +139,7 @@ const selectedPreset = defineModel<string | number>('selectedPreset', { required
         这组配置按当前用户保存，不区分单个账号。仅在登录兼容性或风控需要时启用即可。
       </p>
 
-      <div class="flex justify-end border-t pt-3 dark:border-gray-700">
+      <div class="auto-savebar">
         <BaseButton
           variant="primary"
           size="sm"
@@ -137,6 +149,25 @@ const selectedPreset = defineModel<string | number>('selectedPreset', { required
           保存设备协议配置
         </BaseButton>
       </div>
-    </div>
+    </fieldset>
   </div>
 </template>
+
+<style scoped>
+.protocol-agent {
+  min-width: 0;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.75rem;
+  resize: vertical;
+  font-size: 1rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--theme-text);
+  background-color: var(--surface-1);
+  border: 1px solid var(--surface-border);
+}
+
+.protocol-agent:focus-visible {
+  outline: 2px solid var(--auto-accent);
+}
+</style>

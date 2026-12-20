@@ -64,12 +64,12 @@ function accountAvatar(acc: any) {
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <h3 class="text-lg text-gray-900 font-bold dark:text-gray-100">
+  <div class="auto-surface auto-stack account-settings">
+    <div class="auto-row account-head">
+      <h3 class="auto-title">
         账号管理
       </h3>
-      <div class="flex flex-wrap gap-2">
+      <div class="account-tools flex flex-wrap gap-2">
         <BaseButton
           variant="outline"
           size="sm"
@@ -127,26 +127,27 @@ function accountAvatar(acc: any) {
       <div
         v-for="acc in accounts"
         :key="acc.id"
-        class="cursor-pointer border rounded-lg bg-white p-3 shadow transition-all duration-200 dark:bg-gray-800 sm:p-4"
-        :class="String(currentAccountId) === String(acc.id)
-          ? 'ring-2'
-          : 'border-transparent'"
-        :style="String(currentAccountId) === String(acc.id)
-          ? { borderColor: 'var(--theme-primary)', backgroundColor: 'rgba(var(--theme-primary-rgb, 59, 130, 246), 0.1)' }
-          : {}"
+        class="auto-block account-item cursor-pointer"
+        :class="{ 'is-current': String(currentAccountId) === String(acc.id) }"
         @click="emit('select', acc)"
       >
         <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-          <div class="min-w-0 flex flex-1 items-center gap-3">
-            <div class="h-10 w-10 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-100 sm:h-12 sm:w-12 dark:bg-gray-700">
-              <img v-if="accountAvatar(acc)" :src="accountAvatar(acc)" class="h-full w-full object-cover">
-              <div v-else class="i-carbon-user text-xl text-gray-400 sm:text-2xl" />
-            </div>
-            <div class="min-w-0 flex-1">
-              <h4 class="truncate text-base font-bold sm:text-lg">
+          <button
+            type="button"
+            class="account-choice min-w-0 flex flex-1 items-center gap-3 rounded-lg"
+            :aria-pressed="String(currentAccountId) === String(acc.id)"
+            :aria-label="`选择账号 ${acc.name || acc.nick || acc.id}`"
+            @click.stop="emit('select', acc)"
+          >
+            <span class="h-10 w-10 flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gray-100 sm:h-12 sm:w-12 dark:bg-gray-700">
+              <img v-if="accountAvatar(acc)" :src="accountAvatar(acc)" alt="" class="h-full w-full object-cover">
+              <span v-else class="i-carbon-user text-xl text-gray-400 sm:text-2xl" />
+            </span>
+            <span class="min-w-0 flex-1 text-left">
+              <span class="block truncate text-base font-bold sm:text-lg">
                 {{ acc.name || acc.nick || acc.id }}
-              </h4>
-              <div class="mt-0.5 flex flex-wrap items-center gap-1.5">
+              </span>
+              <span class="mt-0.5 flex flex-wrap items-center gap-1.5">
                 <span
                   v-if="acc.platform"
                   class="rounded px-1.5 py-0.5 text-[10px] font-medium leading-tight"
@@ -157,18 +158,18 @@ function accountAvatar(acc: any) {
                 <span class="truncate text-xs text-gray-500 sm:text-sm">
                   {{ acc.uin || '未绑定' }}
                 </span>
-              </div>
+              </span>
               <span class="mt-1 flex items-start gap-1.5 break-words text-xs text-gray-600 dark:text-gray-300">
                 <span class="mt-1 h-2 w-2 shrink-0 rounded-full" :class="acc.connected ? 'bg-green-500' : (acc.recovery || acc.needsWxRescan || acc.autoLogin === false ? 'bg-amber-400' : 'bg-gray-300')" aria-hidden="true" />
                 <span>{{ accountConnectionLabel(acc) }}</span>
               </span>
-            </div>
-          </div>
+            </span>
+          </button>
           <div class="flex flex-wrap items-center justify-end gap-2 sm:flex-col sm:items-end">
             <BaseButton
               variant="secondary"
               size="sm"
-              class="whitespace-nowrap border rounded-full shadow-sm transition-all duration-500 ease-in-out active:scale-95"
+              class="min-h-[44px] whitespace-nowrap border rounded-full shadow-sm"
               :class="[canStopAccount(acc) ? 'sm:w-20 border-red-200 bg-red-50 text-red-600 hover:bg-red-100 focus:ring-red-500 active:border-red-300 dark:border-red-800 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/30 dark:focus:ring-red-500 dark:active:border-red-700' : 'sm:w-28 border-green-200 bg-green-50 text-green-600 hover:bg-green-100 focus:ring-green-500 active:border-green-300 dark:border-green-800 dark:bg-green-900/20 dark:text-green-400 dark:hover:bg-green-900/30 dark:focus:ring-green-500 dark:active:border-green-700']"
               @click.stop="emit('toggle', acc)"
             >
@@ -179,7 +180,7 @@ function accountAvatar(acc: any) {
               v-if="acc.autoLogin !== false"
               variant="secondary"
               size="sm"
-              class="border border-amber-200 rounded-full bg-amber-50 text-amber-700 shadow-sm dark:border-amber-800 dark:bg-amber-900/20 hover:bg-amber-100 dark:text-amber-400 focus:ring-amber-500 dark:hover:bg-amber-900/30"
+              class="min-h-[44px] border border-amber-200 rounded-full bg-amber-50 text-amber-700 shadow-sm dark:border-amber-800 dark:bg-amber-900/20 hover:bg-amber-100 dark:text-amber-400 focus:ring-amber-500 dark:hover:bg-amber-900/30"
               title="停止并禁止自动登录，重启 bot 也不会上号"
               @click.stop="emit('holdOffline', acc)"
             >
@@ -188,12 +189,12 @@ function accountAvatar(acc: any) {
           </div>
         </div>
 
-        <div class="mt-3 flex flex-wrap items-center justify-end border-t border-gray-100 pt-3 sm:mt-4 sm:gap-2 dark:border-gray-700 sm:pt-4">
+        <div class="mt-3 flex flex-wrap items-center justify-end border-t border-gray-100 pt-3 dark:border-gray-700" @click.stop>
           <BaseButton
             :id="`harvest-link-button-${acc.id}`"
             variant="ghost"
             size="sm"
-            class="mr-auto min-h-[36px] !px-1.5"
+            class="mr-auto min-h-[44px] !px-1.5"
             :aria-expanded="harvestLinkAccountId === String(acc.id)"
             :aria-controls="`harvest-link-${acc.id}`"
             @click.stop="harvestLinkAccountId = harvestLinkAccountId === String(acc.id) ? '' : String(acc.id)"
@@ -204,34 +205,38 @@ function accountAvatar(acc: any) {
           <BaseButton
             :data-testid="`apply-default-plan-${acc.id}`"
             variant="ghost"
-            class="min-h-[36px] min-w-[36px] !p-2"
+            class="min-h-[44px] min-w-[44px] !p-2"
             :loading="defaultPlanApplyingId === String(acc.id)"
             :disabled="!!defaultPlanApplyingId"
             title="应用默认方案"
+            :aria-label="`应用默认方案 ${acc.name || acc.nick || acc.id}`"
             @click="emit('applyDefaultPlan', acc)"
           >
             <div v-if="defaultPlanApplyingId !== String(acc.id)" class="i-carbon-document-import" />
           </BaseButton>
           <BaseButton
             variant="ghost"
-            class="min-h-[36px] min-w-[36px] !p-2"
+            class="min-h-[44px] min-w-[44px] !p-2"
             title="设置"
+            :aria-label="`设置 ${acc.name || acc.nick || acc.id}`"
             @click="emit('settings', acc)"
           >
             <div class="i-carbon-settings" />
           </BaseButton>
           <BaseButton
             variant="ghost"
-            class="min-h-[36px] min-w-[36px] !p-2"
+            class="min-h-[44px] min-w-[44px] !p-2"
             title="编辑"
+            :aria-label="`编辑 ${acc.name || acc.nick || acc.id}`"
             @click="emit('edit', acc)"
           >
             <div class="i-carbon-edit" />
           </BaseButton>
           <BaseButton
             variant="ghost"
-            class="min-h-[36px] min-w-[36px] text-red-500 !p-2 dark:text-red-400 hover:text-red-600 dark:hover:text-red-300"
+            class="min-h-[44px] min-w-[44px] text-red-500 !p-2 dark:text-red-400 hover:text-red-600 dark:hover:text-red-300"
             title="删除"
+            :aria-label="`删除 ${acc.name || acc.nick || acc.id}`"
             @click="emit('delete', acc)"
           >
             <div class="i-carbon-trash-can" />
@@ -280,3 +285,42 @@ function accountAvatar(acc: any) {
     />
   </div>
 </template>
+
+<style scoped>
+.account-tools > button,
+.account-choice {
+  min-height: 2.75rem;
+}
+
+.account-item.is-current {
+  border-color: var(--auto-accent);
+  box-shadow: inset 0 0 0 1px var(--auto-accent);
+  background-color: var(--auto-tint);
+}
+
+.account-choice:focus-visible {
+  outline: 2px solid var(--auto-accent);
+  outline-offset: 3px;
+}
+
+.account-settings .account-item {
+  min-width: 0;
+}
+
+@media (max-width: 41rem) {
+  .account-head {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+
+  .account-tools {
+    display: contents;
+  }
+
+  .account-tools > button:last-child {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+</style>

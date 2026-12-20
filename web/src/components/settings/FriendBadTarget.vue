@@ -65,21 +65,20 @@ watch([() => props.accountId, selecting, retry], async ([accountId, active], _, 
 </script>
 
 <template>
-  <section aria-label="放虫放草范围" class="min-w-0 border border-blue-100 rounded-xl bg-blue-50/50 p-3 text-sm space-y-3 dark:border-blue-900 dark:bg-blue-950/20">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex items-center gap-2 font-medium">
-        <span class="i-carbon-user-follow text-lg text-blue-600 dark:text-blue-300" aria-hidden="true" />
+  <section aria-label="放虫放草范围" class="auto-block auto-stack text-sm target-filter">
+    <div class="auto-row">
+      <div class="auto-title">
+        <span class="auto-icon"><span class="i-carbon-user-follow" aria-hidden="true" /></span>
         放虫放草范围
       </div>
-      <div class="inline-flex gap-1 rounded-lg bg-white p-1 shadow-sm dark:bg-gray-800">
+      <div class="target-options" role="group" aria-label="好友选择方式">
         <button
           v-for="option in [{ value: false, name: '自动选择' }, { value: true, name: '只对指定好友' }]"
           :key="option.name"
           type="button"
           :disabled="disabled"
           :aria-pressed="selecting === option.value"
-          class="rounded-md px-3 py-2 text-xs font-medium transition-colors"
-          :class="selecting === option.value ? 'bg-blue-600 text-white' : 'text-gray-600 hover:bg-blue-50 dark:text-gray-300 dark:hover:bg-gray-700'"
+          class="rounded-lg px-2 text-sm font-medium"
           @click="target = option.value ? target || 'choose' : ''"
         >
           {{ option.name }}
@@ -142,3 +141,36 @@ watch([() => props.accountId, selecting, retry], async ([accountId, active], _, 
     </p>
   </section>
 </template>
+
+<style scoped>
+.target-options {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  background: var(--surface-1);
+  border: 1px solid var(--surface-border);
+  border-radius: 0.8rem;
+}
+.target-options button {
+  color: var(--auto-muted);
+}
+.target-options button[aria-pressed='true'] {
+  background: var(--auto-tint);
+  color: var(--auto-accent);
+}
+.target-filter button {
+  min-height: 2.75rem;
+}
+.target-filter button:disabled {
+  opacity: 0.65;
+}
+@media (max-width: 32rem) {
+  .target-options {
+    width: 100%;
+  }
+  .target-options button {
+    flex: 1 1 auto;
+    font-size: 0.82rem;
+  }
+}
+</style>

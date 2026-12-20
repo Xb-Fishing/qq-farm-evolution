@@ -34,12 +34,6 @@ export interface WatchlistNotifyState {
   notifyAttempted: boolean
 }
 
-export interface KnownFriendSettings {
-  knownFriendGids: number[]
-  knownFriendGidSyncCooldownSec: number
-  friendsListCacheTtlSec: number
-}
-
 // 已证实在线信号源（与 core/src/services/friend-activity.js 的 ONLINE_SOURCES 对齐），
 // 只有这些源的 friend_activity_evidence 日志能实时点亮好友在线标记。
 // lands_push 已剔除：LandsNotify 推送只有地块变化与 host_gid，可由他人放虫/
@@ -82,8 +76,10 @@ export const useFriendStore = defineStore('friend', () => {
   const interactError = ref('')
 
   const knownFriendGids = ref<number[]>([])
-  const knownFriendGidSyncCooldownSec = ref(600)
-  const friendsListCacheTtlSec = ref(60)
+  let knownFriendRequest = 0
+  const knownFriendListReady = ref(false)
+  const knownFriendError = ref('')
+  const friendListReady = ref(false)
   const knownFriendSettingsLoading = ref(false)
   const knownFriendSettingsSaving = ref(false)
 
@@ -107,8 +103,12 @@ export const useFriendStore = defineStore('friend', () => {
     interactRecords.value = []
     interactError.value = ''
     knownFriendGids.value = []
-    knownFriendGidSyncCooldownSec.value = 600
-    friendsListCacheTtlSec.value = 60
+    knownFriendRequest++
+    knownFriendSettingsLoading.value = false
+    knownFriendSettingsSaving.value = false
+    knownFriendListReady.value = false
+    knownFriendError.value = ''
+    friendListReady.value = false
   }
 
   function isCurrentAccount(accountId: string) {
@@ -207,6 +207,7 @@ export const useFriendStore = defineStore('friend', () => {
     const requestedId = String(accountId)
     // 代次保护：更晚的请求开始后，旧响应不写列表、旧 finally 不清新请求的 loading
     const seq = ++friendsReqSeq
+    friendListReady.value = false
     loading.value = true
     try {
       const res = await api.get('/api/friends', {
@@ -215,8 +216,9 @@ export const useFriendStore = defineStore('friend', () => {
       })
       if (seq !== friendsReqSeq || !isCurrentAccount(requestedId))
         return
-      if (res.data.ok) {
-        friends.value = mergeOnlineEvidence(res.data.data || [])
+      if (res.data.ok && Array.isArray(res.data.data)) {
+        friends.value = mergeOnlineEvidence(res.data.data)
+        friendListReady.value = true
       }
     }
     finally {
@@ -626,106 +628,64 @@ export const useFriendStore = defineStore('friend', () => {
     }
   }
 
-  function applyKnownFriendSettings(data: KnownFriendSettings | null | undefined) {
-    if (!data)
-      return
-    knownFriendGids.value = Array.isArray(data.knownFriendGids) ? data.knownFriendGids : []
-    knownFriendGidSyncCooldownSec.value = Number.isFinite(data.knownFriendGidSyncCooldownSec)
-      ? Math.max(30, Math.min(86400, data.knownFriendGidSyncCooldownSec))
-      : 600
-    friendsListCacheTtlSec.value = Number.isFinite(data.friendsListCacheTtlSec)
-      ? Math.max(10, Math.min(86400, data.friendsListCacheTtlSec))
-      : 60
+  // A write supersedes any pending read. Follow-up reads cannot replace its receipt.
+  async function syncKnownFriends(accountId: string, action: '' | 'remove' | 'batch-add' | 'batch-remove', body?: { gids: number[] } | { gid: number }) {
+    if (!accountId || !isCurrentAccount(accountId) || knownFriendSettingsSaving.value)
+      return null
+    const epoch = accountEpoch
+    const sequence = ++knownFriendRequest
+    const current = () => epoch === accountEpoch && sequence === knownFriendRequest && isCurrentAccount(accountId)
+    knownFriendSettingsLoading.value = !action
+    knownFriendSettingsSaving.value = !!action
+    knownFriendError.value = ''
+    const options = { headers: { 'x-account-id': accountId } }
+    try {
+      const response = action
+        ? await api.post(`/api/friend-known-gids/${action}`, body, options)
+        : await api.get('/api/friend-known-gids', options)
+      if (!current())
+        return null
+      const result = response.data
+      const ids = result?.data?.knownFriendGids
+      if (result?.ok !== true || !Array.isArray(ids))
+        throw new Error('missing friend list')
+      knownFriendGids.value = ids
+      knownFriendListReady.value = true
+      return result
+    }
+    catch {
+      if (current()) {
+        knownFriendListReady.value = false
+        knownFriendError.value = action ? '没有收到完整的同步名单，请刷新后核对。' : '同步名单读取失败，请刷新重试。'
+      }
+      return null
+    }
+    finally {
+      if (current()) {
+        knownFriendSettingsLoading.value = false
+        knownFriendSettingsSaving.value = false
+      }
+    }
   }
 
   async function fetchKnownFriendSettings(accountId: string) {
-    if (!accountId)
-      return
-    const requestedId = String(accountId)
-    knownFriendSettingsLoading.value = true
-    try {
-      const res = await api.get('/api/friend-known-gids', {
-        headers: { 'x-account-id': accountId },
-      })
-      if (!isCurrentAccount(requestedId))
-        return
-      if (res.data.ok) {
-        applyKnownFriendSettings(res.data.data)
-      }
-    }
-    finally {
-      knownFriendSettingsLoading.value = false
-    }
-  }
-
-  async function saveKnownFriendSettings(accountId: string, payload: Partial<KnownFriendSettings>) {
-    if (!accountId)
-      return
-    knownFriendSettingsSaving.value = true
-    try {
-      const res = await api.post('/api/friend-known-gids', payload, {
-        headers: { 'x-account-id': accountId },
-      })
-      if (res.data.ok) {
-        applyKnownFriendSettings(res.data.data)
-      }
-    }
-    finally {
-      knownFriendSettingsSaving.value = false
-    }
+    return !!await syncKnownFriends(accountId, '')
   }
 
   async function removeKnownFriendGid(accountId: string, gid: number) {
-    if (!accountId || !gid)
-      return
-    knownFriendSettingsSaving.value = true
-    try {
-      const res = await api.post('/api/friend-known-gids/remove', { gid }, {
-        headers: { 'x-account-id': accountId },
-      })
-      if (res.data.ok) {
-        applyKnownFriendSettings(res.data.data)
-      }
-    }
-    finally {
-      knownFriendSettingsSaving.value = false
-    }
+    if (!Number.isSafeInteger(gid) || gid <= 0)
+      return false
+    return !!await syncKnownFriends(accountId, 'remove', { gid })
   }
 
   async function batchAddKnownFriendGids(accountId: string, gids: number[]) {
-    if (!accountId || !gids || gids.length === 0)
-      return { ok: false, addedCount: 0 }
-    knownFriendSettingsSaving.value = true
-    try {
-      const res = await api.post('/api/friend-known-gids/batch-add', { gids }, {
-        headers: { 'x-account-id': accountId },
-      })
-      if (res.data.ok) {
-        applyKnownFriendSettings(res.data.data)
-      }
-      return { ok: res.data.ok, addedCount: res.data.addedCount || 0 }
-    }
-    finally {
-      knownFriendSettingsSaving.value = false
-    }
+    const result = gids?.length ? await syncKnownFriends(accountId, 'batch-add', { gids }) : null
+    return { ok: !!result, addedCount: result?.addedCount || 0 }
   }
 
   async function removeUnsyncedKnownFriendGids(accountId: string, gids: number[]) {
-    if (!accountId || !gids || gids.length === 0)
-      return { ok: false, removedCount: 0 }
-    knownFriendSettingsSaving.value = true
-    try {
-      const res = await api.post('/api/friend-known-gids/batch-remove', { gids }, {
-        headers: { 'x-account-id': accountId },
-      })
-      if (res.data.ok) {
-        applyKnownFriendSettings(res.data.data)
-      }
-      return { ok: res.data.ok, removedCount: res.data.removedCount || 0 }
-    }
-    finally {
-      knownFriendSettingsSaving.value = false
-    }
+    const result = gids?.length ? await syncKnownFriends(accountId, 'batch-remove', { gids }) : null
+    return { ok: !!result, removedCount: result?.removedCount || 0 }
   }
 
   return {
@@ -747,8 +707,9 @@ export const useFriendStore = defineStore('friend', () => {
     interactLoading,
     interactError,
     knownFriendGids,
-    knownFriendGidSyncCooldownSec,
-    friendsListCacheTtlSec,
+    knownFriendListReady,
+    knownFriendError,
+    friendListReady,
     knownFriendSettingsLoading,
     knownFriendSettingsSaving,
     clearFriendData,
@@ -769,7 +730,6 @@ export const useFriendStore = defineStore('friend', () => {
     fetchFriendLands,
     operate,
     fetchKnownFriendSettings,
-    saveKnownFriendSettings,
     removeKnownFriendGid,
     batchAddKnownFriendGids,
     removeUnsyncedKnownFriendGids,

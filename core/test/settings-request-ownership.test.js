@@ -95,3 +95,54 @@ test('恢复默认只发范围和原账号，不回传默认提醒中的凭据',
   assert.equal(result.ok, true);
   assert.deepEqual(f.writes, [{ account: 'synthetic-A', body: { accountId: 'synthetic-A', scope: 'inherit' } }]);
 });
+
+test('微信提醒只有完整读取后才可写，保存期间屏蔽重复保存和试发，残缺回执必须重新读取', async () => {
+  const alerts = [];
+  const writes = [];
+  let reply;
+  let resolveWrite;
+  const api = {
+    async get() { return { data: reply }; },
+    post(url, body) {
+      writes.push([url, JSON.parse(JSON.stringify(body))]);
+      return new Promise(resolve => { resolveWrite = data => resolve({ data }); });
+    },
+  };
+  const filename = path.join(WEB, 'src/composables/settings/useWxLoginReminder.ts');
+  const mod = evaluateModule(fs.readFileSync(filename, 'utf8'), name => ({
+    vue, '@/api': { __esModule: true, default: api },
+  })[name], filename);
+  const controls = mod.useWxLoginReminder((message, type) => alerts.push({ message, type }), () => []);
+  const source = { ...controls.reminderConfig.value, enabled: true, advanceMinutes: 35 };
+  for (const data of [{ ok: false }, { ok: true, config: {} }, { ok: true, config: { ...source, enabled: 'false' } }]) {
+    reply = data;
+    await controls.fetchReminderConfig();
+    await controls.handleSaveReminder();
+    await controls.handleTestReminder();
+    assert.equal(controls.configReady.value, false);
+    assert.equal(writes.length, 0);
+  }
+  reply = { ok: true, config: source };
+  await controls.fetchReminderConfig();
+  assert.equal(controls.configReady.value, true);
+  controls.reminderConfig.value.advanceMinutes = 40;
+  const pending = controls.handleSaveReminder();
+  assert.equal(controls.configSaving.value, true);
+  await controls.handleSaveReminder();
+  await controls.handleTestReminder();
+  await controls.fetchReminderConfig();
+  assert.equal(controls.reminderConfig.value.advanceMinutes, 40);
+  assert.deepEqual(writes, [['/api/user/wx-login-reminder/config', { ...source, advanceMinutes: 40 }]]);
+  resolveWrite({ ok: true, config: { enabled: true } });
+  await pending;
+  assert.equal(controls.configReady.value, false);
+  assert.equal(alerts.at(-1).type, 'danger');
+  await controls.handleSaveReminder();
+  assert.equal(writes.length, 1);
+  await controls.fetchReminderConfig();
+  const confirmed = controls.handleSaveReminder();
+  resolveWrite({ ok: true, config: source });
+  await confirmed;
+  assert.equal(alerts.at(-1).type, 'primary');
+  assert.equal(controls.configReady.value, true);
+});

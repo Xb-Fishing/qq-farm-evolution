@@ -300,7 +300,7 @@ export const useSettingStore = defineStore('setting', () => {
     loading.value = false
   }
 
-  async function fetchSettings(accountId: string) {
+  async function fetchSettings(accountId: string, requireComplete = false) {
     if (!accountId)
       return
     const requestedId = String(accountId)
@@ -312,8 +312,13 @@ export const useSettingStore = defineStore('setting', () => {
       })
       if (requestId !== fetchRequestId || !isCurrentAccount(requestedId))
         return
-      if (data && data.ok && data.data) {
+      if (data?.ok === true && data.data && typeof data.data === 'object' && !Array.isArray(data.data)) {
         const d = data.data
+        const strategy = d.plantingStrategy || d.strategy
+        if (requireComplete && (typeof strategy !== 'string' || !strategy
+          || !d.automation || typeof d.automation !== 'object' || Array.isArray(d.automation))) {
+          return false
+        }
         settings.value.plantingStrategy = d.plantingStrategy || d.strategy || 'max_exp'
         settings.value.preferredSeedId = d.preferredSeedId || d.preferredSeed || 0
         settings.value.prioritize2x2Crops = d.prioritize2x2Crops === true
@@ -365,7 +370,9 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.bagSeedSkip = d.bagSeedSkip ?? []
         settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? true
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
+        return true
       }
+      return false
     }
     finally {
       if (requestId === fetchRequestId)
@@ -472,12 +479,16 @@ export const useSettingStore = defineStore('setting', () => {
   async function fetchOfflineDefaults() {
     const requestId = ++fetchRequestId
     const { data } = await api.get('/api/settings', { headers: { 'x-account-id': '' } })
-    if (requestId !== fetchRequestId || !isCurrentAccount('') || !data?.ok)
-      return
-    settings.value.offlineReminder = normalizeOfflineReminder(data.data?.offlineReminder)
+    const reminder = data?.data?.offlineReminder
+    if (requestId !== fetchRequestId || !isCurrentAccount('') || data?.ok !== true
+      || !reminder || typeof reminder !== 'object' || Array.isArray(reminder)) {
+      return false
+    }
+    settings.value.offlineReminder = normalizeOfflineReminder(reminder)
     settings.value.offlineAccountId = ''
     settings.value.offlineAccountReminder = null
     settings.value.offlineLoadedFor = ''
+    return true
   }
 
   async function saveOfflineConfig(config: OfflineConfigSavePayload, test = false) {

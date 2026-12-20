@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import { panelTransport } from '@/composables/useGamePanel'
 
 const props = defineProps<{ accountId: string, receiptAt?: number, harvestAt?: number }>()
@@ -19,15 +20,32 @@ type SeedPack = { currencyId: number, goodsId: number, name: string, max: number
 const supplyCurrency = ref(0)
 const supplyLimit = ref(0)
 const settings = ref({ ...defaults, fruitLimit: '', fruitReserve: '' })
+const savedPolicy = computed(() => {
+  const policy = data.value?.policy
+  return {
+    ...defaults,
+    ...policy,
+    rounds: policy?.rounds ?? defaults.rounds,
+    fruitLimit: String(policy?.fruitLimit ?? ''),
+    fruitReserve: String(policy?.fruitReserve ?? ''),
+  }
+})
+const policyDirty = computed(() => JSON.stringify(settings.value) !== JSON.stringify(savedPolicy.value))
+const selectedSteps = computed(() => {
+  const policy = settings.value
+  return [policy.claim, policy.plant, policy.brew, policy.share].filter(Boolean).length
+})
+function restoreSettings() {
+  settings.value = { ...savedPolicy.value }
+  settingsError.value = ''
+}
 watch(data, (state) => {
   includeShare.value = false
   settingsError.value = ''
   editing.value = false
-  const policy = state?.policy
   supplyCurrency.value = state?.seedSupply?.currencyId || 0
   supplyLimit.value = state?.seedSupply?.limit || 0
-  settings.value = { ...defaults, ...policy, rounds: policy?.rounds ?? defaults.rounds,
-    fruitLimit: String(policy?.fruitLimit ?? ''), fruitReserve: String(policy?.fruitReserve ?? '') }
+  restoreSettings()
 }, { flush: 'sync' })
 let generation = 0
 let alive = true
@@ -663,51 +681,87 @@ defineExpose({ refresh })
         </div>
       </details>
 
-      <details v-if="data?.policy" class="rounded-xl border border-violet-200/70 px-3 dark:border-violet-900">
-        <summary class="flex min-h-12 cursor-pointer items-center justify-between gap-2 text-sm font-semibold">
-          <span class="flex items-center gap-2"><span class="i-carbon-settings-adjust text-lg text-violet-500" />自定义托管与轮次</span>
-          <span class="i-carbon-chevron-down" />
+      <details v-if="data?.policy" class="auto-surface plum-automation">
+        <summary class="auto-row min-h-14 cursor-pointer px-3 py-2">
+          <span class="auto-title min-w-0 flex-1">
+            <span class="auto-icon"><span class="i-carbon-settings-adjust" aria-hidden="true" /></span>
+            自定义托管与轮次
+          </span>
+          <span v-if="policyDirty" class="auto-pending">未保存</span>
+          <span v-else class="auto-caption">{{ selectedSteps ? `已启用 ${selectedSteps}/4` : '已关闭' }}</span>
+          <span class="plum-chevron i-carbon-chevron-down" aria-hidden="true" />
         </summary>
-        <fieldset class="grid min-w-0 gap-3 pb-3 text-sm" :disabled="loading || busy">
+        <fieldset class="auto-stack m-0 min-w-0 border-0 p-3 text-sm" :disabled="loading || busy">
           <legend class="sr-only">本期托管</legend>
-          <div class="grid gap-x-4 sm:grid-cols-2">
-            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.claim" type="checkbox" :disabled="data.dailySeed.closed"> 每日领取黑布林种子</label>
-            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.plant" type="checkbox"> 自动巡田时优先在空地播种黑布林</label>
-            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.brew" type="checkbox"> 按授权数量自动投入黑布林并继续酿造</label>
-            <label class="flex min-h-11 items-center gap-2"><input v-model="settings.share" type="checkbox"> 达到目标或酿造结束后，自动上报分享并出售</label>
+          <div class="auto-columns">
+            <div class="auto-block">
+              <h4 class="auto-title mb-2">
+                <span class="i-carbon-sprout" aria-hidden="true" />
+                领种与播种
+              </h4>
+              <BaseSwitch v-model="settings.claim" label="每日领取黑布林种子" :disabled="data.dailySeed.closed" />
+              <BaseSwitch v-model="settings.plant" label="自动巡田时优先在空地播种黑布林" />
+              <p class="auto-muted mt-2">
+                播种与收获沿用农场开关，四格作物、限种地块和牧草优先。
+              </p>
+            </div>
+            <div class="auto-block">
+              <h4 class="auto-title mb-2">
+                <span class="i-carbon-task-complete" aria-hidden="true" />
+                酿造与出售
+              </h4>
+              <BaseSwitch v-model="settings.brew" label="按授权数量自动投入黑布林并继续酿造" />
+              <BaseSwitch v-model="settings.share" label="达到目标或酿造结束后，自动上报分享并出售" />
+              <p class="auto-muted mt-2">
+                关闭分享出售后保留报价，供手动处理。
+              </p>
+            </div>
           </div>
-          <div class="plum-limits rounded-xl bg-violet-500/5 p-3" @input="settingsError = ''">
-            <label>本期累计投入上限
-              <input v-model="settings.fruitLimit" type="text" inputmode="numeric" autocomplete="off" placeholder="填写数量" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
-            </label>
-            <label>最少留存
-              <input v-model="settings.fruitReserve" type="text" inputmode="numeric" autocomplete="off" placeholder="填写数量" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
-            </label>
-            <label>目标轮次
-              <select v-model.number="settings.rounds" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
-                <option v-for="n in 3" :key="n" :value="n">第 {{ n }} 轮</option>
-              </select>
-            </label>
+          <div class="auto-block space-y-3">
+            <div class="auto-row">
+              <h4 class="auto-title">
+                用量与轮次
+              </h4>
+              <p class="auto-muted tabular-nums">
+                本期自动已用 {{ data.fruitUsage?.used ?? '未知' }} 个<span v-if="data.fruitUsage?.pending !== 0"> · 待核 {{ data.fruitUsage?.pending ?? '未知' }} 个</span>
+              </p>
+            </div>
+            <div class="plum-limits" @input="settingsError = ''">
+              <label>本期累计投入上限
+                <input v-model="settings.fruitLimit" type="text" inputmode="numeric" autocomplete="off" placeholder="填写数量" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+              </label>
+              <label>最少留存
+                <input v-model="settings.fruitReserve" type="text" inputmode="numeric" autocomplete="off" placeholder="填写数量" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+              </label>
+              <label>目标轮次
+                <select v-model.number="settings.rounds" class="border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+                  <option v-for="n in 3" :key="n" :value="n">第 {{ n }} 轮</option>
+                </select>
+              </label>
+            </div>
           </div>
           <p v-if="settingsError" role="alert" class="text-sm text-red-700 dark:text-red-300">{{ settingsError }}</p>
-          <p class="text-xs tabular-nums">本期自动已用 {{ data.fruitUsage?.used ?? '未知' }} 个<span v-if="data.fruitUsage?.pending !== 0"> · 待核 {{ data.fruitUsage?.pending ?? '未知' }} 个</span></p>
           <p v-if="data.policy.brew && (data.policy.fruitLimit == null || data.policy.fruitReserve == null)" class="text-amber-600">
             自动投入已暂停。填写并保存本期上限和最少留存后可恢复，已开始的酿造仍按授权继续。
           </p>
-          <p class="text-xs leading-relaxed opacity-75">播种与收获沿用农场开关，四格作物、限种地块和牧草优先。关闭分享出售后保留报价，供手动处理。</p>
           <p v-if="activePack" class="text-xs leading-relaxed text-violet-700 dark:text-violet-300">
             已授权使用{{ activePack.name }}补种。停止每日领种或空地播种会一并关闭补给。
           </p>
           <p v-else class="text-xs leading-relaxed opacity-75">只有单独授权缺种补给后，巡田才会购买黑布林种子。</p>
-          <div class="flex flex-wrap items-center gap-3">
-            <BaseButton variant="primary" :loading="busy" :disabled="loading || busy" @click="savePolicy">保存托管设置</BaseButton>
+          <div class="auto-savebar">
+            <span v-if="policyDirty" role="status" class="auto-pending">未保存</span>
+            <button v-if="policyDirty" type="button" class="auto-button" @click="restoreSettings">
+              还原
+            </button>
             <BaseButton
               v-if="!data.pending && !data.policy.brew && !data.policy.share && !settings.brew && !settings.share && (data.policy.fruitLimit != null || data.policy.fruitReserve != null)"
               variant="secondary" :disabled="busy || loading" @click="clearLimits"
             >
               清除用量设置
             </BaseButton>
-            <span>{{ data.policy.claim || data.policy.plant || data.policy.brew || data.policy.share ? '已启用' : '已关闭' }}</span>
+            <BaseButton variant="primary" :loading="busy" :disabled="loading || busy" @click="savePolicy">
+              保存托管设置
+            </BaseButton>
           </div>
           <p v-if="data.lastResult && !receipts.length">最近一次成功操作 · {{ data.lastResult.message }}</p>
         </fieldset>
@@ -721,6 +775,35 @@ defineExpose({ refresh })
 </template>
 
 <style scoped>
+.plum-automation {
+  border: 1px solid var(--surface-border);
+  border-radius: 1rem;
+  background: var(--auto-tint);
+}
+.plum-automation summary .auto-title {
+  flex-wrap: nowrap;
+}
+@media (max-width: 22rem) {
+  .plum-automation summary .auto-icon {
+    display: none;
+  }
+}
+.plum-automation[open] .plum-chevron {
+  transform: rotate(180deg);
+}
+.plum-automation summary::-webkit-details-marker {
+  display: none;
+}
+.plum-automation :deep(.control-switch) {
+  justify-content: space-between;
+  width: 100%;
+  min-height: 3rem;
+  padding-block: 0.4rem;
+  flex-direction: row-reverse;
+}
+.plum-automation :deep(.control-switch + .control-switch) {
+  border-top: 1px solid var(--surface-border);
+}
 .plum-heading {
   background: radial-gradient(ellipse at 90% 0%, rgb(246 166 196 / 45%), transparent 52%),
     linear-gradient(120deg, #473169, #713c84 64%, #8a496a);

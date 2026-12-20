@@ -6,12 +6,15 @@ import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 
 defineProps<{
+  ready: boolean
+  loading: boolean
   saving: boolean
   testing: boolean
   needsRescanAccounts: NeedsRescanAccount[]
 }>()
 
 const emit = defineEmits<{
+  retry: []
   save: []
   test: []
 }>()
@@ -26,13 +29,13 @@ function openHelp(accountId: string) {
 </script>
 
 <template>
-  <div class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+  <section class="auto-block">
     <h4 class="mb-1 flex items-center gap-2 text-base text-gray-900 font-bold dark:text-gray-100">
       <div class="i-carbon-notification" />
       微信重扫提醒（Bark）
     </h4>
     <p class="mb-3 text-xs text-gray-500 dark:text-gray-400">
-      凭据被系统确认失效、必须重新扫码时向你的 iPhone 推送一张新的扫码二维码（正常续期、临时网络波动不打扰）；
+      微信需要重扫时向 iPhone 推送二维码。正常续期或临时断网时不打扰。
       另可选按自设周期的「扫码维护参考计划」到点自动推送新二维码，方便你及时重扫。
     </p>
 
@@ -56,11 +59,17 @@ function openHelp(accountId: string) {
       </div>
     </div>
 
-    <div class="space-y-3">
-      <div class="flex items-center justify-between gap-3">
-        <span class="text-sm text-gray-700 font-medium dark:text-gray-300">启用提醒</span>
-        <BaseSwitch v-model="config.enabled" />
-      </div>
+    <p v-if="loading" role="status" class="auto-muted">
+      正在读取重扫提醒设置…
+    </p>
+    <div v-else-if="!ready" class="auto-row auto-note is-cost">
+      <span role="alert">未读取到完整的重扫提醒设置，原配置已保留。</span>
+      <button type="button" class="auto-button" @click="emit('retry')">
+        重新读取
+      </button>
+    </div>
+    <fieldset v-else :disabled="saving || testing" class="min-w-0 space-y-3">
+      <BaseSwitch v-model="config.enabled" label="启用提醒" />
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         <BaseInput
@@ -89,10 +98,7 @@ function openHelp(accountId: string) {
       </p>
 
       <div class="mt-3 border-t pt-3 space-y-3 dark:border-gray-700">
-        <div class="flex items-center justify-between gap-3">
-          <span class="text-sm text-gray-700 font-medium dark:text-gray-300">扫码维护参考计划</span>
-          <BaseSwitch v-model="config.advanceEnabled" />
-        </div>
+        <BaseSwitch v-model="config.advanceEnabled" label="扫码维护参考计划" />
         <p class="text-xs text-gray-500 dark:text-gray-400">
           以你上次成功扫码的时间为基线，按自设周期计算参考维护时间，到期前自动把一张新的二维码推送到你的
           Bark（通知只有二维码图片，无标题和文字）。
@@ -123,9 +129,10 @@ function openHelp(accountId: string) {
           计划进度可在账号的「微信重新扫码」页面查看。
         </p>
       </div>
-    </div>
+    </fieldset>
 
-    <div class="mt-4 flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
+    <div v-if="ready" class="auto-savebar mt-4">
+      <span class="auto-muted save-tip">测试通知使用已保存的配置</span>
       <BaseButton
         variant="secondary"
         size="sm"
@@ -149,5 +156,5 @@ function openHelp(accountId: string) {
     <p class="mt-2 text-xs text-gray-400">
       Apple Watch 的显示取决于 iPhone 通知镜像设置；二维码图片与按钮以 iPhone 实际收到为准。
     </p>
-  </div>
+  </section>
 </template>

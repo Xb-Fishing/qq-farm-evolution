@@ -427,13 +427,18 @@ watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId] as const, (
   })
 }, { immediate: true })
 const automationRoot = ref<HTMLElement | null>(null)
-async function openShineSettings() {
+const automationSettings = ref<InstanceType<typeof RanchAutomationSettings> | null>(null)
+async function openRanchSettings(target: 'shine' | 'feed') {
   const group = automationRoot.value?.querySelector('details')
   if (!group)
     return
   group.open = true
+  if (target === 'shine')
+    automationSettings.value?.showShine()
+  else
+    automationSettings.value?.showFeed()
   await nextTick()
-  const card = group.querySelector<HTMLElement>('[data-shine-settings]')
+  const card = group.querySelector<HTMLElement>(target === 'shine' ? '[data-shine-settings]' : '[data-feed-settings]')
   if (!card || !group.isConnected)
     return
   card.focus({ preventScroll: true })
@@ -538,6 +543,18 @@ const shineStep = computed(() => {
     return { action: 'displayShine', input: { uid: pick.uid }, text: '放置' + pick.name + ' · ' + pick.score + ' 分' }
   return null
 })
+const shineFeed = computed(() => {
+  if (!shineStock.value.raised.some((animal: any) => animal.grassBlocked && !animal.canHarvest && !animal.canProduce))
+    return null
+  const machines = facilities.value.filter((row: any) => row.active && row.moduleType === 8)
+  const complete = machines.length && machines.every((row: any) => Number.isSafeInteger(row.feed?.count) && row.feed.count >= 0)
+  const total = complete ? machines.reduce((sum: number, row: any) => sum + row.feed.count, 0) : null
+  const stock = ranch.state?.grass
+  return {
+    machine: Number.isSafeInteger(total) ? total : null,
+    stock: /^\d+$/.test(String(stock)) ? stock : null,
+  }
+})
 const shineAdvice = computed(() => {
   const { cubs, room, raised, collectFirst } = shineStock.value
   const display = shine.value?.display
@@ -550,7 +567,7 @@ const shineAdvice = computed(() => {
     return '闪耀动物的货架有产物。' + (others > 0 ? '整场收获还会收取其他 ' + others + ' 个目标。' : '收取货架产物后，动物会继续留在窝舍。')
   }
   if (raised.some((row: any) => row.grassBlocked))
-    return '闪耀动物缺草，补充牧草后才能继续成长。'
+    return '部分闪耀动物供草受限，补草后按牧场返回的进度更新。'
   if (cubs && !room && collectFirst)
     return '空位还有货架产物。先收取产物，自动放养会保留已有幼崽。'
   if (cubs)
@@ -658,7 +675,10 @@ function placeMax(cub: any) {
   return cub.locked ? 0 : cap(cub.count, room ? room.capacity - room.count : 0, 50)
 }
 function stage(row: any) {
-  return row.canHarvest ? '可收获' : row.canProduce ? '可生产' : row.grassBlocked ? '缺少牧草' : ['未知', '幼崽期', '成长期', '生产期', '成熟期', '可收获'][row.stage] || '成长中'
+  if (row.canHarvest || row.canProduce)
+    return row.canHarvest ? '可收获' : '可生产'
+  const phase = ['未知', '幼崽期', '成长期', '生产期', '成熟期', '可收获'][row.stage] || '成长中'
+  return row.grassBlocked ? `${phase} · 牧草受限` : phase
 }
 const message = computed(() => {
   const quote = ranch.quote
@@ -702,6 +722,7 @@ defineExpose({ refresh })
     </header>
     <div ref="automationRoot">
       <RanchAutomationSettings
+        ref="automationSettings"
         :key="accountId" :automation="ranch.automation" :state="ranch.optionState" :shops="ranch.optionShops"
         :loading="ranch.loadingOptions" :policy-error="ranch.error" :options-error="ranch.optionError" :saving="ranch.savingAutomation"
         @load="ranch.loadOptions" @retry-policy="ranch.loadAutomation" @save="ranch.saveAutomation"
@@ -969,7 +990,7 @@ defineExpose({ refresh })
             <h3 class="inline-flex items-center gap-2 text-xl font-bold">
               <span class="i-fas-star text-amber-300" /> 动物培育所
             </h3>
-            <button v-if="ranch.automation?.policy?.shineResearch !== undefined" type="button" class="inline-flex min-h-10 items-center gap-1 rounded-full bg-white/15 px-3 py-1 text-sm font-medium hover:bg-white/25 focus-visible:outline" @click="openShineSettings">
+            <button v-if="ranch.automation?.policy?.shineResearch !== undefined" type="button" class="min-h-10 inline-flex items-center gap-1 rounded-full bg-white/15 px-3 py-1 text-sm font-medium hover:bg-white/25 focus-visible:outline" @click="openRanchSettings('shine')">
               {{ ranch.automation.policy.enabled && ranch.automation.policy.shineResearch ? '托管设置' : '配置闪耀托管' }}
               <span class="i-carbon-chevron-right" aria-hidden="true" />
             </button>
@@ -1036,6 +1057,20 @@ defineExpose({ refresh })
             </div>
           </details>
           <p class="mt-3 border-t border-teal-600/15 pt-3 text-sm leading-relaxed">{{ shineAdvice }}</p>
+          <div v-if="shineFeed" class="auto-surface auto-row auto-note is-cost mt-3 text-sm" role="status">
+            <span>
+              <span v-if="shineFeed.machine !== null">牧草机余量 {{ shineFeed.machine }} 份</span>
+              <span v-else>牧草机余量 —</span>
+              · 背包 {{ shineFeed.stock === null ? '—' : `${shineFeed.stock} 份` }}
+            </span>
+            <button
+              v-if="ranch.automation?.policy"
+              type="button" class="auto-button" @click="openRanchSettings('feed')"
+            >
+              查看供草设置
+              <span aria-hidden="true" class="i-carbon-arrow-right" />
+            </button>
+          </div>
           <p v-if="refreshAtBoundary" class="mt-2 inline-flex items-center gap-1.5 text-xs text-teal-800 dark:text-teal-200">
             <span aria-hidden="true" class="i-carbon-time" />
             培育次数、动物状态和展示产出到点自动刷新，确认操作时暂停

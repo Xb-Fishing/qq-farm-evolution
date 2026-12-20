@@ -71,6 +71,7 @@ function resetApiState({ accounts = [], settings = null } = {}) {
     accounts,
     settings,
     bagSeedsResponder: null,
+    shopSeedsResponder: null,
     settingsResponder: null,
     postBodies: [],
   };
@@ -89,8 +90,10 @@ const apiDispatch = {
       const respond = apiState.settingsResponder || (() => ({ ok: true, data: apiState.settings || {} }));
       return { data: await respond(config) };
     }
-    if (url === '/api/seeds')
-      return { data: { ok: true, data: [] } };
+    if (url === '/api/seeds') {
+      const respond = apiState.shopSeedsResponder || (() => ({ ok: true, data: [] }));
+      return { data: await respond(config) };
+    }
     if (url === '/api/user/device-protocol') {
       return {
         data: {
@@ -665,6 +668,19 @@ test('composable：识别语义回归——迁移追加含四格种子、列表�
     assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [11, 22]);
     harness.controls.moveBagSeed(22, -1);
     assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [22, 11]);
+    const origin = new EventTarget();
+    const drag = { currentTarget: origin, preventDefault() {} };
+    harness.controls.startBagSeedDrag(22, drag);
+    harness.controls.dropBagSeed(11, drag);
+    assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [11, 22]);
+    origin.dispatchEvent(new Event('dragend'));
+
+    harness.controls.startBagSeedDrag(22, drag);
+    origin.dispatchEvent(new Event('dragend'));
+    harness.controls.dropBagSeed(11, { ...drag, dataTransfer: { getData: () => '22' } });
+    assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [11, 22]);
+    harness.controls.moveBagSeed(22, 'first');
+    assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [22, 11]);
     harness.controls.resetBagSeedPriority();
     assert.deepEqual(harness.controls.localStrategySettings.value.bagSeedPriority, [11, 22]);
   });
@@ -1035,4 +1051,113 @@ test('真实 Settings 接线：切走后切回同一选择，旧代次成功/失
     render(null, root);
     clock.restore();
   }
+});
+
+async function withSelectedFarm(prepare, run) {
+  globalThis.localStorage.clear();
+  globalThis.localStorage.setItem('settings-active-tab', 'strategy');
+  mountedStrategyControls.length = 0;
+  resetApiState({
+    accounts: [{ id: '1', name: 'A', running: true }, { id: '2', name: 'B', running: true }],
+    settings: bagPrioritySettings,
+  });
+  prepare();
+  const clock = installFakeIntervalClock();
+  piniaLib.setActivePinia(piniaLib.createPinia());
+  const account = useAccountStoreFn();
+  const root = makeNode('root');
+  render(vue.h(SettingsView), root);
+  try {
+    await settle(6);
+    assert.equal(settingsCalls().length, 1);
+    await run(mountedStrategyControls[0], { clock, account, root });
+  }
+  finally {
+    render(null, root);
+    globalThis.localStorage.clear();
+    clock.restore();
+  }
+}
+
+test('新增库存单独提示，不掩盖手动修改，取消手动修改后仍保留新种子', async () => {
+  const stock = [11, 22, 22];
+  await withSelectedFarm(() => {
+    apiState.bagSeedsResponder = () => ({
+      ok: true, data: stock.map(seedId => ({ seedId, name: String(seedId), plantSize: 1, count: 2 })),
+    });
+  }, async (controls, { clock }) => {
+    const form = controls.localStrategySettings.value;
+    assert.deepEqual(form.bagSeedPriority, [11, 22]);
+    assert.equal(controls.autoSeedOrder.value, true);
+    assert.equal(controls.strategyDirty.value, false);
+    form.preferredSeedId = 22;
+    stock.push(33);
+    await clock.advance(15_000);
+    await settle();
+    assert.deepEqual(form.bagSeedPriority, [11, 22, 33]);
+    assert.equal(controls.strategyDirty.value, true);
+    form.preferredSeedId = 0;
+    assert.equal(controls.strategyDirty.value, false);
+    controls.moveBagSeed(33, 'first');
+    assert.equal(controls.strategyDirty.value, true);
+    apiState.bagSeedsResponder = () => ({ ok: false, error: '库存读取失败' });
+    await clock.advance(15_000);
+    await settle();
+    assert.equal(controls.bagSeedsError.value, '库存读取失败');
+    assert.deepEqual(form.bagSeedPriority, [33, 11, 22]);
+    assert.equal(apiState.postBodies.length, 0);
+  });
+});
+
+test('策略读取为空或失败时屏蔽写入入口，重新读取恢复原配置且不会重复发起首取', async () => {
+  await withSelectedFarm(() => {
+    apiState.settingsResponder = () => ({ ok: true, data: {} });
+  }, async (controls, { root }) => {
+    const nodes = node => [node, ...node.children.flatMap(nodes)];
+    const findRetry = () => nodes(root).find(item => item.tag === 'button' && item.text.includes('重新读取'));
+    assert.ok(findRetry());
+    assert.equal(bagSeedsCalls().length, 0);
+    apiState.settingsResponder = () => { throw new Error('connection closed'); };
+    await findRetry().props.onClick();
+    await settle();
+    assert.ok(findRetry());
+    apiState.settingsResponder = null;
+    await findRetry().props.onClick();
+    await settle();
+    assert.equal(findRetry(), undefined);
+    assert.equal(settingsCalls().length, 3);
+    assert.equal(bagSeedsCalls().length, 1);
+    assert.equal(apiState.postBodies.length, 0);
+    assert.deepEqual(controls.localStrategySettings.value.bagSeedPriority, [11]);
+    assert.equal(controls.strategyDirty.value, false);
+  });
+});
+
+test('同一账号切回后，之前的商店和策略回包不得替换新草稿或选项', async () => {
+  const previousShop = deferred();
+  const previousRead = deferred();
+  await withSelectedFarm(() => {
+    apiState.shopSeedsResponder = () => previousShop.promise;
+  }, async (controls, { account }) => {
+    apiState.shopSeedsResponder = () => ({ ok: true, data: [{ seedId: 44, name: 'S44' }] });
+    apiState.settingsResponder = () => previousRead.promise;
+    account.selectAccount('2');
+    await settle();
+    account.selectAccount('1');
+    await settle();
+    apiState.settingsResponder = null;
+    account.selectAccount('2');
+    await settle();
+    account.selectAccount('1');
+    await settle();
+    controls.localStrategySettings.value.preferredSeedId = 44;
+    previousRead.resolve({ ok: true, data: { ...bagPrioritySettings, preferredSeedId: 99 } });
+    previousShop.resolve({ ok: true, data: [{ seedId: 99, name: 'S99' }] });
+    await settle();
+    const farm = loadWebModule(path.join(WEB_SRC, 'stores/farm.ts')).useFarmStore();
+    assert.deepEqual(farm.seeds.map(seed => seed.seedId), [44]);
+    assert.equal(controls.localStrategySettings.value.preferredSeedId, 44);
+    assert.equal(controls.strategyDirty.value, true);
+    assert.equal(apiState.postBodies.length, 0);
+  });
 });

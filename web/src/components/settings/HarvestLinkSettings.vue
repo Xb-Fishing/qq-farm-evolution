@@ -109,7 +109,7 @@ onUnmounted(() => controller.abort())
 </script>
 
 <template>
-  <section class="mt-3 cursor-default border-t border-gray-200 pt-3 text-sm dark:border-gray-700" aria-label="收获关联">
+  <section class="auto-surface auto-stack auto-block mt-3 cursor-default" aria-label="收获关联">
     <p v-if="loading" role="status" class="text-gray-500 dark:text-gray-400">
       正在读取收获关联…
     </p>
@@ -138,7 +138,7 @@ onUnmounted(() => controller.abort())
           </li>
         </ul>
       </div>
-      <div class="mt-2 text-gray-600 space-y-1.5 dark:text-gray-400">
+      <div class="auto-muted space-y-2">
         <p>
           账号默认未关联。关联后，请开启大号的好友巡查和偷菜。大号离线或尚未偷到这批作物时，小号会继续等待自动收获。解除关联后恢复原有收获规则。
         </p>
@@ -147,7 +147,7 @@ onUnmounted(() => controller.abort())
         </p>
       </div>
 
-      <form v-if="!link.altAccountIds.length" class="mt-3 space-y-2" @submit.prevent="saveLink(chosenMain)">
+      <form v-if="!link.altAccountIds.length" class="space-y-2" @submit.prevent="saveLink(chosenMain)">
         <p v-if="!link.mainAccountId && selectableMainIds.length" class="text-xs text-gray-600 dark:text-gray-400">
           选择大号并保存后，当前账号会成为小号。一个大号可关联多个小号。
         </p>
@@ -169,7 +169,7 @@ onUnmounted(() => controller.abort())
         <p class="text-xs text-gray-600 dark:text-gray-400">
           {{ selectableMainIds.length ? '可选择相同平台、归同一面板用户所有的账号。大号需能访问小号的好友农场。' : '暂无符合条件的大号。可关联的大号须与小号平台相同，并归同一面板用户所有。' }}
         </p>
-        <div class="flex flex-wrap gap-2">
+        <div class="link-actions flex flex-wrap gap-2">
           <BaseButton v-if="selectableMainIds.length" type="submit" variant="primary" size="sm" :disabled="!canSave">
             保存关联
           </BaseButton>
@@ -184,3 +184,10 @@ onUnmounted(() => controller.abort())
     </template>
   </section>
 </template>
+
+<style scoped>
+.link-actions > :deep(button) {
+  min-height: 2.75rem;
+  flex-grow: 1;
+}
+</style>

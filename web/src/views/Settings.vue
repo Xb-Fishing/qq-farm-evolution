@@ -31,6 +31,7 @@ function getInitialSettingsTab(): SettingsTabKey {
 }
 
 const activeTab = ref<SettingsTabKey>(getInitialSettingsTab())
+const planDirty = ref(false)
 const settingsTabsNav = ref<HTMLElement | null>(null)
 
 async function scrollActiveTabIntoView() {
@@ -46,7 +47,7 @@ watch(activeTab, (newTab) => {
 
 const tabs = [
   { key: 'account', label: '账号管理', icon: 'i-carbon-user-settings' },
-  { key: 'strategy', label: '策略设置', icon: 'i-fas-cogs' },
+  { key: 'strategy', label: '策略设置', icon: 'i-carbon-branch' },
   { key: 'automation', label: '自动控制', icon: 'i-carbon-toggle-on' },
   { key: 'default-plan', label: '默认方案', icon: 'i-carbon-settings-adjust' },
   { key: 'user', label: '用户管理', icon: 'i-carbon-user' },
@@ -76,6 +77,7 @@ const {
   offlineSaving,
   offlineTesting,
   deviceProtocolLoading,
+  deviceProtocolReady,
   deviceProtocolSaving,
   passwordForm,
   deviceProtocolPresetOptions,
@@ -129,6 +131,8 @@ const {
 } = useAccountSettings(showAlert)
 
 const {
+  configLoading: wxReminderLoading,
+  configReady: wxReminderReady,
   configSaving: wxReminderSaving,
   testing: wxReminderTesting,
   reminderConfig: wxReminderConfig,
@@ -149,6 +153,8 @@ const currentAccountRunning = computed(() => {
 const {
   localAutomationSettings,
   localAutoCodeRefresh,
+  automationDirty,
+  purchaseChanges,
   automationSaving,
   autoCodeRefreshing,
   fertilizerLandTypeOptions,
@@ -163,6 +169,8 @@ const {
 
 const {
   settingsLoading,
+  strategyDirty,
+  autoSeedOrder,
   strategySaving,
   localStrategySettings,
   plantingStrategyOptions,
@@ -191,6 +199,26 @@ const {
   showAlert,
 })
 
+const readState = ref<'idle' | 'loading' | 'ready' | 'failed'>('idle')
+let readEpoch = 0
+
+async function readSelectedSettings() {
+  const epoch = ++readEpoch
+  const accountId = String(currentAccountId.value ?? '')
+  readState.value = 'loading'
+  const loaded = await (accountId ? loadStrategyData() : settingStore.fetchOfflineDefaults()).catch(() => false)
+  if (epoch !== readEpoch || accountId !== String(currentAccountId.value ?? ''))
+    return
+  if (!loaded) {
+    readState.value = 'failed'
+    return
+  }
+  if (accountId)
+    syncLocalAutomationSettings()
+  syncLocalOfflineSettings()
+  readState.value = 'ready'
+}
+
 async function applyDefaultPlan(account: any) {
   if (!account?.id || defaultPlanApplyingId.value)
     return
@@ -205,8 +233,7 @@ async function applyDefaultPlan(account: any) {
     if (String(currentAccountId.value || '') === accountId) {
       settingStore.clearSettingsState()
       resetStrategyState()
-      await loadStrategyData()
-      syncLocalAutomationSettings()
+      await readSelectedSettings()
     }
     showAlert(`已将默认方案应用到 ${account.name || account.id}`)
   }
@@ -225,58 +252,50 @@ watch(
   async () => {
     settingStore.clearSettingsState()
     resetStrategyState()
-    if (currentAccountId.value) {
-      await loadStrategyData()
-      syncLocalAutomationSettings()
-      syncLocalOfflineSettings()
-    }
+    await readSelectedSettings()
   },
 )
 
+watch(() => accounts.value.map(account => [account.id, account.name, account.platform, account.needsWxRescan]), syncNeedsRescanAccounts)
+
 onMounted(async () => {
+  // The user-level panels load independently of farm data and each other.
+  void fetchDeviceProtocol()
+  void fetchReminderConfig()
   await fetchAccounts()
-  await fetchDeviceProtocol()
-  await fetchReminderConfig()
   syncNeedsRescanAccounts()
   selectFirstAccountIfNeeded()
-  if (currentAccountId.value) {
-    await loadStrategyData()
-    syncLocalAutomationSettings()
-    syncLocalOfflineSettings()
-  }
+  await nextTick()
+  if (readState.value === 'idle')
+    await readSelectedSettings()
   await scrollActiveTabIntoView()
 })
 </script>
 
 <template>
   <div class="settings-page">
-    <div class="mb-4">
-      <h1 class="text-2xl text-gray-900 font-bold dark:text-gray-100">
-        设置
-      </h1>
-    </div>
+    <h1 class="sr-only">
+      设置
+    </h1>
+    <div class="settings-shell">
+      <nav ref="settingsTabsNav" class="settings-topics" aria-label="设置分类">
+        <button
+          v-for="tab in tabs"
+          :key="tab.key"
+          type="button"
+          :data-settings-tab="tab.key"
+          :aria-current="activeTab === tab.key ? 'page' : undefined"
+          @click="activeTab = tab.key"
+        >
+          <span :class="tab.icon" aria-hidden="true" />
+          {{ tab.label }}
+          <span v-if="(tab.key === 'automation' && automationDirty) || (tab.key === 'strategy' && strategyDirty) || (tab.key === 'default-plan' && planDirty)" class="draft-mark">
+            <span class="sr-only">有未保存的修改</span>
+          </span>
+        </button>
+      </nav>
 
-    <div class="border border-gray-200 rounded-lg bg-white shadow dark:border-gray-700 dark:bg-gray-800">
-      <div class="border-b border-gray-200 dark:border-gray-700">
-        <nav ref="settingsTabsNav" class="flex gap-1 overflow-x-auto p-2">
-          <button
-            v-for="tab in tabs"
-            :key="tab.key"
-            :data-settings-tab="tab.key"
-            class="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-4 py-2 text-sm font-medium transition-all"
-            :class="activeTab === tab.key
-              ? 'text-white shadow-sm'
-              : 'text-gray-600 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-700'"
-            :style="activeTab === tab.key ? { backgroundColor: 'var(--theme-primary)' } : {}"
-            @click="activeTab = tab.key"
-          >
-            <div :class="tab.icon" />
-            {{ tab.label }}
-          </button>
-        </nav>
-      </div>
-
-      <div class="p-4">
+      <div class="settings-content">
         <!-- 账号管理 -->
         <AccountSettingsTab
           v-if="activeTab === 'account'"
@@ -312,12 +331,29 @@ onMounted(async () => {
           @confirm-clear-stopped="confirmClearStopped"
         />
 
+        <div
+          v-else-if="currentAccountId && (activeTab === 'strategy' || activeTab === 'automation') && readState !== 'ready'"
+          class="auto-surface"
+        >
+          <div class="auto-block auto-row">
+            <template v-if="readState === 'failed'">
+              <span role="alert">未能读取当前账号的设置。原设置已保留。</span>
+              <button type="button" class="auto-button" @click="readSelectedSettings">
+                重新读取
+              </button>
+            </template>
+            <span v-else role="status" class="auto-muted">正在读取当前账号的设置…</span>
+          </div>
+        </div>
+
         <StrategySettingsTab
           v-else-if="activeTab === 'strategy'"
           v-model:settings="localStrategySettings"
           :current-account-name="currentAccountName"
           :current-account-id="currentAccountId"
-          :loading="settingsLoading"
+          :loading="settingsLoading && !strategySaving"
+          :dirty="strategyDirty"
+          :auto-seed-order="autoSeedOrder"
           :saving="strategySaving"
           :planting-strategy-options="plantingStrategyOptions"
           :preferred-seed-options="preferredSeedOptions"
@@ -342,11 +378,14 @@ onMounted(async () => {
         <!-- 自动控制 -->
         <AutomationSettingsTab
           v-else-if="activeTab === 'automation'"
+          :initial-section="route.query.section === 'supply' ? 'supply' : 'farm'"
           v-model:settings="localAutomationSettings"
           v-model:auto-code-refresh="localAutoCodeRefresh"
           :current-account-name="currentAccountName"
           :current-account-id="currentAccountId"
-          :loading="settingsLoading"
+          :loading="settingsLoading && !automationSaving"
+          :dirty="automationDirty"
+          :purchase-changes="purchaseChanges"
           :saving="automationSaving"
           :auto-code-refreshing="autoCodeRefreshing"
           :fertilizer-land-type-options="fertilizerLandTypeOptions"
@@ -356,7 +395,9 @@ onMounted(async () => {
         />
 
         <DefaultPlanSettingsTab
-          v-else-if="activeTab === 'default-plan'"
+          v-if="activeTab === 'default-plan' || planDirty"
+          v-show="activeTab === 'default-plan'"
+          @draft="planDirty = $event"
           :current-account-id="currentAccountId"
           :current-account-name="currentAccountName"
           :planting-strategy-options="plantingStrategyOptions"
@@ -371,12 +412,18 @@ onMounted(async () => {
         />
 
         <UserSettingsTab
-          v-else-if="activeTab === 'user'"
+          v-if="activeTab === 'user'"
           v-model:device-protocol-form="deviceProtocolForm"
           v-model:selected-device-preset="selectedDevicePreset"
           v-model:password-form="passwordForm"
           v-model:offline-config="localOffline"
           v-model:wx-reminder-config="wxReminderConfig"
+          :device-protocol-ready="deviceProtocolReady"
+          :wx-reminder-loading="wxReminderLoading"
+          :wx-reminder-ready="wxReminderReady"
+          :offline-read-failed="readState === 'failed'"
+          @retry-wx-reminder="fetchReminderConfig"
+          @retry-device-protocol="fetchDeviceProtocol"
           :device-protocol-loading="deviceProtocolLoading"
           :device-protocol-saving="deviceProtocolSaving"
           :device-protocol-preset-options="deviceProtocolPresetOptions"
@@ -384,6 +431,7 @@ onMounted(async () => {
           :channel-options="channelOptions"
           :current-channel-doc-url="currentChannelDocUrl"
           :offline-saving="offlineSaving"
+          @retry-offline="readSelectedSettings"
           :offline-testing="offlineTesting"
           :wx-reminder-saving="wxReminderSaving"
           :wx-reminder-testing="wxReminderTesting"
@@ -416,3 +464,93 @@ onMounted(async () => {
     />
   </div>
 </template>
+
+<style scoped>
+.settings-shell {
+  min-width: 0;
+  border-radius: 1.2rem;
+  background: var(--surface-1);
+  border: 1px solid var(--surface-border);
+  box-shadow: var(--surface-shadow-soft);
+}
+
+.settings-content {
+  padding: clamp(1rem, 2vw, 1.5rem);
+}
+
+.settings-topics {
+  display: flex;
+  gap: 1rem;
+  border-bottom: 1px solid var(--surface-border);
+  padding-inline: 1.5rem;
+}
+
+.settings-topics > button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 3.6rem;
+  padding: 0.625rem;
+  color: color-mix(in srgb, var(--theme-text) 72%, var(--surface-1));
+  font-size: 0.9rem;
+  font-weight: 500;
+  position: relative;
+  touch-action: manipulation;
+}
+
+.settings-topics > button:hover,
+.settings-topics > button[aria-current] {
+  color: var(--theme-primary);
+}
+
+.settings-topics > button[aria-current] {
+  font-weight: 650;
+}
+
+.settings-topics > button[aria-current]::after {
+  content: '';
+  position: absolute;
+  bottom: -1px;
+  inset-inline: 0.5rem;
+  height: 3px;
+  border-radius: 1rem 1rem 0 0;
+  background: currentColor;
+}
+
+.settings-topics > button > span {
+  font-size: 1.2rem;
+}
+
+.settings-topics .draft-mark {
+  position: absolute;
+  right: 0.1rem;
+  top: 0.625rem;
+  height: 0.45rem;
+  width: 0.45rem;
+  border-radius: 50%;
+  background: #d97706;
+}
+
+@media (max-width: 50rem) {
+  .settings-topics {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding-inline: 0.25rem;
+    gap: 0;
+  }
+
+  .settings-topics > button {
+    padding: 0.7rem 0;
+    flex-direction: column;
+    gap: 0.32rem;
+    font-size: clamp(0.75rem, 3.35vw, 0.875rem);
+    text-wrap: balance;
+    min-width: 0;
+  }
+
+  .settings-content {
+    padding: 0.75rem;
+  }
+}
+</style>

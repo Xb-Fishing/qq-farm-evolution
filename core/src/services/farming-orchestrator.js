@@ -949,6 +949,7 @@ function stopFarmCheckLoop() {
 
 function refreshFarmCheckLoop(delayMs = 0) {
   if (!farmLoopRunning) return;
+  startFertilizerBuyCheckTimer();
   shouldRefresh2x2Plan = true;
   scheduleNextFarmCheck(delayMs);
 }

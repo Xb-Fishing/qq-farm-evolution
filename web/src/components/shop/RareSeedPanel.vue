@@ -48,6 +48,15 @@ const advanced = ref(false)
 const limited = ref(false)
 const diamonds = ref(false)
 const confirming = ref(false)
+const savedDraft = ref('')
+const editingRevision = ref('')
+const purchasing = computed(() => !!data.value?.policy.enabled && !!data.value.policy.smart)
+const savedSelection = computed(() => limited.value ? draft.value.seedIds : [])
+const edited = computed(() => JSON.stringify([draft.value, limited.value]))
+const dirty = computed(() => !!savedDraft.value && (savedDraft.value !== edited.value || diamonds.value))
+const conflict = computed(() => dirty.value && editingRevision.value !== data.value?.revision)
+const changedLimits = computed(() => data.value && !sameLimits(draft.value, data.value.policy))
+const stopping = computed(() => !draft.value.enabled && !!data.value?.policy.enabled)
 const clock = ref(0)
 const syncAt = ref(0)
 const lastRead = ref(0)
@@ -64,42 +73,69 @@ const choiceNames = computed(() => draft.value.seedIds.map(id => ({
 const total = computed(() => currencies.filter(c => draft.value.budget[c.id] > 0).map(c => `${draft.value.budget[c.id].toLocaleString()} ${c.name}`).join('、'))
 const problem = computed(() => {
   const policy = draft.value
-  if (!policy.enabled)
+  if (stopping.value)
     return ''
+  if (limited.value && !policy.seedIds.length)
+    return '请在货架上选择品种，或关闭「仅购买选中品种」'
   if (!Number.isInteger(policy.perSlot) || policy.perSlot < 1 || policy.perSlot > 99)
     return '每格数量应为 1 至 99 的整数'
-  if (currencies.some(({ id }) => !Number.isInteger(policy.budget[id]) || policy.budget[id] < 0 || policy.budget[id] > 1000000000) || !total.value)
+  if (currencies.some(({ id }) => !Number.isInteger(policy.budget[id]) || policy.budget[id] < 0 || policy.budget[id] > 1000000000) || (policy.enabled && !total.value))
     return '至少设置一项每日预算，金额为 0 至 10 亿的整数'
-  if (limited.value && !policy.seedIds.length)
-    return '请在货架上选择允许自动购买的种子'
   if (policy.smart && (policy.budget[1004] || policy.budget[1014]))
     return '智能补货仅使用金币'
-  if (policy.budget[1004] && !diamonds.value)
+  if (policy.enabled && dirty.value && policy.budget[1004] && !diamonds.value)
     return '请确认允许使用钻石，或将钻石预算设为 0'
   return ''
 })
+const selection = computed(() => limited.value ? `仅购买${choiceNames.value.map(s => s.name).join('、')}。` : '适用于所有已识别的稀有种子。')
 const review = computed(() => draft.value.smart
-  ? `每个品种最多补到 ${draft.value.perSlot} 颗，优先缺货和折扣。每日最多使用 ${draft.value.budget[1001].toLocaleString()} 金币，同时保留至少九成金币。不花钻石或穗华。`
-  : `每天最多使用 ${total.value}，每轮每格最多 ${draft.value.perSlot} 颗。${limited.value ? `仅购买 ${choiceNames.value.map(s => s.name).join('、')}。` : '适用于所有已识别的稀有种子。'}保存后将自动执行。`)
+  ? `每个品种最多补到 ${draft.value.perSlot} 颗，优先缺货和折扣。每日最多使用 ${draft.value.budget[1001].toLocaleString()} 金币，同时保留至少九成金币。不花钻石或穗华。${selection.value}`
+  : `每天最多使用 ${total.value}，每轮每格最多 ${draft.value.perSlot} 颗。${selection.value}保存后将自动执行。`)
+function sameLimits(a: Policy, b: Policy) {
+  return a.enabled === b.enabled && !!a.smart === !!b.smart && a.perSlot === b.perSlot
+    && currencies.every(c => a.budget[c.id] === b.budget[c.id])
+}
+function validPanel(value: Panel) {
+  const policy = value.policy
+  return typeof value.revision === 'string' && !!value.revision && typeof policy?.enabled === 'boolean'
+    && (policy.smart == null || typeof policy.smart === 'boolean')
+    && Number.isInteger(policy.perSlot) && policy.perSlot >= 1 && policy.perSlot <= 99
+    && Array.isArray(policy.seedIds) && policy.seedIds.every(id => Number.isSafeInteger(id) && id > 0)
+    && currencies.every(({ id }) => Number.isSafeInteger(policy.budget?.[id]) && policy.budget[id] >= 0
+      && Number.isSafeInteger(value.spent?.[id]) && value.spent[id] >= 0)
+}
+function setMode(smart = false) {
+  draft.value.smart = smart
+  diamonds.value = false
+  if (smart) {
+    draft.value.budget[1004] = 0
+    draft.value.budget[1014] = 0
+  }
+}
 function apply(value: Panel) {
-  draft.value = { ...value.policy, seedIds: [...value.policy.seedIds], budget: { ...value.policy.budget } }
+  draft.value = { ...value.policy, smart: !!value.policy.smart, seedIds: [...value.policy.seedIds], budget: { ...value.policy.budget } }
   limited.value = !!draft.value.seedIds.length
-  if (draft.value.enabled && !draft.value.smart)
+  if (!data.value && draft.value.enabled && !draft.value.smart)
     advanced.value = true
   diamonds.value = false
+  editingRevision.value = value.revision
+  savedDraft.value = edited.value
 }
-async function refresh(keepDraft = false) {
-  if (busy.value)
+async function refresh() {
+  if (busy.value || confirming.value)
     return
-  confirming.value = false
   const value = await request()
-  if (value) {
-    syncAt.value = Date.now()
-    clock.value = syncAt.value
-    if (!keepDraft || data.value?.revision !== value.revision)
-      apply(value)
-    data.value = value
+  if (!value)
+    return
+  if (!validPanel(value) || (value.shop && (!Array.isArray(value.shop.slots) || !Number.isFinite(value.now)))) {
+    error.value = '未读取到完整的稀有种子设置，请重新刷新'
+    return
   }
+  syncAt.value = Date.now()
+  clock.value = syncAt.value
+  if (!dirty.value && data.value?.revision !== value.revision)
+    apply(value)
+  data.value = value
 }
 const smartSettings = computed<Policy>(() => {
   const saved = data.value?.policy
@@ -108,7 +144,7 @@ const smartSettings = computed<Policy>(() => {
     enabled: true,
     smart: true,
     perSlot: saved?.smart ? saved.perSlot : 3,
-    seedIds: limited.value ? [...draft.value.seedIds] : [],
+    seedIds: [...savedSelection.value],
     budget: { 1001: saved?.smart ? cap : Math.min(300000, cap), 1004: 0, 1014: 0 },
   }
 })
@@ -119,44 +155,53 @@ const smartSummary = computed(() => {
   const scope = seedIds.length ? `仅补充选定的 ${seedIds.length} 种，` : ''
   return `${scope}每种补到 ${perSlot} 颗，每日最多使用 ${budget[1001].toLocaleString()} 金币，保留至少九成余额。`
 })
+const allowShortcut = computed(() => !!data.value && !busy.value && !confirming.value && !conflict.value
+  && (purchasing.value ? !dirty.value : !changedLimits.value && !!remaining.value && (!limited.value || !!draft.value.seedIds.length)))
 async function toggleSmart() {
-  if (!data.value || busy.value)
+  if (!data.value || !allowShortcut.value)
     return
-  const enable = !data.value.policy.smart || !data.value.policy.enabled
-  if (enable) {
-    draft.value = { ...smartSettings.value, seedIds: [...smartSettings.value.seedIds], budget: { ...smartSettings.value.budget } }
-    limited.value = draft.value.seedIds.length > 0
-    diamonds.value = false
-  }
-  else {
-    draft.value = { ...draft.value, enabled: false }
-  }
-  confirming.value = true
-  await save()
+  const policy = purchasing.value ? { ...data.value.policy, enabled: false } : smartSettings.value
+  await persist(policy, false)
 }
 function toggleSeed(id: number) {
+  if (busy.value || confirming.value)
+    return
   advanced.value = true
   limited.value = true
   const list = draft.value.seedIds
   draft.value.seedIds = list.includes(id) ? list.filter(key => key !== id) : [...list, id]
 }
 async function save() {
-  if (busy.value || !data.value || problem.value)
+  if (busy.value || !data.value || !dirty.value || conflict.value || problem.value)
     return
   if (draft.value.enabled && !confirming.value) {
     confirming.value = true
     return
   }
   confirming.value = false
-  const policy = draft.value.enabled ? { ...draft.value, seedIds: limited.value ? draft.value.seedIds : [] } : { ...data.value.policy, enabled: false }
-  const result = await request('/policy', { revision: data.value.revision, policy, allowDiamonds: diamonds.value })
-  if (result) {
-    data.value = { ...data.value, ...result }
-    apply(data.value)
-    if (policy.enabled)
-      await refresh()
-    message.value = policy.enabled ? '已保存，下一轮检查时按预算购买' : '已停用自动购买'
+  const policy = stopping.value
+    ? { ...data.value.policy, enabled: false }
+    : { ...draft.value, seedIds: [...savedSelection.value], budget: { ...draft.value.budget } }
+  await persist(policy, policy.enabled && diamonds.value)
+}
+async function persist(policy: Policy, allowDiamonds: boolean) {
+  if (busy.value || !data.value)
+    return
+  const revision = data.value.revision
+  const result = await request('/policy', { revision, policy, allowDiamonds })
+  if (!result)
+    return
+  if (!validPanel(result) || result.revision === revision || !sameLimits(result.policy, policy)
+    || result.policy.seedIds.join(',') !== policy.seedIds.join(',')) {
+    error.value = '回执与购买设置不一致，请刷新核对'
+    return
   }
+  data.value = { ...data.value, ...result }
+  apply(data.value)
+  if (policy.enabled)
+    await refresh()
+  if (!error.value && data.value?.revision === result.revision)
+    message.value = policy.enabled ? '已保存，下一轮检查时按预算购买' : '设置已保存，自动购买已关闭'
 }
 onMounted(() => {
   void refresh()
@@ -166,7 +211,7 @@ onMounted(() => {
     if (!busy.value && !confirming.value && due && document.visibilityState === 'visible'
       && clock.value - Math.max(lastRead.value, syncAt.value) >= (remaining.value === 0 ? 30000 : 60000)) {
       lastRead.value = clock.value
-      void refresh(true)
+      void refresh()
     }
   }, 1000)
 })
@@ -175,15 +220,15 @@ defineExpose({ refresh, busy })
 </script>
 
 <template>
-  <section aria-label="稀有种子" class="space-y-4">
+  <section aria-label="稀有种子" class="auto-surface auto-stack">
     <div class="rare-banner flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5 text-white">
       <div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <span class="i-fas-seedling text-lg text-amber-200" />
           <h2 class="text-lg font-bold">
             稀有种子
           </h2>
-          <span class="rounded-full bg-white/15 px-2 py-1 text-xs">{{ data?.policy.enabled ? data.policy.smart ? '智能补货中' : '自动购买中' : '自动购买关闭' }}</span>
+          <span v-if="data" class="rounded-full bg-white/15 px-2 py-1 text-xs">{{ data.policy.enabled ? data.policy.smart ? '智能补货中' : '自动购买中' : '自动购买关闭' }}</span>
         </div>
         <p class="mt-1 text-sm text-white/85">
           自动购买仅限本轮普通货架，不花钻石刷新。若游戏提供看广告后再买一次的机会，请在游戏内自行完成。
@@ -203,27 +248,32 @@ defineExpose({ refresh, busy })
       正在读取本轮货架…
     </p>
     <template v-if="data">
-      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-50/80 p-4 text-sm dark:bg-emerald-900/20">
+      <div class="auto-block auto-row">
         <div class="min-w-0 flex-1" style="flex-basis: 18rem">
-          <h3 class="font-semibold">
-            {{ data.policy.enabled && data.policy.smart ? '智能补货中' : '智能补货' }}
+          <h3 class="auto-title">
+            <span class="auto-icon"><span class="i-carbon-sprout" aria-hidden="true" /></span>
+            {{ purchasing ? '智能补货中' : '智能补货' }}
+            <span class="auto-caption">仅用金币</span>
           </h3>
-          <p class="mt-1 leading-relaxed">
+          <p class="auto-muted mt-2">
             {{ data.policy.smart && data.policy.enabled ? data.shop?.recommendation || '优先缺货品种和折扣，库存充足时跳过' : smartSummary }}
           </p>
-          <p v-if="data.policy.smart && data.policy.enabled" class="mt-1 text-xs text-gray-600 tabular-nums dark:text-gray-300">
+          <p v-if="purchasing ? dirty : changedLimits" class="auto-caption">
+            购买设置有修改，先保存或还原后再切换智能补货。
+          </p>
+          <p v-if="purchasing" class="auto-caption tabular-nums">
             今日已用及预留 {{ data.spent[1001].toLocaleString() }} / {{ data.policy.budget[1001].toLocaleString() }} 金币
           </p>
         </div>
-        <BaseButton :loading="busy" :disabled="(!data.shop || (limited && !draft.seedIds.length)) && !(data.policy.smart && data.policy.enabled)" @click="toggleSmart">
-          {{ data.policy.smart && data.policy.enabled ? '暂停智能补货' : '开启智能补货' }}
+        <BaseButton :loading="busy" :disabled="!allowShortcut" @click="toggleSmart">
+          {{ purchasing ? '暂停智能补货' : '开启智能补货' }}
         </BaseButton>
       </div>
-      <div v-if="data.shop?.slots.length" class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div v-if="data.shop?.slots.length" class="rare-stock grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
         <button
           v-for="slot in data.shop.slots" :key="slot.slot"
           type="button" class="rare-item relative min-w-0 flex flex-col items-center gap-1.5 rounded-2xl p-3 disabled:opacity-60"
-          :aria-pressed="limited && draft.seedIds.includes(slot.seed)" :disabled="!slot.valid || busy || !remaining" @click="toggleSeed(slot.seed)"
+          :aria-pressed="limited && draft.seedIds.includes(slot.seed)" :disabled="!slot.valid || busy || confirming || !remaining" @click="toggleSeed(slot.seed)"
         >
           <span v-if="limited && draft.seedIds.includes(slot.seed)" class="i-carbon-checkmark-filled absolute right-2 top-2 text-lg text-emerald-600 dark:text-emerald-400" />
           <span class="grid h-16 w-16 place-items-center rounded-full bg-emerald-100/60 dark:bg-emerald-800/30">
@@ -244,47 +294,79 @@ defineExpose({ refresh, busy })
         {{ message }}
       </p>
       <button
-        type="button" class="min-h-12 w-full flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-4 text-sm font-semibold dark:bg-slate-700/40"
+        type="button" class="auto-row auto-block w-full font-semibold"
         :aria-expanded="advanced" aria-controls="rare-settings" @click="advanced = !advanced"
       >
-        <span class="inline-flex items-center gap-2"><span class="i-carbon-settings" />购买设置</span>
+        <span class="auto-title"><span class="auto-icon"><span class="i-carbon-settings" aria-hidden="true" /></span>购买设置</span>
+        <span v-if="dirty" class="auto-pending">未保存</span>
         <span class="inline-flex items-center gap-1 text-xs text-gray-600 font-normal dark:text-gray-300">
           {{ advanced ? '收起' : '品种、库存与预算' }}
           <span :class="advanced ? 'i-carbon-chevron-up' : 'i-carbon-chevron-down'" />
         </span>
       </button>
-      <form v-show="advanced" id="rare-settings" class="space-y-4" @submit.prevent="save">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <label class="flex items-center gap-2 text-sm"><input v-model="draft.smart" type="checkbox" class="h-4 w-4 accent-emerald-600" @change="draft.budget[1004] = draft.budget[1014] = 0">按库存智能补货</label>
-          <BaseSwitch v-model="draft.enabled" label="自动购买稀有种子" />
-        </div>
-        <fieldset :disabled="busy" class="grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <label class="text-sm">{{ draft.smart ? '每个品种补到' : '每格最多购买' }}
-            <input v-model.number="draft.perSlot" type="number" min="1" max="99" step="1" class="rare-input" :disabled="!draft.enabled">
-          </label>
-          <label v-for="currency in currencies" :key="currency.id" class="min-w-0 text-sm">{{ currency.name }}每日预算
-            <input v-model.number="draft.budget[currency.id]" type="number" min="0" max="1000000000" step="1" class="rare-input" :disabled="!draft.enabled || (draft.smart && currency.id !== 1001)">
-            <span class="mt-1 block text-xs text-gray-500 dark:text-gray-400">今日已用及预留 {{ data.spent[currency.id]?.toLocaleString() || 0 }}</span>
-          </label>
-        </fieldset>
-        <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm">
-          <label class="flex items-center gap-2"><input v-model="limited" type="checkbox" class="h-4 w-4 accent-emerald-600">仅购买选中品种</label>
-          <span class="text-xs text-gray-500 dark:text-gray-400">点击上方种子选取品种，跨轮换保留</span>
-          <label v-if="draft.enabled && draft.budget[1004] > 0" class="flex items-center gap-2 text-amber-700 dark:text-amber-300">
-            <input v-model="diamonds" type="checkbox" class="h-4 w-4 accent-amber-600">允许使用钻石购种
-          </label>
-        </div>
-        <div v-if="limited" class="flex flex-wrap gap-2">
-          <button v-for="seed in choiceNames" :key="seed.id" type="button" class="rounded-lg bg-emerald-50 px-2 py-1 text-sm text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200" :aria-label="`移除${seed.name}`" @click="toggleSeed(seed.id)">
-            {{ seed.name }} ×
-          </button>
-        </div>
-        <div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-700">
-          <p role="status" class="text-xs leading-relaxed" :class="problem ? 'text-amber-700 dark:text-amber-300' : 'text-gray-500 dark:text-gray-400'">
-            {{ problem || message || '预算为 0 的币种不会使用。北京时间零点重置，回执不完整的订单保留预算。' }}
+      <form id="rare-settings" :hidden="!advanced" class="auto-stack" @submit.prevent="save">
+        <fieldset :disabled="busy || confirming" class="auto-block auto-stack">
+          <div class="auto-columns">
+            <div>
+              <BaseSwitch v-model="draft.enabled" label="自动购买稀有种子" />
+              <p class="auto-caption">
+                {{ draft.enabled ? '根据货架余量和今日剩余预算购买。' : '停用后保留已保存的品种和预算。' }}
+              </p>
+            </div>
+            <div>
+              <BaseSwitch :model-value="draft.smart" label="按库存智能补货" :disabled="!draft.enabled" @update:model-value="setMode" />
+              <p class="auto-caption">
+                {{ draft.smart ? '优先补缺货和折扣品种，至少保留九成金币。' : '开启后仅用金币，穗华和钻石预算将清零。' }}
+              </p>
+            </div>
+          </div>
+          <div class="rare-budgets auto-fields">
+            <label>
+              {{ draft.smart ? '每个品种补到' : '每格最多购买' }}
+              <input v-model.number="draft.perSlot" type="number" min="1" max="99" step="1" inputmode="numeric" :disabled="!draft.enabled">
+              <span class="auto-muted">1 至 99 颗</span>
+            </label>
+            <label v-for="currency in currencies" :key="currency.id">
+              {{ currency.name }}每日预算
+              <input
+                v-model.number="draft.budget[currency.id]" type="number" min="0" max="1000000000" step="1"
+                :aria-label="`${currency.name}每日预算`" inputmode="numeric" :disabled="!draft.enabled || (draft.smart && currency.id !== 1001)"
+                @input="currency.id === 1004 && (diamonds = false)"
+              >
+              <span class="auto-muted tabular-nums">已用及预留 {{ data.spent[currency.id].toLocaleString() }}</span>
+            </label>
+          </div>
+          <p class="auto-muted">
+            预算为 0 的币种不会使用。每天北京时间零点重置，回执不完整的订单保留预算。
           </p>
-          <BaseButton type="submit" :loading="busy" :disabled="!!problem">
-            {{ draft.enabled || !data.policy.enabled ? '保存购买设置' : '停用自动购买' }}
+          <div v-if="draft.enabled && draft.budget[1004] > 0" class="auto-note is-cost">
+            <BaseSwitch v-model="diamonds" label="允许使用钻石购种" />
+            <p>每日最多 {{ draft.budget[1004].toLocaleString() }} 钻石。修改金额后需重新确认。</p>
+          </div>
+        </fieldset>
+        <fieldset :disabled="busy || confirming || stopping" class="auto-block">
+          <BaseSwitch v-model="limited" label="仅购买选中品种" />
+          <p class="auto-caption">
+            {{ limited ? '点击上方货架添加，换货后仍保留选择。' : '允许购买所有已识别且预算足够的稀有种子。' }}
+          </p>
+          <div v-if="limited && choiceNames.length" class="mt-3 flex flex-wrap gap-2">
+            <button
+              v-for="seed in choiceNames" :key="seed.id" type="button" class="auto-button"
+              :aria-label="`移除${seed.name}`" @click="toggleSeed(seed.id)"
+            >
+              {{ seed.name }} <span class="i-carbon-close" aria-hidden="true" />
+            </button>
+          </div>
+        </fieldset>
+        <div class="auto-savebar">
+          <p role="status" class="auto-muted" :class="{ 'auto-note is-cost': conflict || !!problem || !!error }">
+            {{ conflict ? '其他页面已更新购买设置，请载入新设置。' : problem || error || (dirty ? stopping ? '仅停用，保留已保存的设置。' : '购买设置尚未保存' : message || '购买设置已同步') }}
+          </p>
+          <button v-if="dirty" type="button" class="auto-button" :disabled="busy || confirming" @click="apply(data)">
+            {{ conflict ? '载入新设置' : '还原' }}
+          </button>
+          <BaseButton type="submit" :loading="busy" :disabled="!dirty || !!problem || conflict || confirming">
+            {{ stopping ? '停用自动购买' : '保存购买设置' }}
           </BaseButton>
         </div>
       </form>
@@ -310,17 +392,25 @@ defineExpose({ refresh, busy })
   border-color: #269976;
   background-color: #20b48612;
 }
-.rare-input {
-  display: block;
-  width: 100%;
-  margin-top: 0.4rem;
-  padding: 0.65rem 0.75rem;
-  border: 1px solid var(--surface-border, #cbd5e1);
-  border-radius: 0.7rem;
-  background: transparent;
-  font-variant-numeric: tabular-nums;
+.rare-budgets {
+  align-items: start;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  container-type: inline-size;
 }
-.rare-input:focus {
-  outline: 2px solid #249773;
+.rare-budgets label {
+  min-width: 0;
+}
+.rare-budgets input:disabled {
+  opacity: 1;
+}
+@media (min-width: 65rem) {
+  .rare-budgets {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container (max-width: 21rem) {
+  .rare-budgets label {
+    grid-column: 1 / -1;
+  }
 }
 </style>

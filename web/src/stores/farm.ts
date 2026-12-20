@@ -31,12 +31,14 @@ export const useFarmStore = defineStore('farm', () => {
   const loading = ref(false)
   const harvestUpdatedAt = ref(0)
   let landsReadSequence = 0
+  let seedsReadSequence = 0
   const dogSkillGiftPendingCount = ref(0)
   const dogSkillGiftLoading = ref(false)
   const dogSkillGiftError = ref('')
 
   function clearFarmData() {
     ++landsReadSequence
+    ++seedsReadSequence
     loading.value = false
     lands.value = []
     seeds.value = []
@@ -100,13 +102,14 @@ export const useFarmStore = defineStore('farm', () => {
     if (!accountId)
       return
     const requestedId = String(accountId)
+    const sequence = ++seedsReadSequence
     const { data } = await api.get('/api/seeds', {
       headers: { 'x-account-id': accountId },
     })
-    if (!isCurrentAccount(requestedId))
+    if (sequence !== seedsReadSequence || !isCurrentAccount(requestedId))
       return
-    if (data && data.ok)
-      seeds.value = data.data || []
+    if (data?.ok && Array.isArray(data.data))
+      seeds.value = data.data
   }
 
   async function fetchDogSkillGiftStatus(accountId: string) {

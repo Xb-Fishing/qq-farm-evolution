@@ -33,20 +33,32 @@ export function useWxLoginReminder(
   getAccounts: () => Array<{ id: string, name: string, platform?: string, needsWxRescan?: boolean, username?: string }>,
 ) {
   const configLoading = ref(false)
+  const configReady = ref(false)
   const configSaving = ref(false)
   const testing = ref(false)
   const reminderConfig = ref<WxLoginReminderConfig>({ ...DEFAULT_CONFIG })
 
+  function complete(config: unknown): config is WxLoginReminderConfig {
+    if (!config || typeof config !== 'object' || Array.isArray(config))
+      return false
+    const fields = config as Record<string, unknown>
+    return Object.entries(DEFAULT_CONFIG).every(([name, fallback]) => typeof fields[name] === typeof fallback)
+  }
+
   async function fetchReminderConfig() {
+    if (configLoading.value || configSaving.value || testing.value)
+      return
     configLoading.value = true
+    configReady.value = false
     try {
       const { data } = await api.get('/api/user/wx-login-reminder/config')
-      if (data?.ok) {
+      if (data?.ok === true && complete(data.config)) {
         reminderConfig.value = { ...DEFAULT_CONFIG, ...data.config }
+        configReady.value = true
       }
     }
-    catch (e) {
-      console.error('加载微信重扫提醒配置失败', e)
+    catch {
+      configReady.value = false
     }
     finally {
       configLoading.value = false
@@ -54,10 +66,17 @@ export function useWxLoginReminder(
   }
 
   async function handleSaveReminder() {
+    if (!configReady.value || configLoading.value || configSaving.value || testing.value)
+      return
     configSaving.value = true
     try {
       const { data } = await api.post('/api/user/wx-login-reminder/config', reminderConfig.value)
-      if (data?.ok) {
+      if (data?.ok && !complete(data.config)) {
+        configReady.value = false
+        showAlert('提醒设置回执不完整，请重新读取后核对', 'danger')
+        return
+      }
+      if (data?.ok === true) {
         reminderConfig.value = { ...DEFAULT_CONFIG, ...data.config }
         const dispatched = Array.isArray(data.dispatched) ? data.dispatched.length : 0
         showAlert(dispatched > 0
@@ -81,6 +100,8 @@ export function useWxLoginReminder(
   }
 
   async function handleTestReminder() {
+    if (!configReady.value || configLoading.value || configSaving.value || testing.value)
+      return
     testing.value = true
     try {
       const { data } = await api.post('/api/user/wx-login-reminder/test', {})
@@ -109,6 +130,7 @@ export function useWxLoginReminder(
 
   return {
     configLoading,
+    configReady,
     configSaving,
     testing,
     reminderConfig,

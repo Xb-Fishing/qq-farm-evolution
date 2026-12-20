@@ -9,6 +9,7 @@ import TravelParty from '@/components/activity/TravelParty.vue'
 import TravelPostcards from '@/components/activity/TravelPostcards.vue'
 import TravelRewards from '@/components/activity/TravelRewards.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import AutomationSections from '@/components/ui/AutomationSections.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import { useGamePanel } from '@/composables/useGamePanel'
@@ -432,7 +433,7 @@ function checkBudget(value: Policy) {
     error.value = '同游等待时间应为 0 至 30 分钟之间的整数。'
     return false
   }
-  if (joinBudget(value) && (!Number.isInteger(value.dailyGold) || value.dailyGold < 0 || value.dailyGold > 1000000)) {
+  if ((value.smart || joinBudget(value)) && (!Number.isInteger(value.dailyGold) || value.dailyGold < 0 || value.dailyGold > 1000000)) {
     error.value = '每日金币补给上限应为 0 至 100 万之间的整数。'
     return false
   }
@@ -483,7 +484,26 @@ function timeOf(sec: number) {
 // A transient panel notice is cached for 15 seconds. Recheck only the
 // visible trip and policy tabs, without re-submitting the saved policy.
 let rechecks = 0
-let savedDraft = ''
+const savedDraft = ref('')
+const policyGroup = ref('journey')
+const hasPolicyChanges = computed(() => JSON.stringify(policy.value) !== savedDraft.value)
+const supplySummary = computed(() => {
+  const p = policy.value
+  if ((!p.smart && !joinBudget(p)) || !p.dailyGold || p.buyFoodIds?.length === 0)
+    return '只用库存'
+  return `每日 ${amount(p.dailyGold)} 金币`
+})
+const policyGroups = computed(() => {
+  const p = policy.value
+  const selected = controls.filter(row => p[row.key]).length
+  return [
+    { key: 'journey', label: '出行', icon: 'i-carbon-map', detail: p.smart ? '智能托管' : '行程与奖励' },
+    { key: 'guard', label: '看家', icon: 'i-carbon-security', detail: p.rotateGuard ? '自动换岗' : '守卫优先级' },
+    { key: 'social', label: '同游', icon: 'i-carbon-user-multiple', detail: `互助与赠卡 · ${selected}/${controls.length}` },
+    { key: 'supplies', label: '补给', icon: 'i-carbon-shopping-bag', detail: supplySummary.value },
+  ]
+})
+
 const awaitingRead = computed(() => {
   if (stale.value || data.value?.unavailable) return false
   const trip = state.value
@@ -492,7 +512,7 @@ const awaitingRead = computed(() => {
 })
 function resetDraft(value: Policy) {
   policy.value = { ...extras, ...value, autoRewards: value.autoRewards === true }
-  savedDraft = JSON.stringify(policy.value)
+  savedDraft.value = JSON.stringify(policy.value)
 }
 function apply(value: Panel, resetPolicy = false) {
   const current = value.travel
@@ -550,6 +570,7 @@ const policySection = ref<HTMLElement | null>(null)
 async function reviewRecoveredPolicy() {
   if (busy.value || stale.value || requestReview.value)
     return
+  policyGroup.value = 'journey'
   await showTab('policy')
   await nextTick()
   policySection.value?.scrollIntoView?.({ block: 'start' })
@@ -559,6 +580,7 @@ const rotationSettings = ref<HTMLElement | null>(null)
 async function openRotationSettings() {
   if (busy.value || requestReview.value)
     return
+  policyGroup.value = 'guard'
   await showTab('policy')
   await nextTick()
   rotationSettings.value?.scrollIntoView?.({ block: 'center' })
@@ -567,7 +589,7 @@ async function openRotationSettings() {
 async function showTab(key: Tab) {
   if (busy.value || requestReview.value)
     return
-  if (key === 'policy' && tab.value !== 'policy' && data.value)
+  if (key === 'policy' && !savedDraft.value && data.value)
     resetDraft(data.value.policy)
   tab.value = key
   if (key === 'party' || key === 'book') {
@@ -651,11 +673,25 @@ function needsGoldConfirmation(selected: Policy, previous: Policy) {
   return selected.dailyGold > previous.dailyGold
     || (previous.buyFoodIds !== undefined && selected.buyFoodIds?.some(id => !previous.buyFoodIds?.includes(id)) === true)
 }
+function showInvalidBudget() {
+  if (policy.value.smart && (!Number.isInteger(policy.value.dailyGold) || policy.value.dailyGold < 0 || policy.value.dailyGold > 1000000))
+    policyGroup.value = 'supplies'
+  else
+    policyGroup.value = 'social'
+  void nextTick(() => {
+    const field = policySection.value?.querySelector?.<HTMLInputElement>('[data-auto-pane]:not([hidden]) input[type="number"]:invalid')
+    field?.focus?.({ preventScroll: true })
+    field?.scrollIntoView?.({ block: 'center' })
+  })
+}
+
 function reviewPolicy() {
   if (!data.value || stale.value || busy.value || requestReview.value)
     return
-  if (!checkBudget(policy.value))
+  if (!checkBudget(policy.value)) {
+    showInvalidBudget()
     return
+  }
   if (policy.value.smart) {
     setSmart(true, policy.value.dailyGold, policy.value)
     return
@@ -745,7 +781,8 @@ onMounted(() => {
     if (busy.value || requestReview.value || typeof document === 'undefined' || document.visibilityState !== 'visible')
       return
     if (awaitingRead.value && (tab.value === 'trip' || tab.value === 'policy')) {
-      if (tab.value === 'policy' && JSON.stringify(policy.value) !== savedDraft) return
+      if (hasPolicyChanges.value)
+        return
       const wait = rechecks === 0 ? 20000 : rechecks === 1 ? 60000 : 180000
       if (clock.value - Math.max(lastAutomaticRead.value, synced.value) >= wait) {
         rechecks++
@@ -775,7 +812,7 @@ defineExpose({ refresh, busy })
 </script>
 
 <template>
-  <section id="pet-travel" aria-label="宠物游历" class="travel overflow-hidden rounded-2xl bg-white text-slate-800 shadow-sm dark:bg-gray-800 dark:text-gray-100">
+  <section id="pet-travel" aria-label="宠物游历" class="travel overflow-clip rounded-2xl bg-white text-slate-800 shadow-sm dark:bg-gray-800 dark:text-gray-100">
     <header class="travel-hero">
       <TravelLandscape class="trail-art" />
       <div class="relative px-5 py-6 sm:px-7 sm:py-7">
@@ -1186,266 +1223,233 @@ defineExpose({ refresh, busy })
         </BaseButton>
       </div>
 
-      <div v-else-if="tab === 'policy' && data" ref="policySection" tabindex="-1" class="scroll-mt-20 space-y-4">
-        <section v-if="data.goldDay && !data.goldLocked" class="rounded-xl bg-emerald-50 p-3 text-sm text-emerald-950 space-y-1 dark:bg-emerald-900/20 dark:text-emerald-100">
-          <h3 class="font-semibold">
-            自动补给 · {{ data.goldDay }}（北京时间）
-          </h3>
-          <p>
-            已占用 {{ amount(data.spent) }} 金币
-            <span v-if="data.legacyGold"> · 其中旧记录 {{ amount(data.legacyGold) }} 金币未区分确认金额 · 更新后回执确认 {{ amount(data.confirmedGold ?? 0) }} 金币</span>
-            <span v-else> · {{ data.confirmedGold == null ? '旧记录未区分确认金额' : `回执确认 ${amount(data.confirmedGold)} 金币` }}</span>
-            <span v-if="pendingGold"> · 待核对 {{ amount(pendingGold) }} 金币</span>
-          </p>
-          <p class="travel-hint">
-            智能托管与同游共用额度，零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
-          </p>
-        </section>
-        <div ref="rotationSettings" class="scroll-mt-20 rounded-xl px-2 focus-within:ring-2 focus-within:ring-emerald-500">
-          <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="switchRotation(!!$event)" />
-        </div>
-        <section v-if="state?.dogs.length || guardPriority.length" aria-label="看家优先级" class="guard-order rounded-2xl bg-emerald-50 p-3 text-sm space-y-3 dark:bg-emerald-950/40">
-          <div class="flex flex-wrap items-center justify-between gap-x-2">
-            <h3 class="inline-flex items-center gap-1.5 font-bold">
-              <span aria-hidden="true" class="i-carbon-security text-emerald-600" />看家优先级
-            </h3>
-            <button v-if="guardPriority.length" type="button" class="px-1 text-xs underline" :disabled="busy" @click="clearGuards">
-              清除看家排序
-            </button>
-          </div>
-          <div v-if="currentGuard && !stale" class="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-emerald-100/70 px-3 py-2 text-xs text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-100">
-            <span>当前看家 <strong>{{ currentGuard.name }}</strong></span>
-            <span class="tabular-nums">保护剩余 {{ formatDuration(protectionLeft) }}</span>
-          </div>
-          <p class="travel-hint">
-            可以只选 1 只。首选出游时由备选接班，回来休息时也能看家。
-          </p>
-          <button v-if="bonusGuards.length && String(guardPriority) !== String(bonusGuards)" type="button"
-            class="min-h-11 rounded-xl bg-white px-3 text-sm font-semibold text-emerald-800 dark:bg-slate-800 dark:text-emerald-200"
-            :disabled="busy" @click="useBonusGuards">
-            <span aria-hidden="true" class="i-carbon-star-filled mr-1 align-middle text-amber-500" />只选加成宠物
-          </button>
-          <ol v-if="guardRanked.length" class="space-y-2">
-            <li v-for="(item, index) in guardRanked" :key="item.id" class="flex flex-wrap items-center gap-x-1 rounded-xl bg-white px-2 py-1 dark:bg-slate-800">
-              <span class="min-w-0 flex-1 basis-24 py-1">
-                <small class="block font-semibold text-emerald-700 dark:text-emerald-300">{{ index ? '备选 ' + index : '首选' }}</small>
-                <b>{{ item.dog?.name || '暂不可用的宠物' }}</b>
-                <small v-if="guardBenefits(item.id)" class="block text-xs leading-normal text-emerald-700 dark:text-emerald-300">{{ guardBenefits(item.id) }}</small>
-                <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
-              </span>
-              <div class="ml-auto flex items-center">
-                <button v-if="index > 0" type="button" :aria-label="'提前第 ' + (index + 1) + ' 位看家宠物'" :disabled="busy" @click="moveGuard(index, -1)">
-                  <span aria-hidden="true" class="i-carbon-arrow-up" /><span class="sr-only">提前</span>
-                </button>
-                <button v-if="index + 1 < guardRanked.length" type="button" :aria-label="'后移第 ' + (index + 1) + ' 位看家宠物'" :disabled="busy" @click="moveGuard(index, 1)">
-                  <span aria-hidden="true" class="i-carbon-arrow-down" /><span class="sr-only">后移</span>
-                </button>
-                <button type="button" :aria-label="'移除第 ' + (index + 1) + ' 位看家宠物'" :disabled="busy" @click="moveGuard(index, 0)">
-                  <span aria-hidden="true" class="i-carbon-close" /><span class="sr-only">取消看家优先</span>
+      <fieldset v-else-if="tab === 'policy' && data" ref="policySection" :disabled="busy || !!requestReview" tabindex="-1" class="auto-surface auto-stack policy-panel m-0 min-w-0 scroll-mt-20 border-0 p-0">
+        <AutomationSections v-model="policyGroup" :sections="policyGroups" scope="pet" label="宠物托管分组" />
+
+        <div :hidden="policyGroup !== 'journey'" class="auto-stack" data-auto-pane="journey">
+          <div class="auto-columns">
+            <section class="auto-block space-y-3">
+              <h3 class="auto-title">
+                <span class="auto-icon"><span class="i-carbon-map" aria-hidden="true" /></span>
+                出发与领奖
+              </h3>
+              <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
+              <div v-if="policy.smart" class="space-y-2">
+                <p class="text-sm font-semibold">
+                  优先探索新城市，补齐明信片
+                </p>
+                <p class="travel-hint">
+                  结合宠物特长、休息时间和库存安排下一趟。行囊空时先补一份，同游按有效邀请补足缺量。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
+                </p>
+                <div class="auto-row auto-note" :class="{ 'is-cost': policy.dailyGold > 0 && policy.buyFoodIds?.length !== 0 }">
+                  <span>自动补给 · {{ supplySummary }}</span>
+                  <button type="button" class="auto-button" @click="policyGroup = 'supplies'">
+                    设置补给<span aria-hidden="true" class="i-carbon-arrow-right" />
+                  </button>
+                </div>
+              </div>
+              <div v-else class="auto-list">
+                <BaseSwitch v-model="policy.autoRewards" label="自动领取图册奖励与已解锁的纪行奖励" />
+                <BaseSwitch v-model="policy.autoClaim" label="自动领取初始行囊、来信与归家奖励" />
+                <BaseSwitch v-model="policy.autoDepart" label="自动出发" />
+              </div>
+              <div v-if="!policy.smart && policy.autoDepart" class="auto-fields">
+                <label>出行伙伴
+                  <select v-model="policy.dogId">
+                    <option :value="0">空闲宠物轮换</option>
+                    <option v-for="row in state?.dogs" :key="row.id" :value="row.id">{{ row.name }} · {{ dogStatus(row) }}</option>
+                  </select>
+                </label>
+                <label>食物偏好
+                  <select v-model="policy.foodId">
+                    <option :value="0">任意有库存的食物</option>
+                    <option v-for="row in state?.foods" :key="row.id" :value="row.id">{{ row.name }} × {{ row.count }}</option>
+                  </select>
+                </label>
+                <label>每次携带
+                  <select v-model="policy.count"><option v-for="n in 9" :key="n" :value="n">{{ n }} 份</option></select>
+                </label>
+                <label>玩具偏好
+                  <select v-model="policy.toyId">
+                    <option :value="0">不带玩具</option>
+                    <option v-for="row in state?.toys" :key="row.id" :value="row.id">{{ row.name }} × {{ row.count }}</option>
+                  </select>
+                </label>
+              </div>
+              <p v-if="!policy.smart" class="travel-hint">
+                单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。{{ guardPlan(policy) }}出游时会跳过休息中的宠物。指定物品不足时暂停出发，不会自动购买。
+              </p>
+              <section v-if="policy.smart || policy.autoDepart || policy.autoClaim" aria-label="静默时段的个人行程" class="auto-note">
+                <BaseSwitch v-model="policy.quietTravel" label="静默时段继续个人游历" />
+                <p class="travel-hint">
+                  只执行已开启的收信、结算和出发，按需领取免费初始行囊。不会邀请、接受同游、收发明信片、换岗或花金币补购。手动暂停和重点防护仍然生效。
+                </p>
+              </section>
+            </section>
+            <section v-if="state?.dogs.length || priority.length" aria-label="出游优先级" class="auto-block space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="auto-title">
+                  出游优先级
+                </h3>
+                <button v-if="priority.length" type="button" class="px-2 text-xs underline" :disabled="busy" @click="policy.dogPriority = []">
+                  清除排序
                 </button>
               </div>
-            </li>
-          </ol>
-          <div v-if="guardChoices.length" class="flex flex-wrap gap-2">
-            <button v-for="row in guardChoices" :key="row.id" type="button" class="dog-choice bg-white px-3 text-xs dark:bg-slate-800" :disabled="busy || guardPriority.length >= 32" @click="addGuard(row.id)">
-              <span aria-hidden="true" class="i-carbon-add align-middle text-emerald-600" /><span class="sr-only">看家选</span>{{ row.name }} · {{ dogStatus(row) }}
-            </button>
-          </div>
-          <fieldset v-if="guardPriority.length && policy.rotateGuard" class="min-w-0">
-            <legend class="mb-1 text-xs font-semibold">同一只宠物兼任时</legend>
-            <div class="grid grid-cols-2 gap-1 rounded-xl bg-white/80 p-1 dark:bg-slate-900">
-              <button v-for="mode in [false, true]" :key="String(mode)" type="button" class="min-h-11 rounded-lg px-1 text-sm"
-                :aria-pressed="!!policy.travelFirst === mode" :disabled="busy"
-                :class="!!policy.travelFirst === mode ? 'bg-emerald-700 font-semibold text-white' : ''" @click="policy.travelFirst = mode">
-                {{ mode ? '出游优先' : '看家优先' }}
-              </button>
-            </div>
-            <p v-if="policy.travelFirst" class="mt-2 text-xs leading-relaxed text-amber-900 dark:text-amber-200">
-              行囊就绪后，指定出游的守卫可先交班。若名单中没有备选能接班，可能整趟无人看家。出发失败或归来时自动恢复看家。
-            </p>
-            <p v-else class="travel-hint mt-2">
-              首选留岗，其他宠物按出游顺序出发。名单内都不能上岗时保留当前守卫。
-            </p>
-          </fieldset>
-          <p v-else class="travel-hint">
-            {{ guardPriority.length ? '已暂停自动换岗，看家顺序仍保留。' : '选择宠物会启用自动换岗，保存后生效。留空时按原有出游顺序安排接班。' }}
-          </p>
-        </section>
-        <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
-        <section v-if="policy.smart || policy.autoDepart || policy.autoClaim" aria-label="静默时段的个人行程" class="space-y-2 rounded-2xl bg-sky-50 px-4 py-3 dark:bg-sky-950/40">
-          <BaseSwitch v-model="policy.quietTravel" label="静默时段继续个人游历" />
-          <p class="travel-hint">
-            只执行已开启的收信、结算和出发，按需领取免费初始行囊。不会邀请、接受同游、收发明信片、换岗或花金币补购。手动暂停和重点防护仍然生效。
-          </p>
-        </section>
-        <div v-if="policy.smart" class="grid gap-3 md:grid-cols-[minmax(0,1fr)_15rem]">
-          <div class="space-y-1">
-            <p class="text-sm font-semibold">
-              优先探索新城市，补齐明信片
-            </p>
-            <p class="travel-hint">
-              结合宠物特长、休息时间和库存安排下一趟。行囊空时先补一份，同游按有效邀请补足缺量。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
-            </p>
-          </div>
-          <div class="space-y-2">
-            <label>每日补给上限（金币）
-              <input v-model.number="policy.dailyGold" type="number" inputmode="numeric" min="0" max="1000000" step="1">
-              <span class="travel-hint">填 0 仅用库存 · 北京时间零点重置</span>
-            </label>
-            <div class="flex flex-wrap gap-2" aria-label="补给额度快捷选择">
-              <button v-for="cap in goldPresets" :key="cap" type="button" :aria-pressed="policy.dailyGold === cap" class="border border-slate-300 rounded-lg px-2 py-1 text-xs dark:border-slate-600" @click="policy.dailyGold = cap">
-                {{ cap ? amount(cap) : '仅用库存' }}
-              </button>
-            </div>
+              <p class="travel-hint">
+                {{ fixedDog ? '已指定出行伙伴，自动出发只等这只宠物。改为空闲宠物轮换后按下方顺序选择。' : '自动出发和接受同游时从上到下选空闲宠物。没有可用首选时，其他宠物仍按原策略选择。' }}
+              </p>
+              <ol v-if="ranked.length" class="space-y-2">
+                <li v-for="(item, index) in ranked" :key="item.id" class="flex flex-wrap items-center gap-2 rounded-xl bg-white px-3 py-1 dark:bg-slate-800">
+                  <span class="min-w-0 flex-1 basis-28">
+                    <b>{{ index + 1 }} · {{ item.dog?.name || '暂不可用的宠物' }}</b>
+                    <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
+                  </span>
+                  <div class="flex gap-2 text-xs">
+                    <button
+                      v-for="btn in orderControls" :key="btn.step" type="button" :aria-label="`${btn.name}第 ${index + 1} 位`" class="px-1 disabled:opacity-40"
+                      :disabled="busy || index + btn.step < 0 || index + btn.step >= ranked.length" @click="moveDog(index, btn.step)"
+                    >
+                      {{ btn.name }}
+                    </button>
+                  </div>
+                </li>
+              </ol>
+              <div v-if="unranked.length" class="flex flex-wrap gap-2">
+                <button v-for="row in unranked" :key="row.id" type="button" class="dog-choice px-3 text-xs" :disabled="busy || priority.length >= 32" @click="policy.dogPriority = [...priority, row.id]">
+                  优先选择{{ row.name }} · {{ dogStatus(row) }}
+                </button>
+              </div>
+              <p class="travel-hint">
+                保存游历设置后生效。清除排序可恢复默认选择。
+              </p>
+            </section>
           </div>
         </div>
-        <div v-if="policy.smart && foodCatalog.length" class="grid gap-4 md:grid-cols-2">
-          <div class="space-y-2">
-            <label>添加库存优先食物
-              <select aria-label="添加库存优先食物" @change="addFood">
-                <option value="">请选择食物</option>
-                <option v-for="row in foodCatalog.filter(food => !policy.foodPriority?.includes(food.id))" :key="row.id" :value="row.id">
-                  {{ row.name }} · {{ stockStatus(row.id) }}
-                </option>
-              </select>
-            </label>
-            <ol class="space-y-2">
-              <li v-for="(id, index) in policy.foodPriority" :key="id" class="flex flex-wrap items-center gap-2 text-sm">
-                <span>{{ index + 1 }}. {{ foodNames([id]) }} · {{ stockStatus(id) }}</span>
-                <BaseButton :disabled="index === 0" :aria-label="`上移${foodNames([id])}`" @click="moveFood(index, -1)">
-                  上移
-                </BaseButton>
-                <BaseButton :disabled="index === (policy.foodPriority?.length ?? 0) - 1" :aria-label="`下移${foodNames([id])}`" @click="moveFood(index, 1)">
-                  下移
-                </BaseButton>
-                <BaseButton :aria-label="`移除${foodNames([id])}`" @click="policy.foodPriority = policy.foodPriority?.filter(item => item !== id)">
-                  移除
-                </BaseButton>
+
+        <div :hidden="policyGroup !== 'guard'" class="auto-stack" data-auto-pane="guard">
+          <div ref="rotationSettings" class="auto-block scroll-mt-20">
+            <h3 class="auto-title">
+              <span class="auto-icon"><span class="i-carbon-security" aria-hidden="true" /></span>
+              看家安排
+            </h3>
+            <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="switchRotation(!!$event)" />
+          </div>
+          <section v-if="state?.dogs.length || guardPriority.length" aria-label="看家优先级" class="guard-order auto-block space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-x-2">
+              <h3 class="inline-flex items-center gap-1.5 font-bold">
+                <span aria-hidden="true" class="i-carbon-security text-emerald-600" />看家优先级
+              </h3>
+              <button v-if="guardPriority.length" type="button" class="px-1 text-xs underline" :disabled="busy" @click="clearGuards">
+                清除看家排序
+              </button>
+            </div>
+            <div v-if="currentGuard && !stale" class="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-emerald-100/70 px-3 py-2 text-xs text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-100">
+              <span>当前看家 <strong>{{ currentGuard.name }}</strong></span>
+              <span class="tabular-nums">保护剩余 {{ formatDuration(protectionLeft) }}</span>
+            </div>
+            <p class="travel-hint">
+              可以只选 1 只。首选出游时由备选接班，回来休息时也能看家。
+            </p>
+            <button
+              v-if="bonusGuards.length && String(guardPriority) !== String(bonusGuards)" type="button"
+              class="min-h-11 rounded-xl bg-white px-3 text-sm text-emerald-800 font-semibold dark:bg-slate-800 dark:text-emerald-200"
+              :disabled="busy" @click="useBonusGuards"
+            >
+              <span aria-hidden="true" class="i-carbon-star-filled mr-1 align-middle text-amber-500" />只选加成宠物
+            </button>
+            <ol v-if="guardRanked.length" class="space-y-2">
+              <li v-for="(item, index) in guardRanked" :key="item.id" class="flex flex-wrap items-center gap-x-1 rounded-xl bg-white px-2 py-1 dark:bg-slate-800">
+                <span class="min-w-0 flex-1 basis-24 py-1">
+                  <small class="block text-emerald-700 font-semibold dark:text-emerald-300">{{ index ? `备选 ${index}` : '首选' }}</small>
+                  <b>{{ item.dog?.name || '暂不可用的宠物' }}</b>
+                  <small v-if="guardBenefits(item.id)" class="block text-xs text-emerald-700 leading-normal dark:text-emerald-300">{{ guardBenefits(item.id) }}</small>
+                  <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
+                </span>
+                <div class="ml-auto flex items-center">
+                  <button v-if="index > 0" type="button" :aria-label="`提前第 ${index + 1} 位看家宠物`" :disabled="busy" @click="moveGuard(index, -1)">
+                    <span aria-hidden="true" class="i-carbon-arrow-up" /><span class="sr-only">提前</span>
+                  </button>
+                  <button v-if="index + 1 < guardRanked.length" type="button" :aria-label="`后移第 ${index + 1} 位看家宠物`" :disabled="busy" @click="moveGuard(index, 1)">
+                    <span aria-hidden="true" class="i-carbon-arrow-down" /><span class="sr-only">后移</span>
+                  </button>
+                  <button type="button" :aria-label="`移除第 ${index + 1} 位看家宠物`" :disabled="busy" @click="moveGuard(index, 0)">
+                    <span aria-hidden="true" class="i-carbon-close" /><span class="sr-only">取消看家优先</span>
+                  </button>
+                </div>
               </li>
             </ol>
-            <p class="travel-hint">
-              按顺序使用可用现货，优先项都用不了时按地图和图册选择。
-            </p>
-          </div>
-        </div>
-        <fieldset v-if="policy.smart || joinBudget(policy)" class="space-y-2">
-          <legend>允许金币补购的食物</legend>
-          <label v-for="row in goldFoods" :key="row.id" class="flex items-center gap-2">
-            <input type="checkbox" :aria-label="`补购${row.name}`" :checked="policy.buyFoodIds?.includes(row.id) ?? true" @change="toggleGoldFood(row.id)">
-            {{ row.name }} · {{ stockStatus(row.id) }}
-            <span v-if="state && !state.foods.find(food => food.id === row.id)?.order" class="travel-hint">· 暂无有效报价</span>
-          </label>
-          <BaseButton v-if="policy.buyFoodIds?.length !== 0" @click="policy.buyFoodIds = []">
-            仅用库存
-          </BaseButton>
-          <p class="travel-hint">
-            自动补购只选勾选的食物，同游也遵守此名单。空名单仅用库存，不影响手动购买。
-          </p>
-        </fieldset>
-        <div v-if="!policy.smart" class="flex flex-wrap gap-x-8 gap-y-3">
-          <BaseSwitch v-model="policy.autoRewards" label="自动领取图册奖励与已解锁的纪行奖励" />
-          <BaseSwitch v-model="policy.autoClaim" label="自动领取初始行囊、来信与归家奖励" />
-          <BaseSwitch v-model="policy.autoDepart" label="自动出发" />
-        </div>
-        <div v-if="!policy.smart && policy.autoDepart" class="grid gap-3 lg:grid-cols-4 sm:grid-cols-2">
-          <label>出行伙伴
-            <select v-model="policy.dogId">
-              <option :value="0">空闲宠物轮换</option>
-              <option v-for="row in state?.dogs" :key="row.id" :value="row.id">{{ row.name }} · {{ dogStatus(row) }}</option>
-            </select>
-          </label>
-          <label>食物偏好
-            <select v-model="policy.foodId">
-              <option :value="0">任意有库存的食物</option>
-              <option v-for="row in state?.foods" :key="row.id" :value="row.id">{{ row.name }} × {{ row.count }}</option>
-            </select>
-          </label>
-          <label>每次携带
-            <select v-model="policy.count"><option v-for="n in 9" :key="n" :value="n">{{ n }} 份</option></select>
-          </label>
-          <label>玩具偏好
-            <select v-model="policy.toyId">
-              <option :value="0">不带玩具</option>
-              <option v-for="row in state?.toys" :key="row.id" :value="row.id">{{ row.name }} × {{ row.count }}</option>
-            </select>
-          </label>
-        </div>
-        <p v-if="!policy.smart" class="travel-hint">
-          单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。{{ guardPlan(policy) }}出游时会跳过休息中的宠物。指定物品不足时暂停出发，不会自动购买。
-        </p>
-        <section v-if="state?.dogs.length || priority.length" aria-label="出游优先级" class="rounded-2xl bg-slate-50 p-4 text-sm space-y-3 dark:bg-slate-900/50">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <h3 class="font-bold">
-              出游优先级
-            </h3>
-            <button v-if="priority.length" type="button" class="px-2 text-xs underline" :disabled="busy" @click="policy.dogPriority = []">
-              清除排序
-            </button>
-          </div>
-          <p class="travel-hint">
-            {{ fixedDog ? '已指定出行伙伴，自动出发只等这只宠物。改为空闲宠物轮换后按下方顺序选择。' : '自动出发和接受同游时从上到下选空闲宠物。没有可用首选时，其他宠物仍按原策略选择。' }}
-          </p>
-          <ol v-if="ranked.length" class="space-y-2">
-            <li v-for="(item, index) in ranked" :key="item.id" class="flex flex-wrap items-center gap-2 rounded-xl bg-white px-3 py-1 dark:bg-slate-800">
-              <span class="min-w-0 flex-1 basis-28">
-                <b>{{ index + 1 }} · {{ item.dog?.name || '暂不可用的宠物' }}</b>
-                <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
-              </span>
-              <div class="flex gap-2 text-xs">
+            <div v-if="guardChoices.length" class="flex flex-wrap gap-2">
+              <button v-for="row in guardChoices" :key="row.id" type="button" class="dog-choice bg-white px-3 text-xs dark:bg-slate-800" :disabled="busy || guardPriority.length >= 32" @click="addGuard(row.id)">
+                <span aria-hidden="true" class="i-carbon-add align-middle text-emerald-600" /><span class="sr-only">看家选</span>{{ row.name }} · {{ dogStatus(row) }}
+              </button>
+            </div>
+            <fieldset v-if="guardPriority.length && policy.rotateGuard" class="min-w-0">
+              <legend class="mb-1 text-xs font-semibold">
+                同一只宠物兼任时
+              </legend>
+              <div class="grid grid-cols-2 gap-1 rounded-xl bg-white/80 p-1 dark:bg-slate-900">
                 <button
-                  v-for="btn in orderControls" :key="btn.step" type="button" :aria-label="`${btn.name}第 ${index + 1} 位`" class="px-1 disabled:opacity-40"
-                  :disabled="busy || index + btn.step < 0 || index + btn.step >= ranked.length" @click="moveDog(index, btn.step)"
+                  v-for="mode in [false, true]" :key="String(mode)" type="button" class="min-h-11 rounded-lg px-1 text-sm"
+                  :aria-pressed="!!policy.travelFirst === mode" :disabled="busy"
+                  :class="!!policy.travelFirst === mode ? 'bg-emerald-700 font-semibold text-white' : ''" @click="policy.travelFirst = mode"
                 >
-                  {{ btn.name }}
+                  {{ mode ? '出游优先' : '看家优先' }}
                 </button>
               </div>
-            </li>
-          </ol>
-          <div v-if="unranked.length" class="flex flex-wrap gap-2">
-            <button v-for="row in unranked" :key="row.id" type="button" class="dog-choice px-3 text-xs" :disabled="busy || priority.length >= 32" @click="policy.dogPriority = [...priority, row.id]">
-              优先选择{{ row.name }} · {{ dogStatus(row) }}
-            </button>
-          </div>
-          <p class="travel-hint">
-            保存游历设置后生效。清除排序可恢复默认选择。
-          </p>
-        </section>
-        <section class="rounded-2xl bg-slate-50 p-4 space-y-3 dark:bg-slate-900/50" aria-label="同游与明信片托管">
+              <p v-if="policy.travelFirst" class="mt-2 text-xs text-amber-900 leading-relaxed dark:text-amber-200">
+                行囊就绪后，指定出游的守卫可先交班。若名单中没有备选能接班，可能整趟无人看家。出发失败或归来时自动恢复看家。
+              </p>
+              <p v-else class="travel-hint mt-2">
+                首选留岗，其他宠物按出游顺序出发。名单内都不能上岗时保留当前守卫。
+              </p>
+            </fieldset>
+            <p v-else class="travel-hint">
+              {{ guardPriority.length ? '已暂停自动换岗，看家顺序仍保留。' : '选择宠物会启用自动换岗，保存后生效。留空时按原有出游顺序安排接班。' }}
+            </p>
+          </section>
+        </div>
+
+        <section :hidden="policyGroup !== 'social'" class="auto-block auto-stack" aria-label="同游与明信片托管" data-auto-pane="social">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <h3 class="text-sm font-bold">
+            <h3 class="auto-title">
               同游与明信片
             </h3>
             <BaseButton variant="outline" :disabled="busy" @click="oneTouch">
               选中同游与互助
             </BaseButton>
           </div>
-          <div class="grid gap-3 md:grid-cols-2">
+          <div class="social-controls">
             <BaseSwitch v-for="item in controls" :key="item.key" :model-value="policy[item.key]" :label="item.label" @update:model-value="setSocialControl(item.key, $event)" />
           </div>
-          <fieldset v-if="policy.autoJoin && (policy.smart || policy.autoDepart)" class="min-w-0 space-y-3 rounded-xl bg-white p-3 dark:bg-slate-800">
+          <fieldset v-if="policy.autoJoin && (policy.smart || policy.autoDepart)" class="min-w-0 rounded-xl bg-white p-3 space-y-3 dark:bg-slate-800">
             <legend class="px-1 text-sm font-semibold">
               出发前等候邀请
             </legend>
             <div class="flex flex-wrap gap-2">
-              <button v-for="minutes in joinPresets" :key="minutes" type="button" class="min-h-10 rounded-xl px-3 text-xs font-medium" :aria-pressed="policy.joinWaitMinutes === minutes" :disabled="busy"
+              <button
+                v-for="minutes in joinPresets" :key="minutes" type="button" class="min-h-10 rounded-xl px-3 text-xs font-medium" :aria-pressed="policy.joinWaitMinutes === minutes" :disabled="busy"
                 :class="policy.joinWaitMinutes === minutes ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-200'"
                 @click="policy.joinWaitMinutes = minutes"
               >
-                {{ minutes ? minutes + ' 分钟' : '不等待' }}
+                {{ minutes ? `${minutes} 分钟` : '不等待' }}
               </button>
             </div>
             <p class="travel-hint">
-              <template v-if="policy.joinList?.length === 0">名单为空，跳过等待。</template>
+              <template v-if="policy.joinList?.length === 0">
+                名单为空，跳过等待。
+              </template>
               <template v-else-if="policy.joinWaitMinutes">
                 行囊允许时先匹配同游，每分钟检查一次。最多等 {{ policy.joinWaitMinutes }} 分钟，未匹配到合适邀请就按原设置单独出发。刷新不会延长等待。
               </template>
-              <template v-else>优先匹配当前邀请，无匹配时直接按原设置出发。</template>
+              <template v-else>
+                优先匹配当前邀请，无匹配时直接按原设置出发。
+              </template>
             </p>
           </fieldset>
           <div v-if="policy.autoJoin && !policy.smart && !policy.autoDepart" class="grid gap-2 rounded-xl bg-white p-3 dark:bg-slate-800">
             <BaseSwitch v-model="policy.buyJoinFood" label="同游缺粮时补足本次行囊" />
             <label v-if="policy.buyJoinFood">每日补给上限（金币）
-              <input v-model.number="policy.dailyGold" type="number" min="0" max="1000000" step="1" inputmode="numeric">
+              <input v-model.number="policy.dailyGold" type="number" required min="0" max="1000000" step="1" inputmode="numeric">
               <span class="travel-hint">填 0 仅用库存 · 与智能托管共用当日额度，已占用 {{ amount(data.spent) }} 金币</span>
             </label>
             <p class="travel-hint">
@@ -1490,20 +1494,146 @@ defineExpose({ refresh, busy })
             </template>
           </div>
           <label>每日自动解锁上限（碎片）
-            <input v-model.number="policy.dailyFragments" type="number" min="0" max="1000000" inputmode="numeric" step="10">
+            <input v-model.number="policy.dailyFragments" type="number" required min="0" max="1000000" inputmode="numeric" step="1">
             <span class="travel-hint">今日已用 {{ data.fragmentsSpent || 0 }} 枚 · 填 0 关闭 · 北京时间零点重置</span>
           </label>
         </section>
-        <BaseButton :loading="busy" :disabled="stale || (!state && !data.unavailable && (policy.smart || policy.autoDepart || policy.autoRewards))" @click="reviewPolicy">
-          保存游历设置
-        </BaseButton>
-      </div>
+
+        <div :hidden="policyGroup !== 'supplies'" class="auto-stack" data-auto-pane="supplies">
+          <section v-if="data.goldDay && !data.goldLocked" class="auto-note space-y-1">
+            <h3 class="font-semibold">
+              自动补给 · {{ data.goldDay }}（北京时间）
+            </h3>
+            <p>
+              已占用 {{ amount(data.spent) }} 金币
+              <span v-if="data.legacyGold"> · 其中旧记录 {{ amount(data.legacyGold) }} 金币未区分确认金额 · 更新后回执确认 {{ amount(data.confirmedGold ?? 0) }} 金币</span>
+              <span v-else> · {{ data.confirmedGold == null ? '旧记录未区分确认金额' : `回执确认 ${amount(data.confirmedGold)} 金币` }}</span>
+              <span v-if="pendingGold"> · 待核对 {{ amount(pendingGold) }} 金币</span>
+            </p>
+            <p class="travel-hint">
+              智能托管与同游共用额度，零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
+            </p>
+          </section>
+          <section v-if="policy.smart" class="auto-block space-y-3">
+            <h3 class="auto-title">
+              <span class="auto-icon"><span class="i-carbon-wallet" aria-hidden="true" /></span>
+              补购额度
+            </h3>
+            <div class="space-y-2">
+              <label>每日补给上限（金币）
+                <input v-model.number="policy.dailyGold" type="number" required inputmode="numeric" min="0" max="1000000" step="1">
+                <span class="travel-hint">填 0 仅用库存 · 北京时间零点重置</span>
+              </label>
+              <div class="flex flex-wrap gap-2" aria-label="补给额度快捷选择">
+                <button v-for="cap in goldPresets" :key="cap" type="button" :aria-pressed="policy.dailyGold === cap" class="border border-slate-300 rounded-lg px-2 py-1 text-xs dark:border-slate-600" @click="policy.dailyGold = cap">
+                  {{ cap ? amount(cap) : '仅用库存' }}
+                </button>
+              </div>
+            </div>
+          </section>
+          <section v-else class="auto-block space-y-3">
+            <h3 class="auto-title">
+              {{ joinBudget(policy) ? '只为同游补给' : '当前只用库存' }}
+            </h3>
+            <p class="auto-muted">
+              {{ joinBudget(policy) ? '同游额度在「同游」中设置，下面可限制允许补购的食物。' : '智能托管可以按每日金币上限补充食物。单独使用自动出发时只消耗库存。' }}
+            </p>
+            <button type="button" class="auto-button" @click="policyGroup = joinBudget(policy) ? 'social' : 'journey'">
+              {{ joinBudget(policy) ? '查看同游设置' : '查看出行设置' }}<span class="i-carbon-arrow-right" aria-hidden="true" />
+            </button>
+          </section>
+          <div v-if="policy.smart && foodCatalog.length" class="auto-block auto-columns">
+            <div class="space-y-2">
+              <label>添加库存优先食物
+                <select aria-label="添加库存优先食物" @change="addFood">
+                  <option value="">请选择食物</option>
+                  <option v-for="row in foodCatalog.filter(food => !policy.foodPriority?.includes(food.id))" :key="row.id" :value="row.id">
+                    {{ row.name }} · {{ stockStatus(row.id) }}
+                  </option>
+                </select>
+              </label>
+              <ol class="space-y-2">
+                <li v-for="(id, index) in policy.foodPriority" :key="id" class="flex flex-wrap items-center gap-2 text-sm">
+                  <span>{{ index + 1 }}. {{ foodNames([id]) }} · {{ stockStatus(id) }}</span>
+                  <BaseButton :disabled="index === 0" :aria-label="`上移${foodNames([id])}`" @click="moveFood(index, -1)">
+                    上移
+                  </BaseButton>
+                  <BaseButton :disabled="index === (policy.foodPriority?.length ?? 0) - 1" :aria-label="`下移${foodNames([id])}`" @click="moveFood(index, 1)">
+                    下移
+                  </BaseButton>
+                  <BaseButton :aria-label="`移除${foodNames([id])}`" @click="policy.foodPriority = policy.foodPriority?.filter(item => item !== id)">
+                    移除
+                  </BaseButton>
+                </li>
+              </ol>
+              <p class="travel-hint">
+                按顺序使用可用现货，优先项都用不了时按地图和图册选择。
+              </p>
+            </div>
+          </div>
+          <fieldset v-if="policy.smart || joinBudget(policy)" class="auto-block space-y-2">
+            <legend class="px-1 font-semibold">
+              允许金币补购的食物
+            </legend>
+            <div class="food-options">
+              <label v-for="row in goldFoods" :key="row.id" class="food-check">
+                <input type="checkbox" :aria-label="`补购${row.name}`" :checked="policy.buyFoodIds?.includes(row.id) ?? true" @change="toggleGoldFood(row.id)">
+                {{ row.name }} · {{ stockStatus(row.id) }}
+                <span v-if="state && !state.foods.find(food => food.id === row.id)?.order" class="travel-hint">· 暂无有效报价</span>
+              </label>
+            </div>
+            <BaseButton v-if="policy.buyFoodIds?.length !== 0" @click="policy.buyFoodIds = []">
+              仅用库存
+            </BaseButton>
+            <p class="travel-hint">
+              自动补购只选勾选的食物，同游也遵守此名单。空名单仅用库存，不影响手动购买。
+            </p>
+          </fieldset>
+        </div>
+
+        <p v-if="error" class="auto-note is-cost" role="alert">
+          {{ error }}
+        </p>
+        <footer class="auto-savebar">
+          <span v-if="hasPolicyChanges" role="status" class="auto-pending">未保存</span>
+          <span v-else class="auto-muted">一次保存全部分组</span>
+          <button v-if="hasPolicyChanges" type="button" class="auto-button" :disabled="busy" @click="resetDraft(data.policy)">
+            还原
+          </button>
+          <BaseButton :loading="busy" :disabled="stale || (!state && !data.unavailable && (policy.smart || policy.autoDepart || policy.autoRewards))" @click="reviewPolicy">
+            保存游历设置
+          </BaseButton>
+        </footer>
+      </fieldset>
     </div>
     <ConfirmModal :show="!!requestReview" :title="requestReview?.title" :message="requestReview?.text" :loading="busy" @confirm="accept" @cancel="requestReview = null" @close="requestReview = null" />
   </section>
 </template>
 
 <style scoped>
+.policy-panel .travel-hint {
+  color: var(--auto-muted);
+}
+.policy-panel :is(input[type='number'], select) {
+  border-color: var(--surface-border-strong);
+  background-color: var(--input-bg);
+}
+
+.social-controls,
+.food-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 0.25rem 2rem;
+}
+
+.travel .food-options label.food-check {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  min-height: 2.75rem;
+  cursor: pointer;
+}
+
 .pet-slot {
   display: flex;
   flex-direction: column;

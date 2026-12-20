@@ -614,6 +614,7 @@ test('the account sale controls publish the switch and scope together and retry 
   const resolve = spec => spec === 'vue' ? vue : spec === 'pinia' ? pinia
     : spec === '@/api' ? { __esModule: true, default: api }
       : spec === '@/stores/account' ? { useAccountStore } : spec === '@/stores/setting' ? settingModule
+        : spec === '@/utils/fertilizer-purchase' ? evaluateModule(fs.readFileSync(path.join(WEB, 'src/utils/fertilizer-purchase.ts'), 'utf8'), () => undefined)
         : spec === '@/utils/request-policy' ? evaluateModule(fs.readFileSync(path.join(WEB, 'src/utils/request-policy.ts'), 'utf8'), () => undefined) : undefined;
   settingModule = evaluateModule(fs.readFileSync(path.join(WEB, 'src/stores/setting.ts'), 'utf8'), resolve);
   const { useAutomationSettings } = evaluateModule(fs.readFileSync(path.join(WEB, 'src/composables/settings/useAutomationSettings.ts'), 'utf8'), resolve);
@@ -673,4 +674,60 @@ test('gold bean collectible gift switch is independent and persists when reloadi
   assert.equal(input(page.root, label).checked, true);
   await setSwitch(page, label, false);
   assert.equal((await save(page)).automation.gold_bean_gift, false);
+});
+
+test('a default plan reply only acknowledges the submitted edit while its form stays open', async t => {
+  const page = await mountPage(t);
+  const original = page.api.put;
+  let finish;
+  page.api.put = (...args) => new Promise(resolve => { finish = () => resolve(original(...args)); });
+  await setSwitch(page, '启用静默时段', true);
+  click(button(page.root, '保存默认方案'));
+  await flush();
+  await setSwitch(page, '新账号自动应用', false);
+  finish();
+  await flush();
+  assert.equal(page.calls.at(-1).body.enabled, true);
+  assert.match(textOf(page.root), /有未保存的修改/);
+  assert.match(page.notifications.at(-1)[0], /新修改还未保存/);
+  page.api.put = original;
+  click(button(page.root, '保存默认方案'));
+  await flush();
+  assert.equal(page.calls.at(-1).body.enabled, false);
+  assert.doesNotMatch(textOf(page.root), /有未保存的修改/);
+  const get = page.api.get;
+  page.api.get = async () => ({ data: { ok: true, data: {} } });
+  await page.reload();
+  assert.match(textOf(page.root), /默认方案读取失败/);
+  assert.doesNotMatch(textOf(page.root), /保存默认方案/);
+  page.api.get = get;
+  click(button(page.root, '重新读取'));
+  await flush();
+  assert.match(textOf(page.root), /保存默认方案/);
+  const control = input(page.root, '新账号自动应用');
+  assert.equal(control.props.checked ?? control.checked, false);
+});
+
+test('默认方案按实际购肥范围校验，隐藏的自动控制错误也不能从策略页绕过', async t => {
+  const page = await mountPage(t, completeConfig());
+  await section(page, '自动控制');
+  await setSwitch(page, '自动购买有机化肥', true);
+  const original = page.calls.length;
+  for (const [label, value, limit] of [
+    ['购买数量', 1000, 999],
+    ['触发阈值 (小时)', 721, 720],
+    ['检测间隔 (分钟)', 1441, 1440],
+  ]) {
+    await setInput(page, label, value);
+    assert.equal(button(page.root, '保存默认方案').props.disabled, true);
+    assert.ok(textOf(page.root).includes(`1 到 ${limit} 的整数`));
+    await section(page, '策略设置');
+    click(button(page.root, '保存默认方案'));
+    await flush();
+    assert.equal(page.calls.length, original);
+    assert.equal(button(page.root, '保存默认方案').props.disabled, true);
+    await setInput(page, label, limit);
+  }
+  const saved = await save(page);
+  assert.deepEqual([saved.fertilizerBuyOrganicCount, saved.fertilizerBuyOrganicThresholdHours, saved.fertilizerBuyCheckIntervalMinutes], [999, 720, 1440]);
 });

@@ -3,7 +3,7 @@ const path = require('node:path'); const fs = require('node:fs');
 const h = require('./activity-availability.test');
 const { vue, pinia, render, makeNode, compileSfcModule, evaluateModule, textOf, buttonsOf, findAll, click, flush, apiMock, deferred } = h;
 const roots = [];
-const files = ['views/Shop.vue', 'components/BagPanel.vue', 'stores/shop.ts', 'stores/bag.ts', 'components/shop/PurchaseQuantityModal.vue'].map(name => path.join(h.WEB, 'src', name));
+const files = ['views/Shop.vue', 'components/BagPanel.vue', 'stores/shop.ts', 'stores/bag.ts', 'components/shop/PurchaseQuantityModal.vue', 'components/shop/RareSeedPanel.vue'].map(name => path.join(h.WEB, 'src', name));
 const before = files.map(file => [file, h.fingerprintOf(file)]);
 function setup(kind = 'shop', options = {}) {
   const p = pinia.createPinia(); pinia.setActivePinia(p);
@@ -18,12 +18,16 @@ function setup(kind = 'shop', options = {}) {
   api.setGet(async url => {
     if (options.getGate) await options.getGate.promise;
     if (state.failRead) return { data: { ok: false, error: '合成读取失败' } };
+    if (url === '/api/shop/rare' && options.rare) return { data: { ok: true, data: structuredClone(options.rare) } };
     if (url === '/api/shop/seed') return { data: { ok: true, data: [state.ordinary] } };
     if (url === '/api/shop/mall') return { data: { ok: true, data: { zones: { featured: state.featured || [], packages: [state.goods], unknown: [] } } } };
     if (url === '/api/shop/mall/monthcard') return { data: { ok: true, data: { cards: [], ownershipKnown: false } } };
     if (url === '/api/shop/mall/recharge') return { data: { ok: true, data: { tiers: [{ id: 1, priceYuan: '1', gainDiamond: 10, firstChargeBonusDiamond: 10 }], notes: [] } } };
     if (url === '/api/bag') return { data: { ok: true, data: state.bag } };
-    if (url === '/api/settings') return { data: { ok: true, data: { automation: {} } } };
+    if (url === '/api/settings') {
+      if (options.readSettings) return options.readSettings();
+      return { data: { ok: true, data: { automation: {} } } };
+    }
     return { data: { ok: true, data: [] } };
   });
   const cache = new Map();
@@ -32,7 +36,7 @@ function setup(kind = 'shop', options = {}) {
     // component transition lifecycle without DOM-specific animation hooks.
     if (spec === 'vue') return { ...vue, Transition: vue.BaseTransition };
     if (spec === 'pinia') return pinia;
-    if (spec === 'vue-router') return { useRoute: () => ({ query: options.query || {} }), useRouter: () => ({ push() {} }) };
+    if (spec === 'vue-router') return { useRoute: () => ({ query: options.query || {} }), useRouter: () => ({ push: options.push || (() => {}) }) };
     if (spec === '@/api') return { __esModule: true, default: api.instance };
     if (spec === '@/stores/account') return { useAccountStore };
     if (spec === '@/stores/status') return { useStatusStore };
@@ -222,6 +226,128 @@ test('从琼酿入口只显示当前活动礼包，关闭购买弹窗不下单�
   await f.shop.fetchMall('synthetic-a'); await flush();
   assert.match(textOf(f.root), /当前没有符合本期规则/);
   assert.equal(button(f.root, '选择购买数量'), undefined);
+});
+
+function rareShop() {
+  const rare = {
+    policy: { enabled: true, smart: false, seedIds: [20017], perSlot: 2, budget: { 1001: 12900, 1004: 0, 1014: 0 } },
+    revision: 'one', selected: [{ id: 20017, name: '草莓种子' }],
+    now: Date.now(), day: '2026-06-01', spent: { 1001: 0, 1004: 0, 1014: 0 },
+    shop: { ends: Math.floor(Date.now() / 1000) + 600, slots: [] },
+  };
+  const f = setup('shop', { rare, query: { tab: 'rare' } });
+  const amount = name => findAll(f.root, n => n.props['aria-label'] === `${name}每日预算`)[0];
+  const field = name => findAll(f.root, n => n.tag === 'label' && textOf(n).trim() === name)[0];
+  const submit = async () => {
+    findAll(f.root, n => n.props.id === 'rare-settings')[0].props.onSubmit({ preventDefault() {} });
+    await flush();
+  };
+  const press = async label => { click(button(f.root, label)); await flush(); };
+  return { ...f, rare, field, amount, press, submit };
+}
+
+test('rare shop preserves unsaved policy on refresh, blocks stale writes and reloads the authoritative revision', async () => {
+  const f = rareShop();
+  await flush();
+  f.amount('金币').props['onUpdate:modelValue'](8888);
+  await flush();
+  await f.press('刷新');
+  assert.equal(Number(f.amount('金币').value), 8888);
+  assert.equal(button(f.root, '开启智能补货').props.disabled, true);
+  f.rare.revision = 'two';
+  f.rare.policy.budget[1001] = 6000;
+  await f.press('刷新');
+  assert.equal(Number(f.amount('金币').value), 8888);
+  assert.match(textOf(f.root), /其他页面已更新购买设置/);
+  await f.submit();
+  assert.equal(f.api.calls.post.length, 0);
+  await f.press('载入新设置');
+  assert.equal(Number(f.amount('金币').value), 6000);
+  assert.equal(button(f.root, '保存购买设置').props.disabled, true);
+  f.api.setPost(async (url, data) => {
+    assert.equal(url, '/api/shop/rare/policy');
+    f.rare.policy = structuredClone(data.policy);
+    f.rare.revision = 'three';
+    return { data: { ok: true, data: structuredClone(f.rare) } };
+  });
+  await f.press('开启智能补货');
+  assert.equal(f.api.calls.post.length, 1);
+  const action = f.api.calls.post[0];
+  assert.equal(action.body.revision, 'two');
+  assert.equal(action.body.allowDiamonds, false);
+  assert.deepEqual(action.body.policy.budget, { 1001: 6000, 1004: 0, 1014: 0 });
+  assert.deepEqual(action.body.policy.seedIds, [20017]);
+  assert.ok(button(f.root, '暂停智能补货'));
+});
+
+test('diamond authority expires on amount change and a missing rare shop receipt cannot clear a draft', async () => {
+  const f = rareShop();
+  await flush();
+  const input = () => findAll(f.field('允许使用钻石购种'), n => n.tag === 'input')[0];
+  const approve = async () => { input().props['onUpdate:modelValue'](true); await flush(); };
+  const setBudget = async value => {
+    f.amount('钻石').props['onUpdate:modelValue'](value);
+    f.amount('钻石').props.onInput();
+    await flush();
+  };
+  await setBudget(12);
+  assert.equal(button(f.root, '保存购买设置').props.disabled, true);
+  await approve();
+  assert.equal(button(f.root, '保存购买设置').props.disabled, false);
+  await setBudget(13);
+  assert.equal(button(f.root, '保存购买设置').props.disabled, true);
+  await approve();
+  await f.submit();
+  assert.match(textOf(f.root), /13 钻石.*仅购买草莓种子/);
+  assert.equal(f.api.calls.post.length, 0);
+  await f.press('取消');
+  assert.equal(f.api.calls.post.length, 0);
+  await f.submit();
+  f.api.setPost(async () => ({ data: { ok: true, data: {} } }));
+  await f.press('确认预算并开启');
+  assert.equal(f.api.calls.post.length, 1);
+  assert.equal(f.api.calls.post[0].body.allowDiamonds, true);
+  assert.equal(Number(f.amount('钻石').value), 13);
+  assert.match(textOf(f.root), /回执与购买设置不一致/);
+  assert.doesNotMatch(textOf(f.root), /已保存，下一轮/);
+  await f.press('还原');
+  assert.equal(Number(f.amount('钻石').value), 0);
+});
+
+test('神秘商人按当前账号展示实际授权，读失败可重试并直接打开补给设置', async () => {
+  const destinations = [];
+  const stale = deferred();
+  let reads = 0;
+  const response = (enabled, currency) => ({ data: { ok: true, data: { automation: {
+    mystery_shop_auto_buy: enabled, mystery_shop_allow_gold: currency === 'gold',
+    mystery_shop_allow_coupon: currency === 'coupon', mystery_shop_allow_gold_bean: false,
+  } } } });
+  const f = setup('shop', {
+    query: { tab: 'mystery' },
+    push: value => destinations.push(value),
+    readSettings: async () => {
+      reads++;
+      if (reads === 1) return stale.promise;
+      if (reads === 2) return { data: { ok: false } };
+      return response(true, 'gold');
+    },
+  });
+  await flush();
+  assert.equal(reads, 1);
+  assert.match(textOf(f.root), /正在读取购买设置/);
+  f.account.value = 'second';
+  await flush();
+  assert.equal(reads, 2);
+  assert.doesNotMatch(textOf(f.root), /未开启/);
+  click(button(f.root, '读取失败，点击重试'));
+  await flush();
+  assert.match(textOf(f.root), /允许使用金币/);
+  stale.resolve(response(true, 'coupon'));
+  await flush();
+  assert.doesNotMatch(textOf(f.root), /允许使用点券/);
+  click(button(f.root, '前往设置'));
+  assert.deepEqual(destinations, [{ path: '/settings', query: { tab: 'automation', section: 'supply' } }]);
+  assert.equal(f.api.calls.post.length, 0);
 });
 
 test('daily overview separates automatic completion, manual-only offers and unfinished regular gifts', () => {

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import type { SellFruitScope } from '@/stores/setting'
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import FriendBadTarget from '@/components/settings/FriendBadTarget.vue'
 import ScheduledRipenCard from '@/components/settings/ScheduledRipenCard.vue'
+import AutomationSections from '@/components/ui/AutomationSections.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import { fertilizerPurchaseIssue } from '@/utils/fertilizer-purchase'
 
 interface AutomationSettings {
   automation: {
@@ -62,7 +64,7 @@ interface AutoCodeRefreshConfig {
   intervalMinutes: number
 }
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   currentAccountName: string | null
   currentAccountId: string | number | null | undefined
   loading: boolean
@@ -71,11 +73,15 @@ withDefaults(defineProps<{
   fertilizerLandTypeOptions: { label: string, value: string }[]
   fertilizerOptions: { label: string, value: string | number }[]
   title?: string
+  initialSection?: 'farm' | 'supply'
+  dirty?: boolean
+  purchaseChanges?: string
   saveLabel?: string
   templateMode?: boolean
   showRunAutoCodeRefresh?: boolean
 }>(), {
   title: '自动控制',
+  initialSection: 'farm',
   saveLabel: '保存自动控制',
   showRunAutoCodeRefresh: true,
   templateMode: false,
@@ -119,17 +125,48 @@ function isFastMatureFertilizerMode(mode: string) {
   return mode === 'smart' || mode === 'smart_only' || mode === 'smart_normal'
 }
 
-const mysteryShopSettingsVisible = ref(false)
+const section = ref<string>(props.initialSection)
+const purchaseEditor = ref<HTMLElement | null>(null)
+const purchaseIssue = computed(() => fertilizerPurchaseIssue(settings.value))
+
+async function focusPurchaseIssue() {
+  section.value = 'fertilizer'
+  await nextTick()
+  if (!purchaseIssue.value)
+    return
+  const field = purchaseEditor.value?.querySelector<HTMLInputElement>(`[data-fertilizer-field="${purchaseIssue.value.field}"] input`)
+  field?.focus({ preventScroll: true })
+  field?.scrollIntoView({ block: 'center' })
+}
+
+const sections = computed(() => {
+  const a = settings.value.automation
+  const visits = [a.farm, a.harvest, a.plant]
+  const purchases = [a.fertilizer_buy_organic, a.fertilizer_buy_normal].filter(Boolean).length
+  return [
+    { key: 'farm', label: '日常', icon: 'i-carbon-sprout', detail: `巡查与收种 · ${visits.filter(Boolean).length}/3` },
+    { key: 'supply', label: '补给', icon: 'i-carbon-shopping-bag', detail: a.dog_auto_feed && a.dog_auto_supply ? '允许点券补粮' : '狗粮与购买' },
+    { key: 'fertilizer', label: '施肥', icon: 'i-carbon-humidity', detail: purchases ? `${purchases} 种自动补购` : '施肥与催熟' },
+    { key: 'friends', label: '好友', icon: 'i-carbon-user-multiple', detail: a.friend ? '互动已选' : '互动关闭' },
+    { key: 'login', label: '重连', icon: 'i-carbon-renew', detail: autoCodeRefresh.value.enabled ? '微信自动恢复' : '断线与重登' },
+  ]
+})
+const allowedCurrencies = computed(() => {
+  const a = settings.value.automation
+  return [
+    a.mystery_shop_allow_gold && '金币',
+    a.mystery_shop_allow_coupon && '点券',
+    a.mystery_shop_allow_gold_bean && '金豆豆',
+  ].filter(Boolean).join('、')
+})
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="flex items-center justify-between">
-      <h3 class="text-lg text-gray-900 font-bold dark:text-gray-100">
+  <div class="auto-surface auto-stack">
+    <div class="auto-row">
+      <h3 class="auto-title">
         {{ title }}
-        <span v-if="currentAccountName" class="ml-2 text-sm text-gray-500 font-normal dark:text-gray-400">
-          ({{ currentAccountName }})
-        </span>
+        <span v-if="currentAccountName" class="auto-muted">{{ currentAccountName }}</span>
       </h3>
     </div>
 
@@ -143,438 +180,440 @@ const mysteryShopSettingsVisible = ref(false)
       <p>请先选择账号</p>
     </div>
 
-    <div v-else class="space-y-4">
-      <div class="grid grid-cols-2 gap-3 md:grid-cols-3">
-        <BaseSwitch v-model="settings.automation.farm" label="农场巡查（浇水/除草/除虫）" />
-        <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
-        <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
-        <div class="min-w-0 space-y-1">
-          <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
-          <p v-if="settings.automation.task" class="text-xs text-gray-500 leading-5 dark:text-gray-400">
-            自动领取作物和变异图鉴的免费等级奖励
-          </p>
-        </div>
-        <div class="min-w-0 space-y-2">
-          <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（护卫不足 6 小时补 1 份背包狗粮）" />
-          <div v-if="settings.automation.dog_auto_feed" class="rounded-xl bg-amber-50 p-3 dark:bg-amber-900/20">
+    <div v-else class="auto-stack">
+      <AutomationSections v-model="section" :sections="sections" scope="farm" label="自动控制分组" />
+
+      <div :hidden="section !== 'farm'" class="auto-columns" data-auto-pane="farm">
+        <section class="auto-block">
+          <h4 class="auto-title auto-heading">
+            <span class="auto-icon"><span aria-hidden="true" class="i-carbon-sprout" /></span>
+            农田照料
+          </h4>
+          <div class="auto-list">
+            <BaseSwitch v-model="settings.automation.farm" label="农场巡查（浇水/除草/除虫）" />
+            <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
+            <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
+            <BaseSwitch v-model="settings.automation.farm_push" label="推送触发巡田" />
+            <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />
+            <BaseSwitch v-model="settings.automation.skip_own_weed_bug" label="不除自己草虫" />
+            <BaseSwitch v-model="settings.automation.golden_bug_clear" label="自动清除黄金虫" />
+          </div>
+        </section>
+        <section class="auto-block">
+          <h4 class="auto-title auto-heading">
+            <span class="auto-icon"><span aria-hidden="true" class="i-carbon-gift" /></span>
+            收益与奖励
+          </h4>
+          <div class="auto-list">
+            <div class="min-w-0">
+              <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
+              <label v-if="settings.automation.sell" class="block text-sm text-gray-700 dark:text-gray-200">
+                自动出售范围
+                <select
+                  v-model="settings.automation.sell_fruit_scope"
+                  aria-describedby="fruit-sale-scope-help"
+                  class="mt-1 min-h-11 w-full border border-gray-300 rounded-md bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
+                >
+                  <option value="normal">仅普通果实</option>
+                  <option value="golden">仅黄金果实</option>
+                  <option value="both">普通和黄金果实</option>
+                </select>
+                <span id="fruit-sale-scope-help" class="mt-1 block text-xs text-gray-600 dark:text-gray-300">
+                  选中后，符合条件的黄金果实会自动卖出换取金豆豆。
+                </span>
+              </label>
+            </div>
+            <div class="min-w-0 space-y-1">
+              <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
+              <p v-if="settings.automation.task" class="text-xs text-gray-500 leading-5 dark:text-gray-400">
+                自动领取作物和变异图鉴的免费等级奖励
+              </p>
+            </div>
+            <div>
+              <BaseSwitch v-model="settings.automation.gold_bean_gift" label="自动打开金豆豆藏品礼包" />
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                巡田时每次打开背包中的 1 个礼包，不购买，也不打开钻石礼包或种子礼包。
+              </p>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div :hidden="section !== 'supply'" class="auto-columns" data-auto-pane="supply">
+        <section class="auto-block space-y-3">
+          <h4 class="auto-title">
+            <span class="auto-icon"><span aria-hidden="true" class="i-carbon-shopping-bag" /></span>
+            神秘商人
+          </h4>
+          <BaseSwitch v-model="settings.automation.mystery_shop_auto_buy" label="自动购买神秘商人商品" />
+          <fieldset class="auto-note auto-stack" :class="{ 'is-cost': settings.automation.mystery_shop_auto_buy }">
+            <legend class="px-1 text-sm font-medium">
+              可用货币
+            </legend>
+            <BaseSwitch v-model="settings.automation.mystery_shop_allow_gold" label="金币" aria-label="允许使用金币自动购买" />
+            <BaseSwitch v-model="settings.automation.mystery_shop_allow_coupon" label="点券" aria-label="允许使用点券自动购买" />
+            <BaseSwitch v-model="settings.automation.mystery_shop_allow_gold_bean" label="金豆豆" aria-label="允许使用金豆豆自动购买" />
+            <p class="text-sm" role="status">
+              {{ !settings.automation.mystery_shop_auto_buy ? '自动购买已关，保留货币选择' : allowedCurrencies ? `允许使用${allowedCurrencies}` : '未选货币，不会自动购买' }}
+            </p>
+          </fieldset>
+        </section>
+        <section class="auto-block space-y-3">
+          <h4 class="auto-title">
+            <span class="auto-icon"><span aria-hidden="true" class="i-carbon-security" /></span>
+            护卫犬
+          </h4>
+          <div>
+            <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗" />
+            <p class="auto-muted">
+              护卫时间不足 6 小时，从背包补 1 份狗粮。
+            </p>
+          </div>
+          <div v-if="settings.automation.dog_auto_feed" class="auto-note is-cost">
             <BaseSwitch v-model="settings.automation.dog_auto_supply" label="无粮时用点券补购狗粮礼包" />
             <p class="mt-1 text-xs text-amber-900 leading-relaxed dark:text-amber-200">
               仅在护卫不足 6 小时且三种狗粮均用完时补购，每天最多 1 包，最多 33 点券，不使用钻石。
             </p>
           </div>
-        </div>
-        <div class="min-w-0">
-          <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
-          <label v-if="settings.automation.sell" class="mt-2 block text-sm text-gray-700 dark:text-gray-200">
-            自动出售范围
-            <select
-              v-model="settings.automation.sell_fruit_scope"
-              aria-describedby="fruit-sale-scope-help"
-              class="mt-1 min-h-11 w-full border border-gray-300 rounded-md bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
-            >
-              <option value="normal">仅普通果实</option>
-              <option value="golden">仅黄金果实</option>
-              <option value="both">普通和黄金果实</option>
-            </select>
-            <span id="fruit-sale-scope-help" class="mt-1 block text-xs text-gray-600 dark:text-gray-300">
-              选择包含黄金果实的范围后，符合出售条件的黄金果实会自动卖出换取金豆豆。
-            </span>
-          </label>
-        </div>
-        <BaseSwitch v-model="settings.automation.friend" label="自动好友互动" />
-        <BaseSwitch v-model="settings.automation.farm_push" label="推送触发巡田" />
-        <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />
-        <BaseSwitch v-model="settings.automation.fertilizer_gift" label="自动填充化肥" />
-        <div>
-          <BaseSwitch v-model="settings.automation.gold_bean_gift" label="自动打开金豆豆藏品礼包" />
-          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-            巡田时每次打开背包中的 1 个礼包，不购买，也不打开钻石礼包或种子礼包。
-          </p>
-        </div>
-        <BaseSwitch v-model="settings.automation.fertilizer_buy_organic" label="自动购买有机化肥" />
-        <BaseSwitch v-model="settings.automation.fertilizer_buy_normal" label="自动购买无机化肥" />
-        <div class="max-w-full w-fit inline-flex items-center gap-1.5">
-          <BaseSwitch v-model="settings.automation.mystery_shop_auto_buy" label="自动购买神秘商人商品" />
-          <button
-            class="inline-grid h-7 w-7 shrink-0 place-items-center rounded-md text-gray-400 transition hover:bg-gray-100 dark:text-gray-500 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200"
-            type="button"
-            title="设置允许使用的货币"
-            aria-label="设置神秘商人自动购买"
-            @click="mysteryShopSettingsVisible = true"
-          >
-            <span class="i-carbon-settings text-base" />
-          </button>
-        </div>
-        <BaseSwitch v-model="settings.automation.skip_own_weed_bug" label="不除自己草虫" />
-        <BaseSwitch v-model="settings.automation.golden_bug_clear" label="自动清除黄金虫" />
+        </section>
       </div>
 
-      <Transition name="fade">
-        <div v-if="mysteryShopSettingsVisible" class="fixed inset-0 z-50 grid place-items-center bg-gray-950/45 p-4 backdrop-blur-[2px]" @click.self="mysteryShopSettingsVisible = false">
-          <div class="max-w-lg w-full overflow-hidden border border-gray-200 rounded-2xl bg-white shadow-2xl dark:border-gray-700 dark:bg-gray-800">
-            <div class="flex items-start justify-between border-b border-gray-100 px-6 py-5 dark:border-gray-700">
-              <div>
-                <div class="flex items-center gap-2">
-                  <span class="inline-grid h-8 w-8 place-items-center rounded-lg bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-300">
-                    <span class="i-carbon-store text-lg" />
-                  </span>
-                  <h3 class="text-lg text-gray-900 font-semibold dark:text-gray-100">
-                    神秘商人自动购买
-                  </h3>
+      <div :hidden="section !== 'fertilizer'" class="auto-stack" data-auto-pane="fertilizer">
+        <div class="auto-columns">
+          <section class="auto-block space-y-3">
+            <h4 class="auto-title">
+              <span class="auto-icon"><span aria-hidden="true" class="i-carbon-humidity" /></span>
+              施肥规则
+            </h4>
+            <BaseSelect
+              v-model="settings.automation.fertilizer"
+              label="施肥策略"
+              :options="fertilizerOptions"
+              class="flex-1"
+            />
+            <div>
+              <p class="mb-2 font-medium">
+                施肥范围
+              </p>
+              <div class="grid gap-2" style="grid-template-columns: repeat(auto-fit, minmax(min(7rem, 100%), 1fr))">
+                <label
+                  v-for="option in fertilizerLandTypeOptions"
+                  :key="option.value"
+                  class="selected-land min-h-11 flex cursor-pointer items-center gap-2 rounded-lg px-3 text-sm"
+                >
+                  <input
+                    v-model="settings.automation.fertilizer_land_types"
+                    :value="option.value"
+                    type="checkbox"
+                    class="h-3.5 w-3.5"
+                  >
+                  <span>{{ option.label }}</span>
+                </label>
+              </div>
+              <p class="auto-caption">
+                只对选中的土地类型施肥。
+              </p>
+            </div>
+            <BaseSwitch
+              v-model="settings.automation.fertilizer_multi_season"
+              label="多季补肥"
+            />
+            <div v-if="isFastMatureFertilizerMode(settings.automation.fertilizer)" class="auto-note">
+              <div class="mb-2 text-sm text-gray-900 font-medium dark:text-gray-100">
+                快成熟判定秒数
+              </div>
+              <div class="flex flex-wrap items-end gap-4">
+                <BaseInput
+                  v-model.number="settings.automation.fertilizer_smart_seconds"
+                  label="秒数"
+                  type="number"
+                  min="30"
+                  max="3600"
+                  class="w-40"
+                />
+                <span class="pb-2 text-xs text-gray-500 dark:text-gray-400">
+                  距离成熟时间 ≤ 此秒数时施肥（默认300秒=5分钟）
+                </span>
+              </div>
+            </div>
+          </section>
+          <section ref="purchaseEditor" class="auto-block space-y-2">
+            <h4 class="auto-title">
+              <span class="auto-icon"><span aria-hidden="true" class="i-carbon-inventory-management" /></span>
+              化肥库存
+            </h4>
+            <div class="auto-list">
+              <BaseSwitch v-model="settings.automation.fertilizer_gift" label="自动填充化肥" />
+              <BaseSwitch v-model="settings.automation.fertilizer_buy_organic" label="自动购买有机化肥" />
+              <BaseSwitch v-model="settings.automation.fertilizer_buy_normal" label="自动购买无机化肥" />
+            </div>
+            <div v-if="settings.automation.fertilizer_buy_organic || settings.automation.fertilizer_buy_normal" class="space-y-3">
+              <div v-if="settings.automation.fertilizer_buy_organic" class="space-y-2">
+                <div class="font-medium">
+                  有机化肥设置
                 </div>
-                <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
-                  选择自动购买时可以使用的货币。
+                <div class="auto-fields">
+                  <BaseInput
+                    v-model.number="settings.fertilizerBuyOrganicCount"
+                    data-fertilizer-field="fertilizerBuyOrganicCount"
+                    label="购买数量"
+                    type="number"
+                    min="1"
+                    max="999"
+                  />
+                  <BaseInput
+                    v-model.number="settings.fertilizerBuyOrganicThresholdHours"
+                    data-fertilizer-field="fertilizerBuyOrganicThresholdHours"
+                    label="触发阈值 (小时)"
+                    type="number"
+                    min="1"
+                    max="720"
+                  />
+                </div>
+              </div>
+              <div v-if="settings.automation.fertilizer_buy_normal" class="space-y-2">
+                <div class="font-medium">
+                  无机化肥设置
+                </div>
+                <div class="auto-fields">
+                  <BaseInput
+                    v-model.number="settings.fertilizerBuyNormalCount"
+                    data-fertilizer-field="fertilizerBuyNormalCount"
+                    label="购买数量"
+                    type="number"
+                    min="1"
+                    max="999"
+                  />
+                  <BaseInput
+                    v-model.number="settings.fertilizerBuyNormalThresholdHours"
+                    data-fertilizer-field="fertilizerBuyNormalThresholdHours"
+                    label="触发阈值 (小时)"
+                    type="number"
+                    min="1"
+                    max="720"
+                  />
+                </div>
+              </div>
+              <div class="auto-fields">
+                <BaseInput
+                  v-model.number="settings.fertilizerBuyCheckIntervalMinutes"
+                  data-fertilizer-field="fertilizerBuyCheckIntervalMinutes"
+                  label="检测间隔 (分钟)"
+                  type="number"
+                  min="1"
+                  max="1440"
+                />
+              </div>
+              <p class="auto-note is-cost">
+                {{ templateMode ? '方案应用到在线账号后' : '在线时' }}，新开启的肥料会先检查一次，再按间隔补购。库存低于阈值才购买，两种都缺时先购有机化肥。
+              </p>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <div :hidden="section !== 'friends'" class="auto-stack" data-auto-pane="friends">
+        <section class="auto-block">
+          <h4 class="auto-title auto-heading">
+            <span class="auto-icon"><span aria-hidden="true" class="i-carbon-user-multiple" /></span>
+            好友互动
+          </h4>
+          <BaseSwitch v-model="settings.automation.friend" label="自动好友互动" />
+          <div v-if="settings.automation.friend" class="auto-columns border-t pt-2" style="border-color: var(--surface-border)">
+            <div class="auto-list">
+              <BaseSwitch v-model="settings.automation.friend_steal" label="自动偷菜" />
+              <BaseSwitch v-model="settings.automation.friend_help" label="自动帮忙" />
+              <BaseSwitch v-model="settings.automation.friend_bad" label="自动捣乱" />
+              <BaseSwitch v-model="settings.automation.friend_golden_bug" label="自动放黄金虫" />
+              <BaseSwitch v-model="settings.automation.friend_help_exp_limit" label="经验满只帮护主犬" />
+            </div>
+            <div class="auto-stack">
+              <div v-if="settings.automation.friend_golden_bug" class="auto-fields">
+                <BaseInput
+                  v-model.number="settings.goldenBugKeepCount"
+                  label="黄金虫保留数量"
+                  type="number"
+                  min="0"
+                  max="9999"
+                />
+                <BaseInput
+                  v-model.number="settings.goldenBugRoundLimit"
+                  label="黄金虫单轮上限"
+                  type="number"
+                  min="1"
+                  max="100"
+                />
+              </div>
+              <div>
+                <BaseInput
+                  v-model.number="settings.autoAcceptFriendMinLevel"
+                  label="自动通过好友最低等级"
+                  type="number"
+                  min="0"
+                  max="200"
+                />
+                <p class="auto-caption">
+                  设为 0 时，自动通过好友申请不限制等级。
                 </p>
               </div>
-              <button class="inline-grid h-8 w-8 shrink-0 place-items-center rounded-lg text-gray-400 transition hover:bg-gray-100 hover:text-gray-700 dark:hover:bg-gray-700 dark:hover:text-gray-200" type="button" aria-label="关闭" @click="mysteryShopSettingsVisible = false">
-                <span class="i-carbon-close text-xl" />
-              </button>
             </div>
-            <div class="px-6 py-5 space-y-2">
-              <div class="flex items-center justify-between gap-4 border border-gray-200 rounded-xl px-4 py-3 dark:border-gray-700">
-                <div class="min-w-0 flex items-center gap-3">
-                  <span class="inline-grid h-9 w-9 shrink-0 place-items-center rounded-full bg-yellow-50 text-yellow-600 dark:bg-yellow-900/25 dark:text-yellow-300"><span class="i-carbon-currency-dollar text-lg" /></span>
-                  <div>
-                    <div class="text-sm text-gray-800 font-medium dark:text-gray-100">
-                      金币
-                    </div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                      允许使用金币自动购买
-                    </div>
-                  </div>
-                </div>
-                <BaseSwitch v-model="settings.automation.mystery_shop_allow_gold" />
-              </div>
-              <div class="flex items-center justify-between gap-4 border border-gray-200 rounded-xl px-4 py-3 dark:border-gray-700">
-                <div class="min-w-0 flex items-center gap-3">
-                  <span class="inline-grid h-9 w-9 shrink-0 place-items-center rounded-full bg-blue-50 text-blue-600 dark:bg-blue-900/25 dark:text-blue-300"><span class="i-carbon-ticket text-lg" /></span>
-                  <div>
-                    <div class="text-sm text-gray-800 font-medium dark:text-gray-100">
-                      点券
-                    </div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                      允许使用点券自动购买
-                    </div>
-                  </div>
-                </div>
-                <BaseSwitch v-model="settings.automation.mystery_shop_allow_coupon" />
-              </div>
-              <div class="flex items-center justify-between gap-4 border border-gray-200 rounded-xl px-4 py-3 dark:border-gray-700">
-                <div class="min-w-0 flex items-center gap-3">
-                  <span class="inline-grid h-9 w-9 shrink-0 place-items-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-900/25 dark:text-emerald-300"><span class="i-carbon-crop-health text-lg" /></span>
-                  <div>
-                    <div class="text-sm text-gray-800 font-medium dark:text-gray-100">
-                      金豆豆
-                    </div><div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
-                      允许使用金豆豆自动购买
-                    </div>
-                  </div>
-                </div>
-                <BaseSwitch v-model="settings.automation.mystery_shop_allow_gold_bean" />
-              </div>
+          </div>
+          <p v-else class="auto-muted">
+            开启后可以分别设置偷菜、帮忙、捣乱和通过好友申请的条件。
+          </p>
+        </section>
+        <FriendBadTarget
+          v-if="!templateMode && currentAccountId && settings.friendBadTarget !== undefined
+            && ((settings.automation.friend && settings.automation.friend_bad) || settings.friendBadTarget)"
+          :key="String(currentAccountId)"
+          v-model="settings.friendBadTarget"
+          :account-id="String(currentAccountId)"
+          :disabled="saving"
+        />
+      </div>
+
+      <div :hidden="section !== 'login'" class="auto-stack" data-auto-pane="login">
+        <section class="auto-block space-y-3">
+          <h4 class="auto-title">
+            <span class="auto-icon"><span aria-hidden="true" class="i-carbon-renew" /></span>
+            微信断线自动恢复
+          </h4>
+          <div class="auto-columns">
+            <div>
+              <BaseSwitch v-model="autoCodeRefresh.enabled" :label="templateMode ? '启用' : '微信断线自动恢复'" />
+              <p class="auto-muted">
+                微信会先尝试重连，重试耗尽或被顶号时再自动换 Code。QQ 只重试连接。在线时无需手动重连。
+              </p>
             </div>
-            <div class="flex justify-end border-t border-gray-100 bg-gray-50/70 px-6 py-4 dark:border-gray-700 dark:bg-gray-900/20">
-              <BaseButton class="min-w-24" size="sm" @click="mysteryShopSettingsVisible = false">
-                完成
+            <div class="auto-fields">
+              <BaseInput
+                v-model.number="autoCodeRefresh.intervalMinutes"
+                label="断线重试(分钟)"
+                type="number"
+                min="1"
+                max="1440"
+                placeholder="60"
+              />
+              <BaseButton
+                v-if="showRunAutoCodeRefresh"
+                variant="secondary"
+                size="sm"
+                class="min-h-11"
+                :loading="autoCodeRefreshing"
+                :disabled="saving"
+                @click="emit('runAutoCodeRefresh')"
+              >
+                <span class="i-carbon-renew mr-1" />
+                手动换 Code 重连
               </BaseButton>
             </div>
           </div>
-        </div>
-      </Transition>
-
-      <div class="border border-gray-200 rounded bg-gray-50/70 p-3 dark:border-gray-700 dark:bg-gray-900/20">
-        <div class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-          <div class="min-w-0 space-y-2">
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <span class="inline-flex items-center gap-1.5 text-sm text-gray-900 font-medium dark:text-gray-100">
-                <span class="i-carbon-renew text-base text-gray-500 dark:text-gray-400" />
-                微信断线自动恢复
-              </span>
-              <BaseSwitch
-                v-model="autoCodeRefresh.enabled"
-                label="启用"
+        </section>
+        <section class="auto-block space-y-3">
+          <BaseSwitch v-if="templateMode" v-model="includeKickoutRelogin" label="将重登延迟纳入默认方案" />
+          <div v-if="!templateMode || includeKickoutRelogin" class="space-y-3">
+            <h4 class="auto-title">
+              <span class="auto-icon"><span aria-hidden="true" class="i-carbon-user-access" /></span>
+              被顶号后自定义重登延迟
+            </h4>
+            <div class="auto-fields">
+              <BaseInput
+                v-model.number="settings.kickoutRelogin.delayMinutes"
+                label="重登延迟 (分钟)"
+                type="number"
+                min="0"
+                max="4320"
+                placeholder="0=默认规则"
               />
+              <BaseInput
+                v-model.number="settings.kickoutRelogin.maxAttempts"
+                label="每日接管次数上限"
+                type="number"
+                min="0"
+                max="50"
+                placeholder="0=默认 5 次"
+              />
+              <label class="flex flex-col gap-1.5">
+                设置有效期至
+                <input v-model="settings.kickoutRelogin.validUntil" type="datetime-local" class="w-full px-3">
+              </label>
             </div>
-            <p class="text-xs text-gray-500 dark:text-gray-400">
-              <span class="text-amber-700 font-semibold dark:text-amber-300">仅微信账号可用。</span>
-              短时断线会先由连接自动重试。开启后，微信账号在连接重试耗尽或被顶号时可以自动换 Code 重登。长凭据仍按有效期续期，QQ 账号只走连接重试。
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="auto-button"
+                @click="addKickoutValidMinutes(360)"
+              >
+                +6小时
+              </button>
+              <button
+                type="button"
+                class="auto-button"
+                @click="addKickoutValidMinutes(1440)"
+              >
+                +24小时
+              </button>
+              <button
+                type="button"
+                class="auto-button"
+                @click="settings.kickoutRelogin.validUntil = ''"
+              >
+                不限期
+              </button>
+              <p v-if="kickoutValidRemainText" class="text-xs text-orange-500">
+                设置剩余有效：{{ kickoutValidRemainText }}
+              </p>
+            </div>
+            <p class="auto-note">
+              延迟填 0 或过期后按 5 分钟、30 分钟、1 小时、3 小时逐步重试。有效期内按自定义延迟重登。
+              每日接管次数填 0 时默认 5 次，最多可设 50 次，北京时间零点重置。
             </p>
           </div>
-
-          <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
-            <BaseInput
-              v-model.number="autoCodeRefresh.intervalMinutes"
-              class="sm:w-36"
-              label="断线重试(分钟)"
-              type="number"
-              min="1"
-              max="1440"
-              placeholder="60"
-            />
-            <BaseButton
-              v-if="showRunAutoCodeRefresh"
-              variant="secondary"
-              size="sm"
-              class="h-9 whitespace-nowrap"
-              :loading="autoCodeRefreshing"
-              :disabled="saving"
-              @click="emit('runAutoCodeRefresh')"
-            >
-              <span class="i-carbon-renew mr-1" />
-              手动换 Code 重连
-            </BaseButton>
-          </div>
-        </div>
+        </section>
       </div>
 
-      <div class="border border-gray-200 rounded bg-gray-50/70 p-3 space-y-2 dark:border-gray-700 dark:bg-gray-900/20">
-        <BaseSwitch v-if="templateMode" v-model="includeKickoutRelogin" label="将重登延迟纳入默认方案" />
-        <div v-if="!templateMode || includeKickoutRelogin" class="space-y-2">
-          <span class="inline-flex items-center gap-1.5 text-sm text-gray-900 font-medium dark:text-gray-100">
-            <span class="i-carbon-user-access text-base text-gray-500 dark:text-gray-400" />
-            被顶号后自定义重登延迟
-          </span>
-          <div class="flex flex-wrap items-end gap-4">
-            <BaseInput
-              v-model.number="settings.kickoutRelogin.delayMinutes"
-              class="sm:w-40"
-              label="重登延迟 (分钟)"
-              type="number"
-              min="0"
-              max="4320"
-              placeholder="0=默认规则"
-            />
-            <BaseInput
-              v-model.number="settings.kickoutRelogin.maxAttempts"
-              class="sm:w-40"
-              label="每日接管次数上限"
-              type="number"
-              min="0"
-              max="50"
-              placeholder="0=默认 5 次"
-            />
-            <div class="flex flex-col gap-1">
-              <label class="text-xs text-gray-500 dark:text-gray-400">设置有效期至（过期自动回退默认规则）</label>
-              <input
-                v-model="settings.kickoutRelogin.validUntil"
-                type="datetime-local"
-                class="w-44 border border-gray-200 rounded bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800 dark:text-white"
-              >
-            </div>
-            <button
-              type="button"
-              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-600"
-              @click="addKickoutValidMinutes(360)"
-            >
-              +6小时
-            </button>
-            <button
-              type="button"
-              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-600"
-              @click="addKickoutValidMinutes(1440)"
-            >
-              +24小时
-            </button>
-            <button
-              type="button"
-              class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 dark:hover:bg-gray-600"
-              @click="settings.kickoutRelogin.validUntil = ''"
-            >
-              不限期
-            </button>
-            <p v-if="kickoutValidRemainText" class="text-xs text-orange-500">
-              设置剩余有效：{{ kickoutValidRemainText }}
-            </p>
-          </div>
-          <p class="text-xs text-gray-500 dark:text-gray-400">
-            留空或填 0 用默认递增退避：5分钟 → 30分钟 → 1小时 → 3小时，当日最多自动接管 5 次。
-            设置了延迟且在有效期内时，被顶号后固定按该延迟重登；有效期过了自动回退默认规则。
-            接管次数按北京时间每天零点重置。「每日接管次数上限」填 0 表示沿用默认 5 次，最大可调到 50 次，适合长时间无人值守的账号。
-          </p>
+      <footer class="auto-savebar">
+        <div v-if="purchaseIssue" class="auto-row auto-note is-cost grow basis-full text-sm">
+          <span role="alert">{{ purchaseIssue.message }}</span>
+          <button type="button" class="auto-button" @click="focusPurchaseIssue">
+            去修改
+          </button>
         </div>
-      </div>
-
-      <div v-if="settings.automation.fertilizer_buy_organic || settings.automation.fertilizer_buy_normal" class="rounded bg-green-50 p-3 text-sm space-y-3 dark:bg-green-900/20">
-        <div v-if="settings.automation.fertilizer_buy_organic" class="space-y-2">
-          <div class="text-green-700 font-medium dark:text-green-400">
-            有机化肥设置
-          </div>
-          <div class="flex flex-wrap gap-4">
-            <BaseInput
-              v-model.number="settings.fertilizerBuyOrganicCount"
-              label="购买数量"
-              type="number"
-              min="1"
-              max="10000"
-            />
-            <BaseInput
-              v-model.number="settings.fertilizerBuyOrganicThresholdHours"
-              label="触发阈值 (小时)"
-              type="number"
-              min="1"
-              max="990"
-            />
-          </div>
-        </div>
-        <div v-if="settings.automation.fertilizer_buy_normal" class="space-y-2">
-          <div class="text-green-700 font-medium dark:text-green-400">
-            无机化肥设置
-          </div>
-          <div class="flex flex-wrap gap-4">
-            <BaseInput
-              v-model.number="settings.fertilizerBuyNormalCount"
-              label="购买数量"
-              type="number"
-              min="1"
-              max="10000"
-            />
-            <BaseInput
-              v-model.number="settings.fertilizerBuyNormalThresholdHours"
-              label="触发阈值 (小时)"
-              type="number"
-              min="1"
-              max="990"
-            />
-          </div>
-        </div>
-        <div class="flex flex-wrap gap-4">
-          <BaseInput
-            v-model.number="settings.fertilizerBuyCheckIntervalMinutes"
-            label="检测间隔 (分钟)"
-            type="number"
-            min="1"
-            max="1440"
-          />
-        </div>
-        <p class="text-xs text-gray-500 dark:text-gray-400">
-          系统会按照设定的检测间隔定时检测化肥容器剩余量，当低于触发阈值时自动购买。保存设置后会立即检测一次。同时开启两种化肥购买时，优先购买有机化肥。
-        </p>
-      </div>
-
-      <div v-if="settings.automation.friend" class="flex flex-wrap gap-4 rounded bg-blue-50 p-3 text-sm dark:bg-blue-900/20">
-        <BaseSwitch v-model="settings.automation.friend_steal" label="自动偷菜" />
-        <BaseSwitch v-model="settings.automation.friend_help" label="自动帮忙" />
-        <BaseSwitch v-model="settings.automation.friend_bad" label="自动捣乱" />
-        <BaseSwitch v-model="settings.automation.friend_golden_bug" label="自动放黄金虫" />
-        <BaseSwitch v-model="settings.automation.friend_help_exp_limit" label="经验满只帮护主犬" />
-      </div>
-
-      <FriendBadTarget
-        v-if="!templateMode && currentAccountId && settings.friendBadTarget !== undefined
-          && ((settings.automation.friend && settings.automation.friend_bad) || settings.friendBadTarget)"
-        :key="String(currentAccountId)"
-        v-model="settings.friendBadTarget"
-        :account-id="String(currentAccountId)"
-        :disabled="saving"
-      />
-
-      <div v-if="settings.automation.friend && settings.automation.friend_golden_bug" class="grid grid-cols-1 gap-3 rounded bg-amber-50 p-3 text-sm md:grid-cols-2 dark:bg-amber-900/20">
-        <BaseInput
-          v-model.number="settings.goldenBugKeepCount"
-          label="黄金虫保留数量"
-          type="number"
-          min="0"
-          max="9999"
-        />
-        <BaseInput
-          v-model.number="settings.goldenBugRoundLimit"
-          label="黄金虫单轮上限"
-          type="number"
-          min="1"
-          max="100"
-        />
-      </div>
-
-      <div v-if="settings.automation.friend" class="rounded bg-sky-50 p-3 text-sm dark:bg-sky-900/20">
-        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-          <BaseInput
-            v-model.number="settings.autoAcceptFriendMinLevel"
-            label="自动通过好友最低等级"
-            type="number"
-            min="0"
-            max="200"
-          />
-        </div>
-        <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-          设为 `0` 表示不限制等级；启用好友相关自动化后，系统会按这里的最低等级自动通过好友申请。
-        </p>
-      </div>
-
-      <div class="space-y-3">
-        <div class="border border-amber-200 rounded bg-amber-50/60 p-3 dark:border-amber-800/60 dark:bg-amber-900/10">
-          <div class="mb-2 text-sm text-amber-800 font-medium dark:text-amber-300">
-            施肥范围
-          </div>
-          <div class="grid grid-cols-2 gap-2 md:grid-cols-4">
-            <label
-              v-for="option in fertilizerLandTypeOptions"
-              :key="option.value"
-              class="flex cursor-pointer items-center gap-1.5 rounded bg-white px-2 py-1 text-xs text-gray-700 dark:bg-gray-800 dark:text-gray-300"
-            >
-              <input
-                v-model="settings.automation.fertilizer_land_types"
-                :value="option.value"
-                type="checkbox"
-                class="h-3.5 w-3.5"
-              >
-              <span>{{ option.label }}</span>
-            </label>
-          </div>
-          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
-            施肥前会优先按土地类型过滤，仅对命中范围的地块执行施肥策略。
-          </p>
-        </div>
-
-        <div class="flex items-center gap-4">
-          <BaseSelect
-            v-model="settings.automation.fertilizer"
-            label="施肥策略"
-            :options="fertilizerOptions"
-            class="flex-1"
-          />
-        </div>
-
-        <div class="flex items-center gap-4">
-          <BaseSwitch
-            v-model="settings.automation.fertilizer_multi_season"
-            label="多季补肥"
-          />
-        </div>
-
-        <div v-if="isFastMatureFertilizerMode(settings.automation.fertilizer)" class="rounded bg-amber-50 p-3 text-sm dark:bg-amber-900/20">
-          <div class="mb-2 text-sm text-gray-900 font-medium dark:text-gray-100">
-            快成熟判定秒数
-          </div>
-          <div class="flex flex-wrap items-end gap-4">
-            <BaseInput
-              v-model.number="settings.automation.fertilizer_smart_seconds"
-              label="秒数"
-              type="number"
-              min="30"
-              max="3600"
-              class="w-40"
-            />
-            <span class="pb-2 text-xs text-gray-500 dark:text-gray-400">
-              距离成熟时间 ≤ 此秒数时施肥（默认300秒=5分钟）
-            </span>
-          </div>
-        </div>
-      </div>
+        <span v-else-if="purchaseChanges && !templateMode" class="auto-note is-cost grow basis-full text-xs">
+          {{ purchaseChanges }}
+        </span>
+        <span v-if="dirty" class="auto-pending" role="status">有未保存的修改</span>
+        <span v-else class="auto-muted">{{ templateMode ? '只修改默认方案' : '一次保存全部分组' }}</span>
+        <BaseButton
+          variant="primary"
+          size="sm"
+          :loading="saving"
+          :disabled="!!purchaseIssue"
+          @click="emit('save')"
+        >
+          {{ saveLabel }}
+        </BaseButton>
+      </footer>
     </div>
 
-    <ScheduledRipenCard
-      v-if="currentAccountId && !templateMode"
-      :key="String(currentAccountId)"
-      :account-id="String(currentAccountId)"
-    />
-
-    <div v-if="!loading && currentAccountId" class="flex justify-end gap-2 border-t pt-3 dark:border-gray-700">
-      <BaseButton
-        variant="primary"
-        size="sm"
-        :loading="saving"
-        @click="emit('save')"
-      >
-        {{ saveLabel }}
-      </BaseButton>
+    <div :hidden="section !== 'fertilizer'">
+      <ScheduledRipenCard
+        v-if="currentAccountId && !templateMode"
+        :key="String(currentAccountId)"
+        :account-id="String(currentAccountId)"
+      />
     </div>
   </div>
 </template>
+
+<style scoped>
+.selected-land {
+  color: var(--auto-muted);
+  background: var(--surface-3);
+}
+
+.selected-land:has(:checked) {
+  color: var(--auto-accent);
+  background: var(--auto-tint);
+}
+</style>

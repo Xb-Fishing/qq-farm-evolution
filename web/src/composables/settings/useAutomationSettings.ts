@@ -1,9 +1,9 @@
 import type { Ref } from 'vue'
 import type { SellFruitScope } from '@/stores/setting'
 import { storeToRefs } from 'pinia'
-import { onBeforeUnmount, ref, watch } from 'vue'
-import api from '@/api'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { normalizeSellFruitScope, useSettingStore } from '@/stores/setting'
+import { fertilizerPurchaseIssue } from '@/utils/fertilizer-purchase'
 
 type AlertType = 'primary' | 'danger'
 
@@ -94,6 +94,33 @@ export function useAutomationSettings({
     intervalMinutes: 60,
   })
 
+  const savedAutomation = ref('')
+  const automationDraft = computed(() => JSON.stringify([localAutomationSettings.value, localAutoCodeRefresh.value]))
+  const automationDirty = computed(() => !!savedAutomation.value && savedAutomation.value !== automationDraft.value)
+
+  const purchaseChanges = computed(() => {
+    if (!automationDirty.value)
+      return ''
+    const [saved] = JSON.parse(savedAutomation.value) as [typeof localAutomationSettings.value]
+    const before = saved.automation
+    const now = localAutomationSettings.value.automation
+    const checks: string[] = []
+    if (now.fertilizer_buy_organic && !before.fertilizer_buy_organic)
+      checks.push('有机化肥')
+    if (now.fertilizer_buy_normal && !before.fertilizer_buy_normal)
+      checks.push('无机化肥')
+    if (now.mystery_shop_auto_buy
+      && (now.mystery_shop_allow_gold || now.mystery_shop_allow_coupon || now.mystery_shop_allow_gold_bean)
+      && (!before.mystery_shop_auto_buy || before.mystery_shop_allow_gold !== now.mystery_shop_allow_gold
+        || before.mystery_shop_allow_coupon !== now.mystery_shop_allow_coupon
+        || before.mystery_shop_allow_gold_bean !== now.mystery_shop_allow_gold_bean)) {
+      checks.push('神秘商人商品')
+    }
+    if (now.dog_auto_feed && now.dog_auto_supply && !(before.dog_auto_feed && before.dog_auto_supply))
+      checks.push('点券狗粮')
+    return checks.length ? `保存后，符合条件时可自动购买${checks.join('、')}` : ''
+  })
+
   let saveEpoch = 0
   let disposed = false
   onBeforeUnmount(() => {
@@ -104,6 +131,7 @@ export function useAutomationSettings({
   watch(() => String(currentAccountId.value ?? ''), () => {
     saveEpoch++
     automationSaving.value = false
+    savedAutomation.value = ''
     localAutomationSettings.value.friendBadTarget = undefined
   }, { flush: 'sync' })
   const autoCodeRefreshing = ref(false)
@@ -191,6 +219,7 @@ export function useAutomationSettings({
         enabled: settings.value.autoCodeRefresh?.enabled === true,
         intervalMinutes: normalizeAutoCodeRefreshInterval(settings.value.autoCodeRefresh?.intervalMinutes),
       }
+      savedAutomation.value = automationDraft.value
     }
   }
 
@@ -206,6 +235,9 @@ export function useAutomationSettings({
       return
     if (!currentAccountId.value)
       return
+    const issue = fertilizerPurchaseIssue(localAutomationSettings.value)
+    if (issue)
+      return showAlert(issue.message, 'danger')
     const target = localAutomationSettings.value.friendBadTarget
     if (target === undefined)
       return showAlert('未读到当前账号的自动控制，请重新加载', 'danger')
@@ -217,50 +249,16 @@ export function useAutomationSettings({
     automationSaving.value = true
     try {
       localAutoCodeRefresh.value.intervalMinutes = normalizeAutoCodeRefreshInterval(localAutoCodeRefresh.value.intervalMinutes)
-      const automationSettings = {
-        automation: localAutomationSettings.value.automation,
-        autoCodeRefresh: localAutoCodeRefresh.value,
-        autoAcceptFriendMinLevel: localAutomationSettings.value.autoAcceptFriendMinLevel,
-        kickoutRelogin: localAutomationSettings.value.kickoutRelogin,
-        fertilizerBuyOrganicCount: localAutomationSettings.value.fertilizerBuyOrganicCount,
-        fertilizerBuyOrganicThresholdHours: localAutomationSettings.value.fertilizerBuyOrganicThresholdHours,
-        fertilizerBuyNormalCount: localAutomationSettings.value.fertilizerBuyNormalCount,
-        fertilizerBuyNormalThresholdHours: localAutomationSettings.value.fertilizerBuyNormalThresholdHours,
-        fertilizerBuyCheckIntervalMinutes: localAutomationSettings.value.fertilizerBuyCheckIntervalMinutes,
-        friendBadTarget: target,
-        goldenBugKeepCount: localAutomationSettings.value.goldenBugKeepCount,
-        goldenBugRoundLimit: localAutomationSettings.value.goldenBugRoundLimit,
-      }
+      // 只提交设置。在线补购由当前账号的后台检查统一执行。
+      const submitted = automationDraft.value
+      const [draft, refresh]: [typeof localAutomationSettings.value, typeof localAutoCodeRefresh.value] = JSON.parse(submitted)
+      const automationSettings = { ...draft, friendBadTarget: target, autoCodeRefresh: refresh }
       const res = await settingStore.saveSettings(accountId, automationSettings, active)
       if (!active())
         return
       if (res.ok) {
+        savedAutomation.value = submitted
         showAlert('自动控制设置已保存', 'primary')
-
-        // 如果启用了自动购买化肥，立即检测并购买
-        if (localAutomationSettings.value.automation.fertilizer_buy_organic || localAutomationSettings.value.automation.fertilizer_buy_normal) {
-          try {
-            const buyRes = await api.post('/api/fertilizer/check-and-buy', {
-              buyOrganic: localAutomationSettings.value.automation.fertilizer_buy_organic,
-              buyNormal: localAutomationSettings.value.automation.fertilizer_buy_normal,
-              organicCount: localAutomationSettings.value.fertilizerBuyOrganicCount,
-              organicThresholdHours: localAutomationSettings.value.fertilizerBuyOrganicThresholdHours,
-              normalCount: localAutomationSettings.value.fertilizerBuyNormalCount,
-              normalThresholdHours: localAutomationSettings.value.fertilizerBuyNormalThresholdHours,
-            }, {
-              headers: { 'x-account-id': accountId },
-            })
-            if (buyRes.data?.ok) {
-              const totalBought = (buyRes.data.organicBought || 0) + (buyRes.data.normalBought || 0)
-              if (totalBought > 0) {
-                showAlert(`已自动购买 ${totalBought} 个化肥`, 'primary')
-              }
-            }
-          }
-          catch (e) {
-            console.error('检测购买化肥失败', e)
-          }
-        }
       }
       else {
         showAlert(`保存失败: ${res.error}`, 'danger')
@@ -296,6 +294,8 @@ export function useAutomationSettings({
   return {
     localAutomationSettings,
     localAutoCodeRefresh,
+    automationDirty,
+    purchaseChanges,
     automationSaving,
     autoCodeRefreshing,
     fertilizerLandTypeOptions,

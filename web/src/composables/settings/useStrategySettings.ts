@@ -39,6 +39,11 @@ export function useStrategySettings({
   const { seeds } = storeToRefs(farmStore)
 
   const strategySaving = ref(false)
+  const savedStrategy = ref('')
+  const seedBaseline = ref('')
+  let loadEpoch = 0
+  let saveEpoch = 0
+  let closed = false
 
   const localStrategySettings = ref({
     plantingStrategy: 'max_exp',
@@ -57,6 +62,10 @@ export function useStrategySettings({
     requestPolicy: defaultRequestPolicy(),
     friendQuietHours: { enabled: false, start: '23:00', end: '07:00', minSleepMinutes: 1, maxSleepMinutes: 120, wakeBeforeMinutes: 66, watchlistWakeBeforeMinutes: 122, pauseUntil: '', idleProtectionEnabled: false },
   })
+
+  const strategyDraft = computed(() => JSON.stringify(localStrategySettings.value))
+  const autoSeedOrder = computed(() => !!seedBaseline.value && seedBaseline.value !== savedStrategy.value && seedBaseline.value === strategyDraft.value)
+  const strategyDirty = computed(() => !!savedStrategy.value && savedStrategy.value !== strategyDraft.value && !autoSeedOrder.value)
 
   const plantingStrategyOptions = [
     { label: '优先种植种子', value: 'preferred' },
@@ -181,6 +190,44 @@ export function useStrategySettings({
     void runBagSeedRequest(requestId, requestedId, accountId)
   }
 
+  function mergeBagSeeds(target: typeof localStrategySettings.value, currentIds: number[]) {
+    const priority = target.bagSeedPriority || []
+    const knownIds = target.bagSeedKnownIds || []
+
+    if (target.bagSeedLandRule.enabled) {
+      // A strict list must never expand just because stock changed.
+      target.bagSeedKnownIds = [...new Set([...knownIds, ...currentIds])]
+    }
+    else if (knownIds.length === 0) {
+      // 迁移：从未记录过已知种子时，无法区分「用户故意移除」和「新获得」，
+      // 把背包里有而优先列表没有的种子（含活动种子）追加到列表末尾
+      const missing = currentIds.filter(seedId => !priority.includes(seedId))
+      if (priority.length === 0 || missing.length > 0)
+        target.bagSeedPriority = [...priority, ...missing]
+      target.bagSeedKnownIds = [...new Set([...priority, ...currentIds])]
+    }
+    else {
+      const knownSet = new Set(knownIds.map(Number))
+      const newIds = currentIds.filter(seedId => !knownSet.has(seedId))
+      if (newIds.length > 0)
+        target.bagSeedPriority = [...priority, ...newIds]
+      target.bagSeedKnownIds = [...new Set([...knownIds, ...currentIds])]
+    }
+  }
+
+  function includeNewSeeds() {
+    const ids = [...new Set(bagSeeds.value.map(seed => Number(seed.seedId)).filter(id => id > 0))]
+    if (!ids.length)
+      return
+    // 对草稿和基准分别应用同一批库存变化，保留手动调序和其他字段的修改。
+    if (savedStrategy.value) {
+      const baseline = JSON.parse(seedBaseline.value || savedStrategy.value)
+      mergeBagSeeds(baseline, ids)
+      seedBaseline.value = JSON.stringify(baseline)
+    }
+    mergeBagSeeds(localStrategySettings.value, ids)
+  }
+
   async function runBagSeedRequest(requestId: number, requestedId: string, accountId: string | number) {
     try {
       const res = await api.get('/api/bag/seeds', {
@@ -188,32 +235,12 @@ export function useStrategySettings({
       })
       if (!isBagSeedRequestCurrent(requestId, requestedId))
         return
-      if (res.data.ok) {
-        bagSeeds.value = res.data.data || []
-        const currentIds = bagSeeds.value.map(seed => Number(seed.seedId)).filter(seedId => seedId > 0)
-        const priority = localStrategySettings.value.bagSeedPriority || []
-        const knownIds = localStrategySettings.value.bagSeedKnownIds || []
-
-        if (localStrategySettings.value.bagSeedLandRule.enabled) {
-          // A strict list must never expand just because stock changed.
-          localStrategySettings.value.bagSeedKnownIds = [...new Set([...knownIds, ...currentIds])]
-        }
-        else if (knownIds.length === 0) {
-          // 迁移：从未记录过已知种子时，无法区分「用户故意移除」和「新获得」，
-          // 把背包里有而优先列表没有的种子（含活动种子）追加到列表末尾
-          const missing = currentIds.filter(seedId => !priority.includes(seedId))
-          if (priority.length === 0 || missing.length > 0)
-            localStrategySettings.value.bagSeedPriority = [...priority, ...missing]
-          localStrategySettings.value.bagSeedKnownIds = [...new Set([...priority, ...currentIds])]
-        }
-        else {
-          const knownSet = new Set(knownIds.map(Number))
-          const newIds = currentIds.filter(seedId => !knownSet.has(seedId))
-          if (newIds.length > 0)
-            localStrategySettings.value.bagSeedPriority = [...priority, ...newIds]
-          localStrategySettings.value.bagSeedKnownIds = [...new Set([...knownIds, ...currentIds])]
-        }
+      if (!res.data?.ok || !Array.isArray(res.data.data)) {
+        bagSeedsError.value = res.data?.error || '未能读取背包种子'
+        return
       }
+      bagSeeds.value = res.data.data
+      includeNewSeeds()
     }
     catch (e: any) {
       if (isBagSeedRequestCurrent(requestId, requestedId))
@@ -236,16 +263,15 @@ export function useStrategySettings({
     return sortedBagSeeds.value.map(seed => Number(seed.seedId)).filter(seedId => seedId > 0)
   }
 
-  function moveBagSeed(seedId: number, direction: -1 | 1) {
+  function moveBagSeed(seedId: number, direction: -1 | 1 | 'first') {
     const nextOrder = getCurrentBagSeedOrder()
     const index = nextOrder.indexOf(seedId)
-    const targetIndex = index + direction
+    const targetIndex = direction === 'first' ? 0 : index + direction
     if (index < 0 || targetIndex < 0 || targetIndex >= nextOrder.length)
       return
 
-    const temp = nextOrder[index]!
-    nextOrder[index] = nextOrder[targetIndex]!
-    nextOrder[targetIndex] = temp
+    nextOrder.splice(index, 1)
+    nextOrder.splice(targetIndex, 0, seedId)
     localStrategySettings.value.bagSeedPriority = nextOrder
   }
 
@@ -256,6 +282,9 @@ export function useStrategySettings({
 
   function startBagSeedDrag(seedId: number, event: DragEvent) {
     draggingBagSeedId.value = seedId
+    event.currentTarget?.addEventListener('dragend', () => {
+      draggingBagSeedId.value = null
+    }, { once: true })
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move'
       event.dataTransfer.setData('text/plain', String(seedId))
@@ -272,27 +301,20 @@ export function useStrategySettings({
 
   function dropBagSeed(seedId: number, event: DragEvent) {
     event.preventDefault()
-    const sourceSeedId = draggingBagSeedId.value ?? Number(event.dataTransfer?.getData('text/plain') || '')
-    if (!sourceSeedId || sourceSeedId === seedId) {
-      draggingBagSeedId.value = null
+    const sourceSeedId = draggingBagSeedId.value
+    draggingBagSeedId.value = null
+    if (!sourceSeedId || sourceSeedId === seedId)
       return
-    }
 
     const nextOrder = getCurrentBagSeedOrder()
     const sourceIndex = nextOrder.indexOf(sourceSeedId)
     const targetIndex = nextOrder.indexOf(seedId)
-
-    if (sourceIndex < 0 || targetIndex < 0) {
-      draggingBagSeedId.value = null
+    if (sourceIndex < 0 || targetIndex < 0)
       return
-    }
 
-    const [moved] = nextOrder.splice(sourceIndex, 1)
-    const newTargetIndex = sourceIndex < targetIndex ? targetIndex - 1 : targetIndex
-    nextOrder.splice(newTargetIndex, 0, moved!)
-
+    nextOrder.splice(sourceIndex, 1)
+    nextOrder.splice(targetIndex, 0, sourceSeedId)
     localStrategySettings.value.bagSeedPriority = nextOrder
-    draggingBagSeedId.value = null
   }
 
   // 只观察运行态布尔值与策略的实际变化：账号列表对象整体替换（约 3 秒一次）或
@@ -312,6 +334,7 @@ export function useStrategySettings({
     requestBagSeeds()
   }, 15_000)
   onScopeDispose(() => {
+    closed = true
     window.clearInterval(bagSeedsRefreshTimer)
     invalidateBagSeedRequests()
   })
@@ -357,7 +380,7 @@ export function useStrategySettings({
       }
     }
     if (!seeds.value || seeds.value.length === 0) {
-      strategyPreviewLabel.value = null
+      strategyPreviewLabel.value = '暂无种子数据'
       return
     }
     const available = seeds.value.filter(s => !s.locked && !s.soldOut && !excludedByLandRule(s.seedId))
@@ -375,9 +398,10 @@ export function useStrategySettings({
       try {
         const accountId = currentAccountId.value
         if (!accountId) {
-          strategyPreviewLabel.value = null
+          strategyPreviewLabel.value = '请先选择账号'
           return
         }
+        strategyPreviewLabel.value = null
         const requestedId = String(accountId)
         const res = await api.get(`/api/analytics?sort=${sortBy}`, {
           headers: { 'x-account-id': accountId },
@@ -397,8 +421,11 @@ export function useStrategySettings({
       }
       catch {
         if (requestId === strategyPreviewRequestId)
-          strategyPreviewLabel.value = null
+          strategyPreviewLabel.value = '选种预览读取失败'
       }
+    }
+    else {
+      strategyPreviewLabel.value = '按当前策略选种'
     }
   })
 
@@ -421,38 +448,65 @@ export function useStrategySettings({
         intervals: settings.value.intervals,
         friendQuietHours: settings.value.friendQuietHours,
       }))
+      savedStrategy.value = strategyDraft.value
+      seedBaseline.value = ''
+      if (bagSeedFetchEligible.value)
+        includeNewSeeds()
     }
   }
 
   async function loadStrategyData() {
-    if (currentAccountId.value) {
-      const accountId = String(currentAccountId.value)
-      await settingStore.fetchSettings(accountId)
-      syncLocalStrategySettings()
-      await farmStore.fetchSeeds(accountId)
-    }
+    if (!currentAccountId.value || closed)
+      return false
+    const epoch = ++loadEpoch
+    const accountId = String(currentAccountId.value)
+    const loaded = await settingStore.fetchSettings(accountId, true)
+    if (!loaded || closed || epoch !== loadEpoch || accountId !== String(currentAccountId.value))
+      return false
+    syncLocalStrategySettings()
+    // 商店种子只用于选项和预览，不阻塞已成功读取的策略。
+    void farmStore.fetchSeeds(accountId).catch(() => {})
+    return true
   }
 
   async function saveStrategySettings() {
-    if (!currentAccountId.value)
+    if (!currentAccountId.value || strategySaving.value || closed)
       return
+    const accountId = String(currentAccountId.value)
+    const epoch = ++saveEpoch
+    const active = () => !closed && saveEpoch === epoch && String(currentAccountId.value) === accountId
+    const submitted = strategyDraft.value
     strategySaving.value = true
     try {
       // Saving planting rules must not enable an unsaved friend action.
-      const res = await settingStore.saveSettings(String(currentAccountId.value), localStrategySettings.value)
+      const res = await settingStore.saveSettings(accountId, JSON.parse(submitted), active)
+      if (!active())
+        return
       if (res.ok) {
+        savedStrategy.value = submitted
+        seedBaseline.value = ''
         showAlert('策略设置已保存', 'primary')
       }
       else {
         showAlert(`保存失败: ${res.error}`, 'danger')
       }
     }
+    catch {
+      if (active())
+        showAlert('未能保存策略，修改已保留在本页', 'danger')
+    }
     finally {
-      strategySaving.value = false
+      if (active())
+        strategySaving.value = false
     }
   }
 
   function resetStrategyState() {
+    saveEpoch++
+    loadEpoch++
+    seedBaseline.value = ''
+    savedStrategy.value = ''
+    strategySaving.value = false
     // 显式重置（账号切换/应用默认方案）：无条件递增代次并放弃全部在途请求——
     // 同一选择的在途请求也不得复用，其迟到成功/失败/finally 不得回填重置后的新草稿。
     // 重置后条件仍满足时立即读取一次（新代次），不等下一个 15 秒周期。
@@ -467,6 +521,8 @@ export function useStrategySettings({
   return {
     settings,
     settingsLoading,
+    strategyDirty,
+    autoSeedOrder,
     strategySaving,
     localStrategySettings,
     plantingStrategyOptions,

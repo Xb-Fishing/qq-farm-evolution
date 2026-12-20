@@ -32,7 +32,9 @@ const zone = ref('packages')
 const stockFilter = ref<'all' | 'free' | 'available'>('all')
 const ascending = ref(true)
 const busy = ref(false)
-const mysteryAutoBuy = ref(false)
+const mysteryPurchase = ref<{ enabled: boolean, currencies: string[] } | null>(null)
+const mysteryReading = ref(false)
+let settingsRead = 0
 const nowSeconds = ref(Math.floor(Date.now() / 1000))
 let expiryTimer: ReturnType<typeof setInterval> | undefined
 const selection = ref<any>(null)
@@ -128,15 +130,42 @@ async function refresh() {
   else
     await Promise.all([shop.refreshAll(account), statusStore.fetchStatus(account)])
 }
-async function refreshSettings(account: string) {
-  const seq = generation
+async function refreshSettings() {
+  const request = ++settingsRead
+  const account = String(currentAccountId.value || '')
+  const active = () => mounted && request === settingsRead && account === String(currentAccountId.value)
+  mysteryPurchase.value = null
+  mysteryReading.value = !!account && tab.value === 'mystery'
+  if (!mysteryReading.value)
+    return
   try {
     const { data } = await api.get('/api/settings', { headers: { 'x-account-id': account } })
-    if (mounted && seq === generation && account === String(currentAccountId.value))
-      mysteryAutoBuy.value = data?.data?.automation?.mystery_shop_auto_buy === true
+    const rules = data?.data?.automation
+    if (active() && data?.ok === true && typeof rules?.mystery_shop_auto_buy === 'boolean') {
+      const currencies: string[] = []
+      if (rules.mystery_shop_allow_gold === true)
+        currencies.push('金币')
+      if (rules.mystery_shop_allow_coupon === true)
+        currencies.push('点券')
+      if (rules.mystery_shop_allow_gold_bean === true)
+        currencies.push('金豆豆')
+      mysteryPurchase.value = { enabled: rules.mystery_shop_auto_buy, currencies }
+    }
   }
-  catch { /* settings read failure never changes a saved automation preference */ }
+  catch {
+    // 读取失败时保留重新读取入口，不能把其他账号的授权显示到这里。
+  }
+  finally {
+    if (active())
+      mysteryReading.value = false
+  }
 }
+
+function refreshCurrentTab() {
+  void refreshSettings()
+  void refresh()
+}
+
 async function confirmQuantity(count: string) {
   const saved = selection.value
   if (!saved || busy.value || !mounted || saved.generation !== generation || saved.account !== String(currentAccountId.value))
@@ -201,6 +230,7 @@ async function confirmMystery() {
     busy.value = false
   }
 }
+watch([currentAccountId, tab], refreshSettings)
 watch([tab, zone], () => {
   invalidate()
   stockFilter.value = 'all'
@@ -217,7 +247,6 @@ watch(currentAccountId, () => {
   zone.value = plumLink.value ? 'black-plum' : 'packages'
   shop.clearShopData()
   refresh()
-  refreshSettings(String(currentAccountId.value || ''))
 })
 watch(plumLink, (active) => {
   if (active)
@@ -238,7 +267,6 @@ onMounted(() => {
   if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(route.query.tab)))
     tab.value = route.query.tab as typeof tab.value
   refresh()
-  refreshSettings(String(currentAccountId.value || ''))
 })
 onUnmounted(() => {
   if (expiryTimer)
@@ -252,7 +280,7 @@ onUnmounted(() => {
   <section aria-label="商城" class="space-y-4">
     <div class="rounded-xl bg-white p-4 text-gray-900 shadow-sm space-y-5 dark:bg-gray-800 dark:text-gray-100">
       <ShopAccountHeader :account-name="currentAccount?.name" :level="level" :gold="Number(gold || 0)" :coupon="Number(coupon || 0)" :diamond="diamond == null ? null : Number(diamond)" :gold-bean="Number(bean || 0)" />
-      <ShopTabToolbar v-model:tab="tab" :ascending="ascending" :loading="loading" :disabled="!currentAccountId || busy" @toggle-ascending="ascending = !ascending" @refresh="refresh" />
+      <ShopTabToolbar v-model:tab="tab" :ascending="ascending" :loading="loading" :disabled="!currentAccountId || busy" @toggle-ascending="ascending = !ascending" @refresh="refreshCurrentTab" />
       <p v-if="!currentAccountId" class="py-6 text-center">
         请先选择账号。
       </p>
@@ -334,10 +362,38 @@ onUnmounted(() => {
           </template>
         </template>
         <template v-else-if="tab === 'mystery'">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <p>神秘商人自动购买{{ mysteryAutoBuy ? '已开启' : '未开启' }}</p><BaseButton variant="outline" @click="router.push({ path: '/settings', query: { tab: 'automation' } })">
-              前往设置
-            </BaseButton>
+          <div class="auto-surface">
+            <div class="auto-block auto-row">
+              <div role="status">
+                <h3 class="auto-title">
+                  神秘商人自动购买
+                </h3>
+                <p v-if="mysteryReading" class="auto-muted">
+                  正在读取购买设置…
+                </p>
+                <template v-else-if="mysteryPurchase">
+                  <p v-if="!mysteryPurchase.enabled" class="auto-muted">
+                    未开启
+                  </p>
+                  <p v-else-if="mysteryPurchase.currencies.length" class="auto-muted">
+                    已开启 · 允许使用{{ mysteryPurchase.currencies.join('、') }}
+                  </p>
+                  <p v-else class="auto-muted">
+                    已开启 · 未选货币，不会自动购买
+                  </p>
+                </template>
+                <p v-else-if="!currentAccountId" class="auto-muted">
+                  请先选择账号
+                </p>
+                <button v-else class="auto-button mt-2" type="button" @click="refreshSettings">
+                  读取失败，点击重试
+                </button>
+              </div>
+              <button class="auto-button" type="button" :disabled="!currentAccountId" @click="router.push({ path: '/settings', query: { tab: 'automation', section: 'supply' } })">
+                前往设置
+                <span aria-hidden="true" class="i-carbon-arrow-right" />
+              </button>
+            </div>
           </div>
           <p v-if="!mysteryOffer?.active">
             神秘商人暂未出现。

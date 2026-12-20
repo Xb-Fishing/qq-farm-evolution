@@ -20,7 +20,11 @@ function storeHarness(accountId = 'account-a') {
   const account = vue.reactive({ currentAccountId: accountId });
   const pending = [];
   const apiStub = {
-    get: async () => ({ data: { ok: true, data: [] } }),
+    get: (url, config) => {
+      const read = deferred();
+      pending.push({ url, config, ...read });
+      return read.promise;
+    },
     post: (url, body, config) => { const d = deferred(); pending.push({ url, body, config, ...d }); return d.promise; },
   };
   const friendSource = fs.readFileSync(path.join(root, 'web/src/stores/friend.ts'), 'utf8');
@@ -68,4 +72,57 @@ test('store: 仍是当前账号时正常写名单/返回业务错误', async () 
   assert.equal(r2.ok, false);
   assert.equal(r2.stale, false);
   assert.equal(r2.error, '设置失败：参数无效');
+});
+
+function listReceipt(...knownFriendGids) {
+  return { data: { ok: true, data: { knownFriendGids } } };
+}
+
+test('好友编号写入使旧列表失效，旧读取完成不能解除保存保护', async () => {
+  const { store, pending } = storeHarness();
+  const read = store.fetchKnownFriendSettings('account-a');
+  const write = store.batchAddKnownFriendGids('account-a', [234]);
+  assert.equal(pending.length, 2);
+  assert.equal(store.knownFriendSettingsSaving, true);
+  assert.equal(await store.fetchKnownFriendSettings('account-a'), false);
+  assert.equal(await store.removeKnownFriendGid('account-a', 123), false);
+  pending[0].resolve(listReceipt(123));
+  assert.equal(await read, false);
+  assert.equal(store.knownFriendSettingsSaving, true);
+  assert.deepEqual([...store.knownFriendGids], []);
+  const response = listReceipt(123, 234);
+  response.data.addedCount = 1;
+  pending[1].resolve(response);
+  assert.equal((await write).addedCount, 1);
+  assert.deepEqual([...store.knownFriendGids], [123, 234]);
+  assert.equal(store.knownFriendListReady, true);
+  assert.equal(store.knownFriendSettingsSaving, false);
+  assert.equal(pending.length, 2);
+});
+
+test('好友同步在 A → B → A 后丢弃旧删除回执，未确认更新不清空名单', async () => {
+  const { store, account, pending } = storeHarness();
+  const old = store.removeUnsyncedKnownFriendGids('account-a', [123, 321]);
+  account.currentAccountId = 'account-b';
+  store.clearFriendData();
+  assert.equal(store.knownFriendSettingsSaving, false);
+  assert.equal(await store.removeKnownFriendGid('account-a', 123), false);
+  account.currentAccountId = 'account-a';
+  store.clearFriendData();
+  const fresh = store.fetchKnownFriendSettings('account-a');
+  pending[0].resolve(listReceipt(222));
+  assert.equal((await old).ok, false);
+  assert.equal(store.knownFriendSettingsLoading, true);
+  assert.equal(store.knownFriendListReady, false);
+  pending[1].resolve(listReceipt(555));
+  assert.equal(await fresh, true);
+  const uncertain = store.removeKnownFriendGid('account-a', 555);
+  pending[2].resolve({ data: { ok: true } });
+  assert.equal(await uncertain, false);
+  assert.equal(store.knownFriendListReady, false);
+  assert.deepEqual([...store.knownFriendGids], [555]);
+  assert.match(store.knownFriendError, /刷新/);
+  store.clearFriendData();
+  assert.equal(store.knownFriendError, '');
+  assert.deepEqual([...store.knownFriendGids], []);
 });

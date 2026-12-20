@@ -76,7 +76,7 @@ function changeEndpoint(value: string | number | undefined) {
 </script>
 
 <template>
-  <div class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
+  <section class="auto-block">
     <h4 class="mb-3 flex items-center gap-2 text-base text-gray-900 font-bold dark:text-gray-100">
       <div class="i-carbon-notification" />
       下线提醒
@@ -85,19 +85,18 @@ function changeEndpoint(value: string | number | undefined) {
     <div v-if="!ready" class="text-sm text-gray-500">
       请先读取当前账号的提醒设置
     </div>
-    <div v-else-if="owned" class="mb-4 rounded-lg bg-emerald-50 p-3 dark:bg-emerald-950/40">
+    <div v-else-if="owned" class="auto-note mb-4">
       <div class="mb-2 flex items-center justify-between gap-2 text-sm">
         <span class="truncate font-medium">{{ account.currentAccount?.name || '当前账号' }}</span>
         <span class="shrink-0 text-xs text-emerald-800 dark:text-emerald-200">
           {{ independent ? '正在使用独立提醒' : '正在使用默认提醒' }}
         </span>
       </div>
-      <div role="group" aria-label="提醒范围" class="flex flex-wrap gap-1">
+      <div role="group" aria-label="提醒范围" class="reminder-scopes">
         <button
           v-for="item in scopes" :key="item.value" type="button"
           :disabled="saving || testing" :aria-pressed="config.scope === item.value"
-          class="flex-1 whitespace-nowrap rounded-md px-2 py-2 text-sm font-medium"
-          :class="config.scope === item.value ? 'bg-emerald-700 text-white shadow-sm' : 'text-emerald-900 hover:bg-emerald-100 dark:text-emerald-100 dark:hover:bg-emerald-900'"
+          class="reminder-choice"
           @click="selectScope(item.value)"
         >
           {{ item.label }}
@@ -119,7 +118,7 @@ function changeEndpoint(value: string | number | undefined) {
       正在修改本人的默认提醒。选择本人游戏账号后可单独设置。
     </p>
 
-    <div v-if="ready && config.scope !== 'inherit'" class="space-y-3">
+    <fieldset v-if="ready && config.scope !== 'inherit'" :disabled="saving || testing" class="min-w-0 space-y-3">
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div class="flex flex-col gap-1.5">
           <div class="flex items-center justify-between">
@@ -252,18 +251,24 @@ function changeEndpoint(value: string | number | undefined) {
           placeholder="提醒内容"
         />
       </template>
-      <details v-if="config.scope === 'user'" class="text-sm text-gray-600 dark:text-gray-300">
-        <summary class="cursor-pointer py-1">
+      <details v-if="config.scope === 'user'" class="auto-note" :class="{ 'is-cost': config.offlineDeleteSec > 0 }">
+        <summary class="min-h-11 cursor-pointer py-3 font-semibold">
           离线自动删除 · {{ config.offlineDeleteSec > 0 ? `${config.offlineDeleteSec} 秒后删除` : '已关闭' }}
         </summary>
+        <p class="mb-2">
+          适用于本人的全部账号。填 0 保留离线账号。
+        </p>
         <BaseInput
           v-model.number="config.offlineDeleteSec" label="全部本人账号（秒）"
           type="number" min="0" placeholder="0 表示不删除"
         />
       </details>
-    </div>
+    </fieldset>
 
-    <div v-if="ready" class="mt-4 flex flex-wrap justify-end gap-2 border-t pt-3 dark:border-gray-700">
+    <div v-if="ready" class="auto-savebar mt-4">
+      <span v-if="config.scope === 'user' && config.offlineDeleteSec > 0" class="auto-note is-cost">
+        本人的所有账号离线 {{ config.offlineDeleteSec }} 秒后自动删除
+      </span>
       <BaseButton
         variant="secondary"
         size="sm"
@@ -283,5 +288,29 @@ function changeEndpoint(value: string | number | undefined) {
         {{ config.scope === 'inherit' ? '确认恢复默认' : config.scope === 'account' ? '保存独立提醒' : '保存默认提醒' }}
       </BaseButton>
     </div>
-  </div>
+  </section>
 </template>
+
+<style scoped>
+.reminder-scopes {
+  display: grid;
+  gap: 0.25rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 4.75rem), 1fr));
+}
+
+.reminder-choice {
+  min-height: 2.75rem;
+  color: var(--auto-muted);
+  font-size: 0.875rem;
+  font-weight: 550;
+  border: 1px solid var(--surface-border);
+  border-radius: 0.75rem;
+  padding: 0.5rem;
+  background: var(--surface-1);
+}
+.reminder-choice[aria-pressed='true'] {
+  background: var(--auto-accent);
+  color: var(--theme-on-primary);
+  border-color: transparent;
+}
+</style>

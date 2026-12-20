@@ -37,6 +37,7 @@ async function fixture(t, { historical = false, initial } = {}) {
   let settingModule;
   const resolve = spec => spec === 'vue' ? vue : spec === 'pinia' ? pinia : spec === '@/api' ? { __esModule: true, default: api }
     : spec === '@/stores/account' ? { useAccountStore } : spec === '@/stores/setting' ? settingModule
+      : spec === '@/utils/fertilizer-purchase' ? evaluateModule(fs.readFileSync(path.join(WEB, 'src/utils/fertilizer-purchase.ts'), 'utf8'), () => undefined)
       : spec === '@/utils/request-policy' ? requestPolicy : undefined;
   settingModule = evaluateModule(fs.readFileSync(path.join(WEB, 'src/stores/setting.ts'), 'utf8'), resolve);
   const composition = evaluateModule(fs.readFileSync(path.join(WEB, 'src/composables/settings/useAutomationSettings.ts'), 'utf8'), resolve);
@@ -288,3 +289,26 @@ function loadHistoricalAutomation(resolve) {
   fs.writeFileSync(target, source);
   return compileSfcModule(target, resolve);
 }
+
+test('保存自动控制只提交授权，空值和超范围的购肥规则不保存，切换任务不另发购买请求', async t => {
+  const f = await fixture(t, { initial: { automation: { task: false, fertilizer_buy_normal: true } } });
+  const controls = f.control;
+  const draft = controls.localAutomationSettings.value;
+  for (const value of ['', 0, -1, 1.5, 1000]) {
+    draft.fertilizerBuyNormalCount = value;
+    await controls.saveAutomationSettings();
+    assert.equal(f.calls.length, 0);
+    assert.match(f.alerts.at(-1)[0], /无机化肥购买数量/);
+  }
+  draft.fertilizerBuyNormalCount = 8;
+  draft.fertilizerBuyNormalThresholdHours = 721;
+  await controls.saveAutomationSettings();
+  assert.equal(f.calls.length, 0);
+  draft.fertilizerBuyNormalThresholdHours = 5;
+  draft.automation.task = true;
+  await controls.saveAutomationSettings();
+  assert.deepEqual(f.calls.map(call => call.url), ['/api/settings/save', '/api/automation']);
+  assert.equal(f.calls[0].body.fertilizerBuyNormalCount, 8);
+  assert.equal(f.calls[0].body.fertilizerBuyNormalThresholdHours, 5);
+  assert.equal(f.calls[1].body.fertilizer_buy_normal, true);
+});

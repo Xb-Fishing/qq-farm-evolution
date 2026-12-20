@@ -120,18 +120,25 @@ onUnmounted(() => controller.abort())
 </script>
 
 <template>
-  <section aria-label="定时催熟并收获" class="border border-gray-200 rounded-lg bg-gray-50/70 p-3 text-sm dark:border-gray-700 dark:bg-gray-900/20">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h4 class="text-gray-900 font-medium dark:text-gray-100">
+  <section aria-label="定时催熟并收获" class="auto-surface auto-block ripen-card text-sm">
+    <div class="auto-heading">
+      <h4 class="auto-title">
+        <span class="auto-icon"><span class="i-carbon-time" aria-hidden="true" /></span>
         定时催熟并收获
       </h4>
       <BaseButton v-if="settings || error" size="sm" variant="ghost" :disabled="loading || saving" @click="loadSettings">
         {{ settings ? '刷新结果' : '重新读取' }}
       </BaseButton>
     </div>
-    <p class="mt-1 text-xs text-gray-600 dark:text-gray-400">
-      每天按北京时间处理自己的合资格主地块，只用现有有机肥。确认生长有进展且肥料和施肥次数充足时才继续，成熟即收，未熟留田；回执不明或无进展时停止施肥。定时任务独立于常规施肥，不购买肥料，收获仍遵循大号小号的关联规则，错过时间不补执行。
+    <p class="auto-muted">
+      每天按北京时间催熟自己的主地块，成熟后收获，错过时间不补执行。定时任务独立于常规施肥，只用库存里的有机肥。
     </p>
+    <details class="auto-muted">
+      <summary class="min-h-11 inline-flex cursor-pointer items-center gap-2 font-medium">
+        <span class="i-carbon-information" aria-hidden="true" />施肥与收获规则
+      </summary>
+      <p>只处理符合条件的地块。确认作物生长有进展、库存和次数充足才继续施肥。没有进展或未收到回执时停止，未熟作物留在田里。收获遵循大号与小号的关联规则。</p>
+    </details>
     <p v-if="loading" role="status" class="mt-3 text-gray-600 dark:text-gray-400">
       正在读取定时设置…
     </p>
@@ -139,9 +146,9 @@ onUnmounted(() => controller.abort())
       {{ error }}
     </p>
     <template v-if="settings">
-      <form class="mt-3" @submit.prevent="saveSettings">
-        <fieldset :disabled="loading || saving" class="flex flex-wrap items-end gap-3">
-          <BaseSwitch v-model="enabled" label="启用每日定时催熟" class="min-h-9" />
+      <form @submit.prevent="saveSettings">
+        <fieldset :disabled="loading || saving" class="ripen-fields">
+          <BaseSwitch v-model="enabled" label="启用每日定时催熟" />
           <label class="flex flex-col gap-1 text-gray-700 dark:text-gray-300">
             执行时间（北京时间，UTC+8）
             <input
@@ -152,20 +159,23 @@ onUnmounted(() => controller.abort())
               class="min-h-9 w-full border border-gray-200 rounded-md bg-white px-2 dark:border-gray-700 dark:bg-gray-800"
             >
           </label>
-          <BaseButton type="submit" variant="primary" size="sm" :loading="saving" :disabled="!canSave">
-            保存定时设置
-          </BaseButton>
+          <div class="auto-row">
+            <span v-if="hasChanges" class="auto-pending">未保存</span>
+            <BaseButton type="submit" variant="primary" size="sm" :loading="saving" :disabled="!canSave">
+              保存定时设置
+            </BaseButton>
+          </div>
         </fieldset>
       </form>
-      <dl class="mt-3 space-y-1">
-        <div class="flex flex-wrap items-baseline gap-x-2">
-          <dt class="text-gray-600 dark:text-gray-400">
+      <dl class="auto-columns ripen-status mt-3">
+        <div class="min-w-0 space-y-1">
+          <dt class="auto-caption">
             下次执行（北京时间）
           </dt>
           <dd>{{ !settings.enabled ? '已关闭' : settings.nextRunAt == null ? '暂无安排' : formatTime(settings.nextRunAt) }}</dd>
         </div>
-        <div class="flex flex-wrap items-baseline gap-x-2">
-          <dt class="text-gray-600 dark:text-gray-400">
+        <div class="min-w-0 space-y-1">
+          <dt class="auto-caption">
             上次结果（北京时间）
           </dt>
           <dd v-if="settings.lastRun" class="break-words">
@@ -183,3 +193,29 @@ onUnmounted(() => controller.abort())
     </template>
   </section>
 </template>
+
+<style scoped>
+.ripen-fields {
+  display: grid;
+  align-items: end;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.85rem;
+  margin: 0;
+  border: none;
+  padding: 0;
+}
+.ripen-card .ripen-fields > label {
+  min-width: 0;
+}
+.ripen-fields button {
+  min-height: 2.75rem;
+  margin-left: auto;
+}
+.ripen-status {
+  padding: 0.9rem;
+  border-radius: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  background: var(--auto-tint);
+  line-height: 1.6;
+}
+</style>

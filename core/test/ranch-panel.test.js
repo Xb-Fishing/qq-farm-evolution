@@ -2373,6 +2373,25 @@ test('在养和入库分开，次数耗尽、窝舍满与部分装扮均不隐�
   assert.match(text(), /已入库≥3已放置—装扮不计入在养数量/);
   assert.equal(button(f.root, '开始生产 × 1'), undefined);
   assert.equal(button(f.root, '放置装扮'), undefined);
+  Object.assign(f.store.state.animals[0], {
+    stage: 3, producing: true, grassBlocked: true, canProduce: false, produceCount: 1, maxProduceCount: 2,
+  });
+  f.store.state.grass = '0';
+  f.store.state.facilities.push({ id: '12', name: '牧草机', active: true, moduleType: 8, feed: { count: 46, remainingSec: '13215' } });
+  await h.flush();
+  assert.match(text(), /生产期·牧草受限.*生产1\/2/);
+  assert.match(text(), /牧草机余量46份.*背包0份/);
+  assert.ok(button(f.root, '查看供草设置'));
+  assert.doesNotMatch(text(), /动物已停止|牧草机已空|补种中/);
+  f.store.state.facilities[1].feed.count = 0;
+  await h.flush();
+  assert.match(text(), /牧草机余量0份/);
+  f.store.state.facilities[1].feed = null;
+  await h.flush();
+  assert.doesNotMatch(text(), /牧草机余量0份/);
+  f.store.state.animals[0].grassBlocked = false;
+  await h.flush();
+  assert.equal(button(f.root, '查看供草设置'), undefined);
   f.store.state.animals[0].shineConflict = true;
   await h.flush();
   assert.match(text(), /在养闪耀—.*窝舍记录不完整/);
@@ -2789,4 +2808,25 @@ test('多栏罐头已保存目标暂不可用时显示原选择，不会把别�
   h.findAll(f.root, node => node.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
   await h.flush();
   assert.deepEqual(JSON.parse(JSON.stringify(f.posts.at(-1).body.canAdditional)), canAdditional);
+});
+
+test('自种只代表需要牧草，不冒充已播种。种子预算为零时说明只用库存，已有用量按当天余额计算', async () => {
+  const f = fixture({ enabled: true, growGrass: true, smartFeed: true, grassSeedDailyGold: 0 });
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  f.store.automation.forage = { ready: true, stored: 46, active: true };
+  await h.flush();
+  assert.match(text(), /上次储备46份.*达到补种条件/);
+  assert.match(text(), /只用库存种子/);
+  assert.doesNotMatch(text(), /补种中/);
+  const budget = h.findAll(f.root, n => n.tag === 'input' && n.props.name === 'grassSeedDailyGold')[0];
+  assert.ok(budget);
+  budget.props['onUpdate:modelValue'](80);
+  f.store.automation.usage = { 'forage:1001': 20 };
+  await h.flush();
+  assert.match(text(), /当日购种预算余60金币/);
+  f.store.automation.usage = { 'forage:1001': 100 };
+  await h.flush();
+  assert.match(text(), /今日购种预算已用完/);
+  assert.equal(f.posts.length, 0);
 });

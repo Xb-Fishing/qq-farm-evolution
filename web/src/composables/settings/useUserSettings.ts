@@ -107,6 +107,7 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
   const offlineSaving = ref(false)
   const offlineTesting = ref(false)
   const deviceProtocolLoading = ref(false)
+  const deviceProtocolReady = ref(false)
   const deviceProtocolSaving = ref(false)
 
   const passwordForm = ref({
@@ -241,15 +242,27 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
     deviceProtocolForm.value.deviceModel = preset.config.deviceModel
   }
 
+  function completeDeviceConfig(config: unknown): config is DeviceProtocolConfig {
+    if (!config || typeof config !== 'object' || Array.isArray(config))
+      return false
+    const fields = config as Record<string, unknown>
+    return Object.entries(DEFAULT_DEVICE_PROTOCOL).every(([name, fallback]) => typeof fields[name] === typeof fallback)
+  }
+
   async function fetchDeviceProtocol() {
+    if (deviceProtocolLoading.value || deviceProtocolSaving.value)
+      return
     deviceProtocolLoading.value = true
+    deviceProtocolReady.value = false
     try {
       const { data } = await api.get('/api/user/device-protocol')
-      if (data?.ok)
+      if (data?.ok === true && completeDeviceConfig(data.config)) {
         applyDeviceProtocolConfig(data.config)
+        deviceProtocolReady.value = true
+      }
     }
-    catch (e) {
-      console.error('加载设备协议配置失败', e)
+    catch {
+      deviceProtocolReady.value = false
     }
     finally {
       deviceProtocolLoading.value = false
@@ -257,6 +270,8 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
   }
 
   async function handleSaveDeviceProtocol() {
+    if (deviceProtocolLoading.value || deviceProtocolSaving.value || !deviceProtocolReady.value)
+      return
     deviceProtocolSaving.value = true
     try {
       const payload = {
@@ -269,7 +284,12 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
         imei: String(deviceProtocolForm.value.imei || '').trim(),
       }
       const { data } = await api.post('/api/user/device-protocol', payload)
-      if (data?.ok) {
+      if (data?.ok && !completeDeviceConfig(data.config)) {
+        deviceProtocolReady.value = false
+        showAlert('设备设置回执不完整，请重新读取后核对', 'danger')
+        return
+      }
+      if (data?.ok === true) {
         applyDeviceProtocolConfig(data.config)
         showAlert('设备协议配置已保存', 'primary')
       }
@@ -294,14 +314,6 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
     localOffline.value = { ...selected, scope: ready && offlineAccountReminder ? 'account' : 'user', accountId }
   }
 
-  watch(() => accountStore.currentAccountId, (id) => {
-    if (!id) {
-      settingStore.fetchOfflineDefaults().catch(() => {
-        if (!accountStore.currentAccountId)
-          showAlert('下线提醒读取失败，请重新打开设置', 'danger')
-      })
-    }
-  }, { immediate: true })
   watch(() => [settings.value.offlineReminder, settings.value.offlineAccountReminder, settings.value.offlineLoadedFor], syncLocalOfflineSettings, { immediate: true })
 
   async function handleChangePassword() {
@@ -378,6 +390,7 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
     offlineSaving,
     offlineTesting,
     deviceProtocolLoading,
+    deviceProtocolReady,
     deviceProtocolSaving,
     passwordForm,
     deviceProtocolPresetOptions,

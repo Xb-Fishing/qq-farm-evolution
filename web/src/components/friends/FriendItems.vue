@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import { useGamePanel } from '@/composables/useGamePanel'
 
 interface Policy {
@@ -40,7 +41,7 @@ const resetLabel = computed(() => {
   const clock = [stamp.getUTCHours(), stamp.getUTCMinutes()].map(v => String(v).padStart(2, '0')).join(':')
   return `北京时间 ${stamp.getUTCMonth() + 1} 月 ${stamp.getUTCDate()} 日 ${clock} 后`
 })
-const changed = computed(() => JSON.stringify(form.value) !== JSON.stringify(data.value?.policy))
+const changed = computed(() => !!form.value && JSON.stringify(form.value) !== JSON.stringify(data.value?.policy))
 const validPolicy = computed(() => {
   const p = form.value
   return Boolean(p && item.value && Number.isInteger(p.limit) && p.limit >= 1 && p.limit <= 20
@@ -58,16 +59,17 @@ const canUse = computed(() => {
     && BigInt(count) > BigInt(panel.policy.reserve)
 })
 
-async function refresh(feedback = '') {
+async function refresh(feedback = '', keepDraft = false) {
+  const draft = keepDraft && changed.value ? form.value : undefined
   const result = await request()
   data.value = result
-  form.value = result ? { ...result.policy } : undefined
+  form.value = result ? draft ?? { ...result.policy } : undefined
   search.value = ''
   message.value = feedback
 }
 function toggle() {
   expanded.value = !expanded.value
-  if (expanded.value && !busy.value)
+  if (expanded.value && !busy.value && !changed.value)
     refresh()
 }
 async function submit(manual: boolean) {
@@ -96,7 +98,7 @@ async function submit(manual: boolean) {
     ...args,
   })
   if (result) {
-    await refresh(result.message)
+    await refresh(result.message, manual)
   }
   else {
     data.value = null
@@ -107,33 +109,50 @@ async function submit(manual: boolean) {
 </script>
 
 <template>
-  <section class="rounded-lg bg-white p-4 text-sm shadow dark:bg-gray-800">
-    <button type="button" class="w-full flex items-center justify-between gap-2 text-left font-medium" :aria-expanded="expanded" @click="toggle">
-      <span>好友农场互动道具</span>
-      <span class="text-emerald-600 dark:text-emerald-400">{{ expanded ? '收起' : '展开' }}</span>
+  <section class="auto-surface auto-block mb-3">
+    <button type="button" class="auto-row min-h-11 w-full text-left" :aria-expanded="expanded" @click="toggle">
+      <span class="auto-title"><span class="auto-icon"><span class="i-carbon-gift" aria-hidden="true" /></span>好友农场互动道具</span>
+      <span v-if="!expanded && changed" class="auto-pending">未保存</span>
+      <span class="auto-muted flex items-center gap-1">
+        {{ expanded ? '收起' : '展开' }}
+        <span class="i-carbon-chevron-down" :class="{ 'rotate-180': expanded }" aria-hidden="true" />
+      </span>
     </button>
-    <div v-if="expanded" class="mt-3 space-y-3">
-      <div class="flex flex-wrap items-center gap-3">
-        <button type="button" class="text-blue-500" :disabled="busy" @click="refresh()">
-          {{ busy ? '读取或提交中…' : '刷新库存与好友' }}
+    <div v-if="expanded" class="auto-stack mt-2" :aria-busy="busy">
+      <div class="auto-row">
+        <div v-if="data" class="auto-muted tabular-nums">
+          <strong>{{ data.policy.enabled ? '自动互动已开启' : '自动互动关闭' }}</strong> · 今日自动额度已用 {{ data.spent }}/{{ data.policy.limit }}
+        </div>
+        <button type="button" class="auto-button" :disabled="busy" @click="refresh()">
+          <span class="i-carbon-renew" aria-hidden="true" />
+          {{ busy ? '读取或提交中…' : changed ? '刷新库存与好友并还原' : '刷新库存与好友' }}
         </button>
-        <span v-if="data">{{ data.policy.enabled ? '自动互动已开启' : '自动互动关闭' }} · 今日自动额度已用 {{ data.spent }}/{{ data.policy.limit }}</span>
       </div>
-      <p v-if="error" role="alert" class="text-red-500">
+      <p v-if="error" role="alert" class="text-red-700 dark:text-red-300">
         {{ error }}
       </p>
-      <p v-if="message" role="status" class="text-gray-700 dark:text-gray-300">
+      <p v-if="message" role="status" class="auto-note">
         {{ message }}
       </p>
-      <fieldset v-if="data && form" :disabled="busy" class="min-w-0 space-y-3">
-        <p v-if="data.status && data.status !== message" class="text-amber-600 dark:text-amber-400">
-          {{ data.status }}
-        </p>
-        <p v-if="data.quiet">
-          好友静默时段内暂停互动
-        </p>
-        <div class="grid gap-3 sm:grid-cols-3">
-          <label>搜索好友<input v-model="search" type="search" placeholder="昵称或备注"></label>
+      <fieldset v-if="data && form" :disabled="busy" class="auto-stack">
+        <legend class="sr-only">
+          互动对象与用量
+        </legend>
+        <div v-if="data.quiet || data.pending || (data.status && data.status !== message)" class="auto-note is-cost" role="status">
+          <p v-if="data.quiet">
+            好友静默时段内暂停互动
+          </p>
+          <p v-if="data.status && data.status !== message">
+            {{ data.status }}
+          </p>
+          <p v-else-if="data.pending">
+            上次互动的库存变动尚未确认，已暂停使用。
+          </p>
+        </div>
+        <div class="auto-fields">
+          <label>搜索好友
+            <input v-model="search" type="search" placeholder="昵称或备注">
+          </label>
           <label>目标好友
             <select v-model="form.peer">
               <option value="">请选择好友</option>
@@ -147,8 +166,8 @@ async function submit(manual: boolean) {
             </select>
           </label>
         </div>
-        <div v-if="friend" role="status" class="rounded-lg bg-slate-50 px-3 py-2 text-sm leading-5 dark:bg-slate-900/50">
-          <strong v-if="weekly?.state === 'reached'" class="text-amber-700 dark:text-amber-300">
+        <div v-if="friend" role="status" class="auto-note" :class="{ 'is-cost': weekly?.state === 'reached' || weekly?.state === 'unavailable' }">
+          <strong v-if="weekly?.state === 'reached'">
             本周亲密度已达上限{{ data.policy.enabled ? '，自动互动暂停' : '' }}
           </strong>
           <strong v-else-if="weekly?.state === 'available'" class="text-emerald-700 dark:text-emerald-300">
@@ -156,33 +175,50 @@ async function submit(manual: boolean) {
           </strong>
           <strong v-else-if="weekly?.state === 'unavailable'">未读到本周额度，本次不自动消耗道具</strong>
           <strong v-else>按目标好友的本周亲密度额度自动互动</strong>
-          <div v-if="weekly?.state === 'reached'" class="mt-1 text-xs text-slate-600 leading-5 dark:text-slate-300">
+          <div v-if="weekly?.state === 'reached'" class="mt-1">
             {{ resetLabel }}重新核对额度。手动使用仍会消耗道具。
           </div>
-          <div v-else class="mt-1 text-xs text-slate-600 leading-5 dark:text-slate-300">
+          <div v-else class="mt-1">
             自动使用前会核对周额度，达到上限后停用至下周。手动使用由你确认。
           </div>
         </div>
-        <div class="grid items-end gap-3 sm:grid-cols-3">
-          <label>保留数量<input v-model.number="form.reserve" type="number" min="0" max="999999"></label>
-          <label>每日自动上限（1–20）<input v-model.number="form.limit" type="number" min="1" max="20"></label>
-          <label class="flex items-center gap-2 py-2"><input v-model="form.enabled" type="checkbox">自动对指定好友{{ item?.placement ? '放置' : '使用' }}</label>
+        <div class="auto-columns interact-options">
+          <div>
+            <BaseSwitch v-model="form.enabled" :label="item?.placement ? '自动对指定好友放置' : '自动对指定好友使用'" />
+            <p class="auto-caption">
+              跟随好友总开关，每次 1 个<span v-if="item">，间隔至少 {{ item.intervalHours }} 小时</span>，每日额度按北京时间重置。手动互动也会保留库存。
+            </p>
+          </div>
+          <div class="auto-fields">
+            <label>保留数量
+              <input v-model.number="form.reserve" type="number" min="0" max="999999" inputmode="numeric">
+            </label>
+            <label>每日自动上限（1–20）
+              <input v-model.number="form.limit" type="number" min="1" max="20" inputmode="numeric">
+            </label>
+          </div>
         </div>
-        <p class="text-xs text-gray-500 dark:text-gray-400">
-          自动互动跟随好友总开关，每次 1 个。<span v-if="item">所选道具的自动间隔至少 {{ item.intervalHours }} 小时。</span>
-          每日额度按北京时间重置。手动互动也会保留库存。
-        </p>
-        <p v-if="item?.placement" class="text-xs text-gray-500 dark:text-gray-400">
+        <p v-if="item?.placement" class="auto-note">
           仅在目标好友的农场放置烟花，优先使用最早到期的可用批次。点燃由玩家自行操作，亲密度以游戏结算为准。
         </p>
-        <div class="flex flex-wrap items-center gap-3">
-          <button type="button" class="rounded-md bg-emerald-600 px-4 py-2 text-white disabled:opacity-50" :disabled="!canUse" @click="submit(true)">
+        <p v-if="!validPolicy" class="auto-pending" role="alert">
+          保留数量需为 0 至 999999 的整数，每日自动上限需为 1 至 20 的整数。
+        </p>
+        <p v-else-if="form.enabled && !friend" class="auto-muted" role="status">
+          请先选择一位可用的目标好友。
+        </p>
+        <p v-else-if="form.reserve !== data.policy.reserve" class="auto-muted" role="status">
+          请先保存保留数量
+        </p>
+        <div class="auto-savebar">
+          <button type="button" class="auto-button" :disabled="!canUse || busy" @click="submit(true)">
+            <span class="i-carbon-send" aria-hidden="true" />
             手动{{ item?.placement ? '放置' : '使用' }} 1 个
           </button>
-          <button type="button" class="border border-gray-300 rounded-md px-4 py-2 disabled:opacity-50" :disabled="!validPolicy || !changed || (form.enabled && !friend)" @click="submit(false)">
+          <span v-if="changed" class="auto-pending">未保存</span>
+          <button type="button" class="auto-button is-primary" :disabled="busy || !validPolicy || !changed || (form.enabled && !friend)" @click="submit(false)">
             保存设置
           </button>
-          <span v-if="form.reserve !== data.policy.reserve">请先保存保留数量</span>
         </div>
       </fieldset>
     </div>
@@ -190,18 +226,7 @@ async function submit(manual: boolean) {
 </template>
 
 <style scoped>
-select,
-input:not([type='checkbox']) {
-  display: block;
-  width: 100%;
-  margin-top: 0.25rem;
-  padding: 0.45rem;
-  border: 1px solid #94a3b880;
-  border-radius: 0.4rem;
-  background-color: transparent;
-}
-option {
-  color: #111827;
-  background-color: #fff;
+.interact-options .auto-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 </style>
