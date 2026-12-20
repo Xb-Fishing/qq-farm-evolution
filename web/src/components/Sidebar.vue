@@ -238,6 +238,12 @@ const hasActiveMysteryOffer = computed(() => {
 })
 
 const version = __APP_VERSION__
+const versionMismatch = computed(() => /^\d+\.\d+\.\d+$/.test(serverVersion.value) && serverVersion.value !== version)
+
+function reloadPanel() {
+  if (versionMismatch.value)
+    window.location.reload()
+}
 
 function closeCurrentMenu(itemPath: string) {
   if (route.path === itemPath && window.innerWidth < 1024)
@@ -590,6 +596,13 @@ async function copyToken() {
         </button>
       </div>
 
+      <div v-if="versionMismatch" role="status" class="mt-2 rounded-lg bg-amber-500/10 px-3 py-2 text-xs">
+        <p class="font-semibold">页面与服务版本不同</p>
+        <p class="mt-1 opacity-80">请先保存修改，再刷新页面。</p>
+        <button type="button" class="mt-1 inline-flex items-center gap-1 py-1 font-semibold underline underline-offset-2" @click="reloadPanel">
+          <span aria-hidden="true" class="i-carbon-renew" />刷新页面
+        </button>
+      </div>
       <div class="mt-1 flex items-center justify-between text-[11px] font-mono opacity-45" style="color: var(--theme-text);">
         <div class="flex items-center gap-2">
           <span>Web v{{ version }}</span>

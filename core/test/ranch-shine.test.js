@@ -1108,3 +1108,112 @@ test('复核遇到连接失效时不继续读旧展示位或执行操作', async
   assert.equal(calls.at(-1), 'AllCells');
   assert.deepEqual(f.writes, []);
 });
+
+function displayPiece(position, { brief = false, slot = position } = {}) {
+  const n = position + 1;
+  const animal = { breed: '6000' + n, cub: '6700' + n,
+    ...(!brief && { glow: { color: { id: n, score: 80, tier: 2 } } }) };
+  const id = '206000' + n;
+  return { slot, item: id, uid: String(BigInt(uid) + BigInt(position)),
+    ...(slot && { placed_at_ms: String(now - 60000) }),
+    box: { items: [{ id, detail: { animals: [animal] } }] } };
+}
+function displayScene(...panels) {
+  const writer = require('protobufjs/minimal').Writer.create().uint32(8).uint32(1);
+  for (const panel of panels) writer.uint32(42).bytes(codec.encode('Exhibit', panel));
+  return writer.finish();
+}
+
+test('装扮列表把同一件成体列为库存，进场有明确摆放位时，三件都只计入展示', async () => {
+  for (const brief of [false, true]) {
+    const f = setup();
+    f.used = 3;
+    const pieces = [1, 2, 3].map(n => displayPiece(n, { brief }));
+    const initial = displayScene({ kind: 3, pieces });
+    f.network.withRanchScene = fn => fn({ initial, assertCurrent() {} });
+    f.decor = panel => ({ ...panel, pieces: [1, 2, 3].map(n => displayPiece(n, { slot: 0 })) });
+    const state = result(await f.api.getState('shine'));
+    const view = state.shine.display;
+    assert.equal(view.used, 3);
+    assert.equal(view.entries.length, 3);
+    assert.deepEqual(view.entries.map(x => x.slot), [1, 2, 3]);
+    assert.deepEqual(view.entries.map(x => x.name), ['闪耀鸭', '闪耀鹅', '闪耀兔子']);
+    assert.equal(view.readOnly, true);
+    assert.deepEqual(view.available, []);
+    assert.deepEqual(view.slotSources, { panel: [], scene: [1, 2, 3] });
+    assert.equal(state.shine.collection, null);
+    assert.equal((await f.api.prepare('displayShine', { uid: pieces[0].uid })).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('入库三件和已展示三件可以共存，成体盒缺少成色、物品号或明细只按位置列出', async () => {
+  const f = setup();
+  f.decor = panel => {
+    const shown = [3, 1, 2].map(n => ({ ...displayPiece(n, { brief: true }), uid: '0' }));
+    delete shown[0].item;
+    delete shown[1].box.items[0].detail;
+    shown[2].box.items[0].detail.animals[0] = {};
+    return { ...panel, pieces: [...[1, 2, 3].map(n => displayPiece(n, { slot: 0 })), ...shown] };
+  };
+  const state = result(await f.api.getState('shine'));
+  const view = state.shine.display;
+  assert.equal(view.used, 3);
+  assert.equal(view.entries.length, 6);
+  assert.deepEqual(view.entries.filter(x => x.slot).map(x => x.slot), [1, 2, 3]);
+  assert.deepEqual(view.entries.filter(x => x.slot).map(x => x.known), [false, false, false]);
+  assert.deepEqual(view.slotSources, { panel: [1, 2, 3], scene: null });
+  assert.equal(view.readOnly, true);
+  assert.deepEqual(view.available, []);
+  assert.equal(state.shine.collection, null);
+  assert.deepEqual(f.writes, []);
+});
+
+test('同场有其他装扮分组时只读唯一的闪耀组，重复分组不拼接', () => {
+  const shine = require('../src/services/ranch-shine');
+  const target = { kind: 3, pieces: [displayPiece(2)] };
+  const other = { kind: 1, pieces: [displayPiece(1)] };
+  for (const input of [[other, target], [target, other]]) {
+    const panel = shine.sceneDisplay(displayScene(...input), codec);
+    assert.deepEqual(panel?.pieces.map(row => row.slot), [2]);
+  }
+  for (const input of [[other], [target, target], [target, other, target]]) {
+    assert.equal(shine.sceneDisplay(displayScene(...input), codec), null);
+  }
+});
+
+test('展示简报有矛盾成体、明细、缺少时间或时间超前时不认作已放置', async () => {
+  for (const conflict of [
+    x => { x.box.items[0].id = '2060003'; },
+    x => { x.box.items[0].detail.animals[0].cub = '67004'; },
+    x => { x.box.items[0].detail.animals[0].breed = '60003'; },
+    x => { x.box.items.push(x.box.items[0]); },
+    x => { x.box.items[0].detail.animals.push({}); },
+    x => { x.placed_at_ms = '0'; },
+    x => { x.placed_at_ms = String(now + 86400000); },
+  ]) {
+    const f = setup(), row = displayPiece(1, { brief: true });
+    conflict(row);
+    f.decor = panel => ({ ...panel, pieces: [row] });
+    const state = result(await f.api.getState('shine'));
+    assert.ok(!state.shine.display?.entries.length);
+    assert.equal(state.shine.collection, null);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('进场有展示位但成体互斥，后读空面板也不能继续托管补买或放置', async () => {
+  const f = setup(), row = displayPiece(2, { brief: true });
+  row.box.items[0].id = '2060004';
+  const initial = displayScene({ kind: 3, pieces: [row] });
+  f.network.withRanchScene = fn => fn({ initial, assertCurrent() {} });
+  f.decor = panel => ({ ...panel, pieces: [] });
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.display?.readOnly, true);
+  assert.deepEqual(state.shine.display.slotSources, { panel: [], scene: [2] });
+  assert.equal(state.shine.display.entries.length, 0);
+  assert.equal(state.shine.collection, null);
+  assert.equal(require('../src/services/ranch-shine').inspect(policy.normalizePolicy(collectSet), state, 'research').reason,
+    'shine_collection_unavailable');
+  assert.deepEqual(f.writes, []);
+});

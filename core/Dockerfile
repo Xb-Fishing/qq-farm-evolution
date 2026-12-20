@@ -55,6 +55,7 @@ COPY --from=prod-deps /app/package.json ../package.json
 
 COPY --from=builder /app/core ./
 COPY --from=builder /app/web/dist ../web/dist
+COPY --from=builder /app/docs/CHANGELOG.md ../docs/CHANGELOG.md
 
 RUN mkdir -p data/logs && chmod -R 755 data
 

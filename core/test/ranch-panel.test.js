@@ -2531,3 +2531,30 @@ test('满窝无在养时首屏列出实际占位和展示，不把部分装扮�
   assert.doesNotMatch(text(), /窝舍明细.*2\/2/);
   assert.equal(f.posts.length, 0);
 });
+
+test('部分装扮按来源显示展示位编号，三位都能确认时报告满位，不补写空缺', async t => {
+  const f = fixture();
+  t.after(() => h.render(null, f.root));
+  await h.flush();
+  const entries = ['闪耀鸭', '闪耀鹅', '闪耀兔子'].map((name, i) => ({ name, slot: i + 1, known: false }));
+  f.store.state = { ...state(), level: 26, animals: [], shine: {
+    unlocked: true, remaining: { pine: 0, pineTotal: 3, coupons: 0 }, animals: [],
+    display: { used: 3, limit: 3, readOnly: true, effects: [], entries, available: [],
+      slotSources: { panel: [], scene: [1, 2, 3] } },
+  } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /展示中3.*已入库—.*已放置3/);
+  assert.match(text(), /装扮清单未列出.*进场记录1、2、3号位/);
+  assert.match(text(), /闪耀鸭.*1号位.*闪耀鹅.*2号位.*闪耀兔子.*3号位/);
+  assert.doesNotMatch(text(), /3号位.*0分|已入库0/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  Object.assign(f.store.state.shine.display, { used: 0, entries: [], slotSources: { panel: [2], scene: null } });
+  await h.flush();
+  assert.match(text(), /装扮清单2号位.*进场记录未返回/);
+  assert.match(text(), /没有可核实的成体/);
+  assert.doesNotMatch(text(), /收获闪耀动物后|已放置0|已入库0/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  assert.equal(f.posts.length, 0);
+});

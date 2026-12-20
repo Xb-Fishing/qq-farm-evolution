@@ -444,13 +444,19 @@ function isRaisedShine(row: any) {
   return !row.shineConflict && (row.shineCubId || row.mutation?.mutation_type === 2)
 }
 const storedShine = computed(() => shine.value?.display?.entries?.filter((row: any) => row.known && !row.slot).length || 0)
-function displayedShineCount(count: number) {
+function displayedShineCount(count: number, placed = false) {
   const display = shine.value?.display
   if (!display || !Number.isSafeInteger(count) || count < 0)
     return '—'
-  if (!display.readOnly)
+  if (!display.readOnly || (placed && count === 3 && display.limit === 3))
     return count
   return count ? '≥' + count : '—'
+}
+function displaySlots(slots: number[] | null) {
+  if (!Array.isArray(slots))
+    return '未返回'
+  const positions = [1, 2, 3].filter(position => slots.includes(position))
+  return positions.length ? positions.join('、') + ' 号位' : '未列出'
 }
 const shineStock = computed(() => {
   const cubs = (ranch.state?.cubs || []).filter((item: any) => item.shineCub && !item.locked && Number(item.count) > 0)
@@ -967,7 +973,7 @@ defineExpose({ refresh })
           </div>
           <div class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 rounded-xl bg-white/70 px-2 py-2 text-xs font-medium tabular-nums dark:bg-black/15" aria-label="闪耀装扮概览">
             <span class="inline-flex items-center gap-1 text-teal-800 dark:text-teal-200">
-              <span class="i-carbon-star-filled" aria-hidden="true" />展示中 {{ displayedShineCount(shine.display?.used) }}
+              <span class="i-carbon-star-filled" aria-hidden="true" />展示中 {{ displayedShineCount(shine.display?.used, true) }}
             </span>
             <span class="inline-flex items-center gap-1 text-violet-800 dark:text-violet-200">
               <span class="i-carbon-box" aria-hidden="true" />已入库 {{ displayedShineCount(storedShine) }}
@@ -1050,14 +1056,26 @@ defineExpose({ refresh })
               <span class="i-carbon-box" aria-hidden="true" />已入库 {{ displayedShineCount(storedShine) }}
             </span>
             <span class="inline-flex items-center gap-1 rounded-lg bg-teal-500/10 px-2 py-1 font-medium text-teal-800 dark:text-teal-200">
-              <span class="i-carbon-star-filled" aria-hidden="true" />已放置 {{ displayedShineCount(shine.display.used) }}
+              <span class="i-carbon-star-filled" aria-hidden="true" />已放置 {{ displayedShineCount(shine.display.used, true) }}
             </span>
             <span class="opacity-75">装扮不计入在养数量</span>
           </div>
+          <dl v-if="shine.display.readOnly && shine.display.slotSources" aria-label="展示位来源" class="mt-3 grid gap-2 text-xs sm:grid-cols-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-500/5 px-3 py-2">
+              <dt class="opacity-75">装扮清单</dt>
+              <dd class="font-semibold tabular-nums">{{ displaySlots(shine.display.slotSources.panel) }}</dd>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-500/5 px-3 py-2">
+              <dt class="opacity-75">进场记录</dt>
+              <dd class="font-semibold tabular-nums">{{ displaySlots(shine.display.slotSources.scene) }}</dd>
+            </div>
+          </dl>
           <div v-if="shine.display.effects.length" class="mt-2 flex flex-wrap gap-2">
             <span v-for="effect in shine.display.effects" :key="effect.name" class="rounded-full bg-teal-500/10 px-3 py-1 text-xs">{{ effect.name }} +{{ effect.value / 100 }}% · {{ effect.count }} 件</span>
           </div>
-          <p v-if="!shine.display.entries.length" class="mt-3 text-sm opacity-75">收获闪耀动物后，装扮会出现在这里。</p>
+          <p v-if="!shine.display.entries.length" class="mt-3 text-sm opacity-75">
+            {{ shine.display.readOnly ? '展示位没有可核实的成体，已暂停自动补齐和放置。' : '收获闪耀动物后，装扮会出现在这里。' }}
+          </p>
           <div v-for="(entry, idx) in shine.display.entries" :key="entry.uid || (entry.slot + '-' + idx)" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
             <img v-if="entry.image" :src="entry.image" alt="" class="h-11 w-11 shrink-0 rounded-xl">
             <div class="min-w-0 flex-1 basis-36">

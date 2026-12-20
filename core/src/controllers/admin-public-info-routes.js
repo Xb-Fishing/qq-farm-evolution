@@ -1,10 +1,11 @@
 const process = require("node:process");
-const fetch = require("node-fetch");
+const fs = require("node:fs/promises");
+const path = require("node:path");
 const { version } = require("../../package.json");
 const { getRuntimeConfig } = require("../config/config");
 const { getSchedulerRegistrySnapshot } = require("../services/scheduler");
 
-const CHANGELOG_URL = "https://gitee.com/xlzcandy/qq-classic-farm-update-log/raw/master/README.md";
+const CHANGELOG = path.resolve(__dirname, "../../../docs/CHANGELOG.md");
 const SCHEDULER_UNSUPPORTED_MESSAGE = "DataProvider does not support scheduler status";
 
 function getPublicAntiResaleConfig(config) {
@@ -64,15 +65,11 @@ function registerAdminPublicInfoRoutes({
 
   app.get("/api/changelog", async (req, res) => {
     try {
-      const response = await fetch(CHANGELOG_URL);
-      if (!response.ok)
-        return res.status(500).json({ ok: false, error: "获取更新日志失败" });
-
-      const data = await response.text();
+      const data = await fs.readFile(CHANGELOG, "utf8");
       res.json({ ok: true, data });
     }
-    catch (error) {
-      res.status(500).json({ ok: false, error: error.message });
+    catch {
+      res.status(500).json({ ok: false, error: "无法读取本版更新日志" });
     }
   });
 

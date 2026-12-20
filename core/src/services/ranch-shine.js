@@ -201,17 +201,20 @@ function sceneDisplay(initial, codec) {
   if (!(initial instanceof Uint8Array) || initial.length > 512000) return null;
   try {
     const reader = require('protobufjs/minimal').Reader.create(initial);
-    let block;
+    let display;
     while (reader.pos < reader.len) {
       const tag = reader.uint32();
       if ((tag >>> 3) !== 5) reader.skipType(tag & 7);
       else {
-        if (block || (tag & 7) !== 2) return null;
-        block = reader.bytes();
+        if ((tag & 7) !== 2) return null;
+        const block = reader.bytes();
+        const panel = block.length && codec.decode('Exhibit', block);
+        if (panel?.kind !== 3) continue;
+        if (display) return null;
+        display = panel;
       }
     }
-    const panel = block?.length && codec.decode('Exhibit', block);
-    return panel?.kind === 3 ? panel : null;
+    return display || null;
   } catch {
     return null;
   }
@@ -229,6 +232,26 @@ function fromInventory(item) {
     box: { items: [{ id: item.id, detail: { animals: [animal] } }] } };
 }
 
+// A truncated box can identify the occupant without identifying its colour.
+// Require an explicit slot and placement time and reject contradictory IDs.
+function placedOrnament(row, now) {
+  const items = row.box?.items || [], product = items[0];
+  const animals = product?.detail?.animals || [], animal = animals[0];
+  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  const entry = ornament({ ...row, item }, now);
+  if (entry.known) return entry;
+  const breed = breeds.find(b => adultIds.get(b.animalId) === entry.itemId);
+  const matches = (value, expected) => String(value ?? 0) === '0' || String(value) === expected;
+  if (!breed || !entry.placedAt || entry.placedAt > now + 60000 || items.length > 1 || animals.length > 1
+    || !matches(product?.id, entry.itemId) || !matches(animal?.breed, breed.animalId)
+    || !matches(animal?.cub, breed.itemId)) return null;
+  // Do not borrow colour, effect or score from a similar animal in the bag.
+  const brief = ornament({ ...row, item, box: null }, now);
+  const production = displayProduction(row, now);
+  return { ...brief, name: '闪耀' + breed.name, animalId: breed.animalId, image: cubImage(breed),
+    ...(production && { production }) };
+}
+
 // Use the full, current panel for all writes. A scene, inventory or partial
 // list can prove ownership but cannot prove a slot is free or a species missing.
 function readableDisplay(raw, now) {
@@ -237,28 +260,18 @@ function readableDisplay(raw, now) {
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
   function include(row, primary, shinePanel = primary) {
-    if (!row || !integer(row.slot) || row.slot > 3) return;
+    if (!row || !integer(row.slot) || row.slot > 3) {
+      if (shinePanel) complete = false;
+      return;
+    }
     const nested = row.box?.items?.[0];
     const id = uid(row.uid) ? String(row.uid) : uid(nested?.uid) ? String(nested.uid) : '';
     let entry = ornament({ ...row, uid: id }, now);
     if (!entry.known) {
-      if (primary) complete = false;
+      if (shinePanel) complete = false;
       if (!shinePanel || !row.slot) return;
-      // Some snapshots return the adult item inside the box only. A placed
-      // item without a box can still identify the slot, never a usable UID.
-      if (String(row.item ?? 0) === '0' && uid(nested?.id)) {
-        entry = ornament({ ...row, uid: id, item: nested.id }, now);
-        if (!entry.known) return;
-      } else {
-        const breed = breeds.find(b => adultIds.get(b.animalId) === entry.itemId);
-        if (!breed || !entry.placedAt || row.box?.items?.length) return;
-        entry.name = '闪耀' + breed.name;
-        entry.animalId = breed.animalId;
-        entry.image = cubImage(breed);
-        const production = displayProduction(row, now);
-        if (production) entry.production = production;
-      }
-      complete = false;
+      entry = placedOrnament({ ...row, uid: id }, now);
+      if (!entry) return;
     }
     // A stack without either UID can establish the animal's presence, never
     // its quantity. Prefer the identified copy when the same bag supplies it.
@@ -297,14 +310,26 @@ function readableDisplay(raw, now) {
     entries.push(entry);
   }
   const panels = raw.exhibit?.exhibits || [];
-  for (const panel of panels) {
-    for (const row of panel?.pieces || []) include(row, panel.kind === 3);
+  const current = panels.filter(panel => panel?.kind === 3);
+  const scene = raw.sceneExhibit?.kind === 3 ? raw.sceneExhibit : null;
+  // Incomplete snapshots may list a placed instance as bag stock. Record
+  // occupied slots before stock, so one instance never hides its own slot.
+  for (const placedFirst of [true, false]) {
+    for (const panel of panels) {
+      for (const row of panel?.pieces || [])
+        if (!!row?.slot === placedFirst) include(row, panel.kind === 3);
+    }
+    for (const row of scene?.pieces || [])
+      if (!!row?.slot === placedFirst) include(row, false, true);
   }
-  for (const row of raw.sceneExhibit?.pieces || []) include(row, false, raw.sceneExhibit.kind === 3);
   for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
   if (complete) return live;
-  if (!entries.length) return null;
-  return { entries, available: [], used: placed.size, limit: 3, effects: [], readOnly: true };
+  const slots = rows => rows.length ? [1, 2, 3].filter(slot =>
+    rows.some(group => group.pieces?.some(piece => piece?.slot === slot))) : null;
+  const slotSources = { panel: slots(current), scene: slots(scene ? [scene] : []) };
+  if (!entries.length && !slotSources.panel?.length && !slotSources.scene?.length) return null;
+  entries.sort((a, b) => (a.slot || 4) - (b.slot || 4));
+  return { entries, available: [], used: placed.size, limit: 3, effects: [], readOnly: true, slotSources };
 }
 
 function siteStatus(raw, lab, now) {
