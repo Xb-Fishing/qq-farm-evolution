@@ -283,6 +283,58 @@ async function openFacility(task: any) {
 }
 const animals = computed(() => ranch.state?.animals || [])
 const shine = computed(() => ranch.state?.shine)
+const displayNow = ref(0)
+const displayClock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+function productionTime(at: number) {
+  const seconds = Math.ceil((at - displayNow.value) / 1000)
+  if (seconds <= 0)
+    return '本轮已到时'
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(n => String(n).padStart(2, '0')).join(':')
+}
+function displayProgress(production: any) {
+  return Math.min(100, Math.max(0, 100 * (1 - (production.nextAt - displayNow.value) / production.intervalMs))) + '%'
+}
+// Count only server observations. One read covers all slots that just changed.
+// Defer it while the user is confirming an unrelated action or the tab is hidden.
+watch(() => [ranch.state, ranch.view, props.accountId] as const, ([snapshot, view, id], _, onCleanup) => {
+  if (view !== 'shine' || !id || !Number.isSafeInteger(snapshot?.serverTime))
+    return
+  const serverTime = snapshot.serverTime
+  displayNow.value = serverTime
+  const deadlines: number[] = (snapshot.shine?.display?.entries || [])
+    .map((row: any) => row.production?.nextAt).filter((at: number) => Number.isSafeInteger(at) && at > serverTime)
+  if (!deadlines.length)
+    return
+  const receivedAt = performance.now()
+  const first = Math.min(...deadlines)
+  let active = true
+  let requested = false
+  let timer: ReturnType<typeof setTimeout>
+  function tick() {
+    clearTimeout(timer)
+    if (!active || ranch.state !== snapshot || ranch.view !== view || props.accountId !== id
+      || (typeof document !== 'undefined' && document.hidden))
+      return
+    displayNow.value = serverTime + performance.now() - receivedAt
+    const due = displayNow.value >= first + 1500
+    if (due && !requested && !ranch.quote && !ranch.blocked && !ranch.closingQuotes && !ranch.savingAutomation) {
+      requested = true
+      void ranch.refresh('shine')
+    }
+    if (!requested || displayNow.value < Math.max(...deadlines))
+      timer = setTimeout(tick, 1000)
+  }
+  tick()
+  if (typeof document !== 'undefined')
+    document.addEventListener('visibilitychange', tick)
+  onCleanup(() => {
+    active = false
+    clearTimeout(timer)
+    if (typeof document !== 'undefined')
+      document.removeEventListener('visibilitychange', tick)
+  })
+}, { immediate: true })
 const shineStages: Record<string, string> = { missing: '缺少', cub: '幼崽', raising: '在养', stored: '入库', placed: '展示中' }
 const shineCollection = computed(() => shine.value?.collection)
 const collectHint = computed(() => {
@@ -905,7 +957,7 @@ defineExpose({ refresh })
         </div>
         <div v-if="shine?.gifts != null && (shine.gifts !== '0' || shine.display?.used)" class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-400/10 px-4 py-3 text-sm">
           <strong class="inline-flex min-w-0 items-center gap-2"><span class="i-fas-gift shrink-0 text-amber-500" aria-hidden="true" /> 背包内的闪耀礼包 × {{ shine.gifts }}</strong>
-          <span class="text-xs opacity-75">仅统计已到账且可用的礼包</span>
+          <span class="text-xs opacity-75">仅统计已到账且可用的礼包，展示位产出另计</span>
         </div>
         <section v-if="shine?.display" class="rounded-2xl border border-slate-400/25 p-4">
           <h4 class="flex items-center gap-2 font-semibold">闪耀装扮 <span class="text-sm opacity-70">{{ shine.display.used }} / {{ shine.display.limit }}</span></h4>
@@ -921,13 +973,30 @@ defineExpose({ refresh })
               <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
               <p class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
             </div>
-            <div v-if="entry.slot" class="text-right">
+            <div v-if="entry.slot" class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1 sm:block sm:w-auto sm:text-right">
               <strong class="text-teal-700 dark:text-teal-300">已放置 · {{ entry.slot }} 号位</strong>
-              <p v-if="entry.placedAt" class="mt-1 text-xs opacity-75">{{ placedLabel(entry.placedAt) }}（北京）</p>
+              <p v-if="entry.placedAt" class="text-xs tabular-nums opacity-75 sm:mt-1">{{ placedLabel(entry.placedAt) }}（北京）</p>
             </div>
-            <BaseButton v-else variant="secondary" :disabled="!entry.known || ranch.blocked || !!ranch.quote || shine.display.used >= shine.display.limit" @click="ranch.prepare('displayShine', { uid: entry.uid })">
+            <BaseButton v-else class="w-full sm:w-auto" variant="secondary" :disabled="!entry.known || ranch.blocked || !!ranch.quote || shine.display.used >= shine.display.limit" @click="ranch.prepare('displayShine', { uid: entry.uid })">
               放置装扮
             </BaseButton>
+            <section v-if="entry.slot && entry.production" class="min-w-0 w-full rounded-xl bg-teal-500/8 px-3 py-2.5 tabular-nums dark:bg-teal-400/10" :aria-label="entry.slot + ' 号位产出'">
+              <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                <strong class="inline-flex items-center gap-1.5 text-teal-800 dark:text-teal-200">
+                  <span class="i-fas-box-open text-xs" aria-hidden="true" />展示产出 × {{ entry.production.count }}
+                </strong>
+                <span v-if="entry.production.nextAt" class="text-sm font-medium">{{ productionTime(entry.production.nextAt) }}</span>
+              </div>
+              <template v-if="entry.production.nextAt">
+                <div class="my-2 h-1.5 overflow-hidden rounded-full bg-teal-700/10 dark:bg-teal-100/15" aria-hidden="true">
+                  <div class="h-full rounded-full bg-teal-600 dark:bg-teal-400" :style="{ width: displayProgress(entry.production) }" />
+                </div>
+                <div class="flex flex-wrap justify-between gap-x-1 gap-y-1 text-xs leading-relaxed opacity-80">
+                  <span>每 {{ entry.production.intervalMs / 3600000 }} 小时一轮</span>
+                  <span>下轮 {{ displayClock.format(entry.production.nextAt) }}（北京）</span>
+                </div>
+              </template>
+            </section>
           </div>
         </section>
         <p v-else-if="shine?.unlocked" class="text-sm">当前未读到装扮位，请刷新后核对。</p>

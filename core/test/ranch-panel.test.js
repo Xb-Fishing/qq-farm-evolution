@@ -2191,3 +2191,69 @@ test('幼崽按窝棚筛选，可购买排除未解锁和余额不足，切饲�
   assert.match(h.textOf(f.root), /牧草包/);
   assert.equal(f.posts.length, 0);
 });
+
+test('展示倒计时跨点只读一次、先等报价完成，不推算到账也不跟到另一个账号', async t => {
+  const f = fixture();
+  await h.flush();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  const doc = globalThis.document;
+  const listeners = new Set();
+  globalThis.document = { ...doc, hidden: false,
+    addEventListener(k, fn) { if (k === 'visibilitychange') listeners.add(fn); },
+    removeEventListener(k, fn) { if (k === 'visibilitychange') listeners.delete(fn); },
+  };
+  t.after(() => { h.render(null, f.root); globalThis.document = doc; });
+  const start = Date.UTC(2026, 11, 18, 1);
+  const display = count => ({ ...state(), level: 26, serverTime: start + elapsed, shine: {
+    unlocked: true, animals: [], gifts: '0', display: { used: 2, limit: 3, effects: [], entries: [1, 2].map(slot => ({
+      name: '闪耀鸭', slot, score: 81, placedAt: start - 14399000,
+      production: { count, nextAt: start + 1000 + 14400000 * count, intervalMs: 14400000 },
+    })) },
+  } });
+  let reads = 0;
+  f.read(async () => {
+    reads++;
+    return { data: { ok: true, data: display(1) } };
+  });
+  f.store.state = display(0);
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /展示产出×000:00:01/);
+  assert.match(text(), /下轮09:00:01（北京）/);
+  f.store.preparing = true;
+  elapsed = 3000;
+  t.mock.timers.tick(3000);
+  await h.flush();
+  assert.equal(reads, 0);
+  assert.match(text(), /展示产出×0本轮已到时/);
+  f.store.preparing = false;
+  globalThis.document.hidden = true;
+  elapsed += 1000;
+  t.mock.timers.tick(1000);
+  await h.flush();
+  assert.equal(reads, 0);
+  assert.equal(listeners.size, 1);
+  globalThis.document.hidden = false;
+  for (const listener of [...listeners]) listener();
+  await h.flush();
+  assert.equal(reads, 1);
+  assert.match(text(), /展示产出×1/);
+  assert.match(text(), /背包内的闪耀礼包×0/);
+  f.read(async () => {
+    reads++;
+    return { data: { ok: true, data: state() } };
+  });
+  f.mount('account-b');
+  await h.flush();
+  assert.equal(reads, 2);
+  assert.equal(listeners.size, 0);
+  elapsed += 14410000;
+  t.mock.timers.tick(14410000);
+  await h.flush();
+  assert.equal(reads, 2);
+  assert.doesNotMatch(text(), /展示产出/);
+  assert.equal(f.posts.length, 0);
+});

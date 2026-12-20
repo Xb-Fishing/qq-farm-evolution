@@ -484,3 +484,49 @@ test('手动和原有连续培育不依赖装扮接口，显式指定鸭仍可�
   assert.equal(queries, 0);
   assert.ok(f.writes.every(x => x.input.animal_id === '60002'));
 });
+
+test('装扮按独立展示位读取四小时计数，背包、下一次产出和发放凭据互不代替', () => {
+  const { Writer } = require('protobufjs/minimal');
+  const shine = require('../src/services/ranch-shine');
+  const fourHours = 4 * 3600 * 1000;
+  function timer(count, bound = 4, at = now + 16000, step = 14400, tail) {
+    const w = Writer.create();
+    if (count) w.uint32(8).uint64(count);
+    w.uint32(16).uint64(bound);
+    if (at) w.uint32(24).uint64(at);
+    w.uint32(32).uint64(step);
+    if (tail) w.uint32(tail).uint64(1);
+    return w.finish();
+  }
+  function piece(slot, production) {
+    return { slot, uid: slot ? '0' : uid, item: '2060002', production, placed_at_ms: String((now - fourHours + 16000) / 1000),
+      box: { items: [{ id: '2060002', detail: {
+        animals: [{ breed: '60002', cub: '67002', glow: { color: { id: 2, score: 80, tier: 2 } } }],
+      } }] } };
+  }
+  function summary(at, ...pieces) {
+    const wire = codec.encode('ExhibitReply', { exhibits: [{ kind: 3, pieces }] });
+    const exhibit = codec.decode('ExhibitReply', wire);
+    return shine.summarize({ exhibit, cells: { facilities: [{ instance_id: '11', module_type: 10,
+      facility_id: '8001001', state: 1 }] } }, 26, at, () => ({ available: '0' }));
+  }
+  const seen = summary(now, piece(1, timer(0)), piece(2, timer(1)), piece(0, timer(1)));
+  assert.deepEqual(seen.display.entries[0].production, { count: 0, nextAt: now + 16000, intervalMs: fourHours });
+  assert.equal(seen.display.entries[1].production.count, 1);
+  assert.equal(seen.display.entries[2].production, undefined);
+  assert.equal(seen.gifts, '0');
+  const next = now + 16000 + fourHours;
+  const later = summary(now + 20000, piece(1, timer(1, 4, next / 1000, fourHours)), piece(2, timer(4, 4, 0)));
+  assert.deepEqual(later.display.entries[0].production, { count: 1, nextAt: next, intervalMs: fourHours });
+  assert.deepEqual(later.display.entries[1].production, { count: 4, nextAt: null, intervalMs: fourHours });
+  assert.equal(later.gifts, '0');
+  for (const bytes of [undefined, Buffer.from([8, 128]), Buffer.alloc(88), timer(5), timer(1, 0), timer(2, 25),
+    timer(1, 3, 0), timer(1, 3, now - 61000), timer(1, 3, now + 2 * fourHours), timer(1, 3, next, 0),
+    timer(1, 3, now, 14400, 8), timer(1, 3, now, 14400, 40), timer('9007199254741000')]) {
+    const view = summary(now, piece(1, bytes));
+    assert.equal(view.display.used, 1);
+    assert.equal(view.display.entries[0].known, true);
+    assert.equal(view.display.entries[0].production, undefined);
+    assert.equal(view.gifts, '0');
+  }
+});
