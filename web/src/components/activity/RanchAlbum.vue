@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import BaseButton from '@/components/ui/BaseButton.vue'
+
 interface Shade {
   color: number
   name: string
@@ -21,11 +23,12 @@ interface Album {
   points?: number
   next?: number
   canClaim?: boolean
+  reward?: { levels: number[], items: { id: string, name: string, count: string }[] }
   entries?: AlbumEntry[]
 }
 
-defineProps<{ album?: Album, busy: boolean }>()
-defineEmits<{ back: [] }>()
+defineProps<{ album?: Album, busy: boolean, blocked: boolean, automatic: boolean }>()
+defineEmits<{ back: [], claim: [] }>()
 const gems = ['', 'bg-amber-300', 'bg-violet-400', 'bg-sky-400', 'bg-white', 'bg-slate-800']
 </script>
 
@@ -53,10 +56,27 @@ const gems = ['', 'bg-amber-300', 'bg-violet-400', 'bg-sky-400', 'bg-white', 'bg
     </header>
     <p v-if="album && !album.unlocked" class="text-sm">牧场达到 26 级后可查看。</p>
     <template v-else-if="album?.unlocked">
-      <p v-if="album.canClaim" class="flex items-center gap-2 rounded-xl bg-amber-400/10 p-3 text-sm">
-        <span class="i-carbon-trophy shrink-0 text-lg text-amber-500" aria-hidden="true" />
-        游戏内有可领取的图鉴等级奖励
+      <div v-if="album.canClaim && album.reward" class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-amber-400/10 p-3 text-sm">
+        <div class="min-w-0 space-y-2">
+          <p class="flex flex-wrap items-center gap-1 font-semibold">
+            <span class="i-carbon-trophy shrink-0 text-lg text-amber-500" aria-hidden="true" />
+            图鉴等级奖励 · {{ album.reward.levels.length }} 档
+            <span v-if="automatic" class="rounded-full bg-teal-500/15 px-2 py-0.5 text-xs">已开启自动领取</span>
+          </p>
+          <div class="flex flex-wrap gap-2">
+            <span v-for="item in album.reward.items" :key="item.id" class="break-all rounded-md bg-white/70 px-2 py-1 text-xs tabular-nums dark:bg-black/20">
+              {{ item.name }} × {{ item.count }}
+            </span>
+          </div>
+        </div>
+        <BaseButton :disabled="busy || blocked" @click="$emit('claim')">
+          领取图鉴奖励
+        </BaseButton>
+      </div>
+      <p v-else-if="album.canClaim" class="rounded-xl bg-amber-400/10 p-3 text-sm">
+        图鉴与等级明细未能对应，已保留奖励。刷新图鉴即可重新核对。
       </p>
+      <p v-else-if="automatic" class="text-xs opacity-75">已开启图鉴自动领取，当前没有可领的等级奖励。</p>
       <div class="grid gap-3 lg:grid-cols-2">
         <article v-for="entry in album.entries" :key="entry.id" class="min-w-0 rounded-2xl border border-teal-600/20 bg-teal-500/5 p-3">
           <div class="mb-3 flex items-center gap-2">

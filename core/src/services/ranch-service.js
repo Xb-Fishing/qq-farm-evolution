@@ -30,7 +30,7 @@ const QUOTE_TTL_MS = 60000;
 const socketOrigins = new WeakMap();
 const EXPIRED_MESSAGE = '本次确认已到期，请重新核对数量和费用';
 // Scene entry, possible AllCells fallback, view reads, and two restoration attempts.
-const READ_CALLS = { album: 6, shine: 7, lab: 6, exhibit: 6, animals: 5, overview: 7, tasks: 6, shop: 7, market: 7, mallGift: 7 };
+const READ_CALLS = { album: 7, shine: 7, lab: 6, exhibit: 6, animals: 5, overview: 7, tasks: 6, shop: 7, market: 7, mallGift: 7 };
 const { createMallGiftReview, MALL_GIFT_SLOT } = require('./ranch-mall-gift');
 const { reviewDelay, CLEAN_CHECK_LIMIT, CLEAN_DEFER_MS, QUICK_REVIEWS } = require('./ranch-receipt-policy');
 const STEAL_VISIT_CALLS = 8;
@@ -393,10 +393,10 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     return Boolean(manualReviewExpiry(data, slot));
   }
   function manualReviewExpiry(data, slot) {
-    if (!slot?.shine && !slot?.type && !slot?.feed && !slot?.friend && !slot?.upgrade && !slot?.cans && !['sell', 'claimMallGift'].includes(slot?.action)) return 0;
+    if (!slot?.shine && !slot?.type && !slot?.feed && !slot?.friend && !slot?.upgrade && !slot?.cans && !['sell', 'claimMallGift', 'claimAlbum'].includes(slot?.action)) return 0;
     const held = data.quotes.findLast(quote => {
       if (quote.autoRevision !== undefined || quote.status !== 'prepared' || quote.expiresAt <= quoteNow()) return false;
-      if (slot.shine || ['sell', 'claimMallGift'].includes(slot.action)) return quote.action === slot.action && quote.origin === origin();
+      if (slot.shine || ['sell', 'claimMallGift', 'claimAlbum'].includes(slot.action)) return quote.action === slot.action && quote.origin === origin();
       if (slot.upgrade) return policyTools.upgradeActions.has(quote.action)
         && policyTools.upgradeTargets(data.automation?.policy || {}).some(row => row.facilityId === quote.input.facilityId)
         && quote.origin === origin();
@@ -417,6 +417,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (manualReviewOwns(data, automationSlot))
       throw error('RANCH_AUTOMATION_PAUSED', automationSlot.feed ? '牧草操作正在手动确认，智能供草暂缓'
         : automationSlot.action === 'sell' ? '出售正在手动确认，自动出售暂缓'
+          : automationSlot.action === 'claimAlbum' ? '正在确认图鉴奖励，自动领取暂缓'
           : automationSlot.action === 'claimMallGift' ? '礼包正在手动确认，自动领取暂缓'
           : automationSlot.upgrade ? '设施升级正在手动确认，自动升级暂缓'
             : automationSlot.cans ? '罐头使用正在手动确认，自动加速暂缓'
@@ -642,6 +643,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (view === 'album') {
       raw.album = require('./ranch-shine').active(model.normalizeState(raw, now()).level)
         ? await rpc('ranchBook', { type: 102 }) : null;
+      if (raw.album?.type === 102 && raw.album.has_claimable_reward)
+        raw.albumLevels = await rpc('albumLevels', { type: 102 });
     }
     if (['shine', 'lab', 'exhibit'].includes(view)) {
       raw.shineView = true;
@@ -703,6 +706,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (action === 'research' && autoRevision !== undefined && input?.collectSet === true) return 'shine';
     if (action === 'research' || action === 'activateLab') return 'lab';
     if (action === 'displayShine') return 'exhibit';
+    if (action === 'claimAlbum') return 'album';
     if (action === 'claimMallGift') return 'mallGift';
     if (action === 'exchange') return 'market';
     if (action === 'buy') return 'shop';
@@ -1043,7 +1047,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     return state;
   }
   async function prepare(action, input = {}, autoRevision, autoSlot, activeScene) {
-    if (!['activateLab', 'research', 'displayShine', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'upgrade', 'completeUpgrade'].includes(action)
+    if (!['activateLab', 'research', 'displayShine', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'claimAlbum', 'upgrade', 'completeUpgrade'].includes(action)
       && !(action === 'exchange' && autoRevision !== undefined)
       && !friends.actions.has(action) && !(social.ACTIONS.has(action) && activeScene?.friend?.taskPlan)
       && !(Object.hasOwn(cans.ROUTES, action) && activeScene?.taskPlan?.action === action))
@@ -1259,9 +1263,15 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             try {
               // Inspect decorations before spending. Only the bag and quota affect
               // this receipt. Preserve both scene restore calls even without embedded cells.
-              after = plan.action === 'research' && quote.autoRevision !== undefined && quote.input.collectSet === true
-                ? { bag: await loadRanchBag(), lab: await rpc('lab') }
-                : await loadRaw(null, view);
+              if (plan.action === 'claimAlbum') {
+                // This free claim changes the album and inventory only. Reuse the same
+                // scene's cells so the two restore requests always fit the budget.
+                after = { cells: before.cells, bag: await loadRanchBag(), album: await rpc('ranchBook', { type: 102 }) };
+              } else {
+                after = plan.action === 'research' && quote.autoRevision !== undefined && quote.input.collectSet === true
+                  ? { bag: await loadRanchBag(), lab: await rpc('lab') }
+                  : await loadRaw(null, view);
+              }
               assertCurrent();
               if ((plan.canTarget || orderKey) && quote.origin !== origin()) after = null;
             } catch { after = null; }
@@ -1627,7 +1637,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const quote = data.quotes.find(row => row.id === data.lastOperation?.id);
     if (!quote || inFlight.has(quote.id)) return { skipped: true };
     if (quote.autoRevision === undefined && !friends.actions.has(quote.action) && dispatchConnectionReplaced(quote)) {
-      const view = quote.plan?.mallGiftDay ? 'mallGift' : quote.plan?.taskSale ? 'tasks' : 'animals';
+      const view = quote.plan?.albumLevels ? 'album' : quote.plan?.mallGiftDay ? 'mallGift' : quote.plan?.taskSale ? 'tasks' : 'animals';
       await getState(view);
       return { skipped: true };
     }

@@ -25,8 +25,18 @@ function setup() {
   const network = {
     getWs: () => socket, isConnected: () => true, getUserState: () => ({ gid: 42 }),
     getRanchSceneState: () => ({}),
-    withRanchScene: fn => fn({ assertCurrent() {} }),
+    withRanchScene: async (fn, limits) => {
+      let calls = 1;
+      const previous = f.sceneCall;
+      f.sceneCall = () => { calls++; };
+      try { return await fn({ assertCurrent() {} }); }
+      finally {
+        f.sceneCall = previous;
+        (f.sceneCosts ||= []).push({ used: calls + 2, allowed: limits.maxCalls });
+      }
+    },
     async sendMsgAsync(service, method, body) {
+      f.sceneCall?.();
       const route = Object.values(codec.ROUTES).find(r => r.method === method && r.service === service);
       const input = codec.decode(route.request, body);
       if (route.writing) f.writes.push({ method, input });
@@ -48,6 +58,22 @@ function setup() {
       else if (method === 'GetIllustratedListV2') {
         (f.bookRequests ||= []).push(input);
         result = f.book;
+      }
+      else if (method === 'GetIllustratedLevelListV2') {
+        assert.equal(input.type, 102);
+        f.readLevels = (f.readLevels || 0) + 1;
+        result = f.levels || {};
+      }
+      else if (method === 'ClaimAllRewardsV2') {
+        assert.equal(input.type, 102);
+        const awards = f.levels.level_list.filter(row => row.can_claim && !row.claimed);
+        result = { total_rewards: awards.flatMap(row => row.rewards), claimed_level_ids: awards.map(row => row.level),
+          current_level: f.book.current_level };
+        if (!f.stillOpen) {
+          for (const row of awards) Object.assign(row, { can_claim: false, claimed: true });
+          f.book.has_claimable_reward = false;
+        }
+        if (f.alter) f.alter(result);
       }
       else if (method === 'GetLabInfo') result = { quotas: [quota()] };
       else if (method === 'GetRanchDecorPanel') {
@@ -666,4 +692,121 @@ test('图鉴等级不足不请求，错误类型和冲突的颜色明细不能�
     assert.equal(reply.code, 'RANCH_RESPONSE_MISMATCH');
     assert.deepEqual(f.writes, []);
   }
+});
+
+function albumFixture() {
+  const f = setup();
+  f.book = { type: 102, current_level: 4, total_progress: 100, next_level_progress: 140, has_claimable_reward: true,
+    list: [{ fruit_id: 2060002, shine: { colors: [{ color: 3, count: 1 }] } }] };
+  f.levels = { current_level: 4, total_progress: 100, level_list: [
+    { level: 1, claimed: true, rewards: [{ id: '1007', count: '50' }] },
+    { level: 4, point_condition: 95, can_claim: true, rewards: [{ id: '1007', count: '70' }, { id: '1008', count: '1' }] },
+    { level: 2, point_condition: 10, can_claim: true, rewards: [{ id: '1007', count: '50' }] },
+    { level: 5, point_condition: 140, rewards: [{ id: '1007', count: '100' }] },
+  ] };
+  return f;
+}
+
+const albumOnly = { enabled: true, albumRewards: true, harvest: false, produce: false, clean: false, tasks: false };
+test('图鉴等级奖励先核对当前可领等级，汇总同币种，单次手动确认与展示位产出隔离', async () => {
+  const f = albumFixture();
+  const view = result(await f.api.getState('album'));
+  assert.deepEqual(view.album.reward.levels, [2, 4]);
+  assert.deepEqual(view.album.reward.items.map(x => [x.id, x.count]), [['1007', '120'], ['1008', '1']]);
+  assert.equal((await f.api.prepare('claimAlbum', { type: 101 })).ok, false);
+  const q = result(await f.api.prepare('claimAlbum', {}));
+  assert.deepEqual(q.costItems, []);
+  assert.equal(q.count, 2);
+  assert.deepEqual(f.writes, []);
+  const completed = result(await f.api.execute(q.id));
+  assert.equal(completed.outcome, 'confirmed', completed.message);
+  assert.equal(completed.snapshot.album.canClaim, false);
+  assert.deepEqual(f.sceneCosts.at(-1), { used: 10, allowed: 10 });
+  assert(f.sceneCosts.every(row => row.used <= row.allowed));
+  assert.deepEqual(completed.rewards, q.expectedRewards);
+  assert.equal(result(await f.make().execute(q.id)).replayed, true);
+  assert.equal((await f.api.prepare('claimAlbum', {})).ok, false);
+  assert.deepEqual(f.writes, [{ method: 'ClaimAllRewardsV2', input: { type: 102 } }]);
+});
+
+test('图鉴单独授权后按原托管调度，手动确认占用时让行，无资格不查等级及不重复发放', async () => {
+  const f = albumFixture();
+  assert.equal(policy.normalizePolicy({ enabled: true, tasks: true }).albumRewards, false);
+  result(await f.api.setAutomation({ ...albumOnly, albumRewards: false }));
+  await f.api.automate();
+  assert.equal(f.bookRequests, undefined);
+  result(await f.api.setAutomation(albumOnly));
+  const q = result(await f.api.prepare('claimAlbum', {}));
+  await f.api.automate();
+  assert.deepEqual(f.writes, []);
+  await f.api.cancel(q.id);
+  f.clock += 300000;
+  const receipt = result(await f.api.automate());
+  assert.equal(receipt.outcome, 'confirmed', JSON.stringify(receipt).slice(0, 180));
+  const reads = f.readLevels;
+  f.clock += 300000;
+  await f.api.automate();
+  assert.equal(f.readLevels, reads);
+  assert.deepEqual(f.writes.map(x => x.method), ['ClaimAllRewardsV2']);
+});
+
+test('图鉴等级、积分、资格或奖励变化后旧确认失效，缺明细时保留收集记录', async () => {
+  for (const change of [
+    f => f.levels.total_progress++,
+    f => f.levels.current_level++,
+    f => f.levels.level_list.push(f.levels.level_list[1]),
+    f => f.levels.level_list[1].claimed = true,
+    f => f.levels.level_list[1].level = 6,
+    f => f.levels.level_list[1].point_condition = 150,
+    f => f.levels.level_list[1].rewards = [],
+    f => f.levels.level_list[1].rewards[0].count = '0',
+    f => f.levels = null,
+  ]) {
+    const f = albumFixture();
+    change(f);
+    const { album } = result(await f.api.getState('album'));
+    assert.equal(album.reward, undefined);
+    assert.equal(album.entries.length, 1);
+    assert.equal((await f.api.prepare('claimAlbum', {})).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+  for (const change of [
+    f => f.book.has_claimable_reward = false,
+    f => f.levels.level_list[1].rewards[0].count = '71',
+    f => f.levels.level_list[1].level = 3,
+  ]) {
+    const f = albumFixture();
+    const q = result(await f.api.prepare('claimAlbum', {}));
+    change(f);
+    await f.api.execute(q.id);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('图鉴回执必须逐级、逐物品一致，超时或状态滞后不重发', async () => {
+  for (const alter of [
+    x => x.current_level = 1,
+    x => x.current_level = 5,
+    x => x.claimed_level_ids = [4, 4],
+    x => x.claimed_level_ids = [4, 3],
+    x => x.total_rewards = [],
+    x => x.total_rewards[0].count = '69',
+    x => x.total_rewards.push({ id: '1007', count: '0' }),
+    null,
+  ]) {
+    const f = albumFixture();
+    f.alter = alter;
+    f.stillOpen = !alter;
+    const q = result(await f.api.prepare('claimAlbum', {}));
+    assert.equal(result(await f.api.execute(q.id)).outcome, 'unknown');
+    assert.equal(result(await f.make().execute(q.id)).replayed, true);
+    assert.equal(f.writes.length, 1);
+  }
+  const f = albumFixture();
+  f.error = new Error('timeout');
+  result(await f.api.setAutomation(albumOnly));
+  await f.api.automate();
+  f.error = undefined;
+  for (let i = 0; i < 4; ++i) { f.clock += 300000; await f.api.automate(); }
+  assert.equal(f.writes.length, 1);
 });

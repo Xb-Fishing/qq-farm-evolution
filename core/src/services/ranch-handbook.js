@@ -20,10 +20,32 @@ message RanchBookReply {
   int32 next_level_progress = 7;
   bool has_claimable_reward = 8;
 }
+message RanchAlbumRequest { int32 type = 1; }
+message RanchAlbumLevel {
+  int32 level = 1;
+  int32 point_condition = 2;
+  repeated Item rewards = 3;
+  bool can_claim = 4;
+  bool claimed = 5;
+}
+message RanchAlbumLevels {
+  int32 current_level = 1;
+  int32 total_progress = 2;
+  repeated RanchAlbumLevel level_list = 3;
+}
+message RanchAlbumClaim {
+  repeated Item total_rewards = 1;
+  repeated int32 claimed_level_ids = 2;
+  int32 current_level = 3;
+}
 `;
 const ROUTES = Object.freeze({
   ranchBook: { service: 'gamepb.illustratedpb.IllustratedService', method: 'GetIllustratedListV2',
     request: 'RanchBookRequest', reply: 'RanchBookReply', writing: false },
+  albumLevels: { service: 'gamepb.illustratedpb.IllustratedService', method: 'GetIllustratedLevelListV2',
+    request: 'RanchAlbumRequest', reply: 'RanchAlbumLevels', writing: false },
+  claimAlbum: { service: 'gamepb.illustratedpb.IllustratedService', method: 'ClaimAllRewardsV2',
+    request: 'RanchAlbumRequest', reply: 'RanchAlbumClaim', writing: true },
 });
 const primaryProduct = new Map(metadata.animals.map(animal => [String(animal.id), animal.product_item?.id]));
 

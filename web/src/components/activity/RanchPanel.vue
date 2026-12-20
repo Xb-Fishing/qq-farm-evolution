@@ -878,7 +878,13 @@ defineExpose({ refresh })
           </BaseButton>
         </div>
       </template>
-      <RanchAlbum v-else-if="ranch.view === 'album'" :album="ranch.state.album" :busy="ranch.operating || ranch.preparing || ranch.acknowledging" @back="refresh('shine')" />
+      <RanchAlbum
+        v-else-if="ranch.view === 'album'" :album="ranch.state.album"
+        :busy="ranch.operating || ranch.preparing || ranch.acknowledging"
+        :blocked="ranch.blocked || !!ranch.quote"
+        :automatic="!!(ranch.automation?.policy?.enabled && ranch.automation?.policy?.albumRewards)"
+        @back="refresh('shine')" @claim="ranch.prepare('claimAlbum', {})"
+      />
       <section v-else-if="ranch.view === 'shine'" class="space-y-5" aria-label="闪耀培育所">
         <header class="rounded-2xl bg-gradient-to-br from-teal-900 via-teal-800 to-emerald-700 p-5 text-white">
           <div class="flex flex-wrap items-center justify-between gap-3">

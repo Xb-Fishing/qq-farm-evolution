@@ -13,7 +13,7 @@ const DEFAULT_POLICY = Object.freeze({ enabled: false, shineResearch: false, shi
   placeEnabled: false, cubId: '', ranchId: '', cubDailyLimit: 0, cubReserve: 0,
   buyEnabled: false, shopId: '5', goodsId: '', purchaseCount: 1, currencyId: '1007', currencyDailyLimit: 0, currencyReserve: 0,
   stockCoop: false, stockShed: false, useGiantCubs: false, buyMissingCubs: true, stockBudgetMode: 'live', eggSale: false,
-  sellProducts: false, friendSteal: false, friendClean: false, mallGift: false,
+  sellProducts: false, friendSteal: false, friendClean: false, mallGift: false, albumRewards: false,
   friendMosquito: false, mosquitoTarget: '', mosquitoDailyLimit: 0,
   marketEnabled: false, marketAllGoods: false, marketItemIds: Object.freeze([]), marketPerItem: 1, marketDiscount: 80,
   marketDungLimit: 0, marketTicketLimit: 0, marketPineLimit: 0,
@@ -42,6 +42,7 @@ const SLOTS = [
   { action: 'place', key: 'shineRaise', shine: true },
   { action: 'research', key: 'shineResearch', shine: true, view: 'lab' },
   { action: 'displayShine', key: 'shineDisplay', shine: true, view: 'exhibit' },
+  { action: 'claimAlbum', key: 'albumRewards', view: 'album' },
 ];
 const upgradeActions = new Set(['upgrade', 'completeUpgrade']);
 const maxUpgradeLevel = Math.max(...model.metadata.facilities.map(row => row.level));
@@ -453,6 +454,12 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
 function allowance(policy, plan, raw, usage, slot, now) {
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
+  if (currentSlot.key === 'albumRewards') {
+    const reward = model.normalizeState(raw, now).album?.reward;
+    return plan.action === 'claimAlbum' && plan.payload?.type === 102 && !plan.costItems.length && !!reward
+      && JSON.stringify(plan.albumLevels) === JSON.stringify(reward.levels)
+      && JSON.stringify(plan.expectedRewards) === JSON.stringify(reward.items);
+  }
   if (currentSlot.shine) return shine.allows(policy, model.normalizeState(raw, now), plan, usage);
   if (currentSlot.cans) {
     const next = cans.planStep(raw, now, policy, usage).plan;
@@ -529,6 +536,7 @@ function chooseAction(policy, state, slot, usage = {}) {
   if (action === 'harvest' && (state.animals.some(x => x.canHarvest) || state.facilities.some(x => x.ranch?.shelves.some(s => s.canCollect)))) return { action, input: { all: true } };
   if (action === 'produce' && state.animals.some(x => x.canProduce)) return { action, input: { all: true } };
   if (action === 'clean' && state.facilities.some(x => x.ranch?.hazards.length)) return { action, input: {} };
+  if (action === 'claimAlbum' && state.album?.canClaim && state.album.reward) return { action, input: {} };
   if (action === 'claimMallGift' && state.mallGift?.status === 'ready') return { action, input: {} };
   if (action === 'claimTasks' && state.tasks?.some(x => x.canClaim)) return { action, input: { all: true } };
   if (SLOTS[slot].key === 'sellProducts') {
@@ -596,6 +604,10 @@ function inspectAction(policy, state, slot, usage) {
   if (config.key === 'eggSale') {
     const task = model.eggSaleTask(state.tasks);
     return task?.unlocked && !task.claimed && !task.canClaim ? { reason: 'no_sellable_eggs' } : {};
+  }
+  if (config.key === 'albumRewards') {
+    if (!state.album?.unlocked) return { reason: 'album_locked' };
+    return { reason: state.album.canClaim ? 'album_levels_unavailable' : 'album_collected' };
   }
   if (config.key === 'mallGift') return { reason: {
     claimed: 'mall_gift_claimed', unavailable: 'mall_gift_unavailable', unconfirmed: 'mall_gift_unconfirmed', unknown: 'result_unconfirmed',

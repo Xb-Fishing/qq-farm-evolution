@@ -19,6 +19,7 @@ const planIdentity = plan => digest({ action: plan.action, route: plan.route, pa
   costs: plan.costItems, rewards: plan.expectedRewards, targets: receiptTargets(plan),
   ...(plan.upgradeTarget && { upgradeTarget: plan.upgradeTarget }), ...(plan.friendOffers && { friendOffers: plan.friendOffers }),
   ...(plan.canTarget && { canTarget: plan.canTarget, bucketId: plan.bucketId, seconds: plan.seconds }),
+  ...(plan.albumLevels && { albumLevels: plan.albumLevels }),
   ...(plan.shineTerms && { shineTerms: plan.shineTerms }),
   ...(plan.marketTerms && { marketTerms: plan.marketTerms }),
   ...(plan.taskSale && { taskSale: plan.taskSale }),
@@ -64,6 +65,8 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
     ({ rewards, completed } = social.verify(plan, reply, afterFriend));
   } else if (friends.actions.has(plan.action)) {
     ({ rewards, completed, stealReceipt } = friends.verify(plan, reply));
+  } else if (plan.action === 'claimAlbum') {
+    rewards = require('./ranch-album-reward').verify(plan, reply, after, sameItems, unknown);
   } else if (plan.action === 'claimTasks') {
     rewards = reply.items || [];
     if (!sameItems(rewards, plan.expectedRewards)) unknown('任务奖励回执未完全匹配，请核对领取状态');
@@ -158,7 +161,7 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
       if (delta !== BigInt(reward.count)) unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
     }
   }
-  const success = { activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
+  const success = { claimAlbum: '五色图鉴等级奖励已领取', activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
   const partial = (completed < plan.count && plan.action !== 'cleanFriend') || stealReceipt?.valid === false;
   return { outcome: partial ? 'partial' : 'confirmed', completed, requested: plan.count, ...(stealReceipt && { stealReceipt }),
     ...(partial && ['harvest', 'produce', 'clean'].includes(plan.action) && { verifiedKeys: reply.op_results.map(row => `${row.facility_inst_id}:${row.kind}:${row.target_id}`) }),

@@ -5,7 +5,7 @@ const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 
 const AUTOMATION_LABELS = { activateLab: '自动启用培育所', research: '自动培育闪耀幼崽', displayShine: '自动放置闪耀装扮', harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   exchange: '自动兑换集市商品', addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
-  claimMallGift: '自动领取牧场每日礼包',
+  claimAlbum: '自动领取五色图鉴等级奖励', claimMallGift: '自动领取牧场每日礼包',
   feedCan: '自动加速动物', fillCan: '自动补充罐头桶',
   upgrade: '自动开始设施升级', completeUpgrade: '自动完成设施升级',
   placeMosquito: '自动在指定好友牧场放蚊子',
@@ -14,6 +14,7 @@ const automaticLabel = slot => slot?.cans ? '罐头加速' : slot?.key === 'eggS
 const AUTO_STATUS = {
   shine_shelf: '先收取空位上的货架产物，保留闪耀幼崽和空位',
   shine_priority: '优先放养已有闪耀幼崽', shine_no_cub: '暂无可放养的闪耀幼崽', shine_full: '等窝舍腾出空位再放养',
+  album_locked: '牧场 26 级开放五色图鉴', album_collected: '当前图鉴等级奖励已领完', album_levels_unavailable: '图鉴与等级明细不一致，本轮保留奖励',
   shine_locked: '牧场 26 级并启用培育所后开放', shine_slots: '装扮位已满或展示数据不可用', shine_no_decor: '暂无匹配的装扮',
   shine_complete: '四个闪耀品种已集齐，不再重复培育',
   shine_collection_unavailable: '装扮或在养清单不完整，保留培育材料',
@@ -51,6 +52,7 @@ const AUTO_STATUS = {
   mall_gift_unconfirmed: '商城未返回完整的免费领取条件，稍后自动复查',
 };
 const READ_STAGES = { scene: '场景切换', scene_data: '场景数据', cells: '地块', facilityDetail: '设施详情', bag: '背包',
+  ranchBook: '牧场图鉴', albumLevels: '图鉴等级奖励',
   ranchMarket: '牧场集市', shopProfiles: '商店目录', shop: '商店', mallGift: '牧场每日礼包', tasks: '任务', reportTaskProgress: '任务进度上报', state: '状态整理', friendRoster: '好友名单',
   enterFriend: '进入好友牧场', friendDetail: '好友牧场详情', leaveFriend: '离开好友牧场' };
 const readStage = failure => Object.hasOwn(READ_STAGES, failure?.ranchStage) ? failure.ranchStage : 'unknown';
