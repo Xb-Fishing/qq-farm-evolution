@@ -465,7 +465,8 @@ function summarize(raw, level, now, balance) {
     return { ...row, image: cubImage(row), source, price: source ? price : null, missing, affordable: !!source && !missing.length };
   });
   return { unlocked: true, remaining, display, animals, ...(raw.shineCoopCheck && { coopCheck: raw.shineCoopCheck }),
-    gifts: balance(raw.bag, '300001', now).available };
+    // 背包显示实存总数。这里不判定礼包能否使用或出售。
+    gifts: balance(raw.bag, '300001').total };
 }
 
 // 来源只由放养回执和实扣库存共同确认。服务端的变异类型保持原值。

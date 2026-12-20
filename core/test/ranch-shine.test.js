@@ -97,6 +97,7 @@ function setup() {
         f.slot = 1;
         result = { exhibits: [display()] };
       } else throw Error(method);
+      if (method === 'GetBag' && f.extraStacks) result.physical_items.push(...f.extraStacks);
       return { body: codec.encode(route.reply, result) };
     },
   };
@@ -247,7 +248,25 @@ test('培育所只显示明确拒绝的错误码和限定原因，不泄露传�
   assert.equal(result(await f.api.execute(next.id)).outcome, 'unknown');
 });
 
-test('培育前逐项展示材料缺口，已有闪耀礼包只显示实际可用库存', async () => {
+test('闪耀礼包按背包实存计数，不把无日期库存当作零，也不放宽出售和培育条件', async () => {
+  const f = setup();
+  f.extraStacks = [
+    { id: '300001', count: '2', uid: '81', expire_time: '-62135596800' },
+    { id: '300001', count: '1', uid: '82', is_locked: true },
+    { id: '1008', count: '1000', uid: '83', expire_time: '-62135596800' },
+  ];
+  f.bag[1008] = 0;
+  const state = result(await f.api.getState('shine'));
+  const gifts = state.inventory.filter(row => row.id === '300001');
+  assert.deepEqual(gifts.map(row => [row.count, row.locked, row.canSell]), [['2', false, false], ['1', true, false]]);
+  assert.equal(state.shine.gifts, '3');
+  assert.equal(state.shine.animals[0].affordable, false);
+  assert.deepEqual(state.shine.animals[0].missing, [{ name: '松果', count: 1000 }]);
+  assert.deepEqual(state.giftSlots, []);
+  assert.equal(f.writes.length, 0);
+});
+
+test('培育前逐项展示材料缺口，已有闪耀礼包显示背包总数', async () => {
   const f = setup();
   Object.assign(f.bag, { 1007: 1000, 1008: 760, 300001: 2 });
   const state = result(await f.api.getState('shine'));
@@ -336,7 +355,7 @@ test('摆放凭据同时核对旧装扮、新展示位、品种、色系与原�
   const old = piece(2, '0', 75), picked = piece(0, uid), placed = piece(3, '0');
   const display = exhibit => shine.summarize({ exhibit, cells: { facilities: [{
     instance_id: '11', module_type: 10, facility_id: '8001001', state: 1,
-  }] } }, 26, now, () => ({ available: '0' }));
+  }] } }, 26, now, () => ({ total: '0', available: '0' }));
   const unsorted = view(piece(0, '4', 10), old, piece(0, '3', 95), piece(0, '2', 95));
   const ranked = display(unsorted);
   assert.deepEqual(ranked.display.entries.map(row => row.score), [10, 75, 95, 95]);
@@ -540,7 +559,7 @@ test('装扮按独立展示位读取四小时计数，背包、下一次产出�
     const wire = codec.encode('ExhibitReply', { exhibits: [{ kind: 3, pieces }] });
     const exhibit = codec.decode('ExhibitReply', wire);
     return shine.summarize({ exhibit, cells: { facilities: [{ instance_id: '11', module_type: 10,
-      facility_id: '8001001', state: 1 }] } }, 26, at, () => ({ available: '0' }));
+      facility_id: '8001001', state: 1 }] } }, 26, at, () => ({ total: '0', available: '0' }));
   }
   const seen = summary(now, piece(1, timer(0)), piece(2, timer(1)), piece(0, timer(1)));
   assert.deepEqual(seen.display.entries[0].production, { count: 0, nextAt: now + 16000, intervalMs: fourHours });
@@ -579,7 +598,7 @@ test('次数耗尽时从装扮和背包独立找回现有成体，冲突数据�
     const raw = { exhibit: exhibits && { exhibits }, sceneExhibit, bag: { physical_items },
       cells: { facilities: [{ instance_id: '11', module_type: 10, facility_id: '8001001', state: 1 }] },
       lab: { quotas: [{ pine_used: 3, pine_max: 3, coupon_used: 3, coupon_max: 3, reset_at: now + 70000 }] } };
-    const data = shine.summarize(raw, 32, now, () => ({ available: '0' }));
+    const data = shine.summarize(raw, 32, now, () => ({ total: '0', available: '0' }));
     assert.equal(data.remaining.pine + data.remaining.coupons, 0);
     return { shine: data, facilities: [], cubs: [], animals: [] };
   };
@@ -1239,7 +1258,7 @@ function sampledDisplay(primary, scene) {
     ...(primary && { exhibit: wire('ExhibitReply', { exhibits: [{ kind: 3, ...primary }] }) }),
     ...(scene && { sceneExhibit: wire('Exhibit', { kind: 3, ...scene }) }),
   };
-  return shine.summarize(raw, 32, now, () => ({ available: '0' }));
+  return shine.summarize(raw, 32, now, () => ({ total: '0', available: '0' }));
 }
 
 test('三件库存与三件正在加成的装扮分开统计，缺少位号不能推断品种或自动补齐', () => {
