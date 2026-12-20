@@ -2104,7 +2104,11 @@ async function handleApiCall(msg) {
             }
             case 'claimQingmeiDailySeed': {
                 const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.claimQingmeiDailySeed(args[0]);
+                try {
+                    result = await qingmei.claimQingmeiDailySeed(args[0]);
+                } finally {
+                    if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                }
                 break;
             }
             case 'startQingmeiBrew': {
@@ -2491,6 +2495,8 @@ function syncStatus() {
     stats.levelProgress = levelProgress;
     stats.configRevision = appliedConfigRevision;
     if (qingmeiReceiptAt) stats.qingmeiReceiptAt = qingmeiReceiptAt;
+    const harvestUpdatedAt = require('../services/farm-land-analyzer').getPanelHarvestAt?.();
+    if (harvestUpdatedAt) stats.harvestUpdatedAt = harvestUpdatedAt;
 
     const hash = JSON.stringify(stats);
     const now2 = Date.now();

@@ -165,7 +165,8 @@ async function fixture(t) {
         if (cmd === 4) {
           assert.equal(Number(req.qingmei_claim_params.grant_id), 5);
           if (f.childOnly) f.claimed = true;
-          else reply.rewards = [f.grant.item];
+          if (f.otherReward) reply.rewards = [{ id: 1005, count: 50 }];
+          else if (!f.childOnly) reply.rewards = [f.grant.item];
         } else if (cmd === 14) {
           f.brew.base_gold = 300;
           reply.qingmei_brew_started = { base_gold: 300 };
@@ -1187,4 +1188,135 @@ test('无回执不记成功，历史损坏或额外字段不影响实际操作�
   const { recent } = require('../src/services/black-plum-receipts');
   assert.deepEqual(recent({}), []);
   assert.equal(recent(Array.from({ length: 14 }, (_, i) => ({ ...good, at: i + 1 })))[0].at, 3);
+});
+
+test('当天到账晚于领奖操作，第二次巡查只核账，库存从 22 变成 46 后通知页面一次', async t => {
+  const f = await fixture(t);
+  f.items = [{ uid: '7', id: 20017, count: '22' }];
+  const warehouse = require('../src/services/warehouse');
+  const invalidated = t.mock.method(warehouse, 'invalidatePanelBagCache', () => {});
+  await save(f, { claim: true });
+  const step = steps(t);
+  f.empty = true;
+  await step();
+  assert.deepEqual(f.writes, [4]);
+  assert.equal(f.readJournal().claimedDay, undefined);
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  assert.ok(qingmei.nextAt() - Date.now() <= 8000);
+  f.claimed = true;
+  f.items[0].count = '46';
+  const { snapshot } = await step();
+  assert.equal(snapshot.lastResult.action, 'claimSeed');
+  assert.equal(snapshot.dailySeed.claimed, true);
+  assert.equal(snapshot.actions.claimSeed.enabled, false);
+  assert.equal(snapshot.seedBalance, '46');
+  assert.equal(snapshot.pending, false);
+  assert.deepEqual(snapshot.receipts.map(x => [x.action, x.auto, x.amount, x.recovered]), [['claimSeed', true, '24', true]]);
+  const journal = f.readJournal();
+  assert.equal(journal.claimDay, journal.claimedDay);
+  assert.equal(journal.claimAttempt, undefined);
+  assert.equal(invalidated.mock.callCount(), 1);
+  const reads = f.reads.length;
+  assert.deepEqual(qingmei.getQingmeiProgress(), snapshot);
+  assert.equal(f.reads.length, reads);
+  await step();
+  assert.equal(f.readJournal().receipts.length, 1);
+  assert.deepEqual(f.writes, [4]);
+});
+
+test('领奖同时返回其他物品时核对本期子活动，不能仅凭无关奖励宣布到账', async t => {
+  const f = await fixture(t);
+  f.otherReward = true;
+  f.childOnly = true;
+  const { snapshot } = await qingmei.claimQingmeiDailySeed(await f.input());
+  assert.equal(snapshot.dailySeed.claimed, true);
+  assert.equal(snapshot.receipts.length, 1);
+  assert.equal(snapshot.receipts[0].auto, false);
+  f.now += 86400;
+  f.claimed = false;
+  f.childOnly = false;
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /回执/);
+  assert.equal(f.readJournal().receipts.length, 1);
+  assert.equal((await panel()).pending, true);
+  assert.deepEqual(f.writes, [4, 4]);
+});
+
+test('重启时旧记录只剩发送日，凭当日精确领取状态补齐一次，来源不臆断', async t => {
+  const f = await fixture(t);
+  const day = Math.floor((f.now + 28800) / 86400);
+  const saved = { revision: 3, claim: true, plant: false, brew: false, share: false, rounds: 3 };
+  f.writeJournal({ claimDay: day, policy: saved });
+  f.claimed = true;
+  f.items = [{ uid: '7', id: 20017, count: '46' }];
+  for (const bad of ['dailyError', 'wrongGrant', 'wrongCount', 'duplicate', 'wrongParent', 'notClaimed']) {
+    f.dailyError = bad === 'dailyError';
+    f.grant.grant_id = bad === 'wrongGrant' ? 7 : 5;
+    f.grant.item.count = bad === 'wrongCount' ? 12 : 24;
+    f.duplicate = bad === 'duplicate';
+    f.parent = bad === 'wrongParent' ? 99 : 0;
+    f.claimed = bad !== 'notClaimed';
+    const s = await qingmei.getQingmeiActivity();
+    assert.equal(s.pending, true, bad);
+    assert.equal(s.actions.claimSeed.enabled, false, bad);
+    assert.deepEqual(s.receipts, [], bad);
+    assert.equal(f.readJournal().claimedDay, undefined, bad);
+  }
+  f.claimed = true;
+  const state = await panel();
+  assert.equal(state.pending, false);
+  assert.deepEqual(state.receipts.map(x => [x.auto, x.recovered, x.amount]), [[null, true, '24']]);
+  const j = f.readJournal();
+  assert.deepEqual(j.policy, saved);
+  assert.equal(j.claimedDay, day);
+  assert.equal(j.lastResult.action, 'claimSeed');
+  await qingmei.getQingmeiActivity();
+  assert.deepEqual(f.readJournal(), j);
+  f.now += 86400;
+  f.writeJournal({ claimDay: day });
+  assert.equal((await panel()).dailySeed.claimed, true);
+  assert.equal(f.readJournal().claimedDay, undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test('中断后的重启只读核对领取状态，背包变多本身不能解除暂停或给托管记功', async t => {
+  const f = await fixture(t);
+  const key = require.resolve('../src/services/qingmei-activity');
+  f.items = [{ uid: '7', id: 20017, count: '22' }];
+  f.fail = new Error('connection closed');
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /connection closed/);
+  delete require.cache[key];
+  const other = require(key);
+  f.fail = null;
+  f.items[0].count = '46';
+  assert.equal((await other.getQingmeiActivity()).pending, true);
+  assert.equal(f.readJournal().claimedDay, undefined);
+  f.items[0].count = '58';
+  f.claimed = true;
+  const state = await other.getQingmeiActivity();
+  assert.equal(state.pending, false);
+  assert.equal(state.receipts[0].recovered, true);
+  assert.equal(state.receipts[0].auto, null);
+  assert.deepEqual(f.writes, [4]);
+});
+
+test('手动领种即使未开托管也能在五秒后自动只读核对一次，完成后不再巡查', async t => {
+  const f = await fixture(t);
+  await save(f, { claim: false, plant: false, brew: false, share: false });
+  const step = steps(t);
+  await step();
+  assert.equal(qingmei.nextAt(), Infinity);
+  f.empty = true;
+  f.items = [{ uid: '9', id: 20017, count: '22' }];
+  await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /回执/);
+  assert.equal(qingmei.nextAt() - Date.now(), 5000);
+  assert.equal((await panel()).dailySeed.verifying, true);
+  f.claimed = true;
+  f.items[0].count = '46';
+  const { snapshot } = await step();
+  assert.equal(snapshot.dailySeed.claimed, true);
+  assert.equal(snapshot.dailySeed.verifying, false);
+  assert.deepEqual(snapshot.receipts.map(r => [r.auto, r.recovered]), [[false, true]]);
+  assert.deepEqual(f.writes, [4]);
+  assert.equal(qingmei.nextAt(), Infinity);
+  assert.equal(qingmei.getQingmeiProgress().lastResult.at, snapshot.lastResult.at);
 });

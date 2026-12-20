@@ -546,7 +546,7 @@ test('批量施肥回执重复地块、错目标、超时均不误计成功或�
 test('成熟读缓存使用响应时钟，空快照和切号期间的旧响应不抹去当前地图', async () => {
   const h = harness(); const requests = []; const pending = deferred();
   const id = vue.ref('A');
-  const snapshot = { lands: [land(1, { matureInSec: 60, matureAtSec: 1060 })], serverTimeSec: 1055 };
+  const snapshot = { lands: [land(1, { matureInSec: 60, matureAtSec: 1060 })], serverTimeSec: 1055, harvestUpdatedAt: 1049000 };
   const api = { async get(url, config) {
     requests.push({ url, config });
     if (requests.length === 3) return pending.promise;
@@ -558,6 +558,7 @@ test('成熟读缓存使用响应时钟，空快照和切号期间的旧响应�
   const first = Date.now();
   assert.equal(await farm.fetchLands('A'), true);
   assert.equal(farm.lands[0].matureInSec, 5);
+  assert.equal(farm.harvestUpdatedAt, 1049000);
   assert(farm.lands[0].localMaturityMs >= first + 5000 && farm.lands[0].localMaturityMs <= Date.now() + 5000);
   assert.equal(await farm.fetchLands('A', 'consumer', true), false);
   assert.deepEqual(requests[1].config.params, { cachedOnly: '1' });
@@ -572,6 +573,7 @@ test('成熟读缓存使用响应时钟，空快照和切号期间的旧响应�
   pending.resolve({ data: { ok: true, data: snapshot } });
   assert.equal(await old, false);
   assert.equal(farm.lands[0].id, 2);
+  assert.equal(farm.harvestUpdatedAt, 0);
   assert.equal(farm.loading, false);
 });
 
@@ -630,5 +632,61 @@ test('农场倒计时按主地合并，同秒成熟只读一次缓存，后台�
     if (originalHidden === undefined) delete document.hidden;
     else document.hidden = originalHidden;
     if (roots.has(p.root)) p.unmount();
+  }
+});
+
+test('快成熟施肥提前 299 秒收获时只取新缓存，隐藏、切号、旧状态和重复通知不读', async () => {
+  const clock = Date.now;
+  const hidden = document.hidden;
+  const h = harness();
+  const p = mountPanel(h);
+  try {
+    await flush();
+    const reads = [];
+    const start = Date.now();
+    let now = start;
+    Date.now = () => now;
+    p.farm.lands = [land(1, { plantName: '芦荟', matureInSec: 299, matureAtSec: 1299, localMaturityMs: start + 299000 })];
+    p.farm.harvestUpdatedAt = start;
+    p.farm.fetchLands = async (...args) => { reads.push(args); return false; };
+    const tick = async ms => { now += ms; h.tick(); await flush(); };
+    const mark = at => { p.status.status.harvestUpdatedAt = at; };
+    mark(start); await tick(1000);
+    mark(start - 1); await tick(1000);
+    p.status.currentStatusReady = false;
+    mark(start + 1000); await tick(1000);
+    p.status.currentStatusReady = true;
+    p.status.status.connection.connected = false;
+    await tick(1000);
+    p.status.status.connection.connected = true;
+    document.hidden = true;
+    await tick(1000);
+    document.hidden = false;
+    assert.equal(reads.length, 0);
+    await tick(1000);
+    assert.deepEqual(reads, [['A', 'consumer', true]]);
+    mark(start + 2000); await tick(1000);
+    assert.equal(reads.length, 1);
+    await tick(3000); await tick(5000);
+    assert.deepEqual(reads, [['A', 'consumer', true], ['A', 'consumer', true]]);
+    mark('9999999999999'); await tick(6000);
+    mark(NaN); await tick(6000);
+    assert.equal(reads.length, 2);
+    p.status.currentStatusReady = false;
+    p.account.currentAccountId = 'B';
+    await flush();
+    mark(start + 3000); await tick(4000);
+    assert.equal(reads.filter(x => x[2]).length, 2);
+    p.status.currentStatusReady = true;
+    p.farm.harvestUpdatedAt = 0;
+    mark(start + 1000);
+    await tick(1000);
+    assert.deepEqual(reads.at(-1), ['B', 'consumer', true]);
+    assert.equal(h.posts.length, 0);
+  } finally {
+    Date.now = clock;
+    if (hidden === undefined) delete document.hidden;
+    else document.hidden = hidden;
+    p.unmount();
   }
 });

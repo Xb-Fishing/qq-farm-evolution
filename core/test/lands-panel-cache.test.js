@@ -197,10 +197,16 @@ test('两季作物连收后面板立即展示新一季和补种时间，不增�
     const stale = read();
     const harvest = s.capturePanelUpdate([1, 2]);
     assert.equal(harvest(landReply([planted(1, 1800), { id: 2, unlocked: true, level: 1 }])), true);
+    const harvestAt = s.getPanelHarvestAt();
+    assert.ok(Number.isSafeInteger(harvestAt) && harvestAt > 0);
+    assert.equal((await read()).harvestUpdatedAt, harvestAt);
     assert.equal((await read()).lands[1].status, 'empty');
     s.invalidatePanelLandsCache();
+    assert.equal(s.getPanelHarvestAt(), 0);
     const replant = s.capturePanelUpdate(new Set([1, 2]));
     assert.equal(replant(landReply([planted(1, 1800), planted(2, 2401)])), true);
+    assert.ok(s.getPanelHarvestAt() > harvestAt);
+    assert.equal((await s.getLandsDetailForPanel({ cachedOnly: true })).harvestUpdatedAt, s.getPanelHarvestAt());
     oldRead(before);
     assert.deepEqual((await stale).lands.map(x => x.matureAtSec), [1800, 2401]);
     assert.deepEqual((await read()).lands.map(x => x.matureAtSec), [1800, 2401]);
@@ -326,8 +332,35 @@ test('占地数量相同但主从地冲突、重叠、缺格或部分附属地�
       [{ ...plain[0], master_land_id: 99 }, ...plain.slice(1)],
     ]) {
       assert.equal(commit(landReply(items)), false);
+      assert.equal(s.getPanelHarvestAt(), 0);
       assert.deepEqual(await s.getLandsDetailForPanel({ cachedOnly: true }), base);
     }
     assert.equal(commit(landReply([main, ...plain.slice(1)])), true);
   } finally { fixture.restore(); }
+});
+
+test('补种时间只随已验收的全图发布，过期、普通刷新和无效缓存不再广播', async () => {
+  let reads = 0;
+  const row = { id: 1, unlocked: true, level: 1 };
+  const fixture = loadLandsFixture(async () => { reads++; return landReply([row]); });
+  const original = Date.now;
+  let now = original();
+  Date.now = () => now;
+  try {
+    const s = fixture.service;
+    await s.getLandsDetailForPanel();
+    assert.equal(s.getPanelHarvestAt(), 0);
+    assert.equal(s.capturePanelUpdate([1])(landReply([row])), true);
+    const first = s.getPanelHarvestAt();
+    assert.equal(first, now);
+    assert.equal(s.capturePanelUpdate([1])(landReply([row])), true);
+    assert.equal(s.getPanelHarvestAt(), first + 1);
+    now += 60000;
+    assert.equal(s.getPanelHarvestAt(), 0);
+    assert.equal(await s.getLandsDetailForPanel({ cachedOnly: true }), null);
+    assert.equal(reads, 1);
+    assert.equal((await s.getLandsDetailForPanel()).harvestUpdatedAt, undefined);
+    assert.equal(s.getPanelHarvestAt(), 0);
+    assert.equal(reads, 2);
+  } finally { Date.now = original; fixture.restore(); }
 });

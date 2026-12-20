@@ -540,3 +540,61 @@ test('多轮报价回落时仍显示本轮最高报价，保留大整数精度',
   assert.match(p.text(), /最高：9007199254740993/);
   assert.match(p.text(), /第 2 轮报价：700/);
 });
+
+const lateReceipt = (auto, at) => ({
+  ...snapshot('账号 A'), pending: false,
+  dailySeed: { closed: false, known: true, claimed: true },
+  actions: { claimSeed: { enabled: false } },
+  lastResult: { action: 'claimSeed', at, recovered: true },
+  receipts: [{ action: 'claimSeed', auto, recovered: true, at, amount: '24' }],
+});
+
+test('手动领种应答中断后只补读一次，历史回执没有来源时只展示补核', async t => {
+  const p = await mount(t);
+  p.api.setPost(async () => { throw new Error('写入应答中断'); });
+  p.api.setGet(async () => response(lateReceipt(null, 1797726600000)));
+  p.click('领取今日黑布林种子');
+  await h.flush();
+  assert.match(p.text(), /今日已领取/);
+  assert.match(p.text(), /补核 · 12\/20 08:30:00/);
+  assert.match(p.text(), /24 粒已领取/);
+  assert.doesNotMatch(p.text(), /写入应答中断|托管补核|手动补核/);
+  p.click('今日已领取');
+  assert.deepEqual([p.api.calls.post.length, p.api.calls.get.length], [1, 2]);
+});
+
+test('手动领种收到迟到回执时，自动取回本地记录，不清空原有面板', async t => {
+  const p = await mount(t);
+  p.api.setPost(async () => ({ data: { ok: false, error: '没有首次回包' } }));
+  p.api.setGet(async url => response(url.endsWith('/progress') ? lateReceipt(false, 1797726600000) : {
+    ...snapshot('账号 A'), pending: true, dailySeed: { closed: false, known: true, claimed: false, verifying: true },
+    actions: { claimSeed: { enabled: false } },
+  }));
+  p.click('领取今日黑布林种子');
+  await h.flush();
+  assert.match(p.text(), /正在自动核对/);
+  assert.doesNotMatch(p.text(), /没有首次回包|请刷新查看进度/);
+  p.click('领取今日黑布林种子');
+  p.bind('账号 A', 1797726600000);
+  await h.flush();
+  assert.match(p.text(), /手动补核/);
+  assert.match(p.text(), /今日已领取/);
+  assert.doesNotMatch(p.text(), /正在自动核对/);
+  assert.deepEqual([p.api.calls.post.length, p.api.calls.get.length], [1, 3]);
+});
+
+test('手动领种补读与切号相撞时不带回原账号成功或错误提示', async t => {
+  const p = await mount(t);
+  const delayed = h.deferred();
+  p.api.setPost(async () => { throw new Error('账号 A 写入应答中断'); });
+  p.api.setGet(async (_url, config) => config.headers['x-account-id'] === '账号 A'
+    ? delayed.promise : response(snapshot('账号 B')));
+  p.click('领取今日黑布林种子');
+  await h.waitFor(() => p.api.calls.get.length === 2, '补读领种状态');
+  p.bind('账号 B');
+  await h.flush();
+  delayed.resolve(response(lateReceipt(false, 1797726600000)));
+  await h.flush();
+  assert.match(p.text(), /账号 B/);
+  assert.doesNotMatch(p.text(), /账号 A|手动补核|写入应答中断|今日已领取/);
+});

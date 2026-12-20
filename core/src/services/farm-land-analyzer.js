@@ -554,6 +554,7 @@ let panelLandsCache = null;
 let panelLandsCacheAt = 0;
 let panelLandsInFlight = null;
 let panelRevision = 0;
+let lastHarvestUpdate = 0;
 // Keep the last complete layout across invalidations. A push with only the
 // harvested plots must not shrink the map, even while its cache is empty.
 let panelLandIds = [];
@@ -566,6 +567,13 @@ function cachePanelDetail(detail) {
   if (detail.lands.length) panelLandIds = detail.lands.flatMap(occupiedCells);
   panelLandsCache = detail;
   panelLandsCacheAt = Date.now();
+}
+
+// The normal status stream carries a timestamp only while the complete
+// harvest or replant result is available to a cache-only reader.
+function getPanelHarvestAt() {
+  if (!panelLandsCache || Date.now() - panelLandsCacheAt >= LANDS_PANEL_CACHE_MS) return 0;
+  return panelLandsCache.harvestUpdatedAt || 0;
 }
 
 function timedPanelDetail(detail) {
@@ -630,7 +638,8 @@ function capturePanelUpdate(targets) {
       const detail = describeLands(snapshot);
       if (revision !== panelRevision || !coversPanelLayout(snapshot.lands, detail, required)) return false;
       invalidatePanelLandsCache();
-      cachePanelDetail(detail);
+      lastHarvestUpdate = Math.max(Date.now(), lastHarvestUpdate + 1);
+      cachePanelDetail({ ...detail, harvestUpdatedAt: lastHarvestUpdate });
       return true;
     } catch {
       // A display failure cannot alter the acknowledged harvest or request a retry.
@@ -658,6 +667,7 @@ module.exports = {
   getQixiDewStatus,
   getLandsDetail,
   getLandsDetailForPanel,
+  getPanelHarvestAt,
   invalidatePanelLandsCache,
   capturePanelUpdate
 };
@@ -668,6 +678,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   registerDataState('services/farm-land-analyzer.js', () => ({ panelLandsCache, panelLandsCacheAt }), value => {
       panelLandsCache = value.panelLandsCache;
       panelLandsCacheAt = value.panelLandsCacheAt;
+      lastHarvestUpdate = Math.max(lastHarvestUpdate, panelLandsCache?.harvestUpdatedAt || 0);
       panelRevision++;
       panelLandIds = panelLandsCache?.lands?.flatMap(occupiedCells) || [];
   }, { idle: () => !panelLandsInFlight, });

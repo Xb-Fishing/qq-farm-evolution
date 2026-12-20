@@ -169,6 +169,16 @@ async function act(path: string, body: Record<string, unknown>, label: string) {
   }
   catch (cause: any) {
     if (turn !== generation || !alive) return
+    if (!confirmed && path === '/daily-seed/claim') {
+      // The grant can arrive before the HTTP response. Read it once,
+      // without repeating the claim or crossing an account change.
+      const next = await load().catch(() => null)
+      if (turn !== generation || !alive) return
+      if (next && !next.dailySeed.closed && (next.dailySeed.claimed || next.dailySeed.verifying === true)) {
+        data.value = next
+        return
+      }
+    }
     data.value = null
     const detail = cause?.response?.data?.error || cause?.message
     error.value = confirmed ? '状态刷新失败，请刷新。' : detail || '操作失败'
@@ -206,12 +216,14 @@ const period = computed(() => {
 type ReceiptLine = { at: number, time: string, kind: string, label: string, detail: string, settled: boolean }
 
 function receiptLine(row: any): ReceiptLine[] {
+  const recovered = row?.action === 'claimSeed' && row.recovered === true
   if (!Number.isSafeInteger(row?.at) || row.at <= 0 || row.at > 4102444800000
-    || typeof row.auto !== 'boolean' || !/^[1-9]\d{0,18}$/.test(row.amount)) return []
+    || (typeof row.auto !== 'boolean' && !(recovered && row.auto === null)) || !/^[1-9]\d{0,18}$/.test(row.amount)) return []
   const time = new Date(row.at + 28800000).toISOString().slice(5, 19).replace('-', '/').replace('T', ' ')
-  const base = { at: row.at, time, kind: row.auto ? '托管' : '手动', settled: row.action === 'settle' }
+  const origin = row.auto === null ? '' : row.auto ? '托管' : '手动'
+  const base = { at: row.at, time, kind: recovered ? origin + '补核' : origin, settled: row.action === 'settle' }
   if (row.action === 'claimSeed' && row.amount === '24')
-    return [{ ...base, label: '每日领种', detail: '+24 粒种子' }]
+    return [{ ...base, label: '每日领种', detail: recovered ? '24 粒已领取' : '+24 粒种子' }]
   if (row.action === 'start' && /^[1-9]\d{0,18}$/.test(row.base))
     return [{ ...base, label: '投入 ' + row.amount + ' 个黑布林', detail: '底价 ' + row.base + ' 金豆豆' }]
   if (row.action === 'continue' && [1, 2, 3].includes(row.round))
@@ -478,8 +490,9 @@ defineExpose({ refresh })
         </p>
       </div>
       <div v-if="error" class="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">{{ error }}</div>
-      <div v-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
-      <div v-if="data && !data.dailySeed.closed && !data.dailySeed.known && !claimed" class="text-sm">暂未读到发种记录，请刷新。</div>
+      <div v-if="data?.dailySeed?.verifying" role="status" class="rounded-lg bg-amber-500/10 px-4 py-3 text-sm">正在自动核对今日发种记录，无需再次领取。</div>
+      <div v-else-if="data?.pending" class="text-sm text-amber-600">上次操作仍在核对中，已禁止重复提交。请刷新查看进度。</div>
+      <div v-if="data && !data.dailySeed.verifying && !data.dailySeed.closed && !data.dailySeed.known && !claimed" class="text-sm">暂未读到发种记录，请刷新。</div>
       <div v-if="notice" class="rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{{ notice }}</div>
 
       <div class="flex flex-wrap items-center gap-2">
@@ -523,7 +536,7 @@ defineExpose({ refresh })
             </div>
             <span class="break-all tabular-nums" :class="row.settled ? 'text-emerald-600 dark:text-emerald-400' : ''">{{ row.detail }}</span>
           </div>
-          <p class="pt-2 text-xs leading-relaxed opacity-70">北京时间 · 最多保留 12 笔成功操作。报价不计入余额，到账金额以分享出售记录为准。</p>
+          <p class="pt-2 text-xs leading-relaxed opacity-70">北京时间 · 最多保留 12 笔成功操作。补核显示确认时间。报价不计入余额，到账金额以分享出售记录为准。</p>
         </div>
       </details>
       <p v-if="editing && unseen" class="text-xs text-violet-600 dark:text-violet-300">托管有新记录，已保留正在编辑的设置。保存后显示最新结果。</p>

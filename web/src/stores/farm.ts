@@ -29,6 +29,7 @@ export const useFarmStore = defineStore('farm', () => {
   const seeds = ref<any[]>([])
   const summary = ref<any>({})
   const loading = ref(false)
+  const harvestUpdatedAt = ref(0)
   let landsReadSequence = 0
   const dogSkillGiftPendingCount = ref(0)
   const dogSkillGiftLoading = ref(false)
@@ -40,6 +41,7 @@ export const useFarmStore = defineStore('farm', () => {
     lands.value = []
     seeds.value = []
     summary.value = {}
+    harvestUpdatedAt.value = 0
     dogSkillGiftPendingCount.value = 0
     dogSkillGiftError.value = ''
   }
@@ -76,6 +78,9 @@ export const useFarmStore = defineStore('farm', () => {
           return { ...land, matureInSec: Math.max(0, due - server), localMaturityMs: received + (due - server) * 1000 }
         })
         summary.value = data.data.summary || {}
+        const at = data.data.harvestUpdatedAt
+        if (Number.isSafeInteger(at) && at > harvestUpdatedAt.value)
+          harvestUpdatedAt.value = at
         return true
       }
       return false
@@ -193,6 +198,7 @@ export const useFarmStore = defineStore('farm', () => {
     lands,
     summary,
     seeds,
+    harvestUpdatedAt,
     loading,
     dogSkillGiftPendingCount,
     dogSkillGiftLoading,

@@ -88,6 +88,7 @@ watch(lands, () => {
 const farmLoaded = ref(false)
 const checkedDeadlines = new Map<number, number>()
 let lastDeadlineRead = 0
+let lastHarvestRead = 0
 const nextHarvest = computed(() => {
   const plots = lands.value.filter(land => land.status === 'growing' && !land.occupiedByMaster && land.matureInSec > 0)
   if (!plots.length)
@@ -116,8 +117,15 @@ function checkMaturity(now: number) {
     if (attempts < 2 && now - plot.localMaturityMs >= (attempts ? 9000 : 2500))
       due.add(deadline)
   }
-  if (!due.size)
+  // Smart fertilizer can bring the entire batch forward. An earlier
+  // deadline requires no extra game read, even when the notice is stale.
+  const at = status.value?.harvestUpdatedAt
+  const harvested = currentStatusReady.value && status.value?.connection?.connected
+    && Number.isSafeInteger(at) && at > Math.max(lastHarvestRead, farmStore.harvestUpdatedAt || 0)
+  if (!due.size && !harvested)
     return
+  if (harvested)
+    lastHarvestRead = at
   // Only read snapshots the worker already holds. One retry covers a slow
   // replant. A deliberately unharvested crop must not start a polling loop.
   for (const at of due)
@@ -483,6 +491,7 @@ watch(currentAccountId, (newId, oldId) => {
     farmLoaded.value = false
     checkedDeadlines.clear()
     lastDeadlineRead = 0
+    lastHarvestRead = 0
     farmStore.clearFarmData()
     statusStore.clearAccountScopedData()
     selectedLandId.value = null

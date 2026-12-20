@@ -387,6 +387,16 @@ async function read(ctx, slot) {
     generation++;
     previews.clear();
   }
+  // A successful grant can become visible after Operate has returned. A
+  // same-day intent and this period's unique, exact child are both required.
+  if (!writing && known && daily.claimed === true && journal.claimDay === ctx.day && journal.claimedDay !== ctx.day) {
+    receipts.recoverGrant(journal, ctx.day, seedBalance, Date.now());
+    writeJsonFileAtomic(ctx.file, journal);
+    generation++;
+    previews.clear();
+    if (!slot) invalidatePanelRead();
+    require('./warehouse').invalidatePanelBagCache();
+  }
   const claimed = (known && daily.claimed === true) || journal.claimedDay === ctx.day;
   const pending = journal.brew;
   // A missing response never authorizes another write. Only a new server state releases the hold.
@@ -416,7 +426,8 @@ async function read(ctx, slot) {
     policy: policyOf(journal), fruitUsage: fruitUsage(journal), lastResult: journal.lastResult || null,
     currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
     quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,
-    dailySeed: { claimed, known, closed, reward: { itemId: QINGMEI_SEED_ITEM_ID, itemCount: QINGMEI_DAILY_SEED_COUNT } },
+    dailySeed: { claimed, known, closed, verifying: !closed && !claimed && journal.claimDay === ctx.day,
+      reward: { itemId: QINGMEI_SEED_ITEM_ID, itemCount: QINGMEI_DAILY_SEED_COUNT } },
     pending: unconfirmedBrew || (!claimed && journal.claimDay === ctx.day),
     actions: {
       claimSeed: { enabled: !closed && known && !claimed && journal.claimDay !== ctx.day },
@@ -552,6 +563,7 @@ async function execute(action, input, patrolPermit) {
   if (writing || !preview || input.confirm !== true) throw new Error('请刷新活动，并确认本次操作');
   const { ctx } = preview;
   const permit = patrolPermit || (() => true);
+  let verifySeed = false;
   check(ctx);
   writing = true;
   latestProgress = undefined;
@@ -590,9 +602,12 @@ async function execute(action, input, patrolPermit) {
     generation++;
     previews.clear();
     const token = randomUUID();
-    if (claim) journal.claimDay = ctx.day;
-    else journal.brew = { action, round: state.currentRound, token, ...(autoFruit === null ? {} : { autoFruit }) };
+    if (claim) {
+      journal.claimDay = ctx.day;
+      journal.claimAttempt = { day: ctx.day, auto: !!patrolPermit, before: state.seedBalance };
+    } else journal.brew = { action, round: state.currentRound, token, ...(autoFruit === null ? {} : { autoFruit }) };
     writeJsonFileAtomic(ctx.file, journal);
+    verifySeed = claim;
     let reply, already = false;
     try {
       if (action === 'settle' && !journal.shared) {
@@ -619,7 +634,9 @@ async function execute(action, input, patrolPermit) {
           const latest = readJournal(ctx);
           if (claim && latest.claimDay === ctx.day) {
             delete latest.claimDay;
+            delete latest.claimAttempt;
             writeJsonFileAtomic(ctx.file, latest);
+            verifySeed = false;
           } else if (!claim && latest.brew?.token === token) {
             delete latest.brew;
             writeJsonFileAtomic(ctx.file, latest);
@@ -631,17 +648,20 @@ async function execute(action, input, patrolPermit) {
     let message;
     let received = claim && !already && reply.rewards.some(i =>
       Number(i.id) === QINGMEI_SEED_ITEM_ID && Number(i.count) === QINGMEI_DAILY_SEED_COUNT);
-    // Some successful claims only change the daily child. Re-read the same day's
-    // exact grant instead of replaying a write or treating an empty reply as success.
-    if (claim && !already && !received && !reply.rewards.length) {
+    // Other rewards can be present without the seed item. In either case
+    // only the exact grant can confirm a response that omitted the seeds.
+    if (claim && !already && !received) {
       const currentGrant = await readDailyGrant(ctx);
       check(ctx);
       received = currentGrant?.claimed === true && expectedGrant(currentGrant);
     }
     if (claim && (already || received)) {
-      const latest = readJournal(ctx);
-      latest.claimedDay = ctx.day;
-      writeJsonFileAtomic(ctx.file, latest);
+      if (already) {
+        const latest = readJournal(ctx);
+        latest.claimedDay = ctx.day;
+        delete latest.claimAttempt;
+        writeJsonFileAtomic(ctx.file, latest);
+      }
       message = already ? '今日黑布林种子已经领取' : '已领取 24 个黑布林种子';
     }
     if (action === 'start' && positive(reply.qingmei_brew_started?.base_gold)) message = '已开始酿造紫琼酿';
@@ -659,6 +679,10 @@ async function execute(action, input, patrolPermit) {
     if (!already) {
       const at = Date.now();
       const latest = readJournal(ctx);
+      if (claim) {
+        latest.claimedDay = ctx.day;
+        delete latest.claimAttempt;
+      }
       latest.lastResult = { action, message, at };
       receipts.record(latest, action, at, !!patrolPermit, params, reply);
       writeJsonFileAtomic(ctx.file, latest);
@@ -666,6 +690,7 @@ async function execute(action, input, patrolPermit) {
       try { require('./automation-observability').logActivityAction(event, 1, { id: randomUUID(), at }); }
       catch { /* The confirmed result is already in the local journal. */ }
     }
+    verifySeed = false;
     const snapshot = await getQingmeiActivity().catch(() => null);
     check(ctx);
     if (!already && snapshot && snapshot.lastResult?.action === action && !snapshot.pending) {
@@ -675,6 +700,9 @@ async function execute(action, input, patrolPermit) {
   } finally {
     invalidatePanelRead();
     writing = false;
+    // A manual claim can run when the patrol is asleep. The persisted
+    // claim day blocks another send, even if this worker restarts.
+    if (verifySeed) nextCheck = Date.now() + 5000;
   }
 }
 
@@ -685,8 +713,10 @@ async function patrol(current) {
   waitingForFruit = null;
   if (!active()) { nextCheck = Infinity; return; }
   const ctx = session();
-  const policy = policyOf(readJournal(ctx));
-  if (!policy.brew && !policy.share && (!policy.claim || clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC)) {
+  const journal = readJournal(ctx);
+  const policy = policyOf(journal);
+  const verifyGrant = journal.claimDay === ctx.day && journal.claimedDay !== ctx.day;
+  if (!policy.brew && !policy.share && ((!policy.claim && !verifyGrant) || clock.getServerTimeSec() >= QINGMEI_SEED_END_SEC)) {
     nextCheck = Infinity;
     return;
   }
@@ -709,7 +739,11 @@ async function patrol(current) {
         const remaining = next - clock.getServerTimeSec();
         if (state.guide?.autoHarvest && quantity(next) && remaining > 0) delay = Math.min(delay, remaining + 3);
       }
-      nextCheck = later(delay);
+      nextCheck = onlySeed && !policy.claim ? Infinity : later(delay);
+      if (verifyGrant && state.dailySeed.claimed && state.lastResult?.recovered) {
+        latestProgress = { snapshot: state, generation };
+        return { message: state.lastResult.message, snapshot: state };
+      }
       return;
     }
     const result = await execute(action, {
@@ -718,6 +752,7 @@ async function patrol(current) {
     nextCheck = later(result.snapshot && chooseNext(result.snapshot) ? 8 : 180);
     return result;
   } catch {
+    if (!verifyGrant && nextCheck <= Date.now() + 5000) return;
     if (current()) clock.log('活动', '琼酿托管已暂停本次操作，将按下一次读取结果重新判断', {
       module: 'activity', event: 'plum_check', result: 'paused', logKind: 'status',
     });
