@@ -658,6 +658,17 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         raw.shinePlacements = placements.filter(p => p?.owner === String(network.getUserState().gid));
       if (require('./ranch-shine').active(model.normalizeState(raw, now()).level)) {
         if (view !== 'exhibit') raw.lab = await rpc('lab');
+        if (view === 'shine' && embeddedCells) {
+          const shine = require('./ranch-shine');
+          if (shine.needsCoopCheck(cells)) {
+            try {
+              raw.shineCoopCheck = shine.checkCoops(cells, await rpc('cells'));
+            } catch (failure) {
+              if (failure?.ranchFailureKind !== 'decode') throw failure;
+              raw.shineCoopCheck = { complete: false, recovered: 0 };
+            }
+          }
+        }
         if (view !== 'lab') {
           const scene = initial && require('./ranch-shine').sceneDisplay(initial, codec);
           if (scene) raw.sceneExhibit = scene;

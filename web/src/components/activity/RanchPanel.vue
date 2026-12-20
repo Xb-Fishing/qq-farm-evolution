@@ -444,11 +444,19 @@ function isRaisedShine(row: any) {
   return !row.shineConflict && (row.shineCubId || row.mutation?.mutation_type === 2)
 }
 const storedShine = computed(() => shine.value?.display?.entries?.filter((row: any) => row.known && !row.slot).length || 0)
+function displayedShineCount(count: number) {
+  const display = shine.value?.display
+  if (!display || !Number.isSafeInteger(count) || count < 0)
+    return '—'
+  if (!display.readOnly)
+    return count
+  return count ? '≥' + count : '—'
+}
 const shineStock = computed(() => {
   const cubs = (ranch.state?.cubs || []).filter((item: any) => item.shineCub && !item.locked && Number(item.count) > 0)
   const coops = facilities.value.filter((row: any) => row.active && row.ranch?.husbandryType === 1)
   const raised = animals.value.filter(isRaisedShine)
-  const incomplete = animals.value.some((row: any) => row.shineConflict)
+  const incomplete = shine.value?.coopCheck?.complete === false || animals.value.some((row: any) => row.shineConflict)
     || facilities.value.some((row: any) => (row.active && row.moduleType === 6 && !row.ranch)
       || (row.ranch?.husbandryType === 1 && Array.isArray(row.ranch.animals) && row.ranch.animals.length !== row.ranch.count))
   const free = (row: any) => row.ranch.openSlots ?? Math.max(0, row.ranch.capacity - row.ranch.count)
@@ -457,6 +465,12 @@ const shineStock = computed(() => {
     cub: cubs[0],
     raised,
     incomplete,
+    coops: coops.map((row: any) => ({
+      id: row.id,
+      animals: [...(row.ranch.animals || [])].sort((a, b) => a.slot - b.slot),
+    })),
+    capacity: coops.reduce((total: number, row: any) => total + row.ranch.capacity, 0),
+    occupied: coops.reduce((total: number, row: any) => total + row.ranch.count, 0),
     room: coops.reduce((total: number, row: any) => total + free(row), 0),
     coop: coops.find((row: any) => free(row) > 0),
     collectFirst: coops.some((row: any) => row.ranch.capacity > row.ranch.count && !free(row)),
@@ -529,7 +543,7 @@ const shineAdvice = computed(() => {
   if (raised.length)
     return '闪耀动物正在成长。开启自动生产与收获后可按阶段处理。'
   if (display?.readOnly)
-    return '入库和展示的装扮单独统计。装扮清单不完整，已暂停自动补齐和放置。'
+    return '在养只统计窝舍里的闪耀动物。装扮只返回了部分记录，已暂停自动补齐和放置。'
   if (display?.used)
     return '已放置 ' + display.used + ' 件闪耀装扮。下方可查看加成和放置时间。'
   if (display?.entries.length)
@@ -949,11 +963,34 @@ defineExpose({ refresh })
           <div class="grid grid-cols-3 divide-x divide-teal-600/15 text-center text-xs">
             <div>待放养<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.cubs }}</strong></div>
             <div>在养闪耀<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.incomplete ? (shineStock.raised.length ? '≥' + shineStock.raised.length : '—') : shineStock.raised.length }}</strong></div>
-            <div>窝舍空位<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.room }}</strong></div>
+            <div>窝舍空位<strong class="mt-1 block text-xl tabular-nums">{{ shineStock.incomplete || !shineStock.coops.length ? '—' : shineStock.room }}</strong></div>
+          </div>
+          <div class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-2 rounded-xl bg-white/70 px-2 py-2 text-xs font-medium tabular-nums dark:bg-black/15" aria-label="闪耀装扮概览">
+            <span class="inline-flex items-center gap-1 text-teal-800 dark:text-teal-200">
+              <span class="i-carbon-star-filled" aria-hidden="true" />展示中 {{ displayedShineCount(shine.display?.used) }}
+            </span>
+            <span class="inline-flex items-center gap-1 text-violet-800 dark:text-violet-200">
+              <span class="i-carbon-box" aria-hidden="true" />已入库 {{ displayedShineCount(storedShine) }}
+            </span>
           </div>
           <p v-if="shineStock.incomplete" class="mt-3 rounded-lg bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-200">
             窝舍记录不完整，仅列出已核实的闪耀动物。自动补齐已暂停。
           </p>
+          <details v-else-if="shineStock.coops.length && shineStock.occupied" :open="!shineStock.raised.length" class="mt-2 text-sm" aria-label="窝舍明细">
+            <summary class="cursor-pointer py-1 font-medium text-teal-800 dark:text-teal-200">
+              窝舍明细
+              <span class="ml-1 text-xs tabular-nums opacity-85">已占 {{ shineStock.occupied }}/{{ shineStock.capacity }}</span>
+              <span v-if="shine.coopCheck?.recovered" class="ml-1 text-xs">复核找回 {{ shine.coopCheck.recovered }} 只</span>
+            </summary>
+            <div v-for="(coop, index) in shineStock.coops" :key="coop.id" class="mt-1 grid grid-cols-1 gap-1 sm:grid-cols-2">
+              <p v-if="shineStock.coops.length > 1" class="text-xs font-medium opacity-75 sm:col-span-2">窝舍 {{ Number(index) + 1 }}</p>
+              <div v-for="row in coop.animals" :key="row.id" class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-white/65 px-2.5 py-1.5 text-xs dark:bg-black/15">
+                <span class="tabular-nums opacity-70">{{ row.slot }} 号位</span>
+                <strong :class="{ 'text-teal-800 dark:text-teal-200': isRaisedShine(row) }">{{ row.name }}</strong>
+                <span class="ml-auto opacity-80">{{ stage(row) }}</span>
+              </div>
+            </div>
+          </details>
           <p class="mt-3 border-t border-teal-600/15 pt-3 text-sm leading-relaxed">{{ shineAdvice }}</p>
           <p v-if="refreshAtBoundary" class="mt-2 inline-flex items-center gap-1.5 text-xs text-teal-800 dark:text-teal-200">
             <span aria-hidden="true" class="i-carbon-time" />
@@ -1010,10 +1047,10 @@ defineExpose({ refresh })
           </h4>
           <div v-if="shine.display.entries.length" class="mt-2 flex flex-wrap items-center gap-2 text-xs tabular-nums">
             <span class="inline-flex items-center gap-1 rounded-lg bg-violet-500/10 px-2 py-1 font-medium text-violet-800 dark:text-violet-200">
-              <span class="i-carbon-box" aria-hidden="true" />已入库 {{ storedShine }}
+              <span class="i-carbon-box" aria-hidden="true" />已入库 {{ displayedShineCount(storedShine) }}
             </span>
             <span class="inline-flex items-center gap-1 rounded-lg bg-teal-500/10 px-2 py-1 font-medium text-teal-800 dark:text-teal-200">
-              <span class="i-carbon-star-filled" aria-hidden="true" />已放置 {{ shine.display.used }}
+              <span class="i-carbon-star-filled" aria-hidden="true" />已放置 {{ displayedShineCount(shine.display.used) }}
             </span>
             <span class="opacity-75">装扮不计入在养数量</span>
           </div>
@@ -1027,7 +1064,8 @@ defineExpose({ refresh })
               <strong>{{ entry.name }}</strong>
               <span v-if="shinePick && entry.uid === shinePick.uid" class="ml-1 rounded-md bg-teal-500/10 px-1.5 py-0.5 text-xs font-semibold text-teal-800 dark:text-teal-200">推荐</span>
               <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
-              <p class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
+              <p v-if="entry.known === false" class="mt-1 text-xs opacity-80">展示位未返回成色</p>
+              <p v-else class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
             </div>
             <div v-if="entry.slot" class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1 sm:block sm:w-auto sm:text-right">
               <strong class="text-teal-700 dark:text-teal-300">已放置 · {{ entry.slot }} 号位</strong>

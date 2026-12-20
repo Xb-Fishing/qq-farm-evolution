@@ -2368,7 +2368,7 @@ test('在养和入库分开，次数耗尽、窝舍满与部分装扮均不隐�
   await h.flush();
   const text = () => h.textOf(f.root).replace(/\s+/g, '');
   assert.match(text(), /待放养0在养闪耀1窝舍空位0.*闪耀兔子1号窝位幼崽期/);
-  assert.match(text(), /已入库3已放置0装扮不计入在养数量/);
+  assert.match(text(), /已入库≥3已放置—装扮不计入在养数量/);
   assert.equal(button(f.root, '开始生产 × 1'), undefined);
   assert.equal(button(f.root, '放置装扮'), undefined);
   f.store.state.animals[0].shineConflict = true;
@@ -2502,5 +2502,32 @@ test('装扮补读等到跨日后才解除确认时，合并为一次读取', as
   await h.flush();
   t.mock.timers.tick(80000); await h.flush();
   assert.equal(reads, 1);
+  assert.equal(f.posts.length, 0);
+});
+
+test('满窝无在养时首屏列出实际占位和展示，不把部分装扮当作零', async t => {
+  const f = fixture();
+  t.after(() => { h.render(null, f.root); });
+  await h.flush();
+  const animals = [
+    { id: 71, slot: 1, name: '鸭', stage: 1, ranchId: '11', animalId: '60002' },
+    { id: 72, slot: 2, name: '巨大鹅', stage: 3, ranchId: '11', animalId: '60003', mutation: { mutation_type: 1 } },
+  ];
+  f.store.state = { ...state(), animals, serverTime: Date.now(), level: 30, facilities: [
+    { active: true, moduleType: 6, id: '11', ranch: { animals, count: 2, capacity: 2, openSlots: 0, husbandryType: 1 } },
+  ], shine: { unlocked: true, animals: [], gifts: '0', coopCheck: { complete: true, recovered: 0 },
+    display: { entries: [{ known: false, slot: 1, name: '闪耀兔子', itemId: '2060004' }], readOnly: true, used: 1, effects: [], available: [] } } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /在养闪耀0窝舍空位0.*展示中≥1.*已入库—/);
+  assert.match(text(), /窝舍明细.*2\/2.*1号位鸭幼崽期.*2号位巨大鹅生产期/);
+  assert.match(text(), /闪耀兔子.*未返回成色.*已放置/);
+  assert.doesNotMatch(text(), /闪耀兔子.*0分|已入库0|领取闪耀礼包/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  f.store.state.shine.coopCheck.complete = false;
+  await h.flush();
+  assert.match(text(), /在养闪耀—窝舍空位—.*窝舍记录不完整/);
+  assert.doesNotMatch(text(), /窝舍明细.*2\/2/);
   assert.equal(f.posts.length, 0);
 });

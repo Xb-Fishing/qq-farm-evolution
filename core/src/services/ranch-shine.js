@@ -236,14 +236,29 @@ function readableDisplay(raw, now) {
   const entries = [];
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
-  function include(row, primary) {
+  function include(row, primary, shinePanel = primary) {
     if (!row || !integer(row.slot) || row.slot > 3) return;
     const nested = row.box?.items?.[0];
     const id = uid(row.uid) ? String(row.uid) : uid(nested?.uid) ? String(nested.uid) : '';
-    const entry = ornament({ ...row, uid: id }, now);
+    let entry = ornament({ ...row, uid: id }, now);
     if (!entry.known) {
       if (primary) complete = false;
-      return;
+      if (!shinePanel || !row.slot) return;
+      // Some snapshots return the adult item inside the box only. A placed
+      // item without a box can still identify the slot, never a usable UID.
+      if (String(row.item ?? 0) === '0' && uid(nested?.id)) {
+        entry = ornament({ ...row, uid: id, item: nested.id }, now);
+        if (!entry.known) return;
+      } else {
+        const breed = breeds.find(b => adultIds.get(b.animalId) === entry.itemId);
+        if (!breed || !entry.placedAt || row.box?.items?.length) return;
+        entry.name = '闪耀' + breed.name;
+        entry.animalId = breed.animalId;
+        entry.image = cubImage(breed);
+        const production = displayProduction(row, now);
+        if (production) entry.production = production;
+      }
+      complete = false;
     }
     // A stack without either UID can establish the animal's presence, never
     // its quantity. Prefer the identified copy when the same bag supplies it.
@@ -252,6 +267,19 @@ function readableDisplay(raw, now) {
     const prior = (row.slot && placed.get(row.slot)) || (id && byInstance.get(id))
       || (alike && (!id || !alike.uid) && alike);
     if (prior) {
+      if (row.slot && prior.slot === entry.slot && prior.itemId === entry.itemId
+        && (!prior.uid || !id || prior.uid === id)) {
+        // Preserve the richer fields from the other response for this one
+        // identifiable occupant. A partial list remains ineligible for writes.
+        if (!prior.known && entry.known) {
+          const production = entry.production || prior.production;
+          Object.assign(prior, entry, { uid: entry.uid || prior.uid, placedAt: entry.placedAt || prior.placedAt });
+          if (production) prior.production = production;
+          if (prior.uid) byInstance.set(prior.uid, prior);
+          return;
+        }
+        if (!entry.known && prior.known) return;
+      }
       if (!id && !row.slot) complete = false;
       if (id && !prior.uid && !row.slot) {
         prior.uid = id;
@@ -272,7 +300,7 @@ function readableDisplay(raw, now) {
   for (const panel of panels) {
     for (const row of panel?.pieces || []) include(row, panel.kind === 3);
   }
-  for (const row of raw.sceneExhibit?.pieces || []) include(row, false);
+  for (const row of raw.sceneExhibit?.pieces || []) include(row, false, raw.sceneExhibit.kind === 3);
   for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
   if (complete) return live;
   if (!entries.length) return null;
@@ -310,7 +338,8 @@ function summarize(raw, level, now, balance) {
       missing.push({ name: '金券', count: Number(BigInt(row.tickets) - tickets) });
     return { ...row, image: cubImage(row), source, price: source ? price : null, missing, affordable: !!source && !missing.length };
   });
-  return { unlocked: true, remaining, display, animals, gifts: balance(raw.bag, '300001', now).available };
+  return { unlocked: true, remaining, display, animals, ...(raw.shineCoopCheck && { coopCheck: raw.shineCoopCheck }),
+    gifts: balance(raw.bag, '300001', now).available };
 }
 
 // 来源只由放养回执和实扣库存共同确认。服务端的变异类型保持原值。
@@ -324,6 +353,88 @@ function sceneCub(detail) {
   return breed && breed.animalId === String(detail.animal_id)
     && [0, 2].includes(detail.mutation?.mutation_type ?? 0) ? breed : null;
 }
+// A reduced entry scene can identify the occupants but omit their cub item.
+// When necessary, use the one remaining AllCells read in this same scene.
+// Never join by species alone, or copy an identity between occupants.
+const activeCoops = cells => cells?.facilities?.filter(f => f.module_type === 6 && f.state === 1) || [];
+function needsCoopCheck(cells) {
+  const coops = activeCoops(cells);
+  return !coops.length || coops.some(({ ranch }) => !ranch || !Array.isArray(ranch.animals)
+    || ranch.animals.length !== ranch.animal_count || ranch.animals.some(a =>
+      breeds.some(b => b.animalId === String(a.animal_id)) && !a.mutation?.mutation_type && !sceneCub(a)));
+}
+
+function checkCoops(cells, detail) {
+  const first = activeCoops(cells);
+  const latest = activeCoops(detail);
+  const check = { complete: true, recovered: 0 };
+  const same = (a, b) => String(a) === String(b);
+  // Some compact animal rows omit the redundant enclosing ranch ID.
+  const belongs = (a, id) => same(a.ranch_inst_id ?? 0, 0) || same(a.ranch_inst_id, id);
+  const valid = (ranch, id) => ranch && same(ranch.ranch_inst_id, id) && ranch.husbandry_type === 1
+    && Number.isInteger(ranch.capacity) && ranch.capacity > 0 && Array.isArray(ranch.animals)
+    && ranch.animals.length === ranch.animal_count && ranch.animal_count <= ranch.capacity
+    && new Set(ranch.animals.map(a => a.slot_index)).size === ranch.animal_count
+    && new Set(ranch.animals.map(a => a.animal_inst_id)).size === ranch.animal_count
+    && ranch.animals.every(a => belongs(a, id) && a.slot_index > 0 && a.slot_index <= ranch.capacity
+      && a.animal_inst_id > 0 && uid(a.animal_id) && sceneCub(a) !== null);
+  if (!latest.length || cells.grid_width !== detail.grid_width || cells.grid_height !== detail.grid_height
+    || new Set(latest.map(f => String(f.instance_id))).size !== latest.length
+    || first.some(f => !latest.some(other => same(other.instance_id, f.instance_id))))
+    return { complete: false, recovered: 0 };
+  for (const next of latest) {
+    const id = next.instance_id;
+    const prior = cells.facilities.filter(f => same(f.instance_id, id));
+    const [current] = prior;
+    const old = current?.ranch;
+    const fresh = next.ranch;
+    if (!uid(id) || !valid(fresh, id) || prior.length > 1 || (current && (!first.includes(current)
+      || current.facility_id !== next.facility_id || current.level !== next.level))
+      || (old && (!same(old.ranch_inst_id, id) || old.animal_count !== fresh.animal_count || old.capacity !== fresh.capacity))) {
+      check.complete = false;
+      continue;
+    }
+    const seen = new Set();
+    let changed = false;
+    let recovered = 0;
+    const animals = fresh.animals.map(a => ({ ...a }));
+    for (const a of old?.animals || []) {
+      const b = animals.find(item => item.slot_index === a.slot_index);
+      if (!b || seen.has(a.slot_index) || !belongs(a, id) || b.animal_inst_id !== a.animal_inst_id
+        || !same(b.animal_id, a.animal_id) || (uid(a.grow_ready_at_ms) && uid(b.grow_ready_at_ms)
+          && !same(a.grow_ready_at_ms, b.grow_ready_at_ms))) {
+        changed = true;
+        break;
+      }
+      seen.add(a.slot_index);
+      const previous = sceneCub(a);
+      const before = a.mutation?.mutation_type || 0;
+      const after = b.mutation?.mutation_type || 0;
+      if (previous === null || (before && before !== after) || (previous && after === 1)
+        || (after === 1 && !before)) {
+        changed = true;
+        break;
+      }
+      if (previous && !sceneCub(b)) b.shine_cub_item_id = previous.itemId;
+      if (!previous && before !== 2 && (sceneCub(b) || after === 2)) recovered++;
+    }
+    if (changed) {
+      check.complete = false;
+      continue;
+    }
+    for (const a of animals) {
+      if (!seen.has(a.slot_index) && (sceneCub(a) || a.mutation?.mutation_type === 2)) recovered++;
+    }
+    // Commit an entire matching coop, including its shelf occupancy and timers.
+    const ranch = { ...fresh, animals };
+    if (current) current.ranch = ranch;
+    else cells.facilities.push({ ...next, ranch });
+    check.recovered += recovered;
+  }
+  return check;
+}
+
+
 function markCub(animal, sources, detail) {
   const current = sceneCub(detail);
   if (current === null) animal.shineConflict = true;
@@ -482,7 +593,7 @@ function stockStage(state, breed) {
 // Locked cubs count as owned, but the placement step must never use them.
 function collection(state) {
   const display = state.shine?.display;
-  if (!display || display.readOnly || display.entries.some(row => !row.known)
+  if (state.shine?.coopCheck?.complete === false || !display || display.readOnly || display.entries.some(row => !row.known)
     || state.animals.some(row => row.shineConflict)
     || state.facilities.some(f => (f.active && f.moduleType === 6 && !f.ranch)
       || (f.ranch && f.ranch.animals?.length !== f.ranch.count))) return null;
@@ -556,4 +667,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, needsCoopCheck, checkCoops, openSlots };

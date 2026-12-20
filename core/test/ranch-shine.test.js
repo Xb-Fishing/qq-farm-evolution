@@ -902,3 +902,209 @@ test('放养比对服务端幼崽编号，编号冲突时不接受空变异或�
     assert.equal(f.writes.length, 1);
   }
 });
+
+// The entry scene can have a reduced animal record. The independent AllCells
+// response is the current player's, within the same scene and request budget.
+function pairedCoops(f, animals, count = animals.length) {
+  const coop = { instance_id: '11', facility_id: 6001002, module_type: 6, state: 1, level: 2, capacity: 4,
+    ranch: { ranch_inst_id: '11', capacity: 4, animal_count: count, husbandry_type: 1, animals } };
+  const cells = { grid_height: 6, grid_width: 6, facilities: [coop,
+    { instance_id: '20', facility_id: 8001001, module_type: 10, state: 1 }] };
+  const initial = codec.encode('SceneData', { homestead_cells: cells });
+  const within = f.network.withRanchScene;
+  f.network.withRanchScene = (fn, limits) => within(ctx => fn({ ...ctx, initial }), limits);
+  const send = f.network.sendMsgAsync;
+  f.checked = 0;
+  f.network.sendMsgAsync = async (s, method, body) => {
+    if (method === 'AllCells') f.checked++;
+    return send(s, method, body);
+  };
+}
+test('满窝、次数耗尽、装扮部分返回时从地块详情找回四个在养窝位', async () => {
+  const f = setup();
+  f.used = f.paid = 3;
+  f.animals = [2, 3, 4, 5].map((n, i) => coopAnimal(n, i + 1));
+  f.decor = panel => ({ ...panel, pieces: [...panel.pieces, { slot: 0 }] });
+  pairedCoops(f, f.animals.map(a => ({ ...a, shine_cub_item_id: '0' })));
+  const state = result(await f.api.getState('shine'));
+  assert.deepEqual(state.animals.map(x => x.shineCubId), ['67002', '67003', '67004', '67005']);
+  assert.deepEqual(state.shine.coopCheck, { complete: true, recovered: 4 });
+  assert.equal(state.facilities[0].ranch.openSlots, 0);
+  assert.equal(state.shine.display.readOnly, true);
+  assert.equal(state.shine.collection, null);
+  assert.equal(f.checked, 1);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.sceneCosts, [{ used: 7, allowed: 7 }]);
+});
+test('窝舍只返回数量时按原窝舍补齐，资料齐全、其他视图或无内嵌地块时不重读', async () => {
+  const f = setup();
+  f.animals = [coopAnimal(3), coopAnimal(4, 2)];
+  pairedCoops(f, [], 2);
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.coopCheck.recovered, 2);
+  assert.deepEqual(state.animals.map(x => x.shineCubId), ['67003', '67004']);
+  assert.equal(state.shine.collection.rows[2].status, 'raising');
+  result(await f.api.getState('animals'));
+  assert.equal(f.checked, 1);
+  const g = setup();
+  g.animals = [coopAnimal(4, 1, 2)];
+  pairedCoops(g, g.animals);
+  result(await g.api.getState('shine'));
+  assert.equal(g.checked, 0);
+  const h = setup();
+  h.animals = [coopAnimal(4, 1, 0, 0)];
+  result(await h.api.getState('shine'));
+  assert.deepEqual(h.sceneCosts, [{ used: 7, allowed: 7 }]);
+});
+test('复查时同窝已换动物、改槽、改变出生批次或变异冲突时阻止按缺失品种补购', async () => {
+  for (const change of [{ animal_inst_id: 92 }, { slot_index: 2 }, { ranch_inst_id: '88' },
+    { grow_ready_at_ms: String(now + 1) }, { animal_id: '60002' }, { mutation: { mutation_type: 1 } }, { shine_cub_item_id: '67003' }]) {
+    const f = setup();
+    f.animals = [{ ...coopAnimal(4), ...change }];
+    pairedCoops(f, [coopAnimal(4, 1, 0, 0)]);
+    const state = result(await f.api.getState('shine'));
+    assert.equal(state.animals[0].shineCubId, undefined);
+    assert.equal(state.shine.coopCheck.complete, false);
+    assert.equal(state.shine.collection, null);
+    assert.deepEqual(f.writes, []);
+  }
+});
+test('普通同种动物不借用别的窝位的闪耀标识，干净的二次读取可以确认零只', async () => {
+  const f = setup();
+  f.animals = [coopAnimal(4, 1, 0, 0), coopAnimal(4, 2, 1, 0)];
+  pairedCoops(f, f.animals);
+  const state = result(await f.api.getState('shine'));
+  assert.deepEqual(state.shine.coopCheck, { complete: true, recovered: 0 });
+  assert.ok(state.animals.every(row => !row.shineCubId && !row.shineConflict));
+  assert.equal(state.shine.collection.rows[2].status, 'missing');
+  assert.equal(f.checked, 1);
+  assert.deepEqual(f.writes, []);
+});
+
+
+test('只有展示位与成体、缺少外层物品号或成色时保留只读的摆放记录', async () => {
+  for (const variant of ['nested', 'brief', 'both', 'untrusted']) {
+    const f = setup();
+    f.decor = panel => {
+      const piece = panel.pieces[0];
+      piece.slot = 1;
+      piece.placed_at_ms = String(now - 60000);
+      if (variant === 'nested') delete piece.item;
+      if (variant === 'brief' || variant === 'both') delete piece.box;
+      if (variant === 'untrusted') piece.box.items[0].id = '2060004';
+      if (variant === 'both') panel.pieces.push({ ...piece, slot: 0 });
+      return panel;
+    };
+    const { shine } = result(await f.api.getState('shine'));
+    if (variant === 'untrusted') {
+      assert.ok(!shine.display?.entries.length);
+      continue;
+    }
+    assert.ok(shine.display?.readOnly);
+    assert.equal(shine.display.used, 1);
+    assert.equal(shine.display.entries.length, 1);
+    const [entry] = shine.display.entries;
+    assert.equal(entry.name, '闪耀鸭');
+    assert.equal(entry.slot, 1);
+    assert.equal(entry.known, variant === 'nested');
+    assert.equal(entry.placedAt, now - 60000);
+    assert.deepEqual(shine.display.available, []);
+    assert.equal(shine.collection, null);
+    assert.deepEqual(f.writes, []);
+  }
+});
+test('装扮位简报必须有摆放凭据和成体编号，缺位、越界、蛋或巨型动物不计入', async () => {
+  for (const piece of [
+    { slot: 2, item: '2060004' },
+    ...['1060002', '67002', '2060001', '2060099'].map(item => ({ item, slot: 1, placed_at_ms: String(now - 60000) })),
+    ...[0, 4].map(slot => ({ slot, item: '2060002', placed_at_ms: String(now - 60000) })),
+  ]) {
+    const f = setup();
+    f.decor = panel => ({ ...panel, pieces: [piece] });
+    const { shine } = result(await f.api.getState('shine'));
+    assert.ok(!shine.display?.entries.length);
+    assert.equal(shine.collection, null);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+
+test('补齐时复核已在养的鹅，不重复培育已集齐的动物', async () => {
+  const f = setup();
+  f.animals = [coopAnimal(3)];
+  pairedCoops(f, [coopAnimal(3, 1, 0, 0)]);
+  f.bag[67004] = 1;
+  f.bag[67005] = 1;
+  result(await f.api.setAutomation(collectSet));
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.collection.rows[1].status, 'raising');
+  assert.equal(state.shine.collection.plan.reason, 'shine_complete');
+  await f.api.automate();
+  assert.deepEqual(f.writes, []);
+  assert.ok(f.checked >= 2);
+  assert.ok(f.sceneCosts.every(c => c.used <= c.allowed));
+});
+
+test('自动补齐在选种、准备和执行时各自核对窝舍，保留两次返场请求', async () => {
+  const f = setup();
+  f.animals = [coopAnimal(4, 1, 0, 0)];
+  pairedCoops(f, f.animals);
+  result(await f.api.setAutomation(collectSet));
+  const outcome = result(await f.api.automate());
+  assert.equal(outcome.outcome, 'confirmed');
+  assert.equal(f.checked, 3);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.writes[0].input.animal_id, '60003');
+  assert.ok(f.sceneCosts.every(c => c.used <= c.allowed), JSON.stringify(f.sceneCosts));
+  assert.ok(f.sceneCosts.some(c => c.used === 10 && c.allowed === 10));
+});
+
+test('缩略场景和完整窝舍要逐栏核对，失败的栏舍不能抹去另一栏舍已证实的种类', () => {
+  const shine = require('../src/services/ranch-shine');
+  const coop = (id, row) => ({ instance_id: id, facility_id: 6001002, module_type: 6, state: 1, level: 2,
+    ranch: { ranch_inst_id: id, capacity: 4, animal_count: 1, husbandry_type: 1, animals: [{ ...row, ranch_inst_id: id }] } });
+  const cells = (...facilities) => ({ grid_width: 6, grid_height: 6, facilities });
+  const reduced = () => cells(coop('11', coopAnimal(4, 1, 0, 0)), coop('12', coopAnimal(5)));
+  const current = reduced();
+  const later = cells(coop('12', coopAnimal(5, 1, 0, 0)), coop('11', coopAnimal(4)));
+  assert.deepEqual(shine.checkCoops(current, later), { complete: true, recovered: 1 });
+  assert.deepEqual(current.facilities.map(f => String(f.ranch.animals[0].shine_cub_item_id)), ['67004', '67005']);
+  for (const partial of [cells(), cells(coop('12', coopAnimal(5))), cells(...later.facilities, later.facilities[0]),
+    { ...later, grid_width: 7 }, cells({ ...later.facilities[1], level: 3 }, later.facilities[0])]) {
+    const prior = reduced();
+    assert.equal(shine.checkCoops(prior, partial).complete, false);
+    assert.equal(prior.facilities[1].ranch.animals[0].shine_cub_item_id, '67005');
+  }
+});
+
+test('单只省略栏号时只用所属窝舍，复核回包损坏时保留原画面并暂停补齐', async () => {
+  for (const malformed of [false, true]) {
+    const f = setup();
+    f.animals = [{ ...coopAnimal(4), ranch_inst_id: '0' }];
+    pairedCoops(f, [{ ...coopAnimal(4, 1, 0, 0), ranch_inst_id: '0' }]);
+    const send = f.network.sendMsgAsync;
+    if (malformed) f.network.sendMsgAsync = async (s, m, b) => m === 'AllCells'
+      ? { body: Buffer.from([34, 128]) } : send(s, m, b);
+    const state = result(await f.api.getState('shine'));
+    assert.equal(state.shine.coopCheck.complete, !malformed);
+    assert.equal(state.animals[0].ranchId, '11');
+    assert.equal(state.animals[0].shineCubId, malformed ? undefined : '67004');
+    assert.equal(state.shine.collection === null, malformed);
+    assert.equal(state.shine.display.entries[0].known, true);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('复核遇到连接失效时不继续读旧展示位或执行操作', async () => {
+  const f = setup(), calls = [];
+  pairedCoops(f, [coopAnimal(4, 1, 0, 0)]);
+  const send = f.network.sendMsgAsync;
+  f.network.sendMsgAsync = async (s, m, b) => {
+    calls.push(m);
+    if (m === 'AllCells') throw Object.assign(Error('reconnected'), { code: 'RANCH_SESSION_CHANGED' });
+    return send(s, m, b);
+  };
+  assert.equal((await f.api.getState('shine')).ok, false);
+  assert.equal(calls.at(-1), 'AllCells');
+  assert.deepEqual(f.writes, []);
+});
