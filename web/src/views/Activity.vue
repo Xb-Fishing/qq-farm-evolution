@@ -9,9 +9,11 @@ import PetTravelPanel from '@/components/activity/PetTravelPanel.vue'
 import QingmeiActivityPanel from '@/components/activity/QingmeiActivityPanel.vue'
 import { useAccountStore } from '@/stores/account'
 import { useActivityStore } from '@/stores/activity'
+import { useStatusStore } from '@/stores/status'
 
 const accountStore = useAccountStore()
 const activityStore = useActivityStore()
+const statusStore = useStatusStore()
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const travelPanel = ref<InstanceType<typeof PetTravelPanel> | null>(null)
 const plumPanel = ref<InstanceType<typeof QingmeiActivityPanel> | null>(null)
@@ -65,7 +67,10 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
       <PetTravelPanel :key="`travel-${currentAccountId}`" ref="travelPanel" :account-id="String(currentAccountId)" />
-      <QingmeiActivityPanel v-if="plumSeason" ref="plumPanel" :key="`qingmei-${currentAccountId}`" :account-id="String(currentAccountId)" />
+      <QingmeiActivityPanel
+        v-if="plumSeason" ref="plumPanel" :key="'qingmei-' + currentAccountId" :account-id="String(currentAccountId)"
+        :receipt-at="statusStore.statusAccountId === String(currentAccountId) ? statusStore.status?.qingmeiReceiptAt : undefined"
+      />
       <InviteGiftsPanel v-if="inviteSeason" ref="invitePanel" :key="'invite-' + currentAccountId" :account-id="String(currentAccountId)" />
       <GameUpdatePanel :key="`update-${currentAccountId}`" :open-guard-dog="$route?.query.panel === 'dog'" :account-id="String(currentAccountId || '')" />
       <FestivalSignInPanel :key="`festival-${currentAccountId}`" :account-id="String(currentAccountId)" />

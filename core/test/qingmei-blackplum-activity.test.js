@@ -1134,3 +1134,57 @@ test('换线、撤销托管或变更账号会丢弃上一批果实通知的调�
   assert.equal(qingmei.nextAt(), Infinity);
   assert.deepEqual(f.writes, []);
 });
+
+test('托管逐笔保留已领、实际投料、报价和结算，查看回执不会发起游戏查询或延长授权', async t => {
+  const f = await fixture(t);
+  const step = steps(t);
+  await save(f, { claim: true, brew: true, share: true, rounds: 2, fruitLimit: 100, fruitReserve: 50 });
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  for (const [i, action] of ['claimSeed', 'start', 'continue', 'continue', 'settle'].entries()) {
+    const result = await step();
+    const counters = [f.reads.length, f.bagReads, f.writes.length, f.reports];
+    const view = qingmei.getQingmeiProgress();
+    assert.ok(view);
+    assert.deepEqual(view, result.snapshot);
+    assert.equal(view.receipts.length, i + 1);
+    assert.equal(view.receipts.at(-1).action, action);
+    assert.equal(view.receipts.at(-1).auto, true);
+    assert.deepEqual(qingmei.getQingmeiProgress(), view);
+    assert.deepEqual(counters, [f.reads.length, f.bagReads, f.writes.length, f.reports]);
+  }
+  const view = qingmei.getQingmeiProgress();
+  assert.deepEqual(view.receipts.map(x => x.amount), ['24', '100', '980', '980', '1470']);
+  assert.deepEqual(view.receipts.map(x => x.round ?? null), [null, null, 1, 2, null]);
+  assert.equal(view.receipts[1].base, '300');
+  assert.equal(view.fruitUsage.used, 100);
+  assert.deepEqual(f.readJournal().receipts, view.receipts);
+  const socket = f.socket;
+  f.socket = { readyState: 1 };
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  f.socket = socket;
+  f.now += 86400;
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  f.now -= 86400;
+  f.gid = '500';
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  f.gid = '42';
+  qingmei.onBagDelta([{ item: { id: 40017 }, delta: 1 }]);
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  assert.deepEqual((await panel()).receipts, view.receipts);
+});
+
+test('无回执不记成功，历史损坏或额外字段不影响实际操作和预算', async t => {
+  const f = await fixture(t);
+  const good = { at: 12345, action: 'start', amount: '4', base: '12', auto: false };
+  f.writeJournal({ receipts: [{ ...good, amount: '-7' }, { ...good, uid: 'hidden' }, { action: 'settle' }], autoFruitUsed: 4 });
+  const start = await panel();
+  assert.deepEqual(start.receipts, [good]);
+  assert.equal(start.fruitUsage.used, 4);
+  f.empty = true;
+  await assert.rejects(qingmei.claimQingmeiDailySeed({ stamp: start.stamp, confirm: true }), /缺少匹配/);
+  assert.equal(qingmei.getQingmeiProgress(), null);
+  assert.deepEqual((await panel()).receipts, [good]);
+  const { recent } = require('../src/services/black-plum-receipts');
+  assert.deepEqual(recent({}), []);
+  assert.equal(recent(Array.from({ length: 14 }, (_, i) => ({ ...good, at: i + 1 })))[0].at, 3);
+});

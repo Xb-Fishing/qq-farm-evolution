@@ -302,6 +302,7 @@ let farmTaskRunning = false;
 let nextFarmRunAt = 0;
 let lastStatusHash = '';
 let lastStatusSentAt = 0;
+let qingmeiReceiptAt = 0;
 let onSellGain = null;
 let onFarmHarvested = null;
 let onOwnMaturityChanged = null;
@@ -551,7 +552,8 @@ async function onTimer_shop_travel() {
             && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
     };
     await require('../services/shop-travel-actions').tick(current);
-    await require('../services/qingmei-activity').patrol(current);
+    const plum = await require('../services/qingmei-activity').patrol(current);
+    if (plum?.snapshot?.lastResult?.at) qingmeiReceiptAt = plum.snapshot.lastResult.at;
     await require('../services/solar-calendar').patrol(current);
 }
 
@@ -1798,7 +1800,7 @@ async function handleApiCall(msg) {
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
-        || ['getQingmeiActivity', 'setQingmeiPolicy', 'claimQingmeiDailySeed', 'startQingmeiBrew', 'continueQingmeiBrew', 'settleQingmeiBrew'].includes(method)
+        || ['getQingmeiActivity', 'getQingmeiProgress', 'setQingmeiPolicy', 'claimQingmeiDailySeed', 'startQingmeiBrew', 'continueQingmeiBrew', 'settleQingmeiBrew'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -2091,6 +2093,9 @@ async function handleApiCall(msg) {
             case 'setQingmeiPolicy':
                 result = require('../services/qingmei-activity').setQingmeiPolicy(args[0]);
                 if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                break;
+            case 'getQingmeiProgress':
+                result = require('../services/qingmei-activity').getQingmeiProgress();
                 break;
             case 'getQingmeiActivity': {
                 const qingmei = require('../services/qingmei-activity');
@@ -2485,6 +2490,7 @@ function syncStatus() {
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;
     stats.configRevision = appliedConfigRevision;
+    if (qingmeiReceiptAt) stats.qingmeiReceiptAt = qingmeiReceiptAt;
 
     const hash = JSON.stringify(stats);
     const now2 = Date.now();

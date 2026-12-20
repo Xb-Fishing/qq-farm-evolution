@@ -345,6 +345,8 @@ function mountActivityPage(api, sharedPinia, view = path.join(WEB, 'src/views/Ac
       return { __esModule: true, default: api.instance };
     if (spec === '@/stores/account')
       return { useAccountStore };
+    if (spec === '@/stores/status')
+      return { useStatusStore: () => ({ statusAccountId: '', status: null }) };
     if (spec === '@/stores/toast')
       return { useToastStore: () => ({ success: (...args) => toastLog.push(['success', ...args]), error: (...args) => toastLog.push(['error', ...args]) }) };
     return undefined;

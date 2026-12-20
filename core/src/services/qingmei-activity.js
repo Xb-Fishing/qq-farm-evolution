@@ -39,6 +39,7 @@ const network = require('../utils/network');
 const clock = require('../utils/utils');
 const bag = require('./bag-reader');
 const supply = require('./black-plum-supply');
+const receipts = require('./black-plum-receipts');
 const { getDataFile } = require('../config/runtime-paths');
 const { createActivityReadCache } = require('../controllers/activity-read-cache');
 const { writeJsonFileAtomic } = require('./json-db');
@@ -54,6 +55,7 @@ const panelKey = 'qingmei';
 let panelSlot;
 let writing = false;
 let generation = 0;
+let latestProgress;
 let nextCheck = Date.now() + 4000;
 let lastSupplyCheck = null;
 let waitingForFruit = null;
@@ -236,7 +238,10 @@ function onBagDelta(changes) {
     touched = true;
     if (id === QINGMEI_ITEM_ID && positive(row?.delta)) gain = true;
   }
-  if (touched) invalidatePanelRead();
+  if (touched) {
+    latestProgress = undefined;
+    invalidatePanelRead();
+  }
   if (!waitingForFruit || !gain) return;
   const ctx = waitingForFruit;
   waitingForFruit = null;
@@ -407,6 +412,7 @@ async function read(ctx, slot) {
     active: true, name: group.activity.title || '琼酿换万金', activityId: String(QINGMEI_BREW_ACTIVITY_ID),
     dailyActivityId: String(QINGMEI_DAILY_ACTIVITY_ID), ingredients, balance, rewardBalance, seedBalance,
     seedSupply: supply.view(journal, clock.getServerTimeSec()),
+    receipts: receipts.recent(journal.receipts),
     policy: policyOf(journal), fruitUsage: fruitUsage(journal), lastResult: journal.lastResult || null,
     currentRound, maxRounds, baseGold: String(brew?.base_gold || 0), quoteTotals,
     quote: quote ? { round: Number(quote.round), totalGold: String(quote.total_gold), doubled: quote.doubled } : null,
@@ -525,6 +531,22 @@ async function getQingmeiActivity({ forPanel } = {}) {
   return { ...snapshot, stamp, next, guide, nextFruit, selection: manualSelection(snapshot) };
 }
 
+// The status stream carries only a timestamp. Read the worker's post-action
+// snapshot without querying the game, extending its stamp or reserving stock.
+function getQingmeiProgress() {
+  const saved = latestProgress;
+  if (!saved || writing || saved.generation !== generation) return null;
+  const preview = previews.get(saved.snapshot.stamp);
+  if (!preview || Date.now() < preview.at || Date.now() - preview.at >= 120000) return null;
+  try { check(preview.ctx); } catch { return null; }
+  const snapshot = saved.snapshot;
+  const now = clock.getServerTimeSec();
+  if (!snapshot.guide) return snapshot;
+  if (snapshot.dailySeed.closed !== (now >= QINGMEI_SEED_END_SEC)
+      || snapshot.guide.sow !== (now < snapshot.guide.lastSowBefore)) return null;
+  return { ...snapshot, guide: { ...snapshot.guide, serverNow: now } };
+}
+
 async function execute(action, input, patrolPermit) {
   const preview = previews.get(input?.stamp);
   if (writing || !preview || input.confirm !== true) throw new Error('请刷新活动，并确认本次操作');
@@ -532,6 +554,7 @@ async function execute(action, input, patrolPermit) {
   const permit = patrolPermit || (() => true);
   check(ctx);
   writing = true;
+  latestProgress = undefined;
   try {
     invalidatePanelRead();
     const state = await read(ctx);
@@ -637,6 +660,7 @@ async function execute(action, input, patrolPermit) {
       const at = Date.now();
       const latest = readJournal(ctx);
       latest.lastResult = { action, message, at };
+      receipts.record(latest, action, at, !!patrolPermit, params, reply);
       writeJsonFileAtomic(ctx.file, latest);
       const event = { claimSeed: 'plum_seed', start: 'plum_start', continue: 'plum_quote', settle: 'plum_sale' }[action];
       try { require('./automation-observability').logActivityAction(event, 1, { id: randomUUID(), at }); }
@@ -644,6 +668,9 @@ async function execute(action, input, patrolPermit) {
     }
     const snapshot = await getQingmeiActivity().catch(() => null);
     check(ctx);
+    if (!already && snapshot && snapshot.lastResult?.action === action && !snapshot.pending) {
+      latestProgress = { snapshot, generation };
+    }
     return { message, snapshot };
   } finally {
     invalidatePanelRead();
@@ -717,6 +744,7 @@ module.exports = {
   QINGMEI_ACTIVITY_BEGIN_SEC,
   QINGMEI_ACTIVITY_END_SEC,
   getQingmeiActivity,
+  getQingmeiProgress,
   setQingmeiPolicy,
   plantingDecision,
   onBagDelta,

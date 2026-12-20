@@ -26,7 +26,7 @@ async function mount(t) {
     ? { __esModule: true, default: api.instance } : undefined;
   const Panel = h.compileSfcModule(path.join(h.WEB, 'src/components/activity/QingmeiActivityPanel.vue'), resolve);
   const root = h.makeNode('root');
-  const bind = accountId => h.render(h.vue.h(Panel, { accountId }), root);
+  const bind = (accountId, receiptAt) => h.render(h.vue.h(Panel, { accountId, receiptAt }), root);
   const unmount = () => h.render(null, root);
   t.after(() => { unmount(); globalThis.window.confirm = original; });
   api.setGet(async (_url, config) => response(snapshot(config.headers['x-account-id'])));
@@ -473,4 +473,70 @@ test('末日无在田作物时仍按服务器的最后播种时间重读一次�
   t.mock.timers.tick(100000); await h.flush();
   assert.equal(reads, 2);
   assert.equal(p.api.calls.post.length, 0);
+});
+
+test('托管报价和分享出售随同账号回执更新，每次只读一次本机快照', async t => {
+  const panel = await mount(t);
+  const at = Date.parse('2026-12-20T03:17:38Z');
+  const receipts = [
+    { at: at - 20000, auto: true, action: 'start', amount: '20', base: '240' },
+    { at: at - 10000, auto: true, action: 'continue', amount: '500', round: 1, doubled: true },
+    { at, auto: true, action: 'settle', amount: '750' },
+  ];
+  const reads = [];
+  panel.api.setGet(async (route, config) => {
+    reads.push([route, config.headers['x-account-id']]);
+    const rows = receipts.slice(0, reads.length + 1);
+    return response({ ...snapshot('账号 A'), receipts: rows, lastResult: rows.at(-1),
+      ...(reads.length === 1 ? { quote: { round: 1, totalGold: '500' } } : {}) });
+  });
+  panel.bind('账号 A', at - 10000);
+  await h.flush();
+  assert.match(panel.text(), /第 1 轮报价 · 暴击/);
+  panel.bind('账号 A', at);
+  await h.flush();
+  assert.match(panel.text(), /分享出售/);
+  assert.match(panel.text(), /\+750 金豆豆/);
+  assert.match(panel.text(), /12\/20 11:17:38/);
+  assert.match(panel.text(), /投入 20 个黑布林/);
+  assert.match(panel.text(), /底价 240 金豆豆/);
+  panel.bind('账号 A', at);
+  await h.flush();
+  assert.deepEqual(reads, Array(2).fill(['/api/activity/qingmei/progress', '账号 A']));
+});
+
+test('编辑期间不覆盖输入，切换账号后忽略上个账号的晚回执', async t => {
+  const p = await mount(t);
+  const at = 1797736658000;
+  let reads = 0, resolve;
+  p.api.setGet(async () => { reads++; return new Promise(done => { resolve = done; }); });
+  const node = h.findAll(p.root, n => n.tag === 'div' && n.props?.onInput && n.props?.onChange)[0];
+  node.props.onInput({});
+  p.bind('账号 A', at);
+  await h.flush();
+  assert.equal(reads, 0);
+  assert.match(p.text(), /已保留正在编辑的设置/);
+  p.api.setGet(async () => response(snapshot('账号 B')));
+  p.bind('账号 B');
+  await h.flush();
+  p.api.setGet(async () => { reads++; return new Promise(done => { resolve = done; }); });
+  p.bind('账号 B', at);
+  await h.flush();
+  assert.equal(reads, 1);
+  p.api.setGet(async () => response(snapshot('账号 C')));
+  p.bind('账号 C');
+  await h.flush();
+  resolve(response({ ...snapshot('账号 B'), lastResult: { at, message: '旧回执' } }));
+  await h.flush();
+  assert.doesNotMatch(p.text(), /旧回执/);
+});
+
+test('多轮报价回落时仍显示本轮最高报价，保留大整数精度', async t => {
+  const p = await mount(t);
+  p.api.setGet(async () => response({ ...snapshot('账号 A'), quoteTotals: ['9007199254740993', '700'],
+    quote: { round: 2, totalGold: '700' } }));
+  p.click('刷新');
+  await h.flush();
+  assert.match(p.text(), /最高：9007199254740993/);
+  assert.match(p.text(), /第 2 轮报价：700/);
 });
