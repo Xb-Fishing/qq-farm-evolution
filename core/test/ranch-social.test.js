@@ -93,12 +93,20 @@ test('pet receipt must confirm the same duck and newly recorded actor even if no
 test('a mosquito plan needs a supported active room, a unique baseline and available capacity', () => {
     const { input, facility, ranch, hazard } = fixture();
     assert.ok(social.plan('placeMosquito', input));
-    facility.facility_id = 6001009;
+    for (const level of [9, 10]) {
+        facility.facility_id = 6001000 + level;
+        assert.ok(social.plan('placeMosquito', input));
+    }
+    facility.facility_id = 6001011;
     assert.equal(social.plan('placeMosquito', input), null);
     Object.assign(facility, { facility_id: 6002007, module_type: 7 });
     assert.equal(social.plan('placeMosquito', input), null);
     ranch.husbandry_type = 2;
     assert.ok(social.plan('placeMosquito', input));
+    for (const level of [11, 10, 9]) {
+        facility.facility_id = 6002000 + level;
+        assert.equal(!!social.plan('placeMosquito', input), level <= 10);
+    }
     ranch.hazards.push({ ...hazard, hazard_id: '13' }, { ...hazard, hazard_id: '14' });
     assert.equal(social.plan('placeMosquito', input), null);
     ranch.hazards[2].hazard_id = '13';

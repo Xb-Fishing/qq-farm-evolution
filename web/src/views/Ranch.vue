@@ -31,7 +31,10 @@ const claimable = computed(() => tasks.value.filter(row => row.canClaim).length)
 const saleBatches = computed(() => inventory.value.filter(row => row.canSell === true).length)
 const cubTotal = computed(() => cubs.value.reduce((n, row) => n + Number(row.count || 0), 0))
 const grass = computed(() => snapshot.value?.grass ?? '—')
-const level = computed(() => snapshot.value?.level || 0)
+const level = computed(() => {
+  const value = snapshot.value?.level || 0
+  return value && snapshot.value?.neededExp === null ? String(value) + '+' : value
+})
 watchEffect(() => {
   const data = snapshot.value
   const day = status.currentStatusReady && status.status?.ranchClaimedGiftDay

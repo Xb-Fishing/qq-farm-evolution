@@ -446,6 +446,134 @@
         "count": 30
       },
       "max_produce_count": 2
+    },
+    {
+      "id": 60017,
+      "name": "小熊猫",
+      "cub_item_id": 60017,
+      "giant_cub_item_id": 65017,
+      "husbandry_type": "窝",
+      "product_item": {
+        "id": 2060017,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1060017,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 60018,
+      "name": "穿山甲",
+      "cub_item_id": 60018,
+      "giant_cub_item_id": 65018,
+      "husbandry_type": "窝",
+      "product_item": {
+        "id": 2060018,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1060018,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 70013,
+      "name": "袋鼠",
+      "cub_item_id": 70013,
+      "giant_cub_item_id": 75013,
+      "husbandry_type": "棚",
+      "product_item": {
+        "id": 2070013,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1070013,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 70014,
+      "name": "猴子",
+      "cub_item_id": 70014,
+      "giant_cub_item_id": 75014,
+      "husbandry_type": "棚",
+      "product_item": {
+        "id": 2070014,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1070014,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 60019,
+      "name": "雉鸡",
+      "cub_item_id": 60019,
+      "giant_cub_item_id": 65019,
+      "husbandry_type": "窝",
+      "product_item": {
+        "id": 2060019,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1060019,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 60020,
+      "name": "安哥拉兔",
+      "cub_item_id": 60020,
+      "giant_cub_item_id": 65020,
+      "husbandry_type": "窝",
+      "product_item": {
+        "id": 2060020,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1060020,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 70015,
+      "name": "长颈鹿",
+      "cub_item_id": 70015,
+      "giant_cub_item_id": 75015,
+      "husbandry_type": "棚",
+      "product_item": {
+        "id": 2070015,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1070015,
+        "count": 30
+      },
+      "max_produce_count": 2
+    },
+    {
+      "id": 70016,
+      "name": "羚羊",
+      "cub_item_id": 70016,
+      "giant_cub_item_id": 75016,
+      "husbandry_type": "棚",
+      "product_item": {
+        "id": 2070016,
+        "count": 1
+      },
+      "byproduct_item": {
+        "id": 1070016,
+        "count": 30
+      },
+      "max_produce_count": 2
     }
   ],
   "facilities": [
@@ -532,10 +660,32 @@
       "module_type": "MODULE_TYPE_RANCH_COOP",
       "level": 8,
       "capacity": 6,
-      "next_facility_id": null,
+      "next_facility_id": 6001009,
       "upgrade_conditions": "RANCH_LEVEL:57",
       "upgrade_cost": "1007:8200000",
       "upgrade_secs": 43200
+    },
+    {
+      "facility_id": 6001009,
+      "name": "窝",
+      "module_type": "MODULE_TYPE_RANCH_COOP",
+      "level": 9,
+      "capacity": 7,
+      "next_facility_id": 6001010,
+      "upgrade_conditions": "RANCH_LEVEL:67",
+      "upgrade_cost": "1007:14400000",
+      "upgrade_secs": 64800
+    },
+    {
+      "facility_id": 6001010,
+      "name": "窝",
+      "module_type": "MODULE_TYPE_RANCH_COOP",
+      "level": 10,
+      "capacity": 8,
+      "next_facility_id": null,
+      "upgrade_conditions": "RANCH_LEVEL:77",
+      "upgrade_cost": "1007:11700000",
+      "upgrade_secs": 86400
     },
     {
       "facility_id": 6002001,
@@ -620,10 +770,32 @@
       "module_type": "MODULE_TYPE_RANCH_SHED",
       "level": 8,
       "capacity": 6,
-      "next_facility_id": null,
+      "next_facility_id": 6002009,
       "upgrade_conditions": "RANCH_LEVEL:63",
       "upgrade_cost": "1007:8200000",
       "upgrade_secs": 43200
+    },
+    {
+      "facility_id": 6002009,
+      "name": "棚",
+      "module_type": "MODULE_TYPE_RANCH_SHED",
+      "level": 9,
+      "capacity": 7,
+      "next_facility_id": 6002010,
+      "upgrade_conditions": "RANCH_LEVEL:73",
+      "upgrade_cost": "1007:14400000",
+      "upgrade_secs": 64800
+    },
+    {
+      "facility_id": 6002010,
+      "name": "棚",
+      "module_type": "MODULE_TYPE_RANCH_SHED",
+      "level": 10,
+      "capacity": 8,
+      "next_facility_id": null,
+      "upgrade_conditions": "RANCH_LEVEL:83",
+      "upgrade_cost": "1007:11700000",
+      "upgrade_secs": 86400
     },
     {
       "facility_id": 7001001,
@@ -708,10 +880,32 @@
       "module_type": "MODULE_TYPE_FEED_MACHINE",
       "level": 8,
       "capacity": 8000,
-      "next_facility_id": null,
+      "next_facility_id": 7001009,
       "upgrade_conditions": "RANCH_LEVEL:60",
       "upgrade_cost": "1007:3299000",
       "upgrade_secs": 18000
+    },
+    {
+      "facility_id": 7001009,
+      "name": "牧草机",
+      "module_type": "MODULE_TYPE_FEED_MACHINE",
+      "level": 9,
+      "capacity": 9000,
+      "next_facility_id": 7001010,
+      "upgrade_conditions": "RANCH_LEVEL:70",
+      "upgrade_cost": "1007:5766000",
+      "upgrade_secs": 27000
+    },
+    {
+      "facility_id": 7001010,
+      "name": "牧草机",
+      "module_type": "MODULE_TYPE_FEED_MACHINE",
+      "level": 10,
+      "capacity": 10000,
+      "next_facility_id": null,
+      "upgrade_conditions": "RANCH_LEVEL:80",
+      "upgrade_cost": "1007:4686000",
+      "upgrade_secs": 36000
     }
   ],
   "items": [
@@ -726,11 +920,6 @@
       "type": 2
     },
     {
-      "id": 1102,
-      "name": "牧场经验",
-      "type": 3
-    },
-    {
       "id": 1007,
       "name": "金券",
       "type": 102
@@ -739,6 +928,11 @@
       "id": 1008,
       "name": "松果",
       "type": 2
+    },
+    {
+      "id": 1102,
+      "name": "牧场经验",
+      "type": 3
     },
     {
       "id": 7001,
@@ -841,6 +1035,46 @@
       "type": 105
     },
     {
+      "id": 60017,
+      "name": "小熊猫",
+      "type": 105
+    },
+    {
+      "id": 60018,
+      "name": "穿山甲",
+      "type": 105
+    },
+    {
+      "id": 60019,
+      "name": "雉鸡",
+      "type": 105
+    },
+    {
+      "id": 60020,
+      "name": "安哥拉兔",
+      "type": 105
+    },
+    {
+      "id": 65017,
+      "name": "巨大小熊猫幼崽",
+      "type": 105
+    },
+    {
+      "id": 65018,
+      "name": "巨大穿山甲幼崽",
+      "type": 105
+    },
+    {
+      "id": 65019,
+      "name": "巨大雉鸡幼崽",
+      "type": 105
+    },
+    {
+      "id": 65020,
+      "name": "巨大安哥拉兔幼崽",
+      "type": 105
+    },
+    {
       "id": 70001,
       "name": "羊",
       "type": 105
@@ -898,6 +1132,46 @@
     {
       "id": 70012,
       "name": "羊驼",
+      "type": 105
+    },
+    {
+      "id": 70013,
+      "name": "袋鼠",
+      "type": 105
+    },
+    {
+      "id": 70014,
+      "name": "猴子",
+      "type": 105
+    },
+    {
+      "id": 70015,
+      "name": "长颈鹿",
+      "type": 105
+    },
+    {
+      "id": 70016,
+      "name": "羚羊",
+      "type": 105
+    },
+    {
+      "id": 75013,
+      "name": "巨大袋鼠幼崽",
+      "type": 105
+    },
+    {
+      "id": 75014,
+      "name": "巨大猴子幼崽",
+      "type": 105
+    },
+    {
+      "id": 75015,
+      "name": "巨大长颈鹿幼崽",
+      "type": 105
+    },
+    {
+      "id": 75016,
+      "name": "巨大羚羊幼崽",
       "type": 105
     },
     {
@@ -981,6 +1255,46 @@
       "type": 107
     },
     {
+      "id": 1060017,
+      "name": "小熊猫崽",
+      "type": 107
+    },
+    {
+      "id": 1060018,
+      "name": "穿山甲崽",
+      "type": 107
+    },
+    {
+      "id": 1060019,
+      "name": "雉鸡蛋",
+      "type": 107
+    },
+    {
+      "id": 1060020,
+      "name": "兔毛",
+      "type": 107
+    },
+    {
+      "id": 1065017,
+      "name": "巨大小熊猫崽",
+      "type": 107
+    },
+    {
+      "id": 1065018,
+      "name": "巨大穿山甲崽",
+      "type": 107
+    },
+    {
+      "id": 1065019,
+      "name": "巨大雉鸡蛋",
+      "type": 107
+    },
+    {
+      "id": 1065020,
+      "name": "巨大兔毛",
+      "type": 107
+    },
+    {
       "id": 1070001,
       "name": "羊毛",
       "type": 107
@@ -1038,6 +1352,46 @@
     {
       "id": 1070012,
       "name": "羊驼崽",
+      "type": 107
+    },
+    {
+      "id": 1070013,
+      "name": "小袋鼠",
+      "type": 107
+    },
+    {
+      "id": 1070014,
+      "name": "小猴崽",
+      "type": 107
+    },
+    {
+      "id": 1070015,
+      "name": "长颈鹿崽",
+      "type": 107
+    },
+    {
+      "id": 1070016,
+      "name": "羚羊崽",
+      "type": 107
+    },
+    {
+      "id": 1075013,
+      "name": "巨大小袋鼠",
+      "type": 107
+    },
+    {
+      "id": 1075014,
+      "name": "巨大小猴崽",
+      "type": 107
+    },
+    {
+      "id": 1075015,
+      "name": "巨大长颈鹿崽",
+      "type": 107
+    },
+    {
+      "id": 1075016,
+      "name": "巨大羚羊崽",
       "type": 107
     },
     {
@@ -1121,6 +1475,46 @@
       "type": 106
     },
     {
+      "id": 2060017,
+      "name": "小熊猫",
+      "type": 106
+    },
+    {
+      "id": 2060018,
+      "name": "穿山甲",
+      "type": 106
+    },
+    {
+      "id": 2060019,
+      "name": "雉鸡",
+      "type": 106
+    },
+    {
+      "id": 2060020,
+      "name": "安哥拉兔",
+      "type": 106
+    },
+    {
+      "id": 2065017,
+      "name": "巨大小熊猫",
+      "type": 106
+    },
+    {
+      "id": 2065018,
+      "name": "巨大穿山甲",
+      "type": 106
+    },
+    {
+      "id": 2065019,
+      "name": "巨大雉鸡",
+      "type": 106
+    },
+    {
+      "id": 2065020,
+      "name": "巨大安哥拉兔",
+      "type": 106
+    },
+    {
       "id": 2070001,
       "name": "羊",
       "type": 106
@@ -1178,6 +1572,46 @@
     {
       "id": 2070012,
       "name": "羊驼",
+      "type": 106
+    },
+    {
+      "id": 2070013,
+      "name": "袋鼠",
+      "type": 106
+    },
+    {
+      "id": 2070014,
+      "name": "猴子",
+      "type": 106
+    },
+    {
+      "id": 2070015,
+      "name": "长颈鹿",
+      "type": 106
+    },
+    {
+      "id": 2070016,
+      "name": "羚羊",
+      "type": 106
+    },
+    {
+      "id": 2075013,
+      "name": "巨大袋鼠",
+      "type": 106
+    },
+    {
+      "id": 2075014,
+      "name": "巨大猴子",
+      "type": 106
+    },
+    {
+      "id": 2075015,
+      "name": "巨大长颈鹿",
+      "type": 106
+    },
+    {
+      "id": 2075016,
+      "name": "巨大羚羊",
       "type": 106
     }
   ],
@@ -1382,6 +1816,62 @@
       "id": 10029,
       "shop_id": 5,
       "item_id": 70012,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10030,
+      "shop_id": 5,
+      "item_id": 60017,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10031,
+      "shop_id": 5,
+      "item_id": 60018,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10032,
+      "shop_id": 5,
+      "item_id": 70013,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10033,
+      "shop_id": 5,
+      "item_id": 70014,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10034,
+      "shop_id": 5,
+      "item_id": 60019,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10035,
+      "shop_id": 5,
+      "item_id": 60020,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10036,
+      "shop_id": 5,
+      "item_id": 70015,
+      "price_id": 1007,
+      "one_buy_count": 99
+    },
+    {
+      "id": 10037,
+      "shop_id": 5,
+      "item_id": 70016,
       "price_id": 1007,
       "one_buy_count": 99
     }

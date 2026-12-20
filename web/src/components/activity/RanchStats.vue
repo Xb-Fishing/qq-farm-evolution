@@ -49,7 +49,7 @@ const progress = computed(() => {
           <progress aria-label="升到下一级的牧场经验" class="block h-1.5 max-w-sm w-full accent-[var(--theme-primary)]" :value="Number(progress.current)" :max="Number(progress.needed)" />
         </dd>
         <dd v-else-if="snapshot?.level && snapshot.neededExp === null && snapshot.exp != null" class="mt-1">
-          已达最高等级 · 累计经验 {{ snapshot.exp }}
+          至少 {{ snapshot.level }} 级 · 累计经验 {{ snapshot.exp }}
         </dd>
         <dd v-else>
           —

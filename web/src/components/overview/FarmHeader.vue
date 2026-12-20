@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import FarmLandscape from './FarmLandscape.vue'
 
-defineProps<{ title: string, level?: number, state: string, active: boolean, ranch?: boolean }>()
+defineProps<{ title: string, level?: number | string, state: string, active: boolean, ranch?: boolean }>()
 </script>
 
 <template>

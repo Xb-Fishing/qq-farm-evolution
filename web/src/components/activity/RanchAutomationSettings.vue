@@ -140,6 +140,55 @@ const marketLimits = [
   { key: 'marketTicketLimit', reserve: 'marketTicketReserve', name: '金券', id: '1007' },
   { key: 'marketPineLimit', reserve: 'marketPineReserve', name: '松果', id: '1008' },
 ]
+const marketFunds = computed(() => marketLimits.flatMap(({ id, key, reserve, name }) => {
+  const wallet = market.value?.wallets?.find((row: any) => row.id === id)
+  if (!wallet || !market.value?.goods?.some((card: any) => card.terms.currency === id))
+    return []
+  const allowance = draft.value[key]
+  const usage = props.automation?.usage?.['exchange:' + id] ?? '0'
+  const retained = draft.value.marketAllGoods ? draft.value[reserve] : 0
+  if (![retained, allowance].every(v => Number.isSafeInteger(v) && v >= 0)
+    || ![wallet.available, usage].every(v => /^\d{1,19}$/.test(String(v))))
+    return []
+  const budget = BigInt(allowance) - BigInt(usage)
+  const balance = BigInt(wallet.available) - BigInt(retained)
+  return [{ id, name, allowance, budget, balance, wallet, retained }]
+}))
+
+// This is a per-listing ceiling, not a reservation. The service selects
+// one live offer, checks its price and re-reads the wallet before paying.
+const marketRows = computed(() => (market.value?.goods || []).map((card: any) => {
+  const t = card.terms
+  const p = draft.value
+  const funds = marketFunds.value.find(row => row.id === t.currency)
+  const row = (label: string, active = false) => ({ card, label, active })
+  if (card.held)
+    return row(card.held === 'confirmed' ? '本轮已兑换' : '结果待核对，本轮不重试')
+  if (t.remaining === '0')
+    return row('本轮售罄')
+  if (!p.marketAllGoods && card.rewardHeld)
+    return row('同奖励本轮已提交')
+  if (t.permitted === false)
+    return row('条件未满足')
+  if (!p.marketAllGoods && !p.marketItemIds?.includes(card.reward.id))
+    return row('未选择')
+  if (!funds || !Number.isSafeInteger(p.marketPerItem) || !Number.isSafeInteger(p.marketDiscount)
+    || !/^[1-9]\d{0,18}$/.test(t.price) || !/^[1-9]\d{0,18}$/.test(t.base))
+    return row('核对余额和设置')
+  const price = BigInt(t.price)
+  if (price * 100n > BigInt(t.base) * BigInt(p.marketDiscount))
+    return row('超过折扣上限')
+  if (!funds.allowance)
+    return row('未开通' + funds.name + '额度')
+  if (funds.budget < price)
+    return row(funds.name + (funds.budget <= 0n ? '额度已用完' : '额度不足'))
+  if (funds.balance < price)
+    return row(funds.retained ? '保留后余额不足' : funds.name + '可用不足')
+  const quantity = Math.min(p.marketPerItem, Number(t.remaining ?? p.marketPerItem),
+    Number(funds.budget / price), Number(funds.balance / price))
+  return quantity > 0 ? row('单项可兑 ' + quantity + ' 份', true) : row('检查份数上限')
+}))
+
 const marketConfigured = computed(() => (draft.value.marketAllGoods || draft.value.marketItemIds?.length)
   && marketLimits.some(item => draft.value[item.key] > 0))
 function previewMarket(checked: boolean) {
@@ -679,12 +728,28 @@ const routineActions = [
           <p v-else-if="!market.goods.length">
             本轮没有可核实的商品。
           </p>
-          <p v-for="card in market.goods" :key="card.id">
-            {{ card.shelf }} · {{ marketRewardName(card.reward) }} × {{ card.reward.count }} · {{ card.price.count }} {{ card.price.name }}
-            {{ card.terms.price !== card.terms.base ? `（原价 ${card.terms.base}）` : '' }}
-            {{ card.terms.remaining !== null ? `剩余 ${card.terms.remaining} 份` : '' }}
-            {{ card.held === 'confirmed' ? ' · 本轮已兑换' : card.held ? ' · 结果待核对，本轮不重试'
-              : !draft.marketAllGoods && card.rewardHeld ? ' · 同奖励本轮已提交' : !card.terms.permitted ? ' · 条件未满足' : '' }}
+          <div v-if="marketFunds.length" class="market-funds">
+            <div v-for="fund in marketFunds" :key="fund.id">
+              <strong>{{ fund.name }}可用 {{ fund.wallet.available }}</strong>
+              <span>{{ fund.allowance ? '今日余量 ' + (fund.budget > 0n ? fund.budget : 0) : '未开通' }}</span>
+              <span v-if="Number(fund.wallet.locked)">锁定 {{ fund.wallet.locked }}</span>
+              <span v-if="Number(fund.wallet.expired)">已过期或临期 {{ fund.wallet.expired }}</span>
+              <span v-if="fund.retained">保留 {{ fund.retained }}</span>
+            </div>
+          </div>
+          <ul v-if="marketRows.length" class="market-shelf" aria-label="本轮商品与单项可兑换数">
+            <li v-for="{ card, label, active } in marketRows" :key="card.id">
+              <div>
+                <strong>{{ marketRewardName(card.reward) }} × {{ card.reward.count }}</strong>
+                <span>{{ card.shelf }} · {{ card.price.count }} {{ card.price.name }}
+                  {{ card.terms.price !== card.terms.base ? '（原价 ' + card.terms.base + '）' : '' }}
+                  {{ card.terms.remaining != null ? ' · 剩余 ' + card.terms.remaining + ' 份' : '' }}</span>
+              </div>
+              <span class="market-result" :class="{ 'is-ready': active }">{{ label }}</span>
+            </li>
+          </ul>
+          <p v-if="marketRows.length" class="market-caption">
+            按当前设置分别估算，不能相加。保存后按实时余额和价格逐单核对。
           </p>
         </div>
         <template v-if="draft.marketEnabled">
@@ -991,6 +1056,51 @@ details[open] > summary .automation-chevron {
 .automation-card-toggle > span {
   text-wrap: balance;
 }
+.market-funds,
+.market-shelf {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 8px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+.market-funds {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 138px), 1fr));
+}
+.market-shelf li,
+.market-funds > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.market-funds > div {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--automation-accent) 7%, transparent);
+}
+.market-shelf li > div { min-width: 0; }
+.market-shelf strong,
+.market-funds strong { display: block; color: var(--text-primary, inherit); }
+.market-result {
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.market-result.is-ready { color: #10603f; background: #e0f7ed; font-weight: 650; }
+.dark .market-result.is-ready { color: #abf4ce; background: #174237; }
+.market-caption { margin: 6px 0 0; }
 .automation-market-heading {
   flex-wrap: wrap;
   row-gap: 4px;

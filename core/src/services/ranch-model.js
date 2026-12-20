@@ -128,7 +128,7 @@ function bagEntries(bag) {
 function balance(bag, id, spendAt) {
     id = positiveId(id);
     if (!bag) return { resourceKey: `item:${id}`, state: 'unavailable', total: null, locked: null, available: null };
-    let total = 0n; let locked = 0n; let expired = 0n;
+    let total = 0n; let locked = 0n; let expired = 0n; let untimed = 0n;
     for (const item of bagEntries(bag)) {
         if (positiveId(item.id) !== id) continue;
         const count = BigInt(decimal(item.count, '物品数量'));
@@ -136,10 +136,14 @@ function balance(bag, id, spendAt) {
         if (item.is_locked === true || item.locked === true) locked += count;
         else if (spendAt !== undefined) {
             const expiresAt = BigInt(signedMetadata(item.expire_time ?? 0, '物品到期时间'));
-            if (expiresAt !== 0n && expiresAt * 1000n <= BigInt(spendAt + 2500)) expired += count;
+            // An undated dung stack can carry the zero date (0001-01-01 UTC)
+            // as Unix seconds. Other negative values are not evidence of validity.
+            if (id === '7002' && expiresAt === -62135596800n) untimed += count;
+            else if (expiresAt !== 0n && expiresAt * 1000n <= BigInt(spendAt + 2500)) expired += count;
         }
     }
-    return { resourceKey: `item:${id}`, state: 'known', total: total.toString(), locked: locked.toString(), available: (total - locked - expired).toString() };
+    return { resourceKey: `item:${id}`, state: 'known', total: total.toString(), locked: locked.toString(), available: (total - locked - expired).toString(),
+        ...(spendAt !== undefined && { expired: expired.toString(), untimed: untimed.toString() }) };
 }
 
 function taskList(reply) {
@@ -182,7 +186,9 @@ function shopCards(raw, nowMs) {
         const price = valid ? itemDto({ id: config.price_id, count: discount ? row.discount_price : row.price }) : null;
         const reward = itemDto({ id: itemId, count: row.item_count });
         const expired = row.is_display_countdown === true && BigInt(signedMetadata(row.end_time, '商品结束时间')) <= now;
-        return { id, reward, price, animal: cubs.get(itemId) || null, maxCount: config?.one_buy_count || 0, remaining,
+        const animal = cubs.get(itemId) || null;
+        return { id, reward, price, animal, maxCount: config?.one_buy_count || 0, remaining,
+            ...(animal && valid ? { produce: itemDto(animal.byproduct_item), product: itemDto(animal.product_item) } : {}),
             available: valid && row.unlocked === true && row.owned !== true && !expired && reward.count !== '0' && remaining !== '0',
             requiredLevel: (row.conds || []).find(cond => cond.type === 3)?.param?.toString() || null };
     }) };
@@ -329,6 +335,10 @@ function normalizeState(raw, nowMs = Date.now()) {
         ...(raw.market && { market: market.snapshot(raw.market, nowMs, level?.level, itemDto) }),
         ...(raw.mallGift !== undefined && { mallGift: mallGiftState(raw, nowMs) }),
         shop: shopCards(raw, nowMs), tasks: taskList(raw.tasks), tasksState: raw.tasks ? 'known' : 'unavailable' };
+    if (state.market?.status === 'open') {
+        state.market.wallets = state.currencies.filter(row => Object.hasOwn(market.CURRENCIES, row.id))
+            .map(({ id, available, locked, expired }) => ({ id, available, locked, expired }));
+    }
     if (state.shine?.unlocked && raw.exhibit) state.shine.collection = shine.collection(state);
     return state;
 }

@@ -295,22 +295,32 @@ function createPetTravel(deps = {}) {
     }
     return state;
   }
-  async function recheckSupply(ctx, state, selectedRef, automatic) {
+  // A short-lived read failure can affect every second inbox request in
+  // one pass. Keep only a fingerprint for a later independent observation.
+  // It cannot authorize a write without a fresh roster, inbox and quote.
+  let previousSupply;
+  async function recheckSupply(ctx, state, selectedRef, original) {
     // 先读好友和守卫，再在同一轮并发取自己的报价和原邀请。保留原读取次数，
     // 不在确认邀请后再串行等待行程和守卫。两个独立读取都结束才能释放交易锁。
     const currentRoster = await access.contacts(ctx);
     if (!currentRoster.friends.length) return null;
-    const guard = model.guardId(await ctx.read('GetDogInfo'));
+    const dog = await ctx.read('GetDogInfo');
+    const guard = model.guardId(dog);
     if (guard === null || !access.allowed(ctx)) return null;
     const [info, offer] = await Promise.allSettled([
       ctx.read('GetTravelInfo'),
-      social.selectPartner(ctx, state, {}, { selectedRef, automatic, currentRoster, eligible: () => true }),
+      social.selectPartner(ctx, state, {}, {
+        selectedRef, automatic: Boolean(original), currentRoster,
+        // A renewed invitation credential is not a different trip. Only
+        // automatic quotes may rebind, and only to this host, trip and size.
+        eligible: offer => !original || (offer.key === original.key && offer.count === original.count),
+      }),
     ]);
     ctx.assertCurrent();
     if (info.status === 'rejected') throw info.reason;
     if (offer.status === 'rejected') throw offer.reason;
     if (!offer.value || access.seconds(ctx) < state.now || !social.live(ctx, offer.value)) return null;
-    return { state: currentState(ctx, info.value.data, guard), partner: offer.value };
+    return { state: guards.inspect(currentState(ctx, info.value.data, guard), dog), partner: offer.value };
   }
   async function operate(ctx, command, request) {
     const { record } = ctx;
@@ -460,7 +470,7 @@ function createPetTravel(deps = {}) {
     if (manualTopUp) {
       if (input.confirm !== true || typeof input.partner !== 'string' || !input.partner)
         throw new Error('请确认本次同游补给的数量与金币费用');
-      const checked = await recheckSupply(ctx, state, input.partner, false);
+      const checked = await recheckSupply(ctx, state, input.partner);
       if (!checked) throw new Error('邀请、食物缺量或费用已变化，请重新核对');
       state = checked.state;
       partner = checked.partner;
@@ -484,6 +494,8 @@ function createPetTravel(deps = {}) {
     const canPack = flexible ? travelers.dogs.some(d => d.state === 'idle' && d.id !== travelers.reservedGuard)
       && panel.foods.some(f => f.unlocked && (f.count > 0 || (joinSupply && f.order)))
       : input?.action === 'start';
+    const priorSupply = previousSupply;
+    if (auto) previousSupply = undefined;
     if (joining || (auto && !quietTrip && !urgent && canPack && record.policy.autoJoin && panel.canStart
       && (!record.joinUntil || record.joinUntil > state.now) && access.allowed(ctx)
       && !record.replenishment && !(record.blocked.start?.until > state.now)
@@ -501,9 +513,23 @@ function createPetTravel(deps = {}) {
         const original = flexible ? joinPlan(partner) : null;
         const needsSupply = original?.action === 'buy';
         if (needsSupply) {
-          const checked = await access.optional(ctx, () => recheckSupply(ctx, state, partner.ref, true));
-          if (!checked) return { ...payload(), changed: true, message: '同游邀请已变化或暂时无法核实，本轮未购买' };
-          checked.partner.ends = Math.min(partner.ends, checked.partner.ends);
+          const key = fingerprint([panel.supplyStamp, partner.key, partner.count, original]);
+          const at = access.seconds(ctx);
+          // After a failed read the next tick has already fetched a new
+          // roster and inbox. Check the current guard, inventory, price
+          // and budget again instead of asking for the same inbox twice.
+          const resume = priorSupply?.key === key && at >= priorSupply.at + 5 && at <= priorSupply.at + 90;
+          const checked = await access.optional(ctx, async () => {
+            if (!resume) return recheckSupply(ctx, state, undefined, partner);
+            const current = await fetchState(ctx, true);
+            return current.guardKnown && access.seconds(ctx) >= at ? { state: current, partner } : null;
+          }, false);
+          if (checked === false) {
+            if (!resume && access.allowed(ctx, partner.gid)) previousSupply = { key, at, ends: partner.ends };
+            return { ...payload(), changed: true, message: '同游补给复查读取失败，30 秒后重读邀请和报价，本轮未购买' };
+          }
+          if (!checked) return { ...payload(), changed: true, message: '同游邀请、有效期或好友资格已变化，本轮未购买' };
+          checked.partner.ends = Math.min(partner.ends, checked.partner.ends, resume ? priorSupply.ends : Infinity);
           partner = checked.partner;
           state = checked.state;
         } else state = await fetchState(ctx, true);

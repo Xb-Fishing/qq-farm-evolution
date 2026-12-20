@@ -497,6 +497,19 @@ function priceMax(good: any) {
   }
   catch { return 0 }
 }
+const cubFilter = ref('全部')
+const cubFilters = ['全部', '可购买', '窝', '棚']
+watch(() => [ranch.accountId, ranch.shopId], () => { cubFilter.value = '全部' })
+const visibleGoods = computed(() => {
+  const shop = ranch.state?.shop
+  const rows: any[] = shop?.goods || []
+  if (shop?.shopId !== '5' || cubFilter.value === '全部')
+    return rows
+  if (cubFilter.value === '可购买')
+    return rows.filter(row => priceMax(row) > 0).sort((a, b) => Number(b.requiredLevel || 0) - Number(a.requiredLevel || 0))
+  return rows.filter(row => row.animal?.husbandry_type === cubFilter.value)
+})
+
 function choices(cub: any) {
   return facilities.value.filter((row: any) => row.ranch && row.ranch.husbandryType === cub.husbandryType && row.ranch.capacity > row.ranch.count)
 }
@@ -930,11 +943,34 @@ defineExpose({ refresh })
         <p v-if="!ranch.state.shop" class="text-sm text-gray-500">
           商店加载失败，请点击刷新重试。
         </p>
+        <div v-else-if="ranch.state.shop.shopId === '5'" class="mb-3 flex flex-wrap items-center gap-2" role="group" aria-label="幼崽筛选">
+          <button
+            v-for="filter in cubFilters" :key="filter" type="button" class="rounded-full px-3 py-1.5 text-sm transition-colors"
+            :aria-pressed="cubFilter === filter"
+            :class="cubFilter === filter ? 'bg-emerald-700 text-white' : 'bg-gray-100 hover:bg-emerald-100 dark:bg-gray-800 dark:hover:bg-emerald-900'"
+            @click="cubFilter = filter"
+          >
+            {{ filter }}
+          </button>
+          <span class="ml-auto text-xs text-gray-500 dark:text-gray-400" aria-live="polite">{{ visibleGoods.length }} 种</span>
+        </div>
+        <p v-if="ranch.state.shop && !visibleGoods.length" class="py-4 text-center text-sm text-gray-500 dark:text-gray-400">
+          {{ cubFilter === '可购买' ? '当前没有可购买的幼崽，请查看解锁条件与余额。' : '当前分类没有商品' }}
+        </p>
         <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          <article v-for="good in ranch.state.shop?.goods || []" :key="good.id" class="min-w-0 border border-gray-200 rounded-lg p-3 dark:border-gray-700">
-            <h3 class="font-medium">
-              {{ good.reward.name }} × {{ good.reward.count }}
-            </h3>
+          <article v-for="good in visibleGoods" :key="good.id" class="min-w-0 border border-gray-200 rounded-xl p-3 dark:border-gray-700">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="font-medium">
+                {{ good.reward.name }} × {{ good.reward.count }}
+              </h3>
+              <span v-if="good.animal" class="ml-auto rounded-md bg-emerald-50 px-2 py-1 text-xs text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                {{ good.animal.husbandry_type }}<template v-if="good.requiredLevel"> · {{ good.requiredLevel }} 级</template>
+              </span>
+            </div>
+            <p v-if="good.animal && good.produce && good.product" class="mt-2 rounded-lg bg-gray-50 px-2 py-1.5 text-sm leading-relaxed dark:bg-gray-800">
+              {{ good.produce.name }} × {{ good.produce.count }} / 轮 · 共 {{ good.animal.max_produce_count }} 轮<br>
+              成熟收获 {{ good.product.name }} × {{ good.product.count }}
+            </p>
             <p class="my-2 text-sm text-gray-500">
               {{ good.price ? `${good.price.name} × ${good.price.count} / 份` : '价格尚未确认' }} · {{ good.remaining === null ? '未设置限购' : `剩余 ${good.remaining} 份` }}
             </p>
@@ -948,7 +984,7 @@ defineExpose({ refresh })
               </BaseButton>
             </div>
             <p v-if="!good.available || priceMax(good) < 1" class="mt-2 text-xs text-gray-500">
-              {{ !good.available ? '尚未解锁、已售罄或当前不可购买' : '余额不足' }}
+              {{ good.remaining === '0' ? '本期限购已满' : !good.available ? '商店暂未开放购买' : '余额不足' }}
             </p>
           </article>
         </div>

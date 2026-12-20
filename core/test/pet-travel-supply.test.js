@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const { setup, friend } = require('./fixtures/travel-party');
 
@@ -408,4 +409,118 @@ test('clearing the friend filter preserves a separate empty automatic purchase l
   assert.deepEqual(f.record().policy.buyFoodIds, []);
   await f.tick();
   assert.deepEqual(f.writes, []);
+});
+
+async function directed(t, smart) {
+  const f = setup(t);
+  f.data.inventory = [];
+  f.data.trip.owned = [{ dog: 90031 }, { dog: 90002, until: f.now + 3600 }, { dog: 90004 }, { dog: 90003 }];
+  f.GetDogInfo.current = 90031;
+  f.data.supplies = [{ food: 8010011, goods: 30001, price: 1000 }, { food: 8010021, goods: 30005, price: 14000 },
+    { food: 8010031, goods: 30009, price: 10000 }].map(row => ({ ...row, unlocked: true, limit: 60, bought: 0 }));
+  Object.assign(f.ListReceivedInvites.invites[0], { minutes: 240, elapsed: 1064 });
+  const entries = await f.api.friends();
+  const contact = entries.friends.find(x => x.name === f.ListSentInvites.friends[0].friend.name);
+  await f.configure({ ...joinOnly, smart, autoClaim: true, autoRewards: true, autoInvite: !smart, buyJoinFood: !smart,
+    joinList: [contact.key], inviteList: [contact.key], autoReceive: true, autoMark: true, rotateGuard: true,
+    dogPriority: [90031, 90002, 90004, 90003], buyFoodIds: [8010021, 8010031, 8010041, 8010051],
+    ...(smart ? { joinWaitMinutes: 30, foodPriority: [8010051, 8010041, 8010031, 8010021, 8010011] } : {}) });
+  f.calls.length = 0;
+  return f;
+}
+
+test('定向同游空行囊兼容同趟凭据刷新和连续读取失败，只补一次并按最新邀请出发', async t => {
+  for (const smart of [false, true]) {
+    for (const mode of ['rotate', 'inbox', 'roster']) {
+      const f = await directed(t, smart);
+      let reads = 0;
+      const row = f.ListReceivedInvites.invites[0];
+      const tokens = new Set();
+      f.onRead = method => {
+        if (method === 'ListReceivedInvites') {
+          row.token = randomUUID();
+          tokens.add(row.token);
+        }
+        if (mode !== 'rotate' && method === (mode === 'roster' ? 'ListSentInvites' : 'ListReceivedInvites')
+          && ++reads > 1) throw Error('read throttled');
+      };
+      f.onWrite = (method, input) => {
+        assert.equal(method, 'BuyGoods');
+        assert.deepEqual(input, { goods: 30009, quantity: 1 });
+        f.data.inventory = [{ id: 8010031, count: 1 }];
+        return { received: f.data.inventory, paid: [{ id: 1001, count: 10000 }] };
+      };
+      const initial = await f.tick();
+      if (mode !== 'rotate') {
+        assert.match(initial.message, /复查读取失败/);
+        assert.equal(f.writes.length, 0);
+        assert.equal(f.record().spent, 0);
+        f.now += 30;
+        reads = 0;
+        await f.tick();
+        assert.equal(reads, 1);
+      }
+      assert.equal(f.record().confirmedGold, 10000);
+      f.now += 5;
+      reads = 0;
+      f.onWrite = null;
+      await f.tick();
+      assert.deepEqual(f.writes.map(x => x.method), ['BuyGoods', 'PlaceItem']);
+      const trip = f.writes[1].input;
+      assert.equal(trip.invite, row.token);
+      assert.equal(trip.host, friend);
+      assert.equal(trip.dog, 90004);
+      assert.deepEqual(trip.food, { id: 8010031, count: 1 });
+      for (const code of tokens) assert.ok(!JSON.stringify(f.record()).includes(code));
+    }
+  }
+});
+
+test('定向补给跨轮仍核实会话、名单、行程、份数、时限、守卫、库存和报价', async t => {
+  for (const change of ['quiet', 'session', 'withdrawn', 'blocked', 'trip', 'count', 'expired', 'offer',
+    'price', 'guard', 'stock', 'owner', 'revise', 'rollback', 'late', 'duplicate']) {
+    const f = await directed(t, false);
+    let n = 0;
+    const rows = f.ListReceivedInvites.invites;
+    if (change === 'expired') rows[0].elapsed = 3560;
+    f.onRead = method => {
+      if (method === 'ListReceivedInvites' && ++n > 1) throw Error('later');
+    };
+    await f.tick();
+    assert.equal(f.writes.length, 0);
+    f.now += change === 'rollback' ? -1 : change === 'late' ? 91 : 30;
+    if (change === 'session') { f.socket = {}; f.api = f.make(); }
+    if (change === 'owner') { f.owner = 'other'; f.api = f.make(); }
+    if (change === 'expired') rows[0].elapsed = 60;
+    if (change === 'quiet') f.quiet = true;
+    if (change === 'withdrawn') rows.length = 0;
+    if (change === 'blocked') f.blocked.add(friend);
+    if (change === 'trip') rows[0].trip = '19';
+    if (change === 'count') rows[0].minutes = 480;
+    if (change === 'offer') f.data.supplies[2].limit++;
+    if (change === 'revise') await f.configure({ dailyGold: 80000 });
+    if (change === 'duplicate') rows.push({ ...rows[0], token: randomUUID() });
+    n = 0;
+    let refreshes = 0;
+    const before = f.onRead;
+    f.onRead = method => {
+      before(method);
+      if (method !== 'GetTravelInfo' || ++refreshes !== 2) return;
+      if (change === 'price') f.data.supplies[2].price++;
+      if (change === 'stock') f.data.inventory = [{ id: 8010031, count: 1 }];
+      if (change === 'guard') f.GetDogInfo = undefined;
+    };
+    await f.tick();
+    assert.equal(f.writes.length, 0, change);
+    if (change === 'owner') assert.equal(fs.existsSync(f.file()), false);
+    else assert.equal(f.record().spent, 0, change);
+  }
+});
+
+test('临时凭据仅可在自动核价时刷新，手动确认必须匹配原邀请', async t => {
+  const f = await directed(t, false);
+  const offer = (await f.api.friends()).incoming[0];
+  f.ListReceivedInvites.invites[0].token = randomUUID();
+  await assert.rejects(f.api.action(request(offer)), /邀请|变化/);
+  assert.equal(f.writes.length, 0);
 });

@@ -87,8 +87,13 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
     check();
     const { result, at } = snapshot.value;
     if (!snapshot.upstreamCached || !result.travel) return result;
-    const clock = result.travel.now + Math.max(0, Math.floor((now() - at) / 1000));
+    const elapsed = Math.max(0, Math.floor((now() - at) / 1000));
+    const clock = result.travel.now + elapsed;
     const trip = { ...result.travel, now: clock };
+    // A cached panel advances the reference time. Age an active sentry's
+    // remaining protection by the same amount, without mutating the snapshot.
+    if (trip.guard?.known && trip.guard.current > 0 && Number.isSafeInteger(trip.guard.seconds))
+      trip.guard = { ...trip.guard, seconds: Math.max(0, trip.guard.seconds - elapsed) };
     const season = trip.progress?.pass;
     if (season?.ends && clock >= season.ends - 30) {
       trip.progress = { ...trip.progress, passReady: 0, pass: { ...season, status: clock >= season.ends ? 'ended' : 'ending' } };

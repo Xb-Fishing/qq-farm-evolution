@@ -385,3 +385,26 @@ test('同时开启领奖和看家时在首选归家后两秒检查，不沿用�
   await loop.tick(() => true);
   assert.equal(attempts.length, 2);
 });
+
+test('守卫时间与缓存的行程使用同一时钟，连续刷新不延长保护或重复扣秒', async () => {
+  const h = travelReader();
+  const first = { now: 1000, guard: { current: 90031, seconds: 13, known: true }, dogs: [] };
+  h.load = () => ({ travel: first });
+  assert.equal((await h.panel()).travel.guard.seconds, 13);
+  for (const s of [1, 9, 9, 12, 13, 14]) {
+    h.now = (1000 + s) * 1000;
+    const { travel } = await h.panel();
+    assert.equal(travel.now, 1000 + s);
+    assert.equal(travel.guard.seconds, Math.max(0, 13 - s));
+    if (s < 13) assert.equal(travel.now + travel.guard.seconds, 1013);
+  }
+  assert.equal(first.guard.seconds, 13);
+  assert.equal(h.calls.length, 1);
+  for (const guard of [{ current: 0, known: true, seconds: 10 }, { known: false, seconds: null }]) {
+    h.socket = {};
+    h.load = () => ({ travel: { now: h.now / 1000, guard } });
+    await h.panel();
+    h.now += 8000;
+    assert.deepEqual((await h.panel()).travel.guard, guard);
+  }
+});

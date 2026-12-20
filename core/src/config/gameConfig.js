@@ -197,6 +197,19 @@ function loadConfigs() {
         console.warn('[配置] 加载 ItemInfo.json 失败:', err.message);
     }
 
+    // 牧场新增的幼崽与产物仅补全名称和分类，交易仍核实实时货架和背包条件。
+    try {
+        const ranchPath = path.join(basePath, 'RanchManual.json');
+        if (fs.existsSync(ranchPath)) {
+            for (const item of JSON.parse(fs.readFileSync(ranchPath, 'utf8')).items) {
+                if ([105, 106, 107].includes(item.type) && !itemInfoMap.has(item.id))
+                    itemInfoMap.set(item.id, { ...item, catalogOnly: true });
+            }
+        }
+    } catch (err) {
+        console.warn('[配置] 加载牧场物品名称失败:', err.message);
+    }
+
     // 活动只读证据补名称。名称明确带“种子”时，它本身就是背包种子证据，
     // 不能因为静态 ItemInfo 尚未更新而把它降级成普通未知道具。
     try {

@@ -2476,7 +2476,7 @@ test('giant cub stock is opt-in, respects locks, uses the ordinary species and d
 
 test('every configured giant cub goes to its own room and consumes only its giant stack', async () => {
   const species = require('../src/gameConfig/RanchManual.json').animals.filter(row => row.giant_cub_item_id);
-  assert.equal(species.length, 27);
+  assert.equal(species.length, 35);
   for (const row of species) {
     const f = fixture();
     const coop = row.husbandry_type === '窝';

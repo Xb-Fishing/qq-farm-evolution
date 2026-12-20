@@ -121,7 +121,8 @@ test('the ranch tab distinguishes balances, progress and daily receipts, includi
   show(snap, { day: '2026-12-11', revision: 0, amounts: { 1008: '0' } });
   assert.match(h.textOf(root).replace(/\s+/g, ''), /2026-12-11.*松果0/);
   show({ ...snap, level: 65, exp: '5222000', neededExp: null });
-  assert.match(h.textOf(root), /已达最高等级.*5222000/);
+  assert.match(h.textOf(root), /至少\s*65\s*级.*5222000/);
+  assert.doesNotMatch(h.textOf(root), /已达最高等级/);
   show(null);
   assert.doesNotMatch(h.textOf(root), /5222000|9007199254740993|2026-12-10/);
   assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
@@ -739,6 +740,31 @@ test('automation opens the correct shop itself, joins inventory stacks and keeps
   assert.deepEqual(f.posts.map(p => p.url), ['/api/ranch/automation']);
   const { cubId, ranchId, shopId, goodsId, currencyId, buyEnabled } = f.posts[0].body;
   assert.deepEqual({ cubId, ranchId, shopId, goodsId, currencyId, buyEnabled }, { cubId: '60002', ranchId: '11', shopId: '6', goodsId: '81', currencyId: '1005', buyEnabled: false });
+});
+
+test('集市按币种显示可用余额、独立额度与限购，查看和调整草稿不兑换', async () => {
+  const f = fixture({ marketItemIds: ['80011', '80012'], marketPerItem: 5, marketDiscount: 100,
+    marketDungLimit: 1000, marketPineLimit: 400 });
+  await h.flush();
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const toggle = h.findAll(form, n => n.tag === 'label' && h.textOf(n).trim() === '集市自动兑换')[0];
+  h.findAll(toggle, n => n.tag === 'input')[0].props['onUpdate:modelValue'](true);
+  const market = { status: 'open',
+    wallets: [{ id: '7002', available: '76', expired: '0', locked: '0' }, { id: '1008', available: '9999' }],
+    goods: [['7002', '80011', '3', '2'], ['7002', '80012', '12', '1'], ['1008', '80011', '750', '4']]
+      .map(([currency, id, price, remaining], index) => ({ id: String(index), shelf: '特惠',
+        price: { name: currency === '7002' ? '便便' : '松果', count: price },
+        reward: { id, count: '1', name: '有机化肥' }, terms: { remaining, base: price, price, currency, permitted: true } })) };
+  f.read(async () => ({ data: { ok: true, data: { ...state(), market } } }));
+  await f.store.loadOptions('7', true);
+  for (const expected of ['便便可用 76', '单项可兑 2 份', '单项可兑 1 份', '松果额度不足'])
+    assert.ok(h.textOf(form).includes(expected), expected);
+  const limit = h.findAll(form, n => n.tag === 'input' && n.props.name === 'marketDungLimit')[0];
+  limit.props['onUpdate:modelValue'](0);
+  await h.flush();
+  assert.match(h.textOf(form), /未开通便便额度/);
+  assert.doesNotMatch(h.textOf(form), /单项可兑 [12] 份/);
+  assert.equal(f.posts.length, 0);
 });
 
 test('failed market refresh drops old prices but preserves selections, other shops and spending limits', async () => {
@@ -2132,4 +2158,36 @@ test('推荐设置保留品种和正数限额，确认后只保存互斥的培�
     assert.equal(body.shineTicketLimit, 3751);
     assert.equal(body.shinePineLimit, 2000);
   }
+});
+
+test('幼崽按窝棚筛选，可购买排除未解锁和余额不足，切饲料不沿用筛选', async () => {
+  const f = fixture();
+  await h.flush();
+  const card = (name, room, level, count, available = true) => ({
+    id: String(level), reward: { name, count: '1' }, animal: { husbandry_type: room, max_produce_count: 2 },
+    requiredLevel: String(level), produce: { name: '幼崽产物', count: '30' }, product: { name, count: '1' },
+    price: { id: '1007', name: '金券', count: String(count) }, available, maxCount: 10, remaining: null,
+  });
+  const goods = [card('小熊猫', '窝', 69, 10), card('穿山甲', '窝', 72, 200), card('袋鼠', '棚', 75, 30), card('羚羊', '棚', 87, 20, false)];
+  f.store.view = 'shop';
+  f.store.state = { ...state(), currencies: [{ id: '1007', available: '40' }], shop: { shopId: '5', goods } };
+  await h.flush();
+  const names = () => h.findAll(f.root, x => x.tag === 'article').map(x => h.textOf(x)).filter(x => x.includes('幼崽产物'));
+  const choose = async label => {
+    h.click(h.buttonsOf(f.root).find(node => h.textOf(node).trim() === label));
+    await h.flush();
+  };
+  assert.equal(names().length, 4);
+  await choose('棚');
+  assert.equal(names().length, 2);
+  assert.match(names()[1], /羚羊.*棚.*87\s*级.*30.*2\s*轮.*成熟收获.*羚羊/s);
+  await choose('可购买');
+  assert.deepEqual(names().map(row => row.match(/小熊猫|穿山甲|袋鼠|羚羊/)[0]), ['袋鼠', '小熊猫']);
+  await choose('窝');
+  assert.equal(names().length, 2);
+  f.store.shopId = '6';
+  f.store.state = { ...state(), shop: { shopId: '6', goods: [{ ...goods[0], animal: null, reward: { name: '牧草包', count: '1' } }] } };
+  await h.flush();
+  assert.match(h.textOf(f.root), /牧草包/);
+  assert.equal(f.posts.length, 0);
 });
