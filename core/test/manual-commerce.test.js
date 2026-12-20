@@ -629,7 +629,7 @@ test('mall balance survives ordinary bag reads and is isolated from spending and
   assert.equal(await reader.refreshDiamond(), '45');
   assert.deepEqual(state.sends.map(x => x.method), ['GetRechargeInfo', 'Bag']);
   assert.equal(display(), 45);
-  assert.equal(reader.diamondSource(), 'mall');
+  assert.equal(reader.diamondDisplay().source, 'mall');
   assert.equal(state.wallet.diamond, 0);
   state.epoch++;
   assert.equal(display(), null);
@@ -638,12 +638,50 @@ test('mall balance survives ordinary bag reads and is isolated from spending and
   assert.equal(display(), 0);
   state.wallet.gid++;
   assert.equal(display(), null);
-  for (const rows of [[], [{}], [{ balance: -1 }], [{ balance: '9007199254740993' }], [{ balance: 4 }, { balance: 3 }]]) {
+  for (const rows of [[], [{ balance: -1 }], [{ balance: '9007199254740993' }], [{ balance: 4 }, { balance: 3 }]]) {
     state.epoch++;
     state.diamonds = rows;
     assert.equal(await reader.refreshDiamond(), '');
     assert.equal(display(), null);
   }
+  assert.equal(f.writes().length, 0);
+});
+
+test('an empty proto3 wallet encodes zero but a missing wallet is unavailable', async () => {
+  const f = fixture();
+  const { reader, state } = f;
+  const display = walletDisplay(f);
+  state.wallet.diamond = 0;
+  state.diamonds = [];
+  const notice = bytes => reader.recordDiamond({ type: 'gamepb.paypb.RechargeInfoNotify', body: Buffer.from(bytes) });
+  const emptyWallet = [10, 0, 18, 6, 77, 97, 108, 108, 85, 73];
+  notice(emptyWallet.slice(2));
+  assert.equal(await reader.refreshDiamond(), '');
+  assert.equal(display(), null);
+  state.epoch++;
+  state.diamonds = [{}];
+  assert.equal(await reader.refreshDiamond(), '0');
+  assert.equal(display(), 0);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '0', source: 'mall', matched: false, implicit: true });
+  notice(emptyWallet);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '0', source: 'notice', matched: true, implicit: true });
+  state.epoch++;
+  let release;
+  state.readGate = new Promise(resolve => { release = resolve; });
+  const pending = reader.refreshDiamond();
+  notice(emptyWallet);
+  assert.equal(reader.diamondDisplay().matched, false);
+  release();
+  await pending;
+  assert.equal(reader.diamondDisplay().matched, true);
+  state.epoch++;
+  state.diamonds = [{ balance: 44 }];
+  assert.equal(await reader.refreshDiamond(), '44');
+  notice([10, 2, 8, 44]);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '44', source: 'notice', matched: true, implicit: false });
+  notice([10, 2, 8, 21]);
+  assert.deepEqual(reader.diamondDisplay(), { amount: '21', source: 'notice', matched: false, implicit: false });
+  assert.equal(state.wallet.diamond, 0);
   assert.equal(f.writes().length, 0);
 });
 
@@ -668,7 +706,7 @@ test('a late mall reply cannot overwrite a newer absolute notice, inventory even
     assert.equal(display(), before);
   }
   notice(31);
-  assert.equal(reader.diamondSource(), 'notice');
+  assert.equal(reader.diamondDisplay().source, 'notice');
   assert.equal(display(), 31);
   reader.recordDiamond({ type: 'gamepb.paypb.RechargeInfoNotify', body: Buffer.from([10, 4]) });
   assert.equal(display(), 31);

@@ -25,6 +25,7 @@ const PASSIVE_NOTIFICATIONS = new Set([
     'gamepb.achievepb.AchieveRedDotNotify',
     'gamepb.illustratedpb.IllustratedRewardRedDotNotifyV2',
     'gamepb.itempb.ItemUseDailyNotify',
+    'gamepb.paypb.RechargeInfoNotify',
     'gamepb.avatarframepb.AvatarFrameRedDotNotify',
 ]);
 

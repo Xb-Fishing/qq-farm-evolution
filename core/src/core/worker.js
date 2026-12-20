@@ -1640,7 +1640,7 @@ function onReconnectFailed(info) {
 }
 
 function onWalletNotify(event) {
-    if (event?.type?.endsWith('.RechargeInfoNotify')) {
+    if (event?.type === 'gamepb.paypb.RechargeInfoNotify') {
         require('../services/bag-reader').recordDiamond(event);
         return;
     }
@@ -2465,10 +2465,12 @@ function syncStatus() {
     if (connected && stats.status) {
         const bag = require('../services/bag-reader');
         const beans = bag.observedGoldBean();
-        const diamonds = bag.observedDiamond();
+        const { amount: diamonds, source, matched, implicit } = bag.diamondDisplay();
         if (diamonds && Number.isSafeInteger(Number(diamonds))) stats.status.diamond = Number(diamonds);
         else if (!stats.status.diamond) stats.status.diamond = null;
-        stats.status.diamondSource = bag.diamondSource() || (stats.status.diamond != null ? 'session' : 'unavailable');
+        stats.status.diamondSource = source || (stats.status.diamond != null ? 'session' : 'unavailable');
+        stats.status.diamondMatched = matched;
+        stats.status.diamondImplicit = implicit;
         if (beans && Number.isSafeInteger(Number(beans))) stats.status.goldBean = Number(beans);
     }
 
