@@ -447,3 +447,105 @@ test('生产读写入口按指定好友和道具查本周剩余，零值不发�
   assert.match((await api().tick(() => true)).message, /已使用/);
   assert.deepEqual(events.slice(2), ['Bag', 'CheckIntimacyWeeklyLimit', 'Use']);
 });
+
+function bagBatches(items) {
+  const { BagReply } = proto.types;
+  return BagReply.decode(BagReply.encode({ item_bag: { items } }).finish()).item_bag.items;
+}
+
+test('好友道具的零日期保留可用库存，静默时四种道具只读背包，不读取好友或周额度', async t => {
+  const f = setup(t);
+  const amounts = [33, 9, 10, 7];
+  f.quiet = true;
+  f.items = bagBatches([6001, 6002, 6011, 6012].map((id, i) =>
+    ({ id, count: amounts[i], uid: 70 + i, expire_time: '-62135596800' })));
+  const snapshot = await f.api.panel();
+  assert.deepEqual(snapshot.items.map(x => x.count), amounts);
+  assert.deepEqual(snapshot.items.map(x => x.stock), amounts);
+  assert.deepEqual(snapshot.items.map(x => x.undated), amounts);
+  assert(snapshot.items.every(x => x.expired === 0 && x.locked === 0 && !x.incomplete));
+  assert.deepEqual(f.calls, ['Bag']);
+  assert.equal(snapshot.weekly, null);
+  assert.equal(f.writes.length, 0);
+});
+
+test('无期限、限时、锁定和过期批次分别合计，优先放置临期烟花，保留数只扣可用量', async t => {
+  const f = setup(t);
+  const now = f.now / 1000;
+  const rows = [
+    { id: 6002, uid: 31, count: 2, expire_time: '-62135596800' },
+    { id: 6002, uid: 32, count: 1, expire_time: now + 90 },
+    { id: 6002, uid: 33, count: 2, expire_time: now },
+    { id: 6002, uid: 34, count: 9, is_locked: true, expire_time: '-62135596800' },
+    { id: 6002, uid: 35, count: 3 },
+  ];
+  f.items = bagBatches(rows);
+  const row = (await f.api.panel()).items.find(x => x.id === 6002);
+  assert.deepEqual([row.count, row.stock, row.expired, row.locked, row.undated], [6, 17, 2, 9, 2]);
+  assert(!row.incomplete);
+  const { revision, peer } = await f.request(6002);
+  await f.api.configure({ revision, confirm: true, policy: { enabled: true, itemId: 6002, peer, reserve: 5, limit: 1 } });
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes.map(r => String(r.item.uid)), ['32']);
+  f.items = bagBatches(rows.filter(r => r.uid !== 32));
+  await assert.rejects(f.api.manual(await f.request(6002)), /保留数量/);
+  assert.equal(f.writes.length, 1);
+});
+
+test('只有精确的背包零日期表示无期限，其他负值、非整数、异常标记与重复批次都不能使用', async t => {
+  const f = setup(t);
+  f.items = [-1, '-62135596799', '-62135596801', '-62135596800000', 3.1, ['-62135596800'],
+    { toString: () => '-62135596800' }].map((value, i) => ({ id: 6012, uid: 200 + i, count: 2, expire_time: value }));
+  f.items.push({ id: 6012, uid: 220, count: 5, expire_time: '-62135596800' },
+    { id: 6012, uid: 220, count: 5 }, { id: 6012, uid: 221, count: 7, locked: 1 });
+  const row = (await f.api.panel()).items.find(x => x.id === 6012);
+  assert.equal(row.count, 0);
+  assert.equal(row.incomplete, true);
+  assert.equal(row.stock, null);
+  await assert.rejects(f.api.manual(await f.request(6012)), /库存/);
+  assert.equal(f.writes.length, 0);
+});
+
+test('四种零日期道具保留每周限额，跨周只用一次，真实协议请求与回包都保留批次', async t => {
+  for (const id of [6001, 6002, 6011, 6012]) {
+    const f = setup(t);
+    f.items = bagBatches([{ id, uid: '9007199254740993', count: 3, expire_time: '-62135596800' }]);
+    await f.enable(id, 0, 2);
+    f.onWeekly = period => ({ ...period, remaining: 0 });
+    await f.api.tick(() => true);
+    assert.equal(f.writes.length, 0);
+    const before = await f.open().panel();
+    assert.equal(before.weekly.state, 'reached');
+    assert.equal(before.items.find(row => row.id === id).count, 3);
+    f.now = before.weekly.resetsAt;
+    f.onWeekly = period => ({ ...period, remaining: 3 });
+    const api = f.open();
+    await api.tick(() => true);
+    await api.tick(() => true);
+    assert.equal(f.writes.length, 1);
+    assert.equal(String(f.writes[0].item.uid), '9007199254740993');
+    const after = await api.panel();
+    assert.equal(after.pending, false);
+    assert.equal(after.spent, 1);
+  }
+});
+
+test('零日期回执缺失时重启只认同一批次和到期标记，数量超安全整数仍然精确', async t => {
+  const f = setup(t);
+  const row = { id: 6011, uid: 71, count: '9007199254740994', expire_time: '-62135596800' };
+  f.items = bagBatches([row]);
+  const before = (await f.api.panel()).items.find(x => x.id === 6011);
+  assert.equal(before.count, row.count);
+  assert.equal(before.stock, row.count);
+  f.receipt = () => ({});
+  await f.api.manual(await f.request(6011));
+  const api = f.open();
+  const after = { ...row, count: '9007199254740993' };
+  for (const fields of [{ uid: 72 }, { expire_time: 0 }, { is_locked: true }]) {
+    f.items = bagBatches([{ ...after, ...fields }]);
+    assert.equal((await api.panel()).pending, true);
+  }
+  f.items = bagBatches([after]);
+  assert.equal((await api.panel()).pending, false);
+  assert.equal(f.writes.length, 1);
+});

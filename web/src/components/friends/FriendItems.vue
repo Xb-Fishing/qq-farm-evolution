@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, useId } from 'vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import { useGamePanel } from '@/composables/useGamePanel'
 
@@ -10,11 +10,23 @@ interface Policy {
   reserve: number
   limit: number
 }
+type Amount = number | string
+interface FriendItem {
+  id: number
+  name: string
+  count: Amount
+  stock?: Amount | null
+  locked?: Amount
+  expired?: Amount
+  incomplete?: boolean
+  intervalHours: number
+  placement: boolean
+}
 interface Panel {
   policy: Policy
   revision: string
   friends: { key: string, name: string }[]
-  items: { id: number, name: string, count: number | string, intervalHours: number, placement: boolean }[]
+  items: FriendItem[]
   spent: number
   pending: boolean
   quiet: boolean
@@ -24,6 +36,7 @@ interface Panel {
 const props = defineProps<{ accountId: string }>()
 const { data, busy, message, error, request } = useGamePanel<Panel>(props.accountId, '/api/friend-items')
 const form = ref<Policy>()
+const choiceName = useId()
 const search = ref('')
 const expanded = ref(false)
 const filtered = computed(() => data.value?.friends.filter(f => f.key === form.value?.peer || f.name.toLowerCase().includes(search.value.trim().toLowerCase())))
@@ -47,6 +60,33 @@ const validPolicy = computed(() => {
   return Boolean(p && item.value && Number.isInteger(p.limit) && p.limit >= 1 && p.limit <= 20
     && Number.isInteger(p.reserve) && p.reserve >= 0 && p.reserve <= 999999)
 })
+function quantity(value?: Amount) {
+  if (typeof value === 'number')
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null
+  return typeof value === 'string' && /^(?:0|[1-9]\d*)$/.test(value) ? BigInt(value) : null
+}
+
+const available = computed(() => quantity(item.value?.count))
+const reserved = computed(() => {
+  const saved = data.value?.policy.reserve
+  if (available.value === null || !saved || !Number.isSafeInteger(saved) || saved < 0 || saved !== form.value?.reserve)
+    return ''
+  const left = available.value - BigInt(saved)
+  return left > 0n ? `保留 ${saved} 个后还可用 ${left} 个` : '已达保留数量，暂停使用'
+})
+const excluded = computed(() => {
+  const row = item.value
+  if (!row)
+    return ''
+  const notes: string[] = []
+  if (quantity(row.locked))
+    notes.push(`锁定 ${row.locked} 个`)
+  if (quantity(row.expired))
+    notes.push(`已过期 ${row.expired} 个`)
+  if (row.incomplete)
+    notes.push('部分批次信息不完整')
+  return notes.length ? `${notes.join('，')}。这些道具不计入可用量。` : ''
+})
 const canUse = computed(() => {
   const panel = data.value
   const selected = item.value
@@ -54,9 +94,7 @@ const canUse = computed(() => {
     || panel.policy.reserve < 0 || form.value?.reserve !== panel.policy.reserve) {
     return false
   }
-  const count = selected.count
-  return (typeof count === 'string' ? /^[1-9]\d*$/.test(count) : Number.isSafeInteger(count))
-    && BigInt(count) > BigInt(panel.policy.reserve)
+  return available.value !== null && available.value > BigInt(panel.policy.reserve)
 })
 
 async function refresh(feedback = '', keepDraft = false) {
@@ -149,6 +187,28 @@ async function submit(manual: boolean) {
             上次互动的库存变动尚未确认，已暂停使用。
           </p>
         </div>
+        <fieldset class="friend-inventory">
+          <legend class="mb-2 font-semibold">
+            互动道具
+          </legend>
+          <div class="item-options">
+            <label v-for="choice in data.items" :key="choice.id" class="item-choice" :class="{ selected: form.itemId === choice.id }">
+              <span class="item-name">
+                <strong>{{ choice.name }}</strong>
+                <input v-model="form.itemId" type="radio" :name="choiceName" :value="choice.id">
+              </span>
+              <span class="item-totals">
+                <span>可用 <b>{{ choice.count }}</b></span>
+                <span class="auto-muted">背包 {{ choice.stock ?? '—' }}</span>
+              </span>
+            </label>
+          </div>
+          <div v-if="item && (item.id === 6001 || excluded || reserved)" class="auto-caption" role="status">
+            <span v-if="item.id === 6001">玉兔望月在背包中也叫“烟花桶”。</span>
+            <span v-if="excluded">{{ excluded }}</span>
+            <span v-if="reserved">{{ reserved }}</span>
+          </div>
+        </fieldset>
         <div class="auto-fields">
           <label>搜索好友
             <input v-model="search" type="search" placeholder="昵称或备注">
@@ -158,11 +218,6 @@ async function submit(manual: boolean) {
               <option value="">请选择好友</option>
               <option v-if="form.peer && !friend" :value="form.peer" disabled>原好友暂不可用</option>
               <option v-for="f in filtered" :key="f.key" :value="f.key">{{ f.name }}</option>
-            </select>
-          </label>
-          <label>互动道具
-            <select v-model="form.itemId">
-              <option v-for="i in data.items" :key="i.id" :value="i.id">{{ i.name }} · 可用 {{ i.count }}</option>
             </select>
           </label>
         </div>
@@ -226,6 +281,83 @@ async function submit(manual: boolean) {
 </template>
 
 <style scoped>
+.friend-inventory {
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.item-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.item-choice {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.25rem;
+  padding: 0.625rem;
+  border: 1px solid var(--surface-border-strong);
+  border-radius: 0.75rem;
+  font-size: 0.8125rem;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.item-choice.selected {
+  background: var(--auto-tint);
+  border-color: var(--auto-accent);
+  box-shadow: inset 0 0 0 1px var(--auto-accent);
+}
+
+.item-choice:has(input:focus-visible) {
+  outline: 2px solid var(--auto-accent);
+  outline-offset: 2px;
+}
+
+.item-name,
+.item-totals {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+}
+
+.item-name input {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+}
+
+.item-totals {
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.item-totals b {
+  font-size: 1rem;
+}
+
+@container (min-width: 40rem) {
+  .item-options {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .item-choice {
+    padding: 0.75rem;
+  }
+}
+
+@container (max-width: 18rem) {
+  .item-choice {
+    padding-inline: 0.4375rem;
+  }
+  .item-name input {
+    width: 0.875rem;
+    height: 0.875rem;
+  }
+}
+
 .interact-options .auto-fields {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }

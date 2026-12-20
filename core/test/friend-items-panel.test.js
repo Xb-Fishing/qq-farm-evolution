@@ -25,8 +25,9 @@ function mount(t) {
   const button = label => buttonsOf(root).find(node => textOf(node).includes(label));
   const press = async label => { click(button(label)); await flush(); };
   const update = async (label, value) => {
-    const field = findAll(root, n => n.tag === 'label' && textOf(n).includes(label))[0];
-    const control = findAll(field, n => ['select', 'input'].includes(n.tag))[0];
+    const control = label === '互动道具'
+      ? findAll(root, n => n.tag === 'input' && n.props.type === 'radio' && n.props.value === value)[0]
+      : findAll(findAll(root, n => n.tag === 'label' && textOf(n).includes(label))[0], n => ['select', 'input'].includes(n.tag))[0];
     control.props['onUpdate:modelValue'](value);
     await flush();
   };
@@ -131,5 +132,46 @@ test('好友周额度随保存目标显示，满额确认提醒扣道具，切�
   await f.press('刷新库存');
   assert.match(textOf(f.root), /未读到本周额度，本次不自动消耗/);
   assert.doesNotMatch(textOf(f.root), /15 点|已达上限/);
+  assert.equal(f.api.calls.post.length, 0);
+});
+
+test('互动道具逐项显示背包与可用库存，满额或静默都不清空数量，浏览不会提交', async t => {
+  const f = mount(t);
+  f.content.quiet = true;
+  f.content.friends = [];
+  Object.assign(f.content.items[0], { stock: 10, count: 7, locked: 1, expired: 2 });
+  Object.assign(f.content.items[1], { stock: '9007199254740994' });
+  f.content.items.push({ id: 6002, name: '烟花·花好月圆', placement: true, count: 0, stock: 0, intervalHours: 1 },
+    { id: 6012, name: '发疯大葱', count: 0, stock: null, incomplete: true, intervalHours: 4 });
+  await f.press('展开');
+  const radios = findAll(f.root, n => n.tag === 'input' && n.props.type === 'radio');
+  assert.equal(radios.length, 4);
+  assert.equal(new Set(radios.map(n => n.props.name)).size, 1);
+  const visible = () => textOf(f.root).replace(/\s/g, '');
+  assert.match(visible(), /小兔子可用7背包10/);
+  assert.match(visible(), /烟花·玉兔望月可用9007199254740994背包9007199254740994/);
+  assert.match(visible(), /锁定1个.*已过期2个/);
+  assert.match(visible(), /发疯大葱可用0背包—/);
+  assert.equal(f.button('手动使用').props.disabled, true);
+  await f.update('互动道具', 6012);
+  assert.doesNotMatch(visible(), /锁定1个|已过期2个/);
+  assert.match(visible(), /批次信息不完整/);
+  assert.equal(f.api.calls.post.length, 0);
+  assert.equal(f.api.calls.get.length, 1);
+});
+
+test('可用库存与保留数量分别展示，零库存和超大数量均不把手动按钮错误解锁', async t => {
+  const f = mount(t);
+  f.content.policy = { ...f.content.policy, peer: 'chosen', reserve: 4 };
+  Object.assign(f.content.items[0], { stock: 14, locked: 10, expired: 0 });
+  await f.press('展开');
+  assert.match(textOf(f.root).replace(/\s/g, ''), /已达保留数量/);
+  assert.equal(f.button('手动使用').props.disabled, true);
+  await f.update('互动道具', 6001);
+  assert.match(textOf(f.root).replace(/\s/g, ''), /保留4个后还可用9007199254740990个/);
+  assert.equal(f.button('手动放置').props.disabled, false);
+  await f.update('保留数量', 0);
+  assert.equal(f.button('手动放置').props.disabled, true);
+  assert.match(textOf(f.root), /先保存保留数量/);
   assert.equal(f.api.calls.post.length, 0);
 });

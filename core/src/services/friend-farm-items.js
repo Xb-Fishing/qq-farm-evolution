@@ -1,6 +1,7 @@
 'use strict';
 
 const { createFeatureJournal, fingerprint, isInt } = require('./feature-journal');
+const Long = require('long');
 const { decimalOf } = require('./item-amounts');
 const { day, nameOf, permission } = require('./pet-travel-access');
 const { getBag, getBagItems } = require('./bag-reader');
@@ -11,9 +12,19 @@ const defaults = { enabled: false, peer: '', itemId: 6011, limit: 1, reserve: 0 
 const valid = p => p && typeof p.enabled === 'boolean' && supported(p.itemId)
   && typeof p.peer === 'string' && ((!p.enabled && !p.peer) || /^[a-f0-9]{64}$/.test(p.peer))
   && isInt(p.limit, 1, 20) && isInt(p.reserve, 0, 999999);
+// The item service also sends 0001-01-01 UTC (Unix seconds) for an
+// undated stack. Keep its exact marker in the receipt, separate from 0.
+const undated = '-62135596800';
+function expiry(value) {
+  if (value instanceof Long) value = value.toString();
+  if (value === undated || value === -62135596800 || value === -62135596800n) return undated;
+  return decimalOf(value);
+}
+const timed = batch => batch.expire !== '0' && batch.expire !== undated;
+const amount = n => n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : String(n);
 const validHold = held => held === null || (supported(held?.id)
   && (held.uid === undefined ? isInt(held.before, 1)
-    : held.uid && decimalOf(held.uid) === held.uid && held.expire && decimalOf(held.expire) === held.expire
+    : held.uid && decimalOf(held.uid) === held.uid && held.expire && expiry(held.expire) === held.expire
       && held.before && decimalOf(held.before) === held.before && held.before !== '0'));
 const schema = {
   bindConnection: true,
@@ -26,21 +37,33 @@ const schema = {
 
 function usableBatch(batch, now) {
   return batch && !batch.locked
-    && (batch.expire === '0' || BigInt(batch.expire) > BigInt(Math.floor(now / 1000)));
+    && (!timed(batch) || BigInt(batch.expire) > BigInt(Math.floor(now / 1000)));
 }
 
-function available(batches, now, useEarliestExpiry = false) {
+function available(stock, now, useEarliestExpiry = false) {
   let count = 0n;
+  let locked = 0n;
+  let expired = 0n;
+  let noDate = 0n;
   let selected;
-  for (const batch of batches.values()) {
-    if (!usableBatch(batch, now)) continue;
-    count += BigInt(batch.count);
-    if (batch.count === '0') continue;
+  for (const batch of stock.batches.values()) {
+    if (!batch || batch.count === '0') continue;
+    const quantity = BigInt(batch.count);
+    if (batch.locked) {
+      locked += quantity;
+      continue;
+    }
+    if (!usableBatch(batch, now)) {
+      expired += quantity;
+      continue;
+    }
+    if (batch.expire === undated) noDate += quantity;
+    count += quantity;
     // 烟花的下一次自动放置可能晚于临期批次的有效期。永久批次留到最后。
-    if (!selected || (useEarliestExpiry && batch.expire !== '0'
-      && (selected.expire === '0' || BigInt(batch.expire) < BigInt(selected.expire)))) selected = batch;
+    if (!selected || (useEarliestExpiry && timed(batch)
+      && (!timed(selected) || BigInt(batch.expire) < BigInt(selected.expire)))) selected = batch;
   }
-  return { count, selected };
+  return { count, selected, locked, expired, noDate };
 }
 
 const weekSeconds = 7 * 86400;
@@ -113,24 +136,34 @@ function createFriendItems(deps = {}) {
   const inventory = async ctx => {
     const bag = await ctx.read('Bag');
     if (!Array.isArray(bag?.item_bag?.items) && !Array.isArray(bag?.items)) throw new Error('背包读取不完整');
-    const stock = new Map(Object.keys(names).map(id => [id, new Map()]));
+    const stock = new Map(Object.keys(names).map(id => [id, {
+      batches: new Map(), total: 0n, incomplete: false, unknownTotal: false,
+    }]));
     for (const item of getBagItems(bag)) {
       const id = decimalOf(item?.id);
-      const batches = stock.get(id);
-      if (!batches) continue;
+      const entry = stock.get(id);
+      if (!entry) continue;
+      const { batches } = entry;
       const hasUid = Object.hasOwn(item, 'uid');
-      if (!hasUid && names[id].placement) continue;
       const uid = decimalOf(hasUid ? item.uid : 0);
-      if (!uid || (uid === '0' && names[id].placement)) continue;
       const count = Object.hasOwn(item, 'count') ? decimalOf(item.count) : '';
-      const expire = decimalOf(Object.hasOwn(item, 'expire_time') ? item.expire_time : 0);
+      const expire = expiry(Object.hasOwn(item, 'expire_time') ? item.expire_time : 0);
       const locked = [item.is_locked, item.locked].some(value => value !== undefined && value !== false);
+      if (count) entry.total += BigInt(count);
+      else entry.unknownTotal = true;
+      if (!uid || (uid === '0' && names[id].placement)) {
+        entry.incomplete = true;
+        continue;
+      }
+      // A repeated UID is ambiguous even when the two reported counts agree.
+      if (batches.has(uid)) entry.unknownTotal = true;
       const batch = batches.has(uid) || !count || !expire ? null : { uid, hasUid, count, expire, locked };
+      if (!batch) entry.incomplete = true;
       batches.set(uid, batch);
     }
     const r = ctx.record;
     const held = r.held;
-    const batch = held && stock.get(String(held.id)).get(held.uid);
+    const batch = held && stock.get(String(held.id)).batches.get(held.uid);
     // 旧声明只记录道具总数，缺少批次凭据，不能用现在的可用总数结算。
     if (batch?.hasUid && batch.expire === held.expire && usableBatch(batch, ctx.now())
       && BigInt(held.before) - BigInt(batch.count) === 1n) {
@@ -152,11 +185,12 @@ function createFriendItems(deps = {}) {
     const visible = access.quiet ? [] : friends.filter(f => access.allows(f.gid));
     return { revision: ctx.revision(), policy, status, pending: Boolean(held), quiet: access.quiet, spent: spent(ctx),
       weekly: visible.includes(target) ? weekly : null,
-      items: [...stock].map(([id, batches]) => {
-        const { count } = available(batches, ctx.now());
+      items: [...stock].map(([id, entry]) => {
+        const { count, locked, expired, noDate } = available(entry, ctx.now());
         const { name, intervalHours, placement } = names[id];
         return { id: Number(id), name, intervalHours, placement: Boolean(placement),
-          count: count <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(count) : String(count) };
+          stock: entry.unknownTotal ? null : amount(entry.total), count: amount(count), locked: amount(locked),
+          expired: amount(expired), undated: amount(noDate), incomplete: entry.incomplete };
       }),
       friends: visible.map(({ key, name }) => ({ key, name })) };
   });
@@ -180,8 +214,8 @@ function createFriendItems(deps = {}) {
     const previouslyHeld = r.held;
     const stock = await inventory(ctx);
     if (previouslyHeld) return { message: r.status };
-    const batches = stock.get(String(itemId));
-    if (available(batches, ctx.now()).count <= BigInt(p.reserve)) throw new Error('库存不足或已达保留数量');
+    const entry = stock.get(String(itemId));
+    if (available(entry, ctx.now()).count <= BigInt(p.reserve)) throw new Error('库存不足或已达保留数量');
     const target = (await contacts(ctx)).find(f => f.key === peer);
     const access = guard();
     if (!target || access.quiet || !access.allows(target.gid)) throw new Error('指定好友当前不可用');
@@ -199,7 +233,7 @@ function createFriendItems(deps = {}) {
     }
     const now = ctx.now();
     const { name, intervalHours, placement } = names[itemId];
-    const { count, selected: item } = available(batches, now, placement);
+    const { count, selected: item } = available(entry, now, placement);
     if (!item || count <= BigInt(p.reserve)) throw new Error('库存不足或已达保留数量');
     if (automatic) {
       const today = day(now);
