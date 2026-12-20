@@ -13,6 +13,7 @@ const { isFeatureJournalReadError } = require('./operation-error-meta');
 function delayFor(kind, result) {
   if (!result) return Infinity;
   if (result.retryEvents) return 60_000;
+  if (result.travel?.guardDispatch && !result.travel.guardChanging) return 5000;
   if (result.attempted && !result.failed && !result.travel?.reviews?.length) return 5000;
   if (result.attempted || result.changed || result.travel?.pendingTrip
     || result.shop?.slots?.some(slot => slot.outcome === 'reserved')) return 30_000;
@@ -26,7 +27,8 @@ function delayFor(kind, result) {
   const due = travel.progress?.nextRewardAt;
   const rewardDelay = (result.policy.autoRewards || result.policy.smart) && Number.isSafeInteger(due)
     ? Math.max(5000, (due - travel.now) * 1000) : Infinity;
-  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart && !result.policy.autoClaim && !result.policy.autoDepart)
+  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart
+    && !result.policy.autoClaim && !result.policy.autoDepart && !result.policy.rotateGuard)
     return travel.progress?.bookReady || travel.progress?.passReady ? 5000 : Math.min(1800000, rewardDelay);
   if (travel.invitationWait && !['initial', 'letter', 'settle', 'pass', 'album', 'guard'].includes(travel.plan?.action)) {
     const check = Math.min(travel.invitationWait.next, travel.invitationWait.until, travel.checkAt || Infinity);

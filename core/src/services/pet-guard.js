@@ -1,6 +1,6 @@
 'use strict';
 
-const { isInt } = require('./feature-journal');
+const { isInt, fingerprint } = require('./feature-journal');
 
 function inspect(state, info) {
   const current = Number(info?.current ?? 0);
@@ -21,13 +21,32 @@ function inspect(state, info) {
 
 function valid(r) {
   const p = r.guardChange;
-  return (!p || (isInt(p.to, 1) && isInt(p.from) && isInt(p.at, 1) && isInt(p.seconds)))
+  const trip = r.guardTrip;
+  const key = row => isInt(row.from, 1) && isInt(row.to) && row.from !== row.to
+    && typeof row.order === 'string' && /^[0-9a-f]{64}$/.test(row.order) && isInt(row.at, 1);
+  return (!p || (isInt(p.from) && isInt(p.at, 1) && isInt(p.seconds)
+    && (p.order === undefined ? isInt(p.to, 1) : key(p))))
+    && (trip === undefined || (trip && key(trip) && typeof trip.restore === 'boolean'))
     && (!r.guardUntil || isInt(r.guardUntil, 1)) && (!r.guardReleased || isInt(r.guardReleased, 1));
 }
 
 function reconcile(ctx, state) {
   const { record } = ctx;
   const pending = record.guardChange;
+  const trip = record.guardTrip;
+  if (trip && !pending && !record.holds.start && state.guard?.known) {
+    const preferred = firstGuard(record.policy.guardPriority || [], state.guard);
+    if (state.stage !== 'home' || state.guard.current !== trip.to || !record.policy.travelFirst
+      || (trip.restore && (!preferred || preferred === state.guard.current))) {
+      if (trip.restore && state.stage === 'home' && !(record.blocked.start?.until > state.now))
+        record.blocked.start = { until: state.now + 60 };
+      delete record.guardTrip;
+      ctx.save();
+    } else if (!trip.restore && (state.now < trip.at || state.now - trip.at > 45)) {
+      trip.restore = true;
+      ctx.save();
+    }
+  }
   if (record.guardReleased && (state.stage !== 'home' || state.guard?.current === record.guardReleased)) {
     delete record.guardReleased;
     ctx.save();
@@ -38,12 +57,25 @@ function reconcile(ctx, state) {
   delete record.guardChange;
   const elapsed = Math.max(0, state.now - pending.at);
   if (current === pending.to && seconds >= pending.seconds - elapsed - 5) {
-    if (pending.release && state.stage === 'home') record.guardReleased = pending.from;
-    record.guardMessage = '已核对新守卫和剩余保护时间';
+    if (pending.order && state.stage === 'home' && record.policy.travelFirst) {
+      const { from, to, at, order } = pending;
+      record.guardTrip = { from, to, at, order, restore: elapsed > 45 || state.now < at };
+    }
+    if (pending.release && state.stage === 'home' && !record.policy.guardPriority?.length)
+      record.guardReleased = pending.from;
+    record.guardMessage = current ? '已核对新守卫和剩余保护时间' : '已收回守卫，出发前再次核对行囊';
     delete record.guardUntil;
+  } else if (pending.order && !current && record.policy.travelFirst) {
+    // No confirmed protection balance: put a sentry back before any trip.
+    const { from, at, order } = pending;
+    record.guardTrip = { from, to: 0, at, order, restore: true };
+    record.blocked.start = { until: state.now + 1800 };
+    record.guardMessage = '未读到原保护时长，本轮不出游，先恢复看家';
   } else {
     record.guardMessage = '守卫或保护时长与计划不符，已暂停自动换岗';
     record.policy.rotateGuard = false;
+    delete record.policy.travelFirst;
+    delete record.guardTrip;
     record.revision++;
   }
   record.seq++;
@@ -65,13 +97,51 @@ function reserve(policy, guard) {
   return preferred && preferred !== guard.current ? preferred : 0;
 }
 
-// Switch directly. Never withdraw the current guard, trade a card or consume food.
+// The planning roster is never returned as the actual roster. Include a
+// guard only for an explicitly selected trip, and only before a real departure.
+function forTravel(record, panel) {
+  const p = record.policy;
+  if (!p.travelFirst || !p.rotateGuard || !p.guardPriority?.length || !panel.guard?.known
+    || panel.dailyQuiet || !panel.canStart || panel.awaitingSupply || record.guardUntil > panel.now
+    || record.blocked.start?.until > panel.now || panel.returnToGuard) return panel;
+  const id = panel.guard.current;
+  const requested = !p.smart && p.dogId ? id === p.dogId : p.dogPriority?.includes(id);
+  const dogs = !id || !requested ? panel.dogs : panel.dogs.map(d =>
+    d.id === id && d.state === 'guard' && d.canLeave ? { ...d, state: 'idle' } : d);
+  return { ...panel, dogs, reservedGuard: 0 };
+}
+
+// The UI offer ref contains the journal sequence, which must change on a
+// handover. Bind the exact invitation and supplies, never store their token.
+const orderKey = (input, partner) => fingerprint([input.dogId, input.foodId, input.toyId || 0,
+  input.count, partner?.key || '', partner?.token || '', partner?.count || 0]);
+
+// Send exactly one assignment after the normal, fresh departure checks.
+// A ranked replacement avoids an empty guard slot. Only the explicit
+// travel-first mode may accept an empty slot for the duration of the trip.
+async function releaseForTrip(ctx, state, input, partner, read) {
+  const { record } = ctx;
+  const p = record.policy, guard = state.guard;
+  if (!p.travelFirst || !p.rotateGuard || !p.guardPriority?.length || !guard?.known || !guard.current
+    || guard.current !== input.dogId || !state.dogs.find(d => d.id === input.dogId)?.canLeave
+    || record.guardChange || record.guardTrip || record.guardUntil > state.now || state.stage !== 'home'
+    || record.holds.start || record.holds.settle || record.holds.buy || record.replenishment
+    || ctx.quietTrip || ctx.permission().quiet) return { state, changed: true };
+  const to = p.guardPriority.find(id => guard.available.includes(id)) || 0;
+  return assign(ctx, state, to, read, { order: orderKey(input, partner) });
+}
+
+// Ordinary rotations always switch directly, with no food or card purchase.
 function next(record, panel) {
   const p = record.policy;
   const guard = panel.guard;
   if (!p.rotateGuard || !guard?.known || !guard.available.length || record.guardChange
     || record.guardUntil > panel.now || record.holds.start || record.holds.settle || (panel.starter && !p.guardPriority?.length)) return null;
   const current = guard.current;
+  if (p.travelFirst && panel.departFirst && !panel.returnToGuard) {
+    const target = firstGuard(p.guardPriority, guard);
+    if (panel.departFirst === current || panel.departFirst === target) return null;
+  }
   if (p.guardPriority?.length) {
     const target = firstGuard(p.guardPriority, guard);
     if (!target || target === current) return null;
@@ -111,10 +181,15 @@ async function deploy(ctx, current, dogId, automatic, read) {
     || (ranked && firstGuard(record.policy.guardPriority, fresh.guard) !== dogId)
     || (release && !fresh.dogs.find(d => d.id === current.guard.current)?.canLeave))
     return { state: fresh, changed: true, message: '宠物状态已变化，本次未换岗' };
+  return assign(ctx, fresh, dogId, read, { release });
+}
+
+async function assign(ctx, fresh, dogId, read, decision) {
+  const { record } = ctx;
   record.guardChange = { to: dogId, from: fresh.guard.current, at: fresh.now, seconds: fresh.guard.seconds,
-    release };
+    ...decision };
   record.seq++;
-  const result = await ctx.write('DeployDog', { dog: dogId });
+  const result = dogId ? await ctx.write('DeployDog', { dog: dogId }) : await ctx.write('WithdrawDog', {});
   if (result.unsent || result.rejected) {
     delete record.guardChange;
     record.guardUntil = fresh.now + 300;
@@ -130,4 +205,4 @@ async function deploy(ctx, current, dogId, automatic, read) {
     message: pending ? '已停止重复换岗，下次读取将核对当前守卫' : record.guardMessage };
 }
 
-module.exports = { inspect, valid, next, deploy, reconcile, reserve };
+module.exports = { inspect, valid, next, deploy, reconcile, reserve, forTravel, releaseForTrip, orderKey };

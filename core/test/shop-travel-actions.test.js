@@ -365,3 +365,23 @@ test('互动道具和普通稀有货架按账号、入口与连接复用读取�
   permitted = true;
   assert.equal((await request(friend)).data.data?.view, 'saved', 'local revocation must not poison the shared read');
 });
+
+test('同时开启领奖和看家时在首选归家后两秒检查，不沿用仅领奖的半小时', async () => {
+  let now = 1797057000000;
+  const attempts = [];
+  const travel = { tick: async () => {
+    attempts.push(now);
+    return { policy: { rotateGuard: true, guardPriority: [90031], autoRewards: true },
+      travel: { stage: 'traveling', end: now / 1000 + 45, now: now / 1000, dogs: [] } };
+  } };
+  const loop = createShopTravelActions({ tick: async () => null }, travel, () => {}, () => now);
+  now += 2000;
+  await loop.tick(() => true);
+  assert.equal(loop.nextAt(), now + 47000);
+  now += 46999;
+  await loop.tick(() => true);
+  assert.equal(attempts.length, 1);
+  now += 1;
+  await loop.tick(() => true);
+  assert.equal(attempts.length, 2);
+});

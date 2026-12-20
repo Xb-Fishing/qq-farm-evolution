@@ -945,3 +945,48 @@ test('只接邀请未收到邀请不单独出发，按限制复查，不因设�
   assert.equal(f.writes.length, 0);
   assert.equal(f.calls.filter(k => k === 'ListReceivedInvites').length, 2);
 });
+
+test('出游优先仅在邀请可参加时交班，跨换岗序号绑定同一邀请，不替换伙伴或降为独行', async t => {
+  for (const mode of ['join', 'changed', 'removed', 'waiting']) {
+    const f = setup(t);
+    Object.assign(f.GetDogInfo, { capacity: 7200, protection: 1800,
+      dogs: [{ id: 90001, owned: 1 }, { id: 90003, owned: 1 }] });
+    const { revision, policy } = await f.api.panel();
+    await f.api.configure({ revision, acceptGuardGap: true, acceptSocial: true, acceptGold: true,
+      policy: { ...policy, guardPriority: [90001], dogPriority: [90001], travelFirst: true, rotateGuard: true,
+        autoDepart: true, autoJoin: true, joinWaitMinutes: 5 } });
+    f.onWrite = (method, input) => {
+      if (method === 'WithdrawDog') { f.GetDogInfo.current = 0; return { dog: 90001 }; }
+      if (method === 'DeployDog') { f.GetDogInfo.current = input.dog; return { dog: input.dog }; }
+      if (method === 'PlaceItem') {
+        f.travel(friend);
+        f.data.trip.roster[0].dog = 90001;
+        f.data.inventory[0].count--;
+        return structuredClone(f.GetTravelInfo);
+      }
+      throw new Error('unexpected action');
+    };
+    if (mode === 'waiting') f.ListReceivedInvites.invites = [];
+    await f.tick();
+    if (mode === 'waiting') {
+      assert.deepEqual(f.writes, []);
+      assert.equal(f.GetDogInfo.current, 90001);
+      continue;
+    }
+    assert.deepEqual(f.writes.map(x => x.method), ['WithdrawDog']);
+    assert(!JSON.stringify(f.record()).includes(f.ListReceivedInvites.invites[0].token));
+    f.now += 5;
+    if (mode === 'changed') f.ListReceivedInvites.invites[0].token = randomUUID();
+    if (mode === 'removed') f.ListReceivedInvites.invites = [];
+    await f.tick();
+    if (mode === 'join') {
+      assert.deepEqual(f.writes.map(x => x.method), ['WithdrawDog', 'PlaceItem']);
+      assert.equal(f.writes[1].input.dog, 90001);
+      assert.ok(f.writes[1].record.holds.start.partner);
+    } else {
+      await f.tick();
+      assert.deepEqual(f.writes.map(x => x.method), ['WithdrawDog', 'DeployDog']);
+      assert.equal(f.GetDogInfo.current, 90001);
+    }
+  }
+});

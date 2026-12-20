@@ -57,6 +57,8 @@ interface Travel {
   dogs: Dog[]
   guard?: { current: number, seconds: number | null, known: boolean, available: number[] }
   guardMessage?: string
+  guardChanging?: boolean
+  guardDispatch?: boolean
   foods: Food[]
   toys: Supply[]
   companions: string[]
@@ -99,6 +101,7 @@ interface Policy extends ExtraPolicy {
   dogId: number
   dogPriority?: number[]
   guardPriority?: number[]
+  travelFirst?: boolean
   rotateGuard?: boolean
   foodId: number
   toyId: number
@@ -181,6 +184,31 @@ const left = computed(() => Math.max(0, (state.value?.end || 0) - now.value))
 const stageNames = { home: '在家', preparing: '准备出发', traveling: '游历中', settle: '待结算', returning: '归家中' }
 const dogStates = { idle: '空闲', rest: '休息中', guard: '守卫中', away: '游历中', unknown: '状态未知' }
 const fixedDog = computed(() => !policy.value.smart && policy.value.autoDepart && !!policy.value.dogId)
+const guardChanging = computed(() => state.value?.guardChanging || state.value?.reviews.includes('守卫换岗'))
+const currentGuard = computed(() => {
+  const trip = state.value
+  if (!trip?.guard?.known || !trip.guard.current) return
+  return trip.dogs.find(dog => dog.id === trip.guard?.current && dog.state === 'guard')
+})
+const protectionLeft = computed(() => {
+  const trip = state.value
+  return trip ? Math.max(0, (trip.guard?.seconds ?? 0) - Math.max(0, now.value - trip.now)) : 0
+})
+const bonusGuards = computed(() => [90031, 90021].filter(id => state.value?.dogs.some(dog => dog.id === id)))
+const guardBenefits = (id: number) => id === 90031 ? '比熊润田 · 作物有机会变异' : id === 90021 ? '洛克联动 · 有机会掉落金色礼包' : ''
+function useBonusGuards() {
+  if (!bonusGuards.value.length) return
+  policy.value.guardPriority = [...bonusGuards.value]
+  policy.value.rotateGuard = true
+}
+function switchRotation(enabled: boolean) {
+  policy.value.rotateGuard = enabled
+  if (!enabled) delete policy.value.travelFirst
+}
+function clearGuards() {
+  policy.value.guardPriority = []
+  delete policy.value.travelFirst
+}
 const guardPriority = computed(() => policy.value.guardPriority || [])
 const guardRanked = computed(() => guardPriority.value.map(id => ({ id, dog: state.value?.dogs.find(row => row.id === id) })))
 const guardChoices = computed(() => state.value?.dogs.filter(row => !guardPriority.value.includes(row.id)) || [])
@@ -195,6 +223,7 @@ function moveGuard(index: number, step: -1 | 0 | 1) {
   if (step && id !== undefined)
     draft.splice(index + step, 0, id)
   policy.value.guardPriority = draft
+  if (!draft.length) delete policy.value.travelFirst
 }
 
 const priority = computed(() => policy.value.dogPriority || [])
@@ -420,7 +449,7 @@ function oneTouch() {
 
 function guardReview(dog: Dog) {
   const current = state.value
-  if (!current?.guard?.available.includes(dog.id) || stale.value || requestReview.value) return
+  if (!current?.guard?.available.includes(dog.id) || busy.value || guardChanging.value || stale.value || requestReview.value) return
   requestReview.value = {
     title: '安排' + dog.name + '看家',
     text: '将直接替换当前守卫，不消耗宠物卡或狗粮。'
@@ -434,7 +463,10 @@ function guardPlan(value: Policy) {
   if (!value.rotateGuard) return '保留守卫犬。'
   if (!value.guardPriority?.length) return '空闲或休息中的宠物可接班，原守卫满足出行条件后才能出游。'
   const names = value.guardPriority.map(id => state.value?.dogs.find(d => d.id === id)?.name || '暂不可用的宠物')
-  return '看家顺序为' + names.join(' → ') + '。优先安排第一只可上岗的宠物，优先级高于出游排序。'
+  const order = '看家顺序为' + names.join(' → ') + '。'
+  return order + (value.travelFirst
+    ? '出游优先。行囊就绪后，指定的守卫可以出游。如无可接班的名单宠物，可能整趟无人看家。出发失败或宠物归来时会按名单恢复看家。'
+    : '优先安排第一只可上岗的宠物，优先级高于出游排序。')
 }
 function dogStatus(row: Dog) {
   return row.state === 'rest' && row.rest > now.value ? `休息 ${formatDuration(row.rest - now.value)}` : dogStates[row.state]
@@ -447,6 +479,20 @@ function amount(value?: number) {
 }
 function timeOf(sec: number) {
   return sec ? new Date(sec * 1000).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : ''
+}
+// A transient panel notice is cached for 15 seconds. Recheck only the
+// visible trip and policy tabs, without re-submitting the saved policy.
+let rechecks = 0
+let savedDraft = ''
+const awaitingRead = computed(() => {
+  if (stale.value || data.value?.unavailable) return false
+  const trip = state.value
+  if (!trip) return !!data.value?.notice
+  return !trip.dailyQuiet && (guardChanging.value || trip.guardDispatch || (data.value?.policy.rotateGuard && trip.plan?.action === 'guard'))
+})
+function resetDraft(value: Policy) {
+  policy.value = { ...extras, ...value, autoRewards: value.autoRewards === true }
+  savedDraft = JSON.stringify(policy.value)
 }
 function apply(value: Panel, resetPolicy = false) {
   const current = value.travel
@@ -466,9 +512,10 @@ function apply(value: Panel, resetPolicy = false) {
   stale.value = false
   awaitingReceipt.value = value.pending === true
   if (resetPolicy || data.value?.revision !== value.revision)
-    policy.value = { ...extras, ...value.policy, autoRewards: value.policy.autoRewards === true }
+    resetDraft(value.policy)
   const firstTrip = !state.value
   data.value = value
+  if (!awaitingRead.value) rechecks = 0
   synced.value = Date.now()
   clock.value = synced.value
   const trip = value.travel
@@ -521,7 +568,7 @@ async function showTab(key: Tab) {
   if (busy.value || requestReview.value)
     return
   if (key === 'policy' && tab.value !== 'policy' && data.value)
-    policy.value = { ...extras, ...data.value.policy }
+    resetDraft(data.value.policy)
   tab.value = key
   if (key === 'party' || key === 'book') {
     book.value = null
@@ -566,10 +613,12 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
   if (!data.value || busy.value || requestReview.value)
     return
   const selected = enabled ? { ...extras, ...(draft || data.value.policy) } : { ...data.value.policy, ...extras }
+  if (!enabled) delete selected.travelFirst
   if (!checkBudget(selected))
     return
   const body = {
     acceptSocial: enabled,
+    ...(selected.travelFirst && { acceptGuardGap: true }),
     acceptFragments: enabled && selected.dailyFragments > 0,
     policy: { ...selected, rotateGuard: enabled && !!selected.rotateGuard, smart: enabled, dailyGold: cap, autoClaim: enabled, autoRewards: false, autoDepart: enabled },
     revision: data.value.revision,
@@ -618,6 +667,7 @@ function reviewPolicy() {
     + (policy.value.rotateGuard && !policy.value.autoDepart ? guardPlan(policy.value) : '')
   const body = {
     policy: { ...policy.value },
+    ...(policy.value.travelFirst && { acceptGuardGap: true }),
     revision: data.value.revision,
     acceptSocial: !!social,
     acceptFragments: policy.value.dailyFragments > 0,
@@ -651,7 +701,8 @@ async function submit(path: string, body: object) {
       return
     }
     data.value = { ...data.value, ...result }
-    policy.value = { ...extras, ...result.policy }
+    resetDraft(result.policy)
+    rechecks = 0
     await refresh(false)
     message.value = result.policy.smart ? '智能托管已开启，将自动安排行程和领取奖励' : '已保存当前账号的游历设置'
   }
@@ -691,8 +742,18 @@ onMounted(() => {
     clock.value = Date.now()
     const trip = state.value
     const waitingForPack = ['diary', 'party', 'book'].includes(tab.value) && trip?.starter && (data.value?.policy.smart || trip.reviews.length)
-    if (busy.value || requestReview.value || (!['trip', 'party'].includes(tab.value) && !waitingForPack) || typeof document === 'undefined' || document.visibilityState !== 'visible')
+    if (busy.value || requestReview.value || typeof document === 'undefined' || document.visibilityState !== 'visible')
       return
+    if (awaitingRead.value && (tab.value === 'trip' || tab.value === 'policy')) {
+      if (tab.value === 'policy' && JSON.stringify(policy.value) !== savedDraft) return
+      const wait = rechecks === 0 ? 20000 : rechecks === 1 ? 60000 : 180000
+      if (clock.value - Math.max(lastAutomaticRead.value, synced.value) >= wait) {
+        rechecks++
+        void refresh(false)
+      }
+      return
+    }
+    if (!['trip', 'party'].includes(tab.value) && !waitingForPack) return
     if (!trip) {
       const wait = data.value?.unavailable ? 1800000 : 180000
       if (clock.value - Math.max(lastAutomaticRead.value, synced.value) >= wait) {
@@ -794,9 +855,9 @@ defineExpose({ refresh, busy })
             <h4 class="text-base font-bold">{{ row.name }}</h4>
             <p class="mb-3 mt-1 flex-1 text-xs leading-relaxed opacity-80">{{ row.skill || '日常陪伴' }}</p>
             <p v-if="row.state === 'guard' && state.guard?.known" class="text-xs">
-              保护剩余 {{ formatDuration(Math.max(0, (state.guard.seconds ?? 0) - Math.max(0, now - state.now))) }}
+              保护剩余 {{ formatDuration(protectionLeft) }}
             </p>
-            <button v-else-if="state.guard?.available.includes(row.id)" class="pet-switch" type="button" :disabled="busy || stale || state.reviews.includes('守卫换岗')" @click="guardReview(row)">
+            <button v-else-if="state.guard?.available.includes(row.id)" class="pet-switch" type="button" :disabled="busy || stale || guardChanging" @click="guardReview(row)">
               安排看家
             </button>
           </article>
@@ -1141,25 +1202,35 @@ defineExpose({ refresh, busy })
           </p>
         </section>
         <div ref="rotationSettings" class="scroll-mt-20 rounded-xl px-2 focus-within:ring-2 focus-within:ring-emerald-500">
-          <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="policy.rotateGuard = !!$event" />
+          <BaseSwitch :model-value="!!policy.rotateGuard" label="自动换岗看家" @update:model-value="switchRotation(!!$event)" />
         </div>
         <section v-if="state?.dogs.length || guardPriority.length" aria-label="看家优先级" class="guard-order rounded-2xl bg-emerald-50 p-3 text-sm space-y-3 dark:bg-emerald-950/40">
           <div class="flex flex-wrap items-center justify-between gap-x-2">
             <h3 class="inline-flex items-center gap-1.5 font-bold">
               <span aria-hidden="true" class="i-carbon-security text-emerald-600" />看家优先级
             </h3>
-            <button v-if="guardPriority.length" type="button" class="px-1 text-xs underline" :disabled="busy" @click="policy.guardPriority = []">
+            <button v-if="guardPriority.length" type="button" class="px-1 text-xs underline" :disabled="busy" @click="clearGuards">
               清除看家排序
             </button>
           </div>
+          <div v-if="currentGuard && !stale" class="flex flex-wrap items-center justify-between gap-1 rounded-xl bg-emerald-100/70 px-3 py-2 text-xs text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-100">
+            <span>当前看家 <strong>{{ currentGuard.name }}</strong></span>
+            <span class="tabular-nums">保护剩余 {{ formatDuration(protectionLeft) }}</span>
+          </div>
           <p class="travel-hint">
-            先选最想看家的宠物，再选备选。空闲和休息中的宠物都能看家。首选在旅行时由备选接班，回来后优先换回。
+            可以只选 1 只。首选出游时由备选接班，回来休息时也能看家。
           </p>
+          <button v-if="bonusGuards.length && String(guardPriority) !== String(bonusGuards)" type="button"
+            class="min-h-11 rounded-xl bg-white px-3 text-sm font-semibold text-emerald-800 dark:bg-slate-800 dark:text-emerald-200"
+            :disabled="busy" @click="useBonusGuards">
+            <span aria-hidden="true" class="i-carbon-star-filled mr-1 align-middle text-amber-500" />只选加成宠物
+          </button>
           <ol v-if="guardRanked.length" class="space-y-2">
             <li v-for="(item, index) in guardRanked" :key="item.id" class="flex flex-wrap items-center gap-x-1 rounded-xl bg-white px-2 py-1 dark:bg-slate-800">
               <span class="min-w-0 flex-1 basis-24 py-1">
                 <small class="block font-semibold text-emerald-700 dark:text-emerald-300">{{ index ? '备选 ' + index : '首选' }}</small>
                 <b>{{ item.dog?.name || '暂不可用的宠物' }}</b>
+                <small v-if="guardBenefits(item.id)" class="block text-xs leading-normal text-emerald-700 dark:text-emerald-300">{{ guardBenefits(item.id) }}</small>
                 <span v-if="item.dog" class="travel-hint block">{{ dogStatus(item.dog) }}</span>
               </span>
               <div class="ml-auto flex items-center">
@@ -1180,8 +1251,24 @@ defineExpose({ refresh, busy })
               <span aria-hidden="true" class="i-carbon-add align-middle text-emerald-600" /><span class="sr-only">看家选</span>{{ row.name }} · {{ dogStatus(row) }}
             </button>
           </div>
-          <p class="travel-hint">
-            {{ guardPriority.length ? (policy.rotateGuard ? '保存后按看家顺序优先安排。名单内都无法上岗时保留当前守卫。' : '已暂停自动换岗，看家顺序仍保留。') : '选择宠物会启用自动换岗，保存后生效。留空时按原有出游顺序安排接班。' }}
+          <fieldset v-if="guardPriority.length && policy.rotateGuard" class="min-w-0">
+            <legend class="mb-1 text-xs font-semibold">同一只宠物兼任时</legend>
+            <div class="grid grid-cols-2 gap-1 rounded-xl bg-white/80 p-1 dark:bg-slate-900">
+              <button v-for="mode in [false, true]" :key="String(mode)" type="button" class="min-h-11 rounded-lg px-1 text-sm"
+                :aria-pressed="!!policy.travelFirst === mode" :disabled="busy"
+                :class="!!policy.travelFirst === mode ? 'bg-emerald-700 font-semibold text-white' : ''" @click="policy.travelFirst = mode">
+                {{ mode ? '出游优先' : '看家优先' }}
+              </button>
+            </div>
+            <p v-if="policy.travelFirst" class="mt-2 text-xs leading-relaxed text-amber-900 dark:text-amber-200">
+              行囊就绪后，指定出游的守卫可先交班。若名单中没有备选能接班，可能整趟无人看家。出发失败或归来时自动恢复看家。
+            </p>
+            <p v-else class="travel-hint mt-2">
+              首选留岗，其他宠物按出游顺序出发。名单内都不能上岗时保留当前守卫。
+            </p>
+          </fieldset>
+          <p v-else class="travel-hint">
+            {{ guardPriority.length ? '已暂停自动换岗，看家顺序仍保留。' : '选择宠物会启用自动换岗，保存后生效。留空时按原有出游顺序安排接班。' }}
           </p>
         </section>
         <BaseSwitch :model-value="policy.smart" label="智能托管游历" @update:model-value="changeSmart" />
