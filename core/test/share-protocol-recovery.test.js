@@ -18,7 +18,10 @@ function fixture(options = {}) {
   const filename = path.resolve(__dirname, '../src/services/share.js'); const native = createRequire(filename);
   const replies = { CheckCanShare: Buffer.from([8, 1]), ReportShare: reportWire, ClaimShareReward: claimWire };
   const network = { sendMsgAsync: async (service, method, bytes) => {
-    assert.equal(service, 'gamepb.sharepb.ShareService'); calls.push({ method, bytes: Buffer.from(bytes) });
+    assert.equal(service, 'gamepb.sharepb.ShareService');
+    const rejection = options.beforeSend?.(method);
+    if (rejection) throw rejection;
+    calls.push({ method, bytes: Buffer.from(bytes) });
     if (options.hold && method === 'CheckCanShare') await new Promise(resolve => { release = resolve; });
     const value = response ? await response(method) : replies[method];
     if (value instanceof Error) throw value;
@@ -118,7 +121,7 @@ test('the share receipt keeps coupons, planting experience and exact counts sepa
   assert.equal(f.logs.at(-1).text, '领取成功 → 点券17/种植经验6/经验7/金币9007199254740993/点券2');
 });
 
-function journalFixture(platform, fail = {}) {
+function journalFixture(platform, fail = {}, beforeSend) {
   const files = new Map();
   const flushes = [];
   const fsError = () => Object.assign(new Error('synthetic storage fault'), { code: 'EPERM' });
@@ -150,12 +153,102 @@ function journalFixture(platform, fail = {}) {
       if (fail.at === writes && fail.when === 'rename') throw fsError();
       fs.renameSync(from, to);
     },
+    unlinkSync(file) {
+      if (fail.when === 'unlink' && file.endsWith('.json')) throw fsError();
+      fs.unlinkSync(file);
+    },
   };
-  const f = fixture({ platform, fs: instrumented });
+  const f = fixture({ platform, fs: instrumented, beforeSend });
   const file = path.resolve(f.dir, 'daily-share-attempt-synthetic-share.json');
   assert.equal(path.dirname(file), f.dir);
   return { ...f, file, files, flushes, sends: () => f.calls.map(c => c.method).filter(m => m !== 'CheckCanShare') };
 }
+
+test('budget rejection before reporting releases only its own unsent marker and preserves cooldown', async () => {
+  let blocked = true;
+  const rejection = Object.assign(new Error('synthetic budget refusal'), {
+    isGovernedRejection: true, governedReason: 'budget_total',
+  });
+  const f = journalFixture('linux', {}, method => blocked && method === 'ReportShare' && rejection);
+  assert.equal(await f.service.performDailyShare(), false);
+  assert.deepEqual(f.calls.map(call => call.method), ['CheckCanShare']);
+  assert.equal(fs.existsSync(f.file), false);
+  assert.equal(f.logs.at(-1).data.result, 'deferred');
+  assert.equal(f.logs.at(-1).data.reason, 'SHARE_REQUEST_UNSENT');
+  blocked = false;
+  assert.equal(await f.service.performDailyShare(), false);
+  assert.deepEqual(f.calls.map(call => call.method), ['CheckCanShare']);
+  f.clock.now += 10 * 60 * 1000;
+  assert.equal(await f.service.performDailyShare(), true);
+  assert.deepEqual(f.sends(), ['ReportShare', 'ClaimShareReward']);
+});
+
+test('queue rejection before claiming saves a reward-only retry across restart', async () => {
+  for (const platform of ['win32', 'linux']) {
+    let blocked = true;
+    const rejection = Object.assign(new Error('synthetic queue refusal'), { isLocalRequestRejection: true });
+    const f = journalFixture(platform, {}, method => blocked && method === 'ClaimShareReward' && rejection);
+    assert.equal(await f.service.performDailyShare(), false);
+    assert.deepEqual(f.sends(), ['ReportShare']);
+    const ready = JSON.parse(fs.readFileSync(f.file));
+    assert.equal(ready.stage, 'ClaimShareReward');
+    assert.equal(ready.outcome, 'ready');
+    assert.equal(f.logs.at(-1).data.result, 'deferred');
+    blocked = false;
+    assert.equal(await f.service.performDailyShare(), false);
+    assert.deepEqual(f.sends(), ['ReportShare']);
+    assert.equal(await f.reload().performDailyShare(), true);
+    assert.equal(await f.reload().performDailyShare(true), false);
+    assert.deepEqual(f.sends(), ['ReportShare', 'ClaimShareReward']);
+  }
+});
+
+test('conflicting unsent evidence and replaced pending records keep blocking replay', async () => {
+  for (const stage of ['ReportShare', 'ClaimShareReward']) {
+    for (const conflict of [{ unknown: true }, { outcome: 'unknown' }, {
+      business: true, isServerBusinessError: true, serverErrorCode: 1009001, code: 1009001,
+    }]) {
+      const f = journalFixture('linux', {}, method => method === stage && Object.assign(new Error('synthetic conflict'), {
+        isLocalRequestRejection: true, ...conflict,
+      }));
+      assert.equal(await f.service.performDailyShare(), false);
+      assert.equal(JSON.parse(fs.readFileSync(f.file)).outcome, 'pending');
+      assert.equal(await f.reload().performDailyShare(true), false);
+      assert.deepEqual(f.calls.map(call => call.method), stage === 'ReportShare' ? ['CheckCanShare'] : ['CheckCanShare', 'ReportShare']);
+    }
+
+    const attemptId = '12345678-1234-1234-1234-123456789012';
+    const f = journalFixture('linux', {}, method => {
+      if (method !== stage) return;
+      const saved = JSON.parse(fs.readFileSync(f.file));
+      fs.writeFileSync(f.file, JSON.stringify({ ...saved, attemptId }));
+      return Object.assign(new Error('synthetic queue refusal'), { isLocalRequestRejection: true });
+    });
+    assert.equal(await f.service.performDailyShare(), false);
+    const saved = JSON.parse(fs.readFileSync(f.file));
+    assert.equal(saved.attemptId, attemptId);
+    assert.equal(saved.outcome, 'pending');
+    assert.equal(await f.reload().performDailyShare(true), false);
+    assert.deepEqual(f.sends(), stage === 'ReportShare' ? [] : ['ReportShare']);
+  }
+});
+
+test('failed rollback I/O keeps the rejected request pending across restart', async () => {
+  const refusal = Object.assign(new Error('synthetic queue refusal'), { isLocalRequestRejection: true });
+  const report = journalFixture('linux', { when: 'unlink' }, method => method === 'ReportShare' && refusal);
+  assert.equal(await report.service.performDailyShare(), false);
+  assert.equal(JSON.parse(fs.readFileSync(report.file)).outcome, 'pending');
+  assert.equal(await report.reload().performDailyShare(true), false);
+  assert.deepEqual(report.calls.map(call => call.method), ['CheckCanShare']);
+
+  for (const when of ['file', 'rename', 'committed']) {
+    const f = journalFixture('win32', { at: 3, when }, method => method === 'ClaimShareReward' && refusal);
+    assert.equal(await f.service.performDailyShare(), false);
+    assert.equal(JSON.parse(fs.readFileSync(f.file)).outcome, 'pending');
+    assert.equal(await f.reload().performDailyShare(true), false);
+    assert.deepEqual(f.sends(), ['ReportShare']);
+  }
+});
 
 test('share flushes a writable file on Windows and the directory on POSIX, including the receipt', async () => {
   for (const platform of ['win32', 'linux']) {

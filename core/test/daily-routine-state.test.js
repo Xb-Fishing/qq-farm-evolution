@@ -10,6 +10,12 @@ process.env.FARM_DATA_DIR = dataDir;
 const state = require('../src/services/daily-routine-state');
 const { isNotVipError } = require('../src/services/qqvip');
 
+class UtcLocalDate extends Date {
+  getFullYear() { return this.getUTCFullYear(); }
+  getMonth() { return this.getUTCMonth(); }
+  getDate() { return this.getUTCDate(); }
+}
+
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
 test('daily routine completion survives worker memory reset and stays account-scoped', () => {
@@ -84,7 +90,60 @@ test('mall completion and its separate manual reminder survive restarts only for
   assert.equal(state.isDailyRoutineDone('daily', 'mall_free_gifts', now), true);
 });
 
-test('worker publishes the ad notice after a cold start without a second daily order', async () => {
+test('UTC midnight preserves the mall quota through repeated reads, restart and ordinary task writes', () => {
+  const before = new UtcLocalDate('2026-12-12T23:59:59Z');
+  const after = new UtcLocalDate('2026-12-13T00:00:00Z');
+  const nextQuota = new UtcLocalDate('2026-12-13T16:00:00Z');
+  const account = 'mall-utc';
+  assert.notEqual(state.getDateKey(before), state.getDateKey(after));
+  assert.equal(state.getDateKey(after), state.getDateKey(nextQuota));
+  state.markDailyRoutineDone(account, 'mall_free_gifts', before, { adRequired: true });
+  state.markDailyRoutineDone(account, 'daily_share', before);
+  const checkMall = () => {
+    assert.equal(state.isDailyRoutineDone(account, 'mall_free_gifts', after), true);
+    assert.equal(state.hasManualAdGift(account, after), true);
+    assert.equal(state.isDailyRoutineDone(account, 'daily_share', after), false);
+  };
+  checkMall();
+  checkMall();
+  state.resetMemoryForTest();
+  checkMall();
+  assert.equal(state.markDailyRoutineDone(account, 'vip_daily_gift', after), true);
+  state.resetMemoryForTest();
+  checkMall();
+  assert.equal(state.isDailyRoutineDone(account, 'vip_daily_gift', after), true);
+  assert.equal(state.isDailyRoutineDone('another-mall-utc', 'mall_free_gifts', after), false);
+  assert.equal(state.hasManualAdGift('another-mall-utc', after), false);
+  assert.equal(state.isDailyRoutineDone(account, 'mall_free_gifts', nextQuota), false);
+  assert.equal(state.hasManualAdGift(account, nextQuota), false);
+  assert.equal(state.isDailyRoutineDone(account, 'vip_daily_gift', nextQuota), true);
+});
+
+test('UTC rollover only carries current quota markers with the expected shape', () => {
+  const after = new UtcLocalDate('2026-12-13T00:00:00Z');
+  const quota = '2026-12-13';
+  const cases = [
+    { done: { mall_free_gifts: true, mallAdDay: quota } },
+    { done: { mall_free_gifts: [quota], mallAdDay: quota } },
+    { done: { mallAdDay: quota } },
+    { done: { mall_free_gifts: '2026-12-12', mallAdDay: '2026-12-12' } },
+    { done: { mall_free_gifts: '2026-12-14', mallAdDay: '2026-12-14' } },
+    { date: '2026-12-14', done: { mall_free_gifts: quota, mallAdDay: quota } },
+    { date: '2026-12-11', done: { mall_free_gifts: quota, mallAdDay: quota } },
+    { date: '2026-11-31', done: { mall_free_gifts: quota, mallAdDay: quota } },
+    { done: { mall_free_gifts: quota, mallAdDay: [quota] }, completed: true },
+    { done: { mall_free_gifts: quota, mallAdDay: '2026-12-12' }, completed: true },
+    { done: { mall_free_gifts: quota }, completed: true },
+  ];
+  cases.forEach(({ date = '2026-12-12', done, completed = false }, index) => {
+    const account = `mall-marker-${index}`;
+    fs.writeFileSync(path.join(dataDir, `daily-routine-${account}.json`), JSON.stringify({ date, done }));
+    assert.equal(state.isDailyRoutineDone(account, 'mall_free_gifts', after), completed, account);
+    assert.equal(state.hasManualAdGift(account, after), false, account);
+  });
+});
+
+test('worker publishes the ad notice after a cold start across UTC midnight without a second daily order', async () => {
   const vm = require('node:vm');
   const worker = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
   const actual = name => {
@@ -94,19 +153,27 @@ test('worker publishes the ad notice after a cold start without a second daily o
   };
   let runs = 0;
   let gift = { doneToday: false };
-  const ctx = vm.createContext({ ...state, process: { env: { FARM_ACCOUNT_ID: 'daily-worker' } },
+  let clock = Date.parse('2026-12-12T23:59:59Z');
+  class WorkerDate extends UtcLocalDate {
+    constructor() { super(clock); }
+  }
+  const ctx = vm.createContext({
+    ...state, Date: WorkerDate, process: { env: { FARM_ACCOUNT_ID: 'daily-worker' } },
+    isDailyRoutineDone: (account, key) => state.isDailyRoutineDone(account, key, new WorkerDate()),
+    hasManualAdGift: account => state.hasManualAdGift(account, new WorkerDate()),
     getAutomation: () => ({}), getFreeGiftDailyState: () => gift, pauseRemainMsNow: () => 0,
     getTaskDailyStateLikeApp: null, getTaskClaimDailyState: null, getGrowthTaskStateLikeApp: null,
     getEmailDailyState: null, getShareDailyState: null, getVipDailyState: null, getMonthCardDailyState: null });
   vm.runInContext([actual('runDailyRoutineStep'), actual('getDailyGiftOverview')].join('\n'), ctx);
   const step = () => ctx.runDailyRoutineStep('mall_free_gifts', async () => {
     runs++;
-    gift = { doneToday: true, adRequired: true, lastClaimAt: Date.now(), lastCheckAt: Date.now() };
+    gift = { doneToday: true, adRequired: true, lastClaimAt: clock, lastCheckAt: clock };
   }, ctx.getFreeGiftDailyState);
   const record = async () => (await ctx.getDailyGiftOverview()).gifts.find(row => row.key === 'mall_free_gifts');
   await step();
   assert.equal((await record()).doneToday, true);
   assert.equal((await record()).adRequired, true);
+  clock += 1000;
   state.resetMemoryForTest();
   gift = { doneToday: false };
   await step();

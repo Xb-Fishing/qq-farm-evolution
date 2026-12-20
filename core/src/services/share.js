@@ -23,6 +23,7 @@ const { types } = require('../utils/proto');
 const { log, toNum } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
 const { summarizeRewards } = require('./item-amounts');
+const { classifyWriteFailure } = require('./operation-error-meta');
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
@@ -77,26 +78,46 @@ function writeAttempt(date, stage, outcome, attemptId = randomUUID()) {
   }
 }
 
-// Called synchronously before each RPC. A failed write can leave a replacement
-// visible. Only undo our own unsent marker, never a prior or unconfirmed RPC.
+// A failed declaration can leave the acknowledged report in place. Dispatch
+// failures instead require a match on the exact pending marker for the RPC.
+function rollbackAttempt(date, stage, attemptId, reportedId) {
+  try {
+    const saved = readAttempt();
+    if (saved?.date !== date || saved.outcome !== 'pending') return false;
+    const own = saved.stage === stage && saved.attemptId === attemptId;
+    const reported = reportedId && saved.stage === 'ReportShare' && saved.attemptId === reportedId;
+    if (stage === 'ClaimShareReward' && (own || reported)) {
+      const readyId = randomUUID();
+      try {
+        writeAttempt(date, stage, 'ready', readyId);
+      } catch {
+        // A failed flush can leave ready visible after rename. Restore the
+        // pending marker only while this rollback still owns that replacement.
+        const visible = readAttempt();
+        if (visible?.date === date && visible.stage === stage
+          && visible.outcome === 'ready' && visible.attemptId === readyId) {
+          writeAttempt(date, saved.stage, 'pending', saved.attemptId);
+        }
+        return false;
+      }
+      return true;
+    }
+    if (own) {
+      fs.unlinkSync(attemptFile());
+      return true;
+    }
+  } catch { /* Keep the conservative record if storage is still unavailable. */ }
+  return false;
+}
+
+// Called synchronously before each RPC.
 function declareAttempt(date, stage, reportedId) {
   const attemptId = randomUUID();
   try {
     writeAttempt(date, stage, 'pending', attemptId);
     return attemptId;
   } catch (error) {
-    try {
-      const saved = readAttempt();
-      const own = saved?.date === date && saved.outcome === 'pending' && saved.attemptId === attemptId && saved.stage === stage;
-      const reported = reportedId && saved?.date === date && saved.outcome === 'pending'
-        && saved.stage === 'ReportShare' && saved.attemptId === reportedId;
-      if (stage === 'ClaimShareReward' && (own || reported)) {
-        // ReportShare was acknowledged. Resume at the reward after a restart.
-        writeAttempt(date, stage, 'ready');
-      } else if (own) {
-        fs.unlinkSync(attemptFile());
-      }
-    } catch { /* Keep the conservative record if storage is still unavailable. */ }
+    rollbackAttempt(date, stage, attemptId, reportedId);
     throw error;
   }
 }
@@ -124,10 +145,14 @@ function isDoneToday() {
   return doneDateKey === getDateKey();
 }
 
-/**
- * 判断是否"已领取"错误
- */
+function canUseShareRejection(err) {
+  return (err?.unknown === undefined || err.unknown === false) && err?.outcome === undefined
+    && !err?.isGovernedRejection && !err?.isLocalRequestRejection;
+}
+
+// 保留服务端历史的「已领取」文案和错误码，同时排除冲突的本地拒绝。
 function isAlreadyClaimedError(err) {
+  if (!canUseShareRejection(err)) return false;
   const msg = String(err && err.message || '');
   return Number(err?.code) === 1009001 || /\bcode=1009001\b/.test(msg) || msg.includes('已经领取');
 }
@@ -177,6 +202,7 @@ async function performDailyShare(force = false) {
   const date = getDateKey();
   let stage = 'journal';
   let submitted = false;
+  let attemptId;
   try {
     const previous = readAttempt();
     const resumeReward = previous?.date === date && previous.outcome === 'ready';
@@ -202,16 +228,18 @@ async function performDailyShare(force = false) {
       // unknown write, including after a restart or a business-only replacement.
       if (getDateKey() !== date) return false;
       stage = 'ReportShare';
-      reportedId = declareAttempt(date, stage);
+      attemptId = reportedId = declareAttempt(date, stage);
       submitted = true;
       await reportShare();
+      attemptId = undefined;
     }
     if (getDateKey() !== date) return false;
     stage = 'ClaimShareReward';
     submitted = false;
-    declareAttempt(date, stage, reportedId);
+    attemptId = declareAttempt(date, stage, reportedId);
     submitted = true;
     const claimResult = await claimShareReward();
+    attemptId = undefined;
     const items = Array.isArray(claimResult.items) ? claimResult.items : [];
     if (!items.some(item => toNum(item.id) > 0 && toNum(item.count) > 0)) {
       log('分享', '领取响应未确认奖励，本次结果待核对，今日不重复提交', {
@@ -231,6 +259,12 @@ async function performDailyShare(force = false) {
     try { writeAttempt(date, stage, 'ok'); } catch { /* Pending claim still prevents replay. */ }
     return true;
   } catch (err) {
+    if (attemptId && classifyWriteFailure(err).unsent && rollbackAttempt(date, stage, attemptId)) {
+      log('分享', stage === 'ReportShare' ? '上报请求未发送，稍后重新检查' : '领取请求未发送，稍后补领', {
+        module: 'task', event: DAILY_KEY, result: 'deferred', stage, reason: 'SHARE_REQUEST_UNSENT',
+      });
+      return false;
+    }
     if (submitted && isAlreadyClaimedError(err)) {
       markDoneToday(date);
       try { writeAttempt(date, stage, 'already_claimed'); } catch { /* Keep the pending claim. */ }

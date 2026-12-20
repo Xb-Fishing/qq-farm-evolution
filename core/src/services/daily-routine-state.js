@@ -26,20 +26,37 @@ function statePath(accountId) {
   return getDataFile(`daily-routine-${normalizeAccountId(accountId)}.json`);
 }
 
-function loadState(accountId, dateKey) {
+function loadState(accountId, now) {
+  const localDate = now instanceof Date ? now : new Date(now);
+  const dateKey = getDateKey(localDate);
   const accountKey = normalizeAccountId(accountId);
-  const cached = stateByAccount.get(accountKey);
-  if (cached && cached.date === dateKey) return cached;
+  let previous = stateByAccount.get(accountKey);
+  if (previous?.date === dateKey) return previous;
 
-  let state = null;
-  try {
-    const raw = JSON.parse(fs.readFileSync(statePath(accountKey), 'utf8'));
-    if (raw && raw.date === dateKey && raw.done && typeof raw.done === 'object') {
-      state = { date: dateKey, done: { ...raw.done } };
+  if (!previous) {
+    try {
+      previous = JSON.parse(fs.readFileSync(statePath(accountKey), 'utf8'));
+    } catch { /* 无文件或损坏时安全地重新核对当天任务 */ }
+  }
+
+  const state = { date: dateKey, done: {} };
+  const done = previous?.done;
+  if (done && typeof done === 'object' && !Array.isArray(done)) {
+    if (previous.date === dateKey) {
+      state.done = { ...done };
+    } else {
+      // The mall quota can still be current when the host's calendar rolls over.
+      const priorDate = new Date(`${dateKey}T00:00:00Z`);
+      priorDate.setUTCDate(priorDate.getUTCDate() - 1);
+      if (Number.isFinite(+priorDate) && previous.date === priorDate.toISOString().slice(0, 10)) {
+        const quotaDay = giftDay(localDate);
+        if (done.mall_free_gifts === quotaDay) {
+          state.done.mall_free_gifts = quotaDay;
+          if (done.mallAdDay === quotaDay) state.done.mallAdDay = quotaDay;
+        }
+      }
     }
-  } catch { /* 无文件或损坏时安全地重新核对当天任务 */ }
-
-  if (!state) state = { date: dateKey, done: {} };
+  }
   stateByAccount.set(accountKey, state);
   return state;
 }
@@ -59,20 +76,19 @@ function persistState(accountId, state) {
 function isDailyRoutineDone(accountId, routineKey, now = new Date()) {
   const key = String(routineKey || '').trim();
   if (!key) return false;
-  const state = loadState(accountId, getDateKey(now));
+  const state = loadState(accountId, now);
   return state.done[key] === completedValue(key, now);
 }
 
 function hasManualAdGift(accountId, now = new Date()) {
-  const { done } = loadState(accountId, getDateKey(now));
+  const { done } = loadState(accountId, now);
   return done.mall_free_gifts === giftDay(now) && done.mallAdDay === done.mall_free_gifts;
 }
 
 function markDailyRoutineDone(accountId, routineKey, now = new Date(), details = {}) {
   const key = String(routineKey || '').trim();
   if (!key) return false;
-  const dateKey = getDateKey(now);
-  const state = loadState(accountId, dateKey);
+  const state = loadState(accountId, now);
   const done = completedValue(key, now);
   const isMall = key === 'mall_free_gifts';
   const adDay = isMall && details.adRequired ? done : undefined;
