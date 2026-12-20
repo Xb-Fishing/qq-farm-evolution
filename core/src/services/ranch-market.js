@@ -146,6 +146,30 @@ function verifyCard(plan, card) {
     && card.limit_count === t.limit && (card.limit_used === String(expectedUsed) || t.limit === '0' && card.limit_used === t.used);
 }
 
+// Organic fertilizers go to the farm. Feed, cans and ranch currency must
+// still be verified against the ranch bag, even on the same shelf.
+function farmReward(plan) {
+  if (plan?.action !== 'exchange' || plan.expectedRewards?.length !== 1) return null;
+  const reward = plan.expectedRewards[0];
+  if (!['80011', '80012', '80013', '80014'].includes(reward?.id) || reward.id !== plan.marketTerms?.reward
+    || !whole(reward.count) || reward.count === '0') return null;
+  return reward;
+}
+
+function farmStock(reply, rewardId) {
+  const rows = reply?.item_bag?.items;
+  if (!Array.isArray(rows)) return null;
+  let total = 0n;
+  for (const item of rows) {
+    if (!item || !whole(String(item.id)) || String(item.id) === '0') return null;
+    if (String(item.id) !== rewardId) continue;
+    if ((typeof item.count === 'number' && !Number.isSafeInteger(item.count)) || !whole(String(item.count))) return null;
+    total += BigInt(String(item.count));
+    if (total > MAX_AMOUNT) return null;
+  }
+  return total;
+}
+
 function orderKey({ owner, periodDay, roundIndex, reward, goodsId }) {
   const target = goodsId === undefined ? reward : `goods:${goodsId}`;
   return [owner, periodDay, roundIndex, target].join(':');
@@ -189,4 +213,4 @@ function reserve(data, owner, id, terms, at, allGoods) {
   return key;
 }
 
-module.exports = { SCHEMA, ROUTES, CURRENCIES, RESERVES, load, snapshot, inspect, planExchange, verifyCard, currentOrders, reserve };
+module.exports = { SCHEMA, ROUTES, CURRENCIES, RESERVES, load, snapshot, inspect, planExchange, verifyCard, currentOrders, reserve, farmReward, farmStock };

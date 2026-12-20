@@ -232,6 +232,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
   });
   network.sendMsgAsync = (...args) => f.realScene ? scene.send(...args) : send(...args);
   const make = getFriendTargets => createRanchService({ network, file: () => file, wallNow: () => f.wallNow(), stealDelay: () => f.delayMs || 0,
+    readFarmBag: async () => f.farmBag ? f.farmBag() : { item_bag: { items: [] } },
     rediscoveryMinutes: () => f.rediscoveryMinutes ?? null,
     randomInterval: (min, max) => f.randomInterval ? f.randomInterval(min, max) : Math.floor((min + max) / 2), now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed,
     getFriendTargets: getFriendTargets || (known => { f.usedKnownRoster = known; if (f.rosterError) throw f.rosterError; return f.friendRoster; }),
@@ -4825,4 +4826,68 @@ test('unknown buy hold is not cleared by four days alone', async () => {
   await f.service.getState();
   const after = JSON.parse(fs.readFileSync(f.file, 'utf8'));
   assert.ok(after.autoOperationHolds.pending, 'no delivery evidence for 60001');
+});
+
+test('集市核实化肥进入农场背包，须有同场回执、限购、扣费和跨场库存净增', async () => {
+  for (const key of ['success', 'empty', 'stale', 'short', 'extra', 'malformed', 'offline', 'reconnect', 'wallet', 'card', 'award', 'wrongKind', 'otherAccount', 'restore', 'piles']) {
+    const f = marketFixture();
+    f.skipMarketCredit = true;
+    f.realScene = ['success', 'empty', 'piles', 'restore'].includes(key);
+    if (key === 'restore') f.beforeWrite(() => { f.failRestore = true; });
+    const target = key === 'wrongKind' ? '7001' : '80011';
+    f.market.goods[0].item_id = target;
+    if (key === 'wallet') f.exchangePrice = 7;
+    if (key === 'card') f.mutateReply = reply => ({ ...reply, card: { ...reply.card, limit_used: 1 } });
+    if (key === 'award') f.mutateReply = reply => ({ ...reply, awards: [] });
+    let calls = 0;
+    f.farmBag = async () => {
+      calls++;
+      assert.equal(f.writes, calls - 1);
+      if (f.realScene) assert.equal(f.calls.at(-1), 'PlayerSceneLogin');
+      if (calls > 1 && key === 'offline') throw new Error('read failed');
+      if (calls > 1 && key === 'reconnect') f.reconnect();
+      if (calls > 1 && key === 'malformed') return {};
+      const delta = { stale: 0, short: 3, extra: 5 }[key] ?? 4;
+      const stock = key === 'empty' ? [] : [{ id: 80011, count: 12 }, { id: '80011', count: '10' }];
+      if (key === 'piles') stock.push({ id: 80011, count: '9007199254740993' });
+      if (calls > 1) stock.push({ id: 80011, count: delta });
+      if (calls > 1 && key === 'otherAccount') f.reconnect(43);
+      return { item_bag: { items: stock } };
+    };
+    await setOnlyAutomation(f, { ...marketRule, marketItemIds: [target] });
+    const result = await f.service.automate();
+    const verified = ['success', 'empty', 'piles'].includes(key);
+    const expected = verified ? 'confirmed' : 'unknown';
+    assert.equal(result.data?.outcome, expected, key);
+    assert.equal(calls, key === 'wrongKind' ? 0 : ['wallet', 'card', 'award', 'restore'].includes(key) ? 1 : 2, key);
+    const ledger = JSON.parse(fs.readFileSync(f.file));
+    assert.equal(Object.values(ledger.marketOrders)[0].outcome, expected, key);
+    assert.equal(ledger.lastOperation.outcome, expected);
+    assert.equal(ledger.quotes.at(-1).status, expected);
+    if (verified) {
+      assert.equal(result.data.completed, 2);
+      assert.equal(result.data.rewards[0].count, '4');
+      assert.equal(result.data.costs[0].count, '16');
+      assert.match(result.data.message, /农场背包/);
+    }
+    f.advance(31000);
+    if (key === 'restore') { f.failRestore = false; f.reconnect(); }
+    if (key === 'otherAccount') f.reconnect(42);
+    const replacement = f.make();
+    assert.equal((await replacement.getState('market')).data.market.goods[0].held, expected);
+    await replacement.automate();
+    assert.equal(f.writes, 1, key);
+    assert.equal((await replacement.getAutomation()).data.usage['exchange:7002'], '16');
+  }
+});
+
+test('农场背包首读异常时不下单，不把缺少容器算作零库存', async () => {
+  for (const first of [{}, { item_bag: { items: [{ id: 80011, count: -1 }] } }, { item_bag: { items: [{ id: 80011, count: Number.MAX_SAFE_INTEGER + 1 }] } }]) {
+    const f = marketFixture();
+    f.farmBag = async () => first;
+    await setOnlyAutomation(f, marketRule);
+    await f.service.automate();
+    assert.equal(f.writes, 0);
+    assert.equal(f.cubs.get('7002'), 30);
+  }
 });

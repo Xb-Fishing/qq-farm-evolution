@@ -148,8 +148,14 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
   }
   if (plan.action === 'exchange' || plan.action === 'research') {
     for (const reward of plan.expectedRewards) {
-      if (BigInt(model.balance(after.bag, reward.id).total) - BigInt(model.balance(before.bag, reward.id).total) !== BigInt(reward.count))
-        unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
+      const delta = BigInt(model.balance(after.bag, reward.id).total) - BigInt(model.balance(before.bag, reward.id).total);
+      if (delta === 0n && market.farmReward(plan)) {
+        // Card, limit, exact award and ranch debit have all matched above.
+        // A separate farm inventory delta is required after scene restoration.
+        throw Object.assign(new Error('已核对集市回执和扣费，化肥尚未在农场背包核实，本轮不会重复兑换'),
+          { code: 'RANCH_FARM_DELIVERY', rewards: sumItems(rewards) });
+      }
+      if (delta !== BigInt(reward.count)) unknown('奖励未能在牧场库存中核对，已保留本次操作记录');
     }
   }
   const success = { activateLab: '培育所已启用', research: '已核对培育消耗，闪耀幼崽已入库', displayShine: '装扮已放置', upgrade: '已开始升级，到时可在设施卡完成升级', completeUpgrade: '设施升级已完成' };
