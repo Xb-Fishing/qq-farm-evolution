@@ -547,7 +547,13 @@ function handleNotify(msg) {
         const event = types.EventMessage.decode(msg.body);
         const type = event.message_type || '';
         const eventBody = event.body;
-        try { sessionTransportHooks?.onRawNotify?.(type, eventBody); } catch { /* Preserve canonical notify handling. */ }
+        try {
+            // Persistent sessions relay these through their host. Thread and
+            // fork workers run the decoder and the wallet listener together.
+            if (sessionTransportHooks?.onRawNotify) sessionTransportHooks.onRawNotify(type, eventBody);
+            else if (type === 'gamepb.paypb.RechargeInfoNotify' || type === 'gamepb.itempb.ItemNotify')
+                networkEvents.emit('raw_notify', { type, body: eventBody });
+        } catch { /* Preserve canonical notify handling. */ }
 
         if (process.env.FARM_SESSION_ROLE !== 'host' && ranchSceneControl && type.includes('TaskInfoNotify')
             && !ranchSceneControl.acceptsEvent('taskInfoNotify')) return;

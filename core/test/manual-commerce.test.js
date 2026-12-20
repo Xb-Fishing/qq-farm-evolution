@@ -685,6 +685,44 @@ test('an empty proto3 wallet encodes zero but a missing wallet is unavailable', 
   assert.equal(f.writes().length, 0);
 });
 
+test('live decoder delivers each wallet notice once in a standalone worker and through a persistent host', async () => {
+  function consumer(file, name, deps) {
+    const text = fs.readFileSync(path.resolve(__dirname, '../src', file), 'utf8');
+    const start = text.indexOf('function ' + name + '(');
+    const end = text.indexOf('\nfunction ', start + 1);
+    assert.ok(start >= 0 && end > start);
+    return vm.runInNewContext(text.slice(start, end) + '\n' + name, deps);
+  }
+  for (const host of [false, true]) {
+    const { reader, state, writes } = fixture();
+    state.wallet.diamond = 0;
+    state.diamonds = [{}];
+    await reader.refreshDiamond();
+    const networkEvents = new EventEmitter();
+    const payment = 'gamepb.paypb.RechargeInfoNotify';
+    const item = 'gamepb.itempb.ItemNotify';
+    const received = [];
+    const worker = consumer('core/worker.js', 'onWalletNotify', { require: path => path.endsWith('bag-reader') ? reader : { onBagDelta: () => false } });
+    networkEvents.on('raw_notify', event => { received.push(event.type); worker(event); });
+    const relay = (type, body) => networkEvents.emit('raw_notify', { type, body });
+    const notify = consumer('utils/network.js', 'handleNotify', { types: proto.types,
+      sessionTransportHooks: host ? { onRawNotify: relay } : null, networkEvents,
+      ranchSceneControl: null, process: { env: {} }, logWarn() {}, toNum: Number,
+      userState: state.wallet, PASSIVE_NOTIFICATIONS: new Set([payment]) });
+    const send = (type, body) => notify({ body: proto.types.EventMessage.encode({ message_type: type, body }).finish() });
+    send(payment, Buffer.from([10, 0]));
+    assert.equal(reader.diamondDisplay().matched, true);
+    send(payment, proto.types.RechargeInfoNotify.encode({ info: { balance: 301 } }).finish());
+    assert.equal(reader.observedDiamond(), '301');
+    assert.equal(state.wallet.diamond, 0);
+    send(item, proto.types.ItemNotify.encode({ items: [{ item: { id: 1004, count: 8 } }] }).finish());
+    assert.equal(reader.observedDiamond(), '');
+    assert.equal(state.wallet.diamond, 8);
+    assert.deepEqual(received, [payment, payment, item]);
+    assert.equal(writes().length, 0);
+  }
+});
+
 test('a late mall reply cannot overwrite a newer absolute notice, inventory event or player change', async () => {
   const f = fixture();
   const { state, reader } = f;
