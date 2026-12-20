@@ -73,6 +73,7 @@ let buyPausedNoGoldDateKey = '';
 let freeGiftDoneDateKey = '';
 let freeGiftLastAt = 0;
 let freeGiftLastCheckAt = 0;
+let manualGift = null;
 
 // ---- 日期工具 ----
 
@@ -800,6 +801,8 @@ async function placeMallOrder(owner, entry, count, operationId, options = {}) {
   if (!owner.valid()) throw fail('账号连接已变化', 'COMMERCE_OWNER');
   if (!entry?.catalogMapped || !entry.enabled || entry.expired || entry.invalidReason
     || (entry.endTime > 0 && now / 1000 >= entry.endTime)) throw fail('商品已变化或不在开放时间，请刷新', 'COMMERCE_STALE');
+  if (entry.isFree && entry.channel === 'ad' && entry.adOnly)
+    throw fail('请在游戏内观看广告并领取', 'COMMERCE_AD_REQUIRED');
   const unlimited = !entry.limit.present && entry.catalogRestricted === null;
   if (!unlimited && (!entry.limit.present || entry.limit.remainingDec === null)) throw fail('缺少限购额度', 'COMMERCE_LIMIT');
   if (!unlimited && BigInt(entry.limit.remainingDec) < BigInt(count)) throw fail('剩余限购数量不足', 'COMMERCE_LIMIT');
@@ -828,6 +831,8 @@ async function collectDailyGifts(owner, day) {
     && entry.channel !== 'share' && entry.catalogRestricted?.type !== 4);
   if (!gifts.length) return { complete: false, claimed: 0 };
   let claimed = 0;
+  let manual = 0;
+  let confirmed = 0;
   let complete = true;
   for (const entry of gifts) {
     if (!owner.valid() || isAutomaticMallPaused({ automatic: true }) || giftDay() !== day) {
@@ -835,12 +840,22 @@ async function collectDailyGifts(owner, day) {
     }
     if (!dailyGift(entry) || !entry.enabled) { complete = false; continue; }
     const state = claimState(entry, ledger.readJournal(owner.account), day);
-    if (state === 'claimed') continue;
+    if (state === 'claimed') {
+      if (!entry.adOnly) confirmed++;
+      continue;
+    }
+    // An explicit ad-only offer or a confirmed refusal needs a player.
+    // An unanswered order still needs a receipt, never assume it was refused.
+    if (state === 'requiresAd') { manual++; continue; }
     if (state !== 'available') { complete = false; continue; }
     try {
       await placeMallOrder(owner, entry, 1, quoteCrypto.randomUUID(), { day });
       claimed++;
     } catch (error) {
+      if (entry.channel === 'ad' && error?.code === 'COMMERCE_REJECTED') {
+        manual++;
+        continue;
+      }
       complete = false;
       if (owner.valid()) {
         const reason = error?.code === 'COMMERCE_REJECTED' ? error.message
@@ -851,7 +866,9 @@ async function collectDailyGifts(owner, day) {
       }
     }
   }
-  return { complete, claimed };
+  // Seeing only a manual offer cannot prove a missing regular gift was collected.
+  const manualOnly = manual === gifts.length;
+  return { complete: complete && claimed + confirmed > 0, claimed, manual, manualOnly };
 }
 
 async function buyFreeGifts(force = false) {
@@ -866,8 +883,16 @@ async function buyFreeGifts(force = false) {
     const owner = ledger.ownership();
     freeGiftLastCheckAt = now;
     freeGiftDoneDateKey = '';
-    const { claimed, complete } = await ledger.exclusive(() => collectDailyGifts(owner, day));
+    const { claimed, complete, manual, manualOnly } = await ledger.exclusive(() => collectDailyGifts(owner, day));
     if (!owner.valid() || day !== giftDay()) return 0;
+    if (manual !== undefined) {
+      if (manual && manualGift?.day !== day) {
+        log('商城', '广告礼包需在游戏内观看广告并领取', {
+          module: 'task', event: FREE_GIFTS_DAILY_KEY, result: 'manual', count: manual,
+        });
+      }
+      manualGift = manual ? { day, only: manualOnly } : null;
+    }
     if (complete) freeGiftDoneDateKey = day;
     if (claimed > 0) {
       freeGiftLastAt = Date.now();
@@ -1028,6 +1053,8 @@ module.exports = {
   getFreeGiftDailyState: () => ({
     key: FREE_GIFTS_DAILY_KEY,
     doneToday: freeGiftDoneDateKey === giftDay(),
+    adRequired: manualGift?.day === giftDay(),
+    adManualOnly: manualGift?.day === giftDay() && manualGift.only,
     lastCheckAt: freeGiftLastCheckAt,
     lastClaimAt: freeGiftLastAt,
   }),
@@ -1038,7 +1065,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState } = require('./business-state');
   // panelCatalog* 为 2026-11-02 新增字段：旧 8a 检查点缺省走 optionalKeys 懒迁移
   //（恢复为空缓存，下一次面板读取重新拉取），不新增业务域、不影响 32 域总数。
-  registerDataState('services/mall.js', () => ({ lastBuyAt, buyDoneDateKey, buyLastSuccessAt, buyPausedNoGoldDateKey, freeGiftDoneDateKey, freeGiftLastAt, freeGiftLastCheckAt, ...capturePanelCaches() }), value => {
+  registerDataState('services/mall.js', () => ({ lastBuyAt, buyDoneDateKey, buyLastSuccessAt, buyPausedNoGoldDateKey, freeGiftDoneDateKey, freeGiftLastAt, freeGiftLastCheckAt, manualGift, ...capturePanelCaches() }), value => {
       lastBuyAt = value.lastBuyAt;
       buyDoneDateKey = value.buyDoneDateKey;
       buyLastSuccessAt = value.buyLastSuccessAt;
@@ -1046,11 +1073,12 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       freeGiftDoneDateKey = value.freeGiftDoneDateKey;
       freeGiftLastAt = value.freeGiftLastAt;
       freeGiftLastCheckAt = value.freeGiftLastCheckAt;
+      manualGift = value.manualGift ?? null;
       shops.restore(value.regularPanelCache);
       mallCatalog.restore({ catalog: {
         value: value.panelCatalogCache ?? null,
         until: value.panelCatalogCache ? Number(value.panelCatalogCacheAt || 0) + MALL_PANEL_CACHE_MS : 0,
         retryAfter: value.panelCatalogRetryAfter ?? 0,
       } });
-  }, { optionalKeys: ['panelCatalogCache', 'panelCatalogCacheAt', 'panelCatalogRetryAfter', 'regularPanelCache'], idle: () => mallCatalog.idle() && shops.idle() });
+  }, { optionalKeys: ['panelCatalogCache', 'panelCatalogCacheAt', 'panelCatalogRetryAfter', 'regularPanelCache', 'manualGift'], idle: () => mallCatalog.idle() && shops.idle() });
 }

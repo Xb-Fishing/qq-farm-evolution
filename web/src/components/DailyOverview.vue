@@ -35,6 +35,12 @@ function getGiftStatusText(gift: any) {
     return '未开通'
   if (gift.key === 'month_card_gift' && gift.hasCard === false)
     return '未开通'
+  if (gift.key === 'mall_free_gifts' && gift.adRequired) {
+    if (gift.doneToday)
+      return '自动项已完成'
+    if (gift.adManualOnly)
+      return '需在游戏内领取'
+  }
   if (gift.doneToday)
     return '今日已完成'
   if (gift.enabled)
@@ -49,6 +55,8 @@ function formatGiftSubText(gift: any) {
     return '未开通QQ会员或无每日礼包'
   if (gift.key === 'month_card_gift' && gift.hasCard === false)
     return '未购买月卡或已过期'
+  if (gift.key === 'mall_free_gifts' && gift.adManualOnly && !gift.doneToday)
+    return ''
   const ts = Number(gift.lastAt || 0)
   if (!ts)
     return ''
@@ -97,7 +105,7 @@ function formatGiftProgress(gift: any) {
         <div
           v-for="gift in gifts"
           :key="gift.key"
-          class="flex flex-col justify-between border border-gray-100 rounded-lg p-3 dark:border-gray-700 2xl:p-4"
+          class="min-w-0 flex flex-col justify-between border border-gray-100 rounded-lg p-3 dark:border-gray-700 2xl:p-4"
         >
           <div class="mb-2 flex items-center gap-2">
             <div
@@ -114,7 +122,7 @@ function formatGiftProgress(gift: any) {
             </span>
           </div>
 
-          <div class="flex items-end justify-between">
+          <div class="flex flex-wrap items-end justify-between gap-1">
             <span
               class="text-xs 2xl:text-sm"
               :class="gift.doneToday ? 'text-green-500' : (gift.enabled ? 'text-blue-500' : 'text-gray-400')"
@@ -128,12 +136,16 @@ function formatGiftProgress(gift: any) {
               </span>
               <span
                 v-if="formatGiftSubText(gift)"
-                class="mt-0.5 text-[10px] text-gray-400 2xl:text-xs"
+                class="mt-0.5 text-xs text-gray-600 tabular-nums dark:text-gray-300"
               >
                 {{ formatGiftSubText(gift) }}
               </span>
             </div>
           </div>
+          <p v-if="gift.key === 'mall_free_gifts' && gift.adRequired" class="mt-2 flex items-start gap-1 rounded-lg bg-amber-50 p-2 text-xs text-amber-900 leading-5 dark:bg-amber-500/10 dark:text-amber-200">
+            <span class="i-carbon-video mt-0.5 shrink-0 text-base" aria-hidden="true" />
+            广告礼包请在游戏内观看广告并领取
+          </p>
         </div>
       </div>
     </div>

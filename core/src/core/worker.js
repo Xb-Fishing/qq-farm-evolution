@@ -130,6 +130,7 @@ const {
 const {
     isDailyRoutineDone,
     markDailyRoutineDone,
+    hasManualAdGift,
 } = require('../services/daily-routine-state');
 const {
     performDailyShare,
@@ -356,7 +357,7 @@ async function runDailyRoutineStep(key, runner, getState, force = false) {
     if (!force && key !== 'email_rewards' && isDailyRoutineDone(accountId, key)) return;
     await runner(force);
     const state = typeof getState === 'function' ? getState() : null;
-    if (state && state.doneToday) markDailyRoutineDone(accountId, key);
+    if (state && state.doneToday) markDailyRoutineDone(accountId, key, new Date(), state);
 }
 
 /** 获取当天日期键 */
@@ -2411,6 +2412,8 @@ async function getDailyGiftOverview() {
                 label: '商城免费礼包',
                 enabled: true,
                 doneToday: !!freeGiftState.doneToday,
+                adRequired: !!freeGiftState.adRequired || (!freeGiftState.lastCheckAt && hasManualAdGift(accountId)),
+                adManualOnly: !!freeGiftState.adManualOnly,
                 lastAt: Number(freeGiftState.lastClaimAt || 0)
             },
             {

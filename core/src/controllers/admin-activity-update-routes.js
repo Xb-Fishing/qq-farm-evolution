@@ -1,3 +1,4 @@
+const { activityEnded, activitySeconds, branchEnded, indexActivityWindows } = require('../services/activity-window');
 const { validClientVersion } = require('../runtime/client-runtime-version');
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const activity = require('../services/activity');
@@ -8,24 +9,15 @@ const {
   startActivityUpdateMonitor,
 } = require('../services/activity-update-monitor');
 
-function selectUnknownOnlineActivities(activities, knownIds) {
+function selectUnknownOnlineActivities(activities, knownIds, nowSeconds = Math.floor(Date.now() / 1000)) {
   const known = new Set((knownIds || []).map(Number));
-  const seen = new Set();
-  return (activities || []).filter((item) => {
-    const id = Number(item?.id);
-    if (!Number.isFinite(id) || id <= 0 || known.has(id) || seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
-}
-
-function activityEnded(item, nowSeconds = Math.floor(Date.now() / 1000)) {
-  const endTime = Number(item?.endTime);
-  return endTime > 0 && endTime <= nowSeconds;
+  const byId = indexActivityWindows(activities, nowSeconds);
+  return [...byId.values()].filter(item =>
+    !known.has(Number(item.id)) && !branchEnded(item, byId, nowSeconds));
 }
 
 function selectActivitySnapshotRoots(activities, candidates) {
-  const byId = new Map((activities || []).map(item => [Number(item?.id), item]));
+  const byId = indexActivityWindows(activities);
   const roots = new Map();
   for (const candidate of candidates || []) {
     let current = candidate;
@@ -48,7 +40,7 @@ function selectKnownActivityReviewRoots(activities, knownIds, nowSeconds = Math.
     .filter((item) => {
       const id = Number(item?.id);
       const parentId = Number(item?.parentId) || 0;
-      const startTime = Number(item?.startTime) || 0;
+      const startTime = activitySeconds(item?.startTime);
       return id > 0
         && known.has(id)
         && parentId === 0
@@ -56,7 +48,7 @@ function selectKnownActivityReviewRoots(activities, knownIds, nowSeconds = Math.
         && (!startTime || startTime <= nowSeconds)
         && !activityEnded(item, nowSeconds);
     })
-    .sort((a, b) => Number(b?.enabled) - Number(a?.enabled) || Number(b?.endTime) - Number(a?.endTime))
+    .sort((a, b) => Number(b?.enabled) - Number(a?.enabled) || activitySeconds(b?.endTime) - activitySeconds(a?.endTime))
     .slice(0, 4);
 }
 

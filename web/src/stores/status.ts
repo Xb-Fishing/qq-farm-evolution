@@ -12,6 +12,8 @@ interface DailyGift {
   label: string
   enabled?: boolean
   doneToday: boolean
+  adRequired?: boolean
+  adManualOnly?: boolean
   lastAt?: number
   completedCount?: number
   totalCount?: number

@@ -415,17 +415,82 @@ test('unknown gift result blocks another send until a fresh quota proves collect
 });
 test('a rejected ad gift leaves regular benefits independent and explains the next step without replaying a rejection', async () => {
   const f = fixture();
-  f.state.goods = dailyGift({ ad_only: true });
+  f.state.goods = dailyGift();
   f.state.list = [f.state.goods, dailyGift({ goods_id: 1001, name: '每日福利', ad_id: 0, item_ids: [itemBytes(80001, 1)] })];
   f.state.reply = req => {
     if (Number(req.goods_id) === 1059) throw Object.assign(new Error('not eligible'), { isServerBusinessError: true, serverErrorCode: 18 });
   };
   assert.equal(await f.mall.buyFreeGifts(), 1);
-  assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+  assert.equal(f.mall.getFreeGiftDailyState().adRequired, true);
   const panel = await f.mall.getMallCatalogForPanel();
   assert.equal(panel.zones.packages.find(e => e.goodsId === 1059).claimState, 'requiresAd');
   assert.equal(await f.mall.buyFreeGifts(true), 0);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+  assert.equal(f.mall.getFreeGiftDailyState().adRequired, true);
   assert.equal(f.writes().length, 2);
+});
+
+test('an ad-only quote never sends an order and cannot mask the confirmed regular freebie', async () => {
+  for (const reversed of [false, true]) {
+    const f = fixture();
+    f.state.goods = dailyGift({ ad_only: true });
+    f.state.list = [f.state.goods, dailyGift({ goods_id: 1001, ad_id: 0, item_ids: [itemBytes(80001, 1)] })];
+    if (reversed) f.state.list.reverse();
+    assert.equal(await f.mall.buyFreeGifts(), 1);
+    const info = f.mall.getFreeGiftDailyState();
+    assert.equal(info.doneToday, true);
+    assert.equal(info.adRequired, true);
+    assert.equal(info.adManualOnly, false);
+    assert.equal(info.lastClaimAt, commerceTime);
+    const { zones } = await f.mall.getMallCatalogForPanel();
+    assert.equal(zones.packages.find(x => x.goodsId === 1059).claimState, 'requiresAd');
+    assert.equal(zones.packages.find(x => x.goodsId === 1001).claimState, 'claimed');
+    await assert.rejects(f.manual.guardedMallPurchase({ ...f.mallRequest(), count: '1' }), { code: 'COMMERCE_AD_REQUIRED' });
+    assert.equal(await f.mall.buyFreeGifts(true), 0);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+    assert.deepEqual(f.writes().map(row => [...row.body]), [[8, ...varint(1001), 16, 1]]);
+  }
+});
+
+test('a manual-only catalogue stays eligible for a late regular offer, never reporting a reward', async () => {
+  const f = fixture();
+  f.state.goods = dailyGift({ ad_only: true });
+  assert.equal(await f.mall.buyFreeGifts(), 0);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+  assert.equal(f.mall.getFreeGiftDailyState().adManualOnly, true);
+  assert.equal(f.mall.getFreeGiftDailyState().lastClaimAt, 0);
+  assert.equal(f.writes().length, 0);
+  f.state.list = [dailyGift({ goods_id: 1001, ad_id: 0, item_ids: [itemBytes(80001, 1)] })];
+  assert.equal(await f.mall.buyFreeGifts(true), 1);
+  assert.equal(f.mall.getFreeGiftDailyState().adRequired, false);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+});
+
+test('an ad reminder cannot resolve a regular failure or a missing receipt', async () => {
+  for (const failure of [new Error('synthetic timeout'), Object.assign(new Error('unavailable'),
+    { isServerBusinessError: true, serverErrorCode: 18 })]) {
+    const f = fixture();
+    f.state.list = [dailyGift({ ad_only: true }), dailyGift({ goods_id: 1001, ad_id: 0, item_ids: [itemBytes(80001, 1)] })];
+    f.state.error = failure;
+    assert.equal(await f.mall.buyFreeGifts(), 0);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+    assert.equal(f.mall.getFreeGiftDailyState().adRequired, true);
+    assert.equal(f.mall.getFreeGiftDailyState().adManualOnly, false);
+    assert.equal(await f.mall.buyFreeGifts(true), 0);
+    assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+    assert.equal(f.writes().length, 1);
+  }
+});
+
+test('a manually claimed ad offer is recognized before considering its playback requirement', async () => {
+  const f = fixture();
+  f.state.list = [dailyGift({ ad_only: true, limit: Buffer.from([8, 1, 16, 1, 24, 1]) }),
+    dailyGift({ goods_id: 1001, ad_id: 0, item_ids: [itemBytes(80001, 1)] })];
+  assert.equal(await f.mall.buyFreeGifts(), 1);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, true);
+  assert.equal(f.mall.getFreeGiftDailyState().adRequired, false);
+  assert.equal(f.writes().length, 1);
 });
 test('free claim respects quiet mode, empty reads, connection rolls, persistence failure and unsent budgets', async () => {
   for (const mode of ['paused', 'empty', 'login', 'persist', 'budget']) {
@@ -1195,4 +1260,13 @@ test('果实引起的巡查提前必须重排工作进程已有计时器，运�
   await send();
   assert.equal(scheduled, 2);
   assert.equal(deferred, 4);
+});
+
+test('one already-watched ad alone cannot complete an absent regular gift', async () => {
+  const f = fixture();
+  f.state.goods = dailyGift({ ad_only: true, limit: Buffer.from([8, 1, 16, 1, 24, 1]) });
+  assert.equal(await f.mall.buyFreeGifts(), 0);
+  assert.equal(f.mall.getFreeGiftDailyState().doneToday, false);
+  assert.equal(f.mall.getFreeGiftDailyState().adRequired, false);
+  assert.equal(f.writes().length, 0);
 });

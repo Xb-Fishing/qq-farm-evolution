@@ -27,8 +27,8 @@ function fixture(options = {}) {
   function reload() {
     const module = { exports: {} };
     vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, exports: module.exports, Buffer, Date: ClockDate,
-      process: { env: { FARM_ACCOUNT_ID: 'synthetic-share', FARM_SESSION_BUSINESS: '1' }, pid: process.pid },
-      require: name => name === '../utils/network' ? network : name === '../utils/proto' ? { types }
+      process: { platform: options.platform || process.platform, env: { FARM_ACCOUNT_ID: 'synthetic-share', FARM_SESSION_BUSINESS: '1' }, pid: process.pid },
+      require: name => name === 'node:fs' ? options.fs || fs : name === '../utils/network' ? network : name === '../utils/proto' ? { types }
         : name === '../utils/utils' ? { log: (tag, text, data) => logs.push({ tag, text, data }), toNum: Number }
           : name === '../config/gameConfig' ? { getItemById: () => null }
             : name === '../config/runtime-paths' ? { getDataFile: name => {
@@ -116,4 +116,119 @@ test('the share receipt keeps coupons, planting experience and exact counts sepa
     ] }).finish() : f.replies[method]);
   assert.equal(await f.service.performDailyShare(), true);
   assert.equal(f.logs.at(-1).text, '领取成功 → 点券17/种植经验6/经验7/金币9007199254740993/点券2');
+});
+
+function journalFixture(platform, fail = {}) {
+  const files = new Map();
+  const flushes = [];
+  const fsError = () => Object.assign(new Error('synthetic storage fault'), { code: 'EPERM' });
+  let writes = 0;
+  const instrumented = {
+    ...fs,
+    openSync(file, flags, mode) {
+      const directory = flags === 'r';
+      if (directory && platform === 'win32') throw fsError();
+      const fd = directory && process.platform === 'win32' ? -100 : fs.openSync(file, flags, mode);
+      files.set(fd, flags);
+      return fd;
+    },
+    fsyncSync(fd) {
+      const flags = files.get(fd);
+      flushes.push(flags);
+      if (flags === 'wx') writes++;
+      if (fail.at === writes && (fail.when === 'file' ? flags === 'wx' : fail.when === 'committed' && flags !== 'wx')) {
+        if (fail.replace) fail.replace();
+        throw fsError();
+      }
+      if (fd !== -100) fs.fsyncSync(fd);
+    },
+    closeSync(fd) {
+      files.delete(fd);
+      if (fd !== -100) fs.closeSync(fd);
+    },
+    renameSync(from, to) {
+      if (fail.at === writes && fail.when === 'rename') throw fsError();
+      fs.renameSync(from, to);
+    },
+  };
+  const f = fixture({ platform, fs: instrumented });
+  const file = path.resolve(f.dir, 'daily-share-attempt-synthetic-share.json');
+  assert.equal(path.dirname(file), f.dir);
+  return { ...f, file, files, flushes, sends: () => f.calls.map(c => c.method).filter(m => m !== 'CheckCanShare') };
+}
+
+test('share flushes a writable file on Windows and the directory on POSIX, including the receipt', async () => {
+  for (const platform of ['win32', 'linux']) {
+    const f = journalFixture(platform);
+    assert.equal(await f.service.performDailyShare(), true);
+    assert.deepEqual(f.sends(), ['ReportShare', 'ClaimShareReward']);
+    assert.deepEqual(f.flushes, Array.from({ length: 3 }, () => ['wx', platform === 'win32' ? 'r+' : 'r']).flat());
+    assert.equal(f.files.size, 0);
+    assert.equal(JSON.parse(fs.readFileSync(f.file)).outcome, 'ok');
+    await f.reload().performDailyShare(true);
+    assert.equal(f.sends().length, 2);
+  }
+});
+
+test('a failed report declaration leaves no unsent lock and a fresh worker can claim on the same day', async () => {
+  for (const platform of ['win32', 'linux']) {
+    for (const when of ['file', 'rename', 'committed']) {
+      const f = journalFixture(platform, { at: 1, when });
+      assert.equal(await f.service.performDailyShare(), false);
+      assert.deepEqual(f.sends(), []);
+      assert.equal(f.logs.at(-1).data.result, 'error');
+      assert.equal(f.logs.at(-1).data.reason, 'SHARE_JOURNAL_FAILED');
+      assert.deepEqual(fs.readdirSync(f.dir), []);
+      assert.equal(f.files.size, 0);
+      assert.equal(await f.reload().performDailyShare(true), true);
+      assert.deepEqual(f.sends(), ['ReportShare', 'ClaimShareReward']);
+    }
+  }
+});
+
+test('a reward declaration fault after a valid report retries only the unsent reward across restarts', async () => {
+  for (const when of ['file', 'rename', 'committed']) {
+    const f = journalFixture('win32', { at: 2, when });
+    assert.equal(await f.service.performDailyShare(), false);
+    assert.deepEqual(f.sends(), ['ReportShare']);
+    assert.equal(f.logs.at(-1).data.stage, 'ClaimShareReward');
+    assert.equal(f.logs.at(-1).data.result, 'error');
+    assert.equal(JSON.parse(fs.readFileSync(f.file)).outcome, 'ready');
+    assert.equal(f.files.size, 0);
+    assert.equal(await f.reload().performDailyShare(), true);
+    assert.equal(await f.reload().performDailyShare(true), false);
+    assert.deepEqual(f.sends(), ['ReportShare', 'ClaimShareReward']);
+  }
+});
+
+test('an unrelated replacement or an old ambiguous submission must survive rollback', async () => {
+  const f = journalFixture('win32', { at: 1, when: 'committed', replace() {
+    const data = JSON.parse(fs.readFileSync(f.file));
+    delete data.attemptId;
+    fs.writeFileSync(f.file, JSON.stringify(data));
+  } });
+  assert.equal(await f.service.performDailyShare(), false);
+  assert.equal(JSON.parse(fs.readFileSync(f.file)).outcome, 'pending');
+  assert.equal(await f.reload().performDailyShare(true), false);
+  assert.deepEqual(f.sends(), []);
+  f.clock.now += 86400000;
+  assert.equal(await f.reload().performDailyShare(), true);
+});
+
+test('receipt persistence faults never turn a submitted reward back into an unsent request', async () => {
+  for (const when of ['file', 'rename', 'committed']) {
+    const f = journalFixture('win32', { at: 3, when });
+    assert.equal(await f.service.performDailyShare(), true);
+    assert.equal(await f.reload().performDailyShare(true), false);
+    assert.deepEqual(f.sends(), ['ReportShare', 'ClaimShareReward']);
+    assert.equal(f.files.size, 0);
+  }
+});
+
+test('an incomplete ready marker cannot skip reporting or authorize a new reward request', async () => {
+  const f = journalFixture('win32');
+  fs.writeFileSync(f.file, JSON.stringify({ version: 1, date: '2026-10-21', stage: 'ClaimShareReward', outcome: 'ready' }));
+  assert.equal(await f.service.performDailyShare(true), false);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.logs.at(-1).data.stage, 'journal');
 });

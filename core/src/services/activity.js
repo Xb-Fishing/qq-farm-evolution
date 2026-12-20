@@ -93,7 +93,6 @@ const { getItemImageById, getItemById, registerRuntimeItem } = require('../confi
 const { createModuleLogger } = require('./logger');
 const { getBag, getBagItems } = require('./bag-reader');
 
-const inviteGifts = require('./invite-gifts');
 const activityLogger = createModuleLogger('activity');
 // 退役奶茶的旧声明与材料预留由兼容模块保留；通用发现不再加载其专属玩法。
 // 历史活动写方法只保留解析结构上下文；即使以后被误接线，也必须在发包前失败。
@@ -168,6 +167,12 @@ const QINGMEI_ACTIVITY_UID = 'QingMeiActivity';
 // 活动 ID（通过 proto 文件 reflect，脱混淆为可读命名）
 const NANGUA_SHOP_ACTIVITY_ID = 2026030200;
 const NANGUA_RANDOM_SHOP_ACTIVITY_ID = 2026030201;
+const INVITE_GIFTS_ACTIVITY_ID = 2026121600;
+const INVITE_GIFTS_RULES_ACTIVITY_ID = 2026121601;
+const INVITE_GIFTS_SHOP_ACTIVITY_ID = 2026121602;
+const INVITE_GIFTS_PHYSICAL_ACTIVITY_ID = 2026121603;
+const INVITE_GIFTS_TICKET_ID = 1050;
+const INVITE_GIFTS_OFFER_ITEM_IDS = new Set([80013, 80033, 80003, 80023, 80001]);
 const HELU_ACTIVITY_ID = 2026060100;
 const HELU_DRAW_ACTIVITY_ID = 2026060101;
 const HELU_EXCHANGE_ACTIVITY_ID = 2026060102;
@@ -322,7 +327,7 @@ function normalizeDiscoveryActivity(node) {
   if (exchangeShop) {
     details.exchangeShop = {
       items: (Array.isArray(exchangeShop.items) ? exchangeShop.items : [])
-        .map(toNum(raw.id) === inviteGifts.SHOP ? normalizeInviteOffer : normalizeExchangeShopItem)
+        .map(toNum(raw.id) === INVITE_GIFTS_SHOP_ACTIVITY_ID ? normalizeInviteOffer : normalizeExchangeShopItem)
         .filter(Boolean)
         .slice(0, 80),
     };
@@ -467,7 +472,7 @@ async function getActivityGroupSnapshot(activityId, uid = '', options = {}) {
   const snapshot = normalizeDiscoveryActivity(reply?.group);
   const fallbackDetails = {};
   const randomShop = scanRandomShopInfoFromRawBody(reply?.__rawBody);
-  const exchangeShop = scanExchangeShopInfoFromRawBody(reply?.__rawBody, snapshot.id === inviteGifts.ROOT);
+  const exchangeShop = scanExchangeShopInfoFromRawBody(reply?.__rawBody, snapshot.id === INVITE_GIFTS_ACTIVITY_ID);
   const drawInfo = scanDrawInfoFromRawBody(reply?.__rawBody);
   if (randomShop) fallbackDetails.randomShop = randomShop;
   if (exchangeShop) fallbackDetails.exchangeShop = exchangeShop;
@@ -1850,7 +1855,18 @@ function normalizeInviteOffer(raw) {
     const count = getField(decodeItemHex(value) || value, 'count', 'field_2', 2);
     if (!/^[1-9]\d*$/.test(String(count)) || !Number.isSafeInteger(Number(count))) return null;
   }
-  return inviteGifts.quoteOnly(normalizeExchangeShopItem(raw));
+  const row = normalizeExchangeShopItem(raw);
+  if (!row) return null;
+  // 本期商品状态只用于记录报价，无法推断限额或个人兑换权限。
+  return {
+    ...row,
+    statusLabel: '商品报价',
+    isRepeatable: null,
+    exchangeLimit: null,
+    ownedBlocksExchange: null,
+    currencyName: row.currencyId === INVITE_GIFTS_TICKET_ID ? '活动兑换券' : row.currencyName,
+    itemTypeLabel: INVITE_GIFTS_OFFER_ITEM_IDS.has(row.itemId) ? '道具' : row.itemTypeLabel,
+  };
 }
 
 function normalizeExchangeShopItem(raw) {
@@ -3440,6 +3456,10 @@ module.exports = {
   TRAVEL_PASS_ROOT_ACTIVITY_ID: require('./pet-travel-season').travelRoot,
   TRAVEL_PASS_ACTIVITY_ID: require('./pet-travel-season').travelPass,
   // 仅供通用更新扫描识别历史活动，专属解析只在测试夹具中保留。
+  INVITE_GIFTS_ACTIVITY_ID,
+  INVITE_GIFTS_RULES_ACTIVITY_ID,
+  INVITE_GIFTS_SHOP_ACTIVITY_ID,
+  INVITE_GIFTS_PHYSICAL_ACTIVITY_ID,
   BEAR_ACTIVITY_ID: 2026090100, BEAR_PLAY_ACTIVITY_ID: 2026090101,
   BEAR_RECORD_ACTIVITY_ID: 2026090102, BEAR_SHOP_ACTIVITY_ID: 2026090103,
   BEAR_SEEDS_ACTIVITY_ID: 2026090102,

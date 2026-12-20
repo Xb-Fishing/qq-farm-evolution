@@ -69,3 +69,51 @@ test('mall gifts recheck unreliable legacy successes once and reset at midnight 
   assert.equal(state.isDailyRoutineDone('mall', 'mall_free_gifts', now), true);
   assert.equal(state.isDailyRoutineDone('mall', 'mall_free_gifts', new Date('2026-12-12T16:00:00.000Z')), false);
 });
+
+test('mall completion and its separate manual reminder survive restarts only for this account and quota day', () => {
+  const now = new Date('2026-12-12T15:59:59Z');
+  assert.equal(state.markDailyRoutineDone('daily', 'mall_free_gifts', now, { adRequired: true }), true);
+  state.resetMemoryForTest();
+  assert.equal(state.isDailyRoutineDone('daily', 'mall_free_gifts', now), true);
+  assert.equal(state.hasManualAdGift('daily', now), true);
+  assert.equal(state.hasManualAdGift('elsewhere', now), false);
+  assert.equal(state.hasManualAdGift('daily', new Date(now.getTime() + 1000)), false);
+  assert.equal(state.markDailyRoutineDone('daily', 'mall_free_gifts', now, { adRequired: false }), true);
+  state.resetMemoryForTest();
+  assert.equal(state.hasManualAdGift('daily', now), false);
+  assert.equal(state.isDailyRoutineDone('daily', 'mall_free_gifts', now), true);
+});
+
+test('worker publishes the ad notice after a cold start without a second daily order', async () => {
+  const vm = require('node:vm');
+  const worker = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
+  const actual = name => {
+    const start = worker.indexOf(`async function ${name}(`);
+    assert.ok(start > 0);
+    return worker.slice(start, worker.indexOf('\n}', start) + 2);
+  };
+  let runs = 0;
+  let gift = { doneToday: false };
+  const ctx = vm.createContext({ ...state, process: { env: { FARM_ACCOUNT_ID: 'daily-worker' } },
+    getAutomation: () => ({}), getFreeGiftDailyState: () => gift, pauseRemainMsNow: () => 0,
+    getTaskDailyStateLikeApp: null, getTaskClaimDailyState: null, getGrowthTaskStateLikeApp: null,
+    getEmailDailyState: null, getShareDailyState: null, getVipDailyState: null, getMonthCardDailyState: null });
+  vm.runInContext([actual('runDailyRoutineStep'), actual('getDailyGiftOverview')].join('\n'), ctx);
+  const step = () => ctx.runDailyRoutineStep('mall_free_gifts', async () => {
+    runs++;
+    gift = { doneToday: true, adRequired: true, lastClaimAt: Date.now(), lastCheckAt: Date.now() };
+  }, ctx.getFreeGiftDailyState);
+  const record = async () => (await ctx.getDailyGiftOverview()).gifts.find(row => row.key === 'mall_free_gifts');
+  await step();
+  assert.equal((await record()).doneToday, true);
+  assert.equal((await record()).adRequired, true);
+  state.resetMemoryForTest();
+  gift = { doneToday: false };
+  await step();
+  assert.equal(runs, 1);
+  assert.equal((await record()).doneToday, true);
+  assert.equal((await record()).adRequired, true);
+  ctx.process.env.FARM_ACCOUNT_ID = 'other-worker';
+  assert.equal((await record()).adRequired, false);
+  assert.equal((await record()).doneToday, false);
+});

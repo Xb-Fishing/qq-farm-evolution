@@ -4,6 +4,7 @@ const path = require('node:path');
 const { readUpdateDigest, recordUpdateDigest } = require('./game-update-digest');
 const { getDataFile } = require('../config/runtime-paths');
 const { scanActivityUpdates } = require('./activity-update-scanner');
+const { activityEnded, activitySeconds, indexActivityWindows } = require('./activity-window');
 const { activityCatalog } = require('./activity-catalog-facts');
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
@@ -125,8 +126,7 @@ function nextKnownEndTimeMs(value, nowMs = Date.now()) {
   for (const item of activities) {
     const id = Number(item?.id);
     if (!id || (known.size > 0 && !known.has(id))) continue;
-    let end = Number(item?.endTime) || 0;
-    if (end > 1e12) end = Math.floor(end / 1000);
+    const end = activitySeconds(item?.endTime);
     if (!end) continue;
     const endMs = end * 1000;
     if (endMs <= nowMs) continue; // 结算边界：已过期交给常规扫描
@@ -185,13 +185,11 @@ function detectEndedActivities(online, previous, knownIds) {
   if (!online?.available || !Array.isArray(online.activities)) return [];
   const nowSec = Math.floor(Date.now() / 1000);
   const known = new Set((knownIds || []).map(Number));
-  const listed = new Map((online.activities).map(item => [Number(item.id), item]));
+  const listed = indexActivityWindows(online.activities, nowSec);
   const prevListed = new Set(lastAvailableActivities(previous).map(item => Number(item?.id)));
   const ended = [];
   for (const [id, item] of listed) {
-    let end = Number(item.endTime) || 0;
-    if (end > 1e12) end = Math.floor(end / 1000); // 兼容毫秒时间戳
-    if (end > 0 && end <= nowSec) ended.push({ id, title: String(item.title || ''), reason: 'expired' });
+    if (activityEnded(item, nowSec)) ended.push({ id, title: String(item.title || ''), reason: 'expired' });
   }
   for (const id of known) {
     if (!listed.has(id) && prevListed.has(id)) ended.push({ id, title: '', reason: 'missing' });

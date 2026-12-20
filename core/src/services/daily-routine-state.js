@@ -63,13 +63,24 @@ function isDailyRoutineDone(accountId, routineKey, now = new Date()) {
   return state.done[key] === completedValue(key, now);
 }
 
-function markDailyRoutineDone(accountId, routineKey, now = new Date()) {
+function hasManualAdGift(accountId, now = new Date()) {
+  const { done } = loadState(accountId, getDateKey(now));
+  return done.mall_free_gifts === giftDay(now) && done.mallAdDay === done.mall_free_gifts;
+}
+
+function markDailyRoutineDone(accountId, routineKey, now = new Date(), details = {}) {
   const key = String(routineKey || '').trim();
   if (!key) return false;
   const dateKey = getDateKey(now);
   const state = loadState(accountId, dateKey);
   const done = completedValue(key, now);
-  if (state.done[key] === done) return false;
+  const isMall = key === 'mall_free_gifts';
+  const adDay = isMall && details.adRequired ? done : undefined;
+  if (state.done[key] === done && (!isMall || state.done.mallAdDay === adDay)) return false;
+  if (isMall) {
+    if (adDay) state.done.mallAdDay = adDay;
+    else delete state.done.mallAdDay;
+  }
   state.done[key] = done;
   persistState(accountId, state);
   return true;
@@ -82,6 +93,7 @@ function resetMemoryForTest() {
 module.exports = {
   getDateKey,
   isDailyRoutineDone,
+  hasManualAdGift,
   markDailyRoutineDone,
   resetMemoryForTest,
 };

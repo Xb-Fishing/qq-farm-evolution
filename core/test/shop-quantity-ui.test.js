@@ -223,3 +223,22 @@ test('从琼酿入口只显示当前活动礼包，关闭购买弹窗不下单�
   assert.match(textOf(f.root), /当前没有符合本期规则/);
   assert.equal(button(f.root, '选择购买数量'), undefined);
 });
+
+test('daily overview separates automatic completion, manual-only offers and unfinished regular gifts', () => {
+  const component = compileSfcModule(path.join(h.WEB, 'src/components/DailyOverview.vue'), name => name === 'vue' ? vue : undefined);
+  const root = makeNode('root');
+  const show = (doneToday, adRequired, adManualOnly = false) => {
+    render(vue.h(component, { dailyGifts: { gifts: [{ key: 'mall_free_gifts', label: '商城免费礼包',
+      enabled: true, doneToday, adRequired, adManualOnly, lastAt: 0 }] } }), root);
+    return textOf(root);
+  };
+  try {
+    const finished = show(true, true);
+    assert.match(finished, /自动项已完成.*游戏内观看广告/);
+    assert.doesNotMatch(finished, /等待执行|完成时间/);
+    assert.match(show(false, true, true), /需在游戏内领取/);
+    assert.match(show(false, true), /等待执行.*游戏内观看广告/);
+    assert.match(show(true, false), /今日已完成/);
+    assert.doesNotMatch(show(true, false), /广告礼包/);
+  } finally { render(null, root); }
+});

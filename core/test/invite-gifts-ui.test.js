@@ -1,66 +1,118 @@
+'use strict';
+
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const h = require('./activity-availability.test');
-const path = '/api/activity/invite-gifts';
-const start = 1797573600000;
-const end = 1797782400000;
+const { START, STOP } = require('./fixtures/retired-invite-gifts');
 
-function quoted(balance, items = []) {
-  return { data: { ok: true, data: { available: true, balance, items, physical: true, observedAt: start } } };
+const invite = '/api/activity/invite-gifts';
+const qingmei = '/api/activity/qingmei';
+const travel = '/api/activity/pet-travel';
+const festival = '/api/activity/festival';
+const mail = '/api/activity/emails';
+const evidence = '/api/activity/game-update-evidence';
+const catalog = '/api/activity/game-update-catalog';
+
+function activityApi() {
+  const api = h.apiMock();
+  api.setGet(async (url, config) => {
+    const account = config.headers['x-account-id'];
+    switch (url) {
+      case invite:
+        return { data: { ok: true, data: { available: true, balance: '5', items: [], physical: true } } };
+      case qingmei:
+        return { data: { ok: true, data: {
+          active: true, activityId: '2026121702', dailyActivityId: '2026121701',
+          name: `琼酿换万金 · ${account}`, stamp: 'fixture', next: '待巡查',
+          policy: { revision: 2, claim: false, plant: false, brew: true, share: false, rounds: 2 },
+          dailySeed: { closed: false, known: true, claimed: false },
+          actions: { claimSeed: { enabled: true } },
+        } } };
+      case festival:
+        return { data: { ok: true, calendar: { events: [], seasons: [] } } };
+      case evidence:
+        return { data: { ok: true, evidence: { collectedAt: STOP, sources: { emails: { status: 'ok' } } } } };
+      case mail:
+        return { data: { ok: true, snapshot: {
+          boxes: { 1: { ok: true, total: 3, claimable: 2 }, 2: { ok: true, total: 1, claimable: 0 } },
+        } } };
+      case catalog:
+        return { data: { ok: true, catalog: { source: { alias: 'fixture' }, series: [], scores: [], milestones: [] } } };
+      default:
+        return { data: { ok: true, data: {} } };
+    }
+  });
+  return api;
 }
 
-test('the invite panel never carries the previous account through a late response', async t => {
-  t.mock.method(Date, 'now', () => start);
-  const api = h.apiMock();
-  const requests = [];
-  api.setGet((url, config) => {
-    if (url !== path) return Promise.resolve({ data: { ok: true, data: {}, calendar: { events: [] } } });
-    const pending = h.deferred();
-    requests.push({ ...pending, signal: config.signal });
-    return pending.promise;
-  });
-  const page = h.mountActivityPage(api);
-  const text = () => h.textOf(page.root);
-  try {
-    await h.flush();
-    page.accountRef.value = 'second';
-    await h.flush();
-    assert.equal(requests[0].signal.aborted, true);
-    requests[0].resolve(quoted('7'));
-    requests[1].resolve(quoted('0', [
-      { id: 1, hours: 8, name: '罐头', count: 4, tickets: 1, totalHours: 32 },
-      { id: 2, hours: 1, name: '化肥', count: 32, tickets: 1, totalHours: 32 },
-    ]));
-    await h.flush();
-    assert.match(text(), /背包未见活动兑换券/);
-    assert.match(text(), /1 张券对应 32 小时/);
-    assert.doesNotMatch(text(), /背包有 7 张/);
-    const refresh = () => h.click(h.buttonsOf(page.root).find(b => h.textOf(b).trim() === '刷新报价'));
-    refresh();
-    await h.flush();
-    requests[2].resolve(quoted(null));
-    await h.flush();
-    assert.match(text(), /未读到背包券数/);
-    assert.doesNotMatch(text(), /背包未见活动兑换券|1 张券对应 32 小时/);
-    refresh();
-    await h.flush();
-    requests[3].resolve({ data: { ok: true, data: { available: false } } });
-    await h.flush();
-    assert.doesNotMatch(text(), /邀友兑好礼/);
-    assert.deepEqual(api.calls.get.filter(r => r.url === path).map(r => r.accountId), ['acc-1', 'second', 'second', 'second']);
-    assert.deepEqual(api.calls.post, []);
-  } finally { h.render(null, page.root); }
-});
+test('the real activity page keeps its existing panels through refresh, account switch and remount at the old activity time', async t => {
+  let now = STOP;
+  t.mock.method(Date, 'now', () => now);
+  const api = activityApi();
+  let page = h.mountActivityPage(api);
+  t.after(() => h.render(null, page.root));
 
-test('at expiry the other December activity remains accessible and the invite panel makes no request', async t => {
-  t.mock.method(Date, 'now', () => end);
-  const api = h.apiMock();
-  const page = h.mountActivityPage(api);
-  try {
-    await h.flush();
+  const accounts = url => api.calls.get.filter(row => row.url === url).map(row => row.accountId);
+  function click(label) {
+    const button = h.buttonsOf(page.root).find(row => h.textOf(row).trim() === label);
+    assert.ok(button, label);
+    h.click(button);
+  }
+  function assertRetired() {
+    assert.deepEqual({
+      links: h.findAll(page.root, node => node.props?.href === '#invite-gifts').length,
+      panels: h.findAll(page.root, node => node.props?.id === 'invite-gifts').length,
+      accounts: accounts(invite),
+    }, { links: 0, panels: 0, accounts: [] });
     assert.doesNotMatch(h.textOf(page.root), /邀友兑好礼/);
-    assert.match(h.textOf(page.root), /琼酿换万金/);
-    assert.equal(api.calls.get.filter(row => row.url === path).length, 0);
-    assert.deepEqual(api.calls.post, []);
-  } finally { h.render(null, page.root); }
+  }
+  async function openMail() {
+    click('查看更新与邮箱');
+    await h.flush();
+    const text = h.textOf(page.root);
+    assert.match(text, /两类邮箱：读取成功/);
+    assert.match(text, /系统邮箱共 3 封 · 可领 2 封/);
+    assert.match(text, /玩家邮箱共 1 封 · 可领 0 封/);
+  }
+
+  await h.flush();
+  assertRetired();
+  assert.match(h.textOf(page.root), /琼酿换万金 · acc-1/);
+  for (const anchor of ['#pet-travel', '#qingmei', '#festival-sign-in']) {
+    assert.equal(h.findAll(page.root, node => node.props?.href === anchor).length, 1);
+  }
+  await openMail();
+  click('查询节日签到');
+  click('刷新邮箱');
+  click('刷新');
+  await h.flush();
+  assertRetired();
+  assert.deepEqual(accounts(qingmei), ['acc-1', 'acc-1']);
+  assert.deepEqual(accounts(travel), ['acc-1', 'acc-1']);
+  assert.deepEqual(accounts(festival), ['acc-1']);
+  assert.match(h.textOf(page.root), /当前没有开放的节令签到/);
+  assert.deepEqual(accounts(mail), ['acc-1', 'acc-1']);
+
+  page.accountRef.value = 'second';
+  await h.flush();
+  assertRetired();
+  assert.match(h.textOf(page.root), /琼酿换万金 · second/);
+  await openMail();
+  click('查询节日签到');
+  await h.flush();
+  assert.equal(accounts(travel).at(-1), 'second');
+  assert.equal(accounts(festival).at(-1), 'second');
+  assert.equal(accounts(mail).at(-1), 'second');
+
+  h.render(null, page.root);
+  now = START;
+  page = h.mountActivityPage(api);
+  await h.flush();
+  assert.match(h.textOf(page.root), /琼酿换万金 · acc-1/);
+  click('刷新');
+  await h.flush();
+  await openMail();
+  assert.equal(accounts(mail).at(-1), 'acc-1');
+  assert.deepEqual(api.calls.post, []);
+  assertRetired();
 });

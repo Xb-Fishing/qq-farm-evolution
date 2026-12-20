@@ -15,7 +15,9 @@ function claimState(entry, journal, day = giftDay()) {
   if (!dailyGift(entry)) return null;
   const target = journal.targets[`mall:${entry.goodsId}`];
   if (entry.soldOut || journal.mallGiftClaims?.[entry.goodsId] === day) return 'claimed';
-  if (!target || (target.mallGiftDay && target.mallGiftDay < day)) return 'available';
+  if (!target || (target.mallGiftDay && target.mallGiftDay < day)) {
+    return entry.channel === 'ad' && entry.adOnly ? 'requiresAd' : 'available';
+  }
   if (target.status !== 'rejected') return 'review';
   return entry.channel === 'ad' ? 'requiresAd' : 'rejected';
 }
@@ -46,7 +48,7 @@ function claimBlockedReason(state) {
   return {
     claimed: '今日已领',
     review: '已提交，正在核对今日额度',
-    requiresAd: '商城未发放，请在游戏内核对广告领取条件',
+    requiresAd: '请在游戏内观看广告并领取',
     rejected: '商城拒绝了本次领取，请在游戏内核对资格',
   }[state] || '';
 }

@@ -25,6 +25,36 @@ const {
   summarizeActivityProtocolShape,
 } = require('../src/services/activity');
 
+test('已结束活动只计入结束复核，缺少结束时间的子节点按最近一期父活动判断', () => {
+  const now = 1_797_782_400;
+  const list = [
+    { id: 103, parentId: 102 },
+    { id: 102, parentId: 101 },
+    { id: 101, endTime: now * 1000 },
+    { id: 201, endTime: now - 1 },
+    { id: 104, parentId: 101, endTime: now + 300 },
+    { id: 105, parentId: 101, startTime: (now + 60) * 1000 },
+    { id: 301, parentId: 399 },
+    { id: 401, parentId: 402 },
+    { id: 402, parentId: 401 },
+    { id: 501, endTime: 0 },
+  ];
+  assert.deepEqual(selectUnknownOnlineActivities(list, [101], now).map(x => x.id), [104, 105, 301, 401, 402, 501]);
+  assert.deepEqual(selectUnknownOnlineActivities(list, [], now - 1).slice(0, 3).map(x => x.id), [103, 102, 101]);
+});
+
+test('同 ID 新一期优先于过期记录，列表顺序和时间单位不影响新活动发现', () => {
+  const now = 1_797_782_400;
+  const fresh = { id: 101, startTime: (now - 60) * 1000, endTime: (now + 60) * 1000 };
+  const old = { id: 101, endTime: now - 1 };
+  const child = { id: 102, parentId: 101 };
+  for (const list of [[fresh, old, child], [old, fresh, child]]) {
+    assert.deepEqual(selectUnknownOnlineActivities(list, [], now), [fresh, child]);
+    assert.deepEqual(selectKnownActivityReviewRoots(list, [101], now), [fresh]);
+    assert.deepEqual(selectUnknownOnlineActivities(list, [], now + 60), []);
+  }
+});
+
 test('在线活动发现不把 ID 大小误当开放顺序', () => {
   const activities = [
     { id: 2026081800, title: '已登记活动' },

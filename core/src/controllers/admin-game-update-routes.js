@@ -3,8 +3,6 @@ const { getUpdateCatalog: readLocalUpdateCatalog } = require('../services/update
 const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 
-const { readInviteGifts, inSeason: inviteSeason } = require('../services/invite-gifts');
-
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
   const routeContext = { getAccountIdFromRequest, canAccessAccount };
@@ -13,7 +11,6 @@ function registerAdminGameUpdateRoutes(context) {
   const inventoryReads = createActivityReadCache({ cacheFailure: error => error !== panelChanged });
   const inventories = new Map();
   const inventoryKind = {
-    getInviteGifts: 'invite',
     getFriendItems: 'friend', setFriendItemPolicy: 'friend', useFriendItem: 'friend',
     getRareSeedShop: 'rare', setRareSeedPolicy: 'rare',
   };
@@ -34,7 +31,6 @@ function registerAdminGameUpdateRoutes(context) {
     ['get', '/api/activity/pet-travel/cards', 'getTravelCards'],
     ['post', '/api/activity/pet-travel/policy', 'setPetTravelPolicy'],
     ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
-    ['get', '/api/activity/invite-gifts', 'getInviteGifts'],
     // 琼酿换万金（黑布林）活动 2026-12-18 新一期
     ['get', '/api/activity/qingmei', 'getQingmeiActivity'],
     ['get', '/api/activity/qingmei/progress', 'getQingmeiProgress'],
@@ -52,7 +48,6 @@ function registerAdminGameUpdateRoutes(context) {
       const access = capturePanelAccess(context, req, id);
       if (access.rejectChanged(res)) return;
       const kind = inventoryKind[method];
-      if (kind === 'invite' && !inviteSeason()) return res.json({ ok: true, data: { available: false } });
       const slot = kind && JSON.stringify([id, kind]);
       const writing = slot && verb === 'post';
       let generation;
@@ -71,16 +66,11 @@ function registerAdminGameUpdateRoutes(context) {
             inventories.set(slot, generation);
           }
           result = (await inventoryReads.read(generation.key, () => {
-            const check = () => {
-              if (access.status() !== 200 || stale()) throw panelChanged;
-            };
-            check();
-            if (kind === 'invite') return readInviteGifts(provider, id, check);
+            if (access.status() !== 200 || stale()) throw panelChanged;
             return provider[method](id);
           })).value;
         } else result = await provider[method](id, ...args);
         if (access.rejectChanged(res, stale())) return;
-        if (kind === 'invite' && !inviteSeason()) result = { available: false };
         return res.json({ ok: true, data: result });
       } catch (error) {
         if (access.rejectChanged(res, stale())) return;
