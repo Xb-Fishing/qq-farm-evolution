@@ -3197,9 +3197,11 @@ test('两份清单都确认中间位，缺少品种时仍按位展示礼包，�
   await h.flush();
   assert.match(text(), /闪耀动物蓝晶生长提速·未返回品种.*10号位.*展示产出×2.*产出已满.*闪耀火鸡/);
   const middle = display.entries[1];
-  middle.reportedAdult = '兔子';
+  middle.reportedAdult = '巨大兔';
+  middle.image = '/game-config/seed_images_named/2065004_official.png';
   await h.flush();
-  assert.match(text(), /闪耀动物蓝晶生长提速·成体记录为兔子，品种明细不一致.*10号位.*展示产出×2.*产出已满/);
+  assert.match(text(), /闪耀巨大兔蓝晶生长提速·按成体记录显示.*10号位.*展示产出×2.*产出已满/);
+  assert.equal(h.findAll(f.root, n => n.tag === 'img' && n.props.src === middle.image).length, 1);
   assert.doesNotMatch(text(), /未返回品种|领取闪耀礼包/);
   Object.assign(middle, { name: '闪耀巨大兔', reportedAdult: undefined, animalId: '60004' });
   await h.flush();
@@ -3212,4 +3214,23 @@ test('两份清单都确认中间位，缺少品种时仍按位展示礼包，�
   assert.doesNotMatch(text(), /未返回成色|品种明细不一致|领取闪耀礼包/);
   assert.equal(button(f.root, '放置装扮'), undefined);
   assert.equal(f.posts.length, 0);
+});
+
+test('五色图鉴只标出本行汇总差异，缺次数不写未收集，其他行正常显示', async () => {
+  const f = fixture();
+  await h.flush();
+  const shades = ['黄金', '紫晶', '蓝晶', '白晶', '黑晶'].map((name, i) =>
+    ({ color: i + 1, name, count: i === 2 ? 3 : 0, score: i === 2 ? 4800 : 0, tier: i === 2 ? '耀光' : '' }));
+  f.store.state = { ...state(), album: { unlocked: true, level: 5, points: 158, next: 160, entries: [
+    { id: '2060004', name: '兔子', collected: 1, partial: true, reportedCollected: 4, shades },
+    { id: '2060002', name: '鸭', collected: 1, shades },
+  ] } };
+  f.store.view = 'album';
+  await h.flush();
+  const text = h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text, /5级积分158.*下一级160/);
+  assert.match(text, /兔子明细1色.*蓝晶×3.*汇总4色.*4800分/);
+  assert.doesNotMatch(text.split('兔子')[1].split('鸭')[0], /未收集/);
+  assert.match(text, /鸭1\/5色.*未收集.*蓝晶×3/);
+  assert.deepEqual(f.posts, []);
 });

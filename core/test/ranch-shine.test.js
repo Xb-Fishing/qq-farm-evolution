@@ -703,7 +703,6 @@ test('图鉴等级不足不请求，错误类型和冲突的颜色明细不能�
     { type: 102, list: [{ ...item, shine: { colors: [{ color: 1 }, { color: 1 }] } }] },
     { type: 102, list: [{ ...item, shine: { colors: [{ color: 6 }] } }] },
     { type: 102, list: [{ ...item, shine: { colors: [{ color: 1, count: -1 }] } }] },
-    { type: 102, list: [{ ...item, shine: { ...item.shine, collected_colors: 4 } }] },
   ]) {
     const f = setup();
     f.book = book;
@@ -728,6 +727,42 @@ function albumFixture() {
 }
 
 const albumOnly = { enabled: true, albumRewards: true, harvest: false, produce: false, clean: false, tasks: false };
+test('五色图鉴单行汇总与明细不同，保留已列出的次数、其他动物与独立等级进度', async () => {
+  for (const [summary, counts] of [[4, [1]], [1, [3, 1]], [3, []], [12, [2]], [2, [0, 3]]]) {
+    const f = albumFixture();
+    f.book.list.push({ fruit_id: 2060004, shine: { collected_colors: summary,
+      colors: counts.map((count, i) => ({ color: i + 1, count, tier: 2, score: 4200 + i })) } });
+    const book = result(await f.api.getState('album')).album;
+    assert.deepEqual([book.level, book.points, book.next], [4, 100, 140]);
+    const [duck, rabbit] = book.entries;
+    assert.equal(duck.collected, 1);
+    assert.equal(duck.partial, undefined);
+    assert.equal(rabbit.partial, true);
+    assert.equal(rabbit.reportedCollected, summary > 5 ? undefined : summary);
+    assert.equal(rabbit.collected, counts.filter(n => n > 0).length);
+    assert.deepEqual(rabbit.shades.map(x => x.count), Array.from({ length: 5 }, (_, i) => counts[i] || 0));
+    if (counts.length) assert.equal(rabbit.shades[0].score, 4200);
+    assert.deepEqual(book.reward.levels, [2, 4]);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('颜色明细不足不给图鉴新增领取资格，等级和积分仍须独立匹配', async () => {
+  for (const change of [f => { f.book.has_claimable_reward = false; },
+    f => { f.levels.total_progress++; }, f => { f.levels.current_level++; }]) {
+    const f = albumFixture();
+    f.book.list[0].shine.collected_colors = 4;
+    change(f);
+    const book = result(await f.api.getState('album')).album;
+    assert.equal(book.entries[0].collected, 1);
+    assert.equal(book.reward, undefined);
+    assert.equal((await f.api.prepare('claimAlbum', {})).ok, false);
+    result(await f.api.setAutomation(albumOnly));
+    await f.api.automate();
+    assert.deepEqual(f.writes, []);
+  }
+});
+
 test('图鉴等级奖励先核对当前可领等级，汇总同币种，单次手动确认与展示位产出隔离', async () => {
   const f = albumFixture();
   const view = result(await f.api.getState('album'));
@@ -2139,4 +2174,22 @@ test('巨大成体只在摆放记录内补全，单边缺时间、评分冲突�
   delete dated.item;
   delete dated.box.items[0].id;
   assert.equal(middle(dated, dated).name, '闪耀巨大兔');
+});
+
+test('两份成体记录一致时用该位的成体图标，品种冲突不借邻位或赋予操作资格', () => {
+  const shine = require('../src/services/ranch-shine');
+  for (const [n, name] of [[2, '巨大鸭'], [3, '巨大鹅'], [4, '巨大兔'], [5, '巨大火鸡']]) {
+    const piece = giantAtTen(n, 67000 + (n === 2 ? 5 : 2));
+    const entry = numberedView(piece).entries.find(row => row.slot === 10);
+    assert.equal(entry.reportedAdult, name);
+    assert.ok(entry.image.includes(String(2065000 + n)));
+    assert.equal(entry.known, false);
+    assert.equal(entry.animalId, '');
+    assert.equal(entry.score, 0);
+    assert.equal(entry.production.nextAt, now + 3600000);
+    assert.equal(shine.giftIdentity(entry), null);
+  }
+  const rabbit = giantAtTen(4, 67003);
+  const changed = numberedView(rabbit, giantAtTen(3)).entries.find(row => row.slot === 10);
+  assert.ok(!changed?.image && !changed?.reportedAdult);
 });

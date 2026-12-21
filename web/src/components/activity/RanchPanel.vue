@@ -1298,11 +1298,11 @@ defineExpose({ refresh })
           <div v-for="(entry, idx) in displayEntries" :key="entry.slot ? `slot-${entry.slot}` : entry.uid || `unplaced-${idx}`" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
             <img v-if="entry.image" :src="entry.image" alt="" class="h-11 w-11 shrink-0 rounded-xl">
             <div class="min-w-0 flex-1 basis-36">
-              <strong>{{ entry.name }}</strong>
+              <strong>{{ entry.reportedAdult ? `闪耀${entry.reportedAdult}` : entry.name }}</strong>
               <span v-if="shinePick && entry.uid === shinePick.uid" class="ml-1 rounded-md bg-teal-500/10 px-1.5 py-0.5 text-xs font-semibold text-teal-800 dark:text-teal-200">推荐</span>
               <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
               <p v-if="entry.reportedAdult" class="mt-1 text-xs opacity-80">
-                {{ entry.effect ? `${entry.effect} · ` : '' }}成体记录为{{ entry.reportedAdult }}，品种明细不一致
+                {{ entry.effect ? `${entry.effect} · ` : '' }}按成体记录显示
               </p>
               <p v-else-if="entry.unnamed || (entry.known === false && entry.animalId === '')" class="mt-1 text-xs opacity-80">
                 {{ entry.effect ? `${entry.effect} · ` : '' }}未返回品种

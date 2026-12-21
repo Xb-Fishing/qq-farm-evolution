@@ -86,10 +86,13 @@ function album(book, animals, itemDto, fail) {
       return { color, name, count: cell?.count || 0, score: cell?.score || 0, tier: tiers[cell?.tier] || '' };
     });
     const collected = shades.filter(shade => shade.count > 0).length;
-    if (row.shine.collected_colors && row.shine.collected_colors !== collected)
-      fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴的颜色数与明细不符');
+    // The summary can differ from the returned history. Count only named
+    // colours with positive counts. Reward eligibility uses separate level data.
+    const summary = row.shine.collected_colors;
+    const partial = summary && summary !== collected;
     entries.push({ id: String(id), name: animal?.name || item.name, image: cubImage(breed) || item.image || '',
-      shades, collected });
+      shades, collected, ...(partial && { partial: true,
+        ...(integer(summary) && summary <= shades.length && { reportedCollected: summary }) }) });
   }
   return { unlocked: true, level: book.current_level, points: book.total_progress, next: book.next_level_progress,
     canClaim: book.has_claimable_reward === true, entries };
@@ -323,7 +326,7 @@ function partialDisplay(rows, now, allSlots) {
   function conflictingDetail() {
     if (!sameAdult) return;
     const entry = ornament({ slot: rows[0].slot, item: '0' }, now);
-    return { ...entry, reportedAdult: sameAdult.name, placedAt: start,
+    return { ...entry, reportedAdult: sameAdult.name, image: require('../config/gameConfig').getItemImageById(left), placedAt: start,
       ...(start && timers.length === 2 && production && { production }) };
   }
   if (adults.size > 1 || species.size > 1 || cubs.size > 1) return conflictingDetail();

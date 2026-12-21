@@ -14,6 +14,8 @@ interface AlbumEntry {
   name: string
   image: string
   collected: number
+  partial?: boolean
+  reportedCollected?: number
   shades: Shade[]
 }
 
@@ -82,17 +84,23 @@ const gems = ['', 'bg-amber-300', 'bg-violet-400', 'bg-sky-400', 'bg-white', 'bg
           <div class="mb-3 flex items-center gap-2">
             <img v-if="entry.image" :src="entry.image" class="h-10 w-10 object-contain" alt="">
             <h4 class="font-semibold">{{ entry.name }}</h4>
-            <span class="ml-auto shrink-0 text-sm tabular-nums">{{ entry.collected }} / 5 色</span>
+            <span v-if="entry.partial" class="ml-auto shrink-0 text-sm tabular-nums">明细 {{ entry.collected }} 色</span>
+            <span v-else class="ml-auto shrink-0 text-sm tabular-nums">{{ entry.collected }} / 5 色</span>
           </div>
           <div class="grid grid-cols-5 gap-1 text-center text-xs">
             <div v-for="shade in entry.shades" :key="shade.color" class="flex min-w-0 flex-col items-center gap-1 rounded-lg py-2" :class="shade.count ? 'bg-teal-500/10' : ''">
               <span class="mb-1 h-4 w-4 rotate-45 rounded ring-1 ring-slate-400/50" aria-hidden="true" :class="shade.count ? gems[shade.color] : 'border border-dashed border-current opacity-40'" />
               <span>{{ shade.name }}</span>
               <strong v-if="shade.count" class="max-w-full break-all tabular-nums">×{{ shade.count }}</strong>
+              <span v-else-if="entry.partial" role="img" aria-label="没有次数明细">—</span>
               <span v-else class="opacity-70">未收集</span>
             </div>
           </div>
-          <div v-if="entry.collected" class="mt-3 space-y-1 border-t border-teal-600/15 pt-2 text-xs">
+          <p v-if="entry.partial" class="mt-2 text-xs leading-relaxed text-teal-800 dark:text-teal-200">
+            <span v-if="entry.reportedCollected">图鉴汇总 {{ entry.reportedCollected }} 色。</span>
+            “—” 表示没有次数明细。
+          </p>
+          <div v-if="entry.collected" class="mt-3 border-t border-teal-600/15 pt-2 text-xs space-y-1">
             <template v-for="shade in entry.shades" :key="shade.color">
               <div v-if="shade.count && (shade.score || shade.tier)" class="flex flex-wrap justify-between gap-1">
                 <span>{{ shade.name }} {{ shade.tier }}</span>
