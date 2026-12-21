@@ -2029,3 +2029,114 @@ test('只有一份记录带摆放日期时，保留它的成体、时间和产�
     assert.equal(require('../src/services/ranch-shine').giftIdentity(entry), null);
   }
 });
+
+function giantAtTen(n = 4, cub = 67000 + n) {
+  const piece = { ...looseAdult(n, 3, 4812, 10), production: slotDrop() };
+  const product = piece.box.items[0];
+  const animal = product.detail.animals[0];
+  piece.item = product.id = animal.product = String(2065000 + n);
+  animal.cub = String(cub);
+  return piece;
+}
+
+test('8 号鹅与 14 号火鸡之间的蓝晶巨大兔保留独立的名称、图标、评分和礼包时间', () => {
+  const shine = require('../src/services/ranch-shine');
+  const piece = giantAtTen();
+  const view = numberedView(piece);
+  assert.deepEqual(view.entries.map(row => [row.slot, row.name]), [
+    [8, '闪耀鹅'], [10, '闪耀巨大兔'], [14, '闪耀火鸡'], [0, '闪耀鸭'],
+  ]);
+  const entry = view.entries[1];
+  assert.equal(entry.itemId, '2065004');
+  assert.equal(entry.animalId, '60004');
+  assert.equal(entry.colorName, '蓝晶');
+  assert.equal(entry.score, 4812);
+  assert.match(entry.image, /2065004/);
+  assert.equal(entry.placedAt, Number(piece.placed_at_ms));
+  assert.equal(entry.production.nextAt, now + 3600000);
+  assert.equal(view.unnamed, undefined);
+  assert.equal(view.readOnly, true);
+  assert.deepEqual(view.available, []);
+  assert.equal(entry.known, false);
+  assert.equal(shine.giftIdentity(entry), null);
+  const ready = { ...piece, production: Buffer.from([8, 2, 16, 2, 32, 192, 112]) };
+  const panel = { kind: 3, pieces: [ready] };
+  const raw = { cells: { facilities: [{ module_type: 10, instance_id: '11', facility_id: '8001001', state: 1 }] },
+    exhibit: { exhibits: [panel] }, sceneExhibit: panel };
+  assert.deepEqual(shine.giftSlots(raw, 32, now), []);
+  assert.equal(shine.collection({ shine: { display: view } }), null);
+});
+
+test('巨大成体只读匹配本品种的幼崽编号，外层和内层均可核对，缺少计时不推算', () => {
+  for (const [n, name] of [[2, '巨大鸭'], [3, '巨大鹅'], [4, '巨大兔'], [5, '巨大火鸡']]) {
+    for (const cub of [0, 60000 + n, 65000 + n, 67000 + n]) {
+      const piece = giantAtTen(n, cub);
+      if (!cub) delete piece.item;
+      const entry = numberedView(piece).entries.find(row => row.slot === 10);
+      assert.equal(entry?.name, `闪耀${name}`);
+      assert.equal(entry.production.nextAt, now + 3600000);
+      assert.equal(entry.known, false);
+    }
+    const bare = { slot: 10, item: String(2065000 + n) };
+    const row = numberedView(bare).entries.find(entry => entry.slot === 10);
+    assert.equal(row?.name, `闪耀${name}`);
+    assert.equal(row.placedAt, null);
+    assert.equal(row.production, undefined);
+    assert.equal(row.colorName, '');
+  }
+  const detail = giantAtTen();
+  const timer = { slot: 10, placed_at_ms: detail.placed_at_ms, production: detail.production };
+  delete detail.production;
+  for (const [first, second] of [[detail, timer], [timer, detail]]) {
+    const entry = numberedView(first, second).entries.find(row => row.slot === 10);
+    assert.equal(entry?.name, '闪耀巨大兔');
+    assert.equal(entry.production.nextAt, now + 3600000);
+  }
+});
+
+test('巨大兔不借同色库存、巨大兔毛、其他品种或另一批次的资料', () => {
+  const giant = giantAtTen();
+  const read = (left, right = left) => numberedView(left, right).entries.find(row => row.slot === 10);
+  for (const other of [giantAtTen(3), { ...giant, placed_at_ms: String(now - 9000) },
+    { ...giant, item: '2060004' }, { ...giant, item: '1065004' }]) {
+    const entry = read(giant, other);
+    assert.ok(!entry?.animalId);
+    assert.ok(!entry?.production);
+  }
+  const conflict = read(giantAtTen(4, 67003));
+  assert.equal(conflict?.reportedAdult, '巨大兔');
+  assert.equal(conflict.animalId, '');
+  assert.equal(conflict.known, false);
+  for (const item of ['1065004', '65004', '2065999']) {
+    const unknown = read({ slot: 10, item, production: slotDrop() });
+    assert.ok(!unknown?.animalId);
+  }
+  const bag = { ...giant, slot: 0, uid: '31', placed_at_ms: '0', production: undefined };
+  const panel = { pieces: [bag, { slot: 10 }], effects: activeColors([0, 0, 1, 0, 0]) };
+  assert.ok(!sampledDisplay(panel, panel).display.entries.some(row => row.animalId));
+});
+
+test('巨大成体只在摆放记录内补全，单边缺时间、评分冲突时不串用', () => {
+  const dated = giantAtTen();
+  const undated = giantAtTen();
+  delete undated.placed_at_ms;
+  undated.production = slotDrop(now + 7200000);
+  const middle = (a, b) => numberedView(a, b).entries.find(row => row.slot === 10);
+  for (const entry of [middle(dated, undated), middle(undated, dated)]) {
+    assert.equal(entry.name, '闪耀巨大兔');
+    assert.equal(entry.placedAt, Number(dated.placed_at_ms));
+    assert.equal(entry.production.nextAt, now + 3600000);
+  }
+  delete dated.production;
+  assert.equal(middle(dated, undated).production, undefined);
+  const other = giantAtTen();
+  other.box.items[0].detail.animals[0].glow.color.score = 1500;
+  const entry = middle(dated, other);
+  assert.equal(entry.name, '闪耀巨大兔');
+  assert.equal(entry.score, 0);
+  assert.equal(entry.colorName, '');
+  assert.equal(entry.production.nextAt, now + 3600000);
+  delete dated.item;
+  delete dated.box.items[0].id;
+  assert.equal(middle(dated, dated).name, '闪耀巨大兔');
+});

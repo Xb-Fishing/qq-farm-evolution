@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref, toRaw } from 'vue'
+import { computed, ref, toRaw, watch } from 'vue'
 import api from '@/api'
 
 const mallGiftLabels: Record<string, string> = {
@@ -16,6 +16,7 @@ export const useRanchStore = defineStore('ranch', () => {
   const shopId = ref('5')
   const state = ref<any>(null)
   const readError = ref(false)
+  const retryBoundary = ref(false)
   const loading = ref(false)
   const preparing = ref(false)
   const operating = ref(false)
@@ -70,7 +71,13 @@ export const useRanchStore = defineStore('ranch', () => {
       return '重新查询'
     return mallGiftLabels[state.value?.mallGift?.status] || '查看今日礼包'
   })
-  const blocked = computed(() => !state.value || readError.value || loading.value || preparing.value || operating.value || acknowledging.value || uncertain.value || !!state.value?.sceneRecoveryRequired)
+  const busy = computed(() => !state.value || loading.value || preparing.value || operating.value || acknowledging.value || uncertain.value || !!state.value?.sceneRecoveryRequired)
+  const blocked = computed(() => readError.value || busy.value)
+  // A refused timer read belongs only to that page, snapshot and error.
+  watch([state, view, shopId, error], () => {
+    retryBoundary.value = false
+  }, { flush: 'sync' })
+  const canRefreshBoundary = computed(() => retryBoundary.value ? !busy.value : !blocked.value && !error.value)
   let generation = 0
   let readSequence = 0
   let confirmationSequence = 0
@@ -79,6 +86,7 @@ export const useRanchStore = defineStore('ranch', () => {
   const controllers = new Set<AbortController>()
   const outcomes = new Map<string, any>()
   function cancel() {
+    retryBoundary.value = false
     void closeQuote()
     generation++
     closingQuotes.value = 0
@@ -148,6 +156,7 @@ export const useRanchStore = defineStore('ranch', () => {
     }
   }
   function failure(e: any) {
+    retryBoundary.value = false
     const body = e?.response?.data
     error.value = body?.error || e?.message || '牧场请求暂时失败，请稍后重试'
     errorCode.value = body?.code || ''
@@ -376,11 +385,12 @@ export const useRanchStore = defineStore('ranch', () => {
     if (state.value?.mallGift)
       state.value = { ...state.value, mallGift: undefined }
   }
-  async function refresh(nextView = view.value, nextShop = shopId.value) {
+  async function refresh(nextView = view.value, nextShop = shopId.value, source?: 'boundary') {
     const id = accountId.value
     if (!id || operating.value || acknowledging.value)
       return false
     const token = generation
+    retryBoundary.value = false
     const sequence = ++readSequence
     confirmationSequence++
     preparing.value = false
@@ -392,6 +402,7 @@ export const useRanchStore = defineStore('ranch', () => {
     error.value = ''
     errorCode.value = ''
     void closeQuote()
+    const previousState = state.value
     try {
       const snapshot = await readSnapshot(id, token, nextView === 'animals' ? 'overview' : nextView, nextShop)
       if (generation !== token || sequence !== readSequence)
@@ -428,6 +439,8 @@ export const useRanchStore = defineStore('ranch', () => {
       if (generation === token && sequence === readSequence && e?.code !== 'ERR_CANCELED') {
         failure(e)
         readError.value = true
+        retryBoundary.value = source === 'boundary' && state.value === previousState && view.value === nextView && shopId.value === nextShop
+          && ['RANCH_BUDGET_BUSY', 'RANCH_FARM_PRIORITY', 'RANCH_BUSY', 'RANCH_FARM_BUSY', 'RANCH_SCENE_RECOVERING'].includes(errorCode.value)
       }
       return false
     }
@@ -736,5 +749,5 @@ export const useRanchStore = defineStore('ranch', () => {
         closingQuotes.value--
     }
   }
-  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, closingQuotes, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, refreshAutomaticReceipt, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
+  return { accountId, view, shopId, state, mallGiftLabel, loading, preparing, operating, acknowledging, closingQuotes, readingCleanOperation, cleanOperationError, error, errorCode, quote, reviewNotice, result, uncertain, blocked, canRefreshBoundary, retryBoundary, automation, savingAutomation, optionState, optionShops, optionError, loadingOptions, loadOptions, loadAutomation: () => automationRequest(), saveAutomation: automationRequest, bind, cancel, refresh, refreshCleanOperation, refreshAutomaticReceipt, readFriend, reportFriendPanel, prepare, execute, acknowledge, closeQuote }
 })

@@ -2047,6 +2047,127 @@ function timedShineState() {
     { id: 1, ranchId: '11', name: '闪耀鸭', shineCubId: '67002', growReadyAtMs: '10000' },
   ], shine: { unlocked: true, animals: [], nextChange: { at: 10000, remainingMs: 5000 } } };
 }
+test('到点遇到请求预算不足，下一分钟只补读一次，真实读回前保留旧值并禁止操作', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const view of ['shine', 'animals']) {
+    const f = fixture();
+    await h.flush();
+    const reads = [];
+    const old = view === 'shine' ? timedShineState() : pastureView();
+    if (old.shine) old.shine.gifts = '4';
+    f.read(async (_url, { params }) => {
+      reads.push(params.view);
+      if (reads.length === 1) throw Object.assign(new Error(budgetError), { response: { status: 409, ...budgetDenied() } });
+      const fresh = view === 'shine' ? timedShineState() : pastureView(true);
+      if (fresh.shine) fresh.shine.gifts = '5';
+      return { data: { ok: true, data: fresh } };
+    });
+    f.store.state = old;
+    f.store.view = view;
+    await h.flush();
+    t.mock.timers.tick(10000); await h.flush();
+    assert.equal(f.store.errorCode, 'RANCH_BUDGET_BUSY');
+    assert.match(h.textOf(f.root), /正在显示上次数据，约一分钟后自动刷新一次/);
+    assert.equal(f.store.blocked, true);
+    if (view === 'shine') assert.equal(f.store.state.shine.gifts, '4');
+    t.mock.timers.tick(59999); await h.flush();
+    assert.equal(reads.length, 1);
+    t.mock.timers.tick(1); await h.flush();
+    const requestView = view === 'shine' ? 'shine' : 'overview';
+    assert.deepEqual(reads, [requestView, requestView]);
+    assert.equal(f.store.error, '');
+    assert.equal(f.store.blocked, false);
+    assert.doesNotMatch(h.textOf(f.root), /正在显示上次数据/);
+    if (view === 'shine') assert.equal(f.store.state.shine.gifts, '5');
+    t.mock.timers.tick(180000); await h.flush();
+    assert.equal(reads.length, 2);
+    assert.deepEqual(f.posts, []);
+    h.render(null, f.root);
+  }
+});
+
+test('到点补读只处理本次临时繁忙，持续繁忙、业务错误和后来发起的读取都不循环', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['busy', 'denied', 'manual', 'view', 'account', 'unmount', 'other-error', 'new-state', 'pending', 'recovery']) {
+    const f = fixture();
+    await h.flush();
+    let reads = 0;
+    f.read(async url => {
+      if (url.endsWith('/operation')) return { data: { ok: true, data: { id: 'active', outcome: 'pending' } } };
+      reads++;
+      return budgetDenied(mode === 'denied' ? { code: 'RANCH_LOCKED', error: '尚未解锁' } : {});
+    });
+    f.store.state = timedShineState();
+    f.store.view = 'shine';
+    await h.flush();
+    t.mock.timers.tick(7000); await h.flush();
+    assert.equal(reads, 1, mode);
+    if (mode === 'manual') await f.store.refresh();
+    if (mode === 'view') {
+      f.store.view = 'shop';
+      await h.flush();
+      f.store.view = 'shine';
+    }
+    if (mode === 'other-error') f.store.error = '取消未确认';
+    if (mode === 'new-state') f.store.state = timedShineState();
+    if (mode === 'pending') f.store.result = { id: 'active', outcome: 'pending' };
+    if (mode === 'recovery') f.store.state.sceneRecoveryRequired = true;
+    if (mode === 'account') {
+      f.read(async () => ({ data: { ok: true, data: state() } }));
+      f.mount('account-b');
+    }
+    if (mode === 'unmount') h.render(null, f.root);
+    await h.flush();
+    for (let i = 0; i < 3; i++) {
+      t.mock.timers.tick(90000); await h.flush();
+    }
+    assert.equal(reads, ['busy', 'manual'].includes(mode) ? 2 : 1, mode);
+    if (mode === 'busy') assert.equal(f.store.error, budgetError);
+    if (mode === 'other-error') assert.equal(f.store.error, '取消未确认');
+    if (mode === 'denied') assert.equal(f.store.error, '尚未解锁');
+    assert.deepEqual(f.posts, []);
+    h.render(null, f.root);
+  }
+});
+
+test('到点补读在后台、确认框和保存期间暂停，回来后只读一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture();
+  await h.flush();
+  const doc = globalThis.document;
+  const listeners = new Set();
+  globalThis.document = { ...doc, hidden: false,
+    addEventListener(k, fn) { if (k === 'visibilitychange') listeners.add(fn); },
+    removeEventListener(k, fn) { if (k === 'visibilitychange') listeners.delete(fn); },
+  };
+  t.after(() => { h.render(null, f.root); globalThis.document = doc; });
+  let reads = 0;
+  f.read(async () => ++reads === 1 ? budgetDenied({ code: 'RANCH_FARM_PRIORITY' }) : { data: { ok: true, data: state() } });
+  f.store.state = timedShineState();
+  f.store.view = 'shine';
+  await h.flush();
+  t.mock.timers.tick(7000); await h.flush();
+  globalThis.document.hidden = true;
+  t.mock.timers.tick(60000); await h.flush();
+  assert.equal(reads, 1);
+  f.store.quote = { id: 'active', label: '确认中', costItems: [], expectedRewards: [] };
+  globalThis.document.hidden = false;
+  for (const listener of [...listeners]) listener();
+  await h.flush();
+  assert.equal(reads, 1);
+  assert.equal(f.store.quote.id, 'active');
+  f.store.savingAutomation = true;
+  f.store.quote = null;
+  await h.flush();
+  assert.equal(reads, 1);
+  f.store.savingAutomation = false;
+  await h.flush();
+  assert.equal(reads, 2);
+  assert.deepEqual(f.posts, []);
+  h.render(null, f.root);
+  assert.equal(listeners.size, 0);
+});
+
 test('闪耀页只在一个阶段边界自动读取一次，同一旧快照不会循环或写入', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture();
@@ -3080,6 +3201,10 @@ test('两份清单都确认中间位，缺少品种时仍按位展示礼包，�
   await h.flush();
   assert.match(text(), /闪耀动物蓝晶生长提速·成体记录为兔子，品种明细不一致.*10号位.*展示产出×2.*产出已满/);
   assert.doesNotMatch(text(), /未返回品种|领取闪耀礼包/);
+  Object.assign(middle, { name: '闪耀巨大兔', reportedAdult: undefined, animalId: '60004' });
+  await h.flush();
+  assert.match(text(), /闪耀巨大兔蓝晶生长提速已放置·10号位.*展示产出×2/);
+  assert.doesNotMatch(text(), /未返回成色|未返回品种|生长提速·0分|领取闪耀礼包/);
   Object.assign(middle, { name: '闪耀兔子', reportedAdult: undefined, animalId: '60004',
     score: 4800, tierName: '耀光', colorName: '蓝晶', effect: '生长提速' });
   await h.flush();

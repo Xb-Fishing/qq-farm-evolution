@@ -349,7 +349,7 @@ watch(() => [ranch.state, ranch.view, props.accountId] as const, ([snapshot, vie
       requested = true
       if (partial)
         retriedDisplayFor = id
-      void ranch.refresh('shine')
+      void ranch.refresh('shine', ranch.shopId, 'boundary')
     }
     if (!requested || displayNow.value < Math.max(...deadlines))
       timer = setTimeout(tick, 1000)
@@ -390,34 +390,37 @@ const collectHint = computed(() => {
 const refreshAtBoundary = ref(false)
 const lastBoundary = new Map<string, number>()
 watch(() => props.accountId, () => lastBoundary.clear(), { flush: 'sync' })
-watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId] as const, ([id, state, view, shop], _, onCleanup) => {
+watch(() => [props.accountId, ranch.state, ranch.view, ranch.shopId, ranch.retryBoundary] as const, ([id, state, view, shop, retry], _, onCleanup) => {
   refreshAtBoundary.value = false
   const next = view === 'shine' ? state?.shine?.nextChange : view === 'animals' ? state?.feedChange : null
   const scope = `${view}:${shop}`
-  if (!id || !next || !Number.isSafeInteger(state.serverTime) || !Number.isSafeInteger(next.at) || next.at <= state.serverTime
+  if (!id || !state)
+    return
+  if (!retry && (!next || !Number.isSafeInteger(state.serverTime) || !Number.isSafeInteger(next.at) || next.at <= state.serverTime
     || !Number.isSafeInteger(next.remainingMs) || next.remainingMs < 0 || next.remainingMs > 7 * 86400000
-    || lastBoundary.get(scope) === next.at)
+    || lastBoundary.get(scope) === next.at))
     return
   const generation = viewGeneration
-  refreshAtBoundary.value = true
+  refreshAtBoundary.value = !retry
   let due = false
   const check = () => {
     if (!due || generation !== viewGeneration || props.accountId !== id || ranch.accountId !== id || ranch.state !== state
-      || ranch.view !== view || ranch.shopId !== shop || ranch.blocked || ranch.quote || ranch.savingAutomation
-      || ranch.closingQuotes || ranch.error
+      || ranch.view !== view || ranch.shopId !== shop || ranch.retryBoundary !== retry
+      || !ranch.canRefreshBoundary || ranch.quote || ranch.savingAutomation || ranch.closingQuotes
       || selectedBusy.value || (typeof document !== 'undefined' && document.hidden))
       return
     due = false
-    lastBoundary.set(scope, next.at)
+    if (!retry)
+      lastBoundary.set(scope, next.at)
     refreshAtBoundary.value = false
-    // A single visible read, without the manual retry loop or any game write.
-    void ranch.refresh(view, shop)
+    // A local refusal gets one read in the next budget window, never a loop.
+    void ranch.refresh(view, shop, retry ? undefined : 'boundary')
   }
   const timer = setTimeout(() => {
     due = true
     check()
-  }, next.remainingMs + shineSettleMs)
-  const stop = watch(() => [ranch.blocked, ranch.quote, ranch.savingAutomation, selectedBusy.value, ranch.closingQuotes, ranch.error], check)
+  }, retry ? 60000 : next.remainingMs + shineSettleMs)
+  const stop = watch(() => [ranch.canRefreshBoundary, ranch.quote, ranch.savingAutomation, selectedBusy.value, ranch.closingQuotes], check)
   if (typeof document !== 'undefined')
     document.addEventListener?.('visibilitychange', check)
   onCleanup(() => {
@@ -887,6 +890,7 @@ defineExpose({ refresh })
     </details>
     <p v-if="ranch.error" role="alert" class="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950 dark:text-amber-100">
       {{ ranch.error }}
+      <span v-if="ranch.retryBoundary" class="block">正在显示上次数据，约一分钟后自动刷新一次。</span>
     </p>
     <p v-if="ranch.loading && !ranch.state" class="p-6 text-center text-sm text-gray-500">
       正在读取牧场状态…
@@ -1303,8 +1307,11 @@ defineExpose({ refresh })
               <p v-else-if="entry.unnamed || (entry.known === false && entry.animalId === '')" class="mt-1 text-xs opacity-80">
                 {{ entry.effect ? `${entry.effect} · ` : '' }}未返回品种
               </p>
-              <p v-else-if="entry.known === false && !(entry.score && entry.tierName && entry.effect)" class="mt-1 text-xs opacity-80">
+              <p v-else-if="entry.known === false && !entry.colorName" class="mt-1 text-xs opacity-80">
                 展示位未返回成色
+              </p>
+              <p v-else-if="entry.known === false && !entry.score" class="mt-1 text-xs opacity-80">
+                {{ entry.effect || '已确认品种' }}
               </p>
               <p v-else class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
             </div>

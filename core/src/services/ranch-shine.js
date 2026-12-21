@@ -157,6 +157,18 @@ function displayProduction(row, now, start = placedTime(row), allowUndated = fal
 const catalog = require('../gameConfig/RanchManual.json').animals;
 const adultIds = new Map(catalog.map(row => [String(row.id), String(row.product_item?.id)]));
 
+// Giant adults are separate products. Only join a documented adult to the
+// matching giant cub and species, never extend the breeding or claim lists.
+const giantAdults = new Map();
+const adultItems = new Map(require('../gameConfig/ItemInfo.json').filter(row => row.type === 106).map(row => [row.id, row]));
+for (const animal of catalog) {
+  if (!animal.giant_cub_item_id) continue;
+  const giant = adultItems.get(2000000 + animal.giant_cub_item_id);
+  const base = adultItems.get(animal.product_item?.id);
+  if (base && giant?.name === `巨大${base.name}`)
+    giantAdults.set(String(giant.id), { ...animal, name: giant.name });
+}
+
 function ornament(row, now) {
   const animal = row.box?.items?.[0]?.detail?.animals?.[0];
   const color = animal?.glow?.color;
@@ -274,6 +286,18 @@ function placedOrnament(row, now, placedAt = placedTime(row)) {
 // This fallback only labels a numbered display. Claims still use exhibit().
 // A pair comes from the panel and the scene, never two rows of one response.
 function partialDisplay(rows, now, allSlots) {
+  const [left, right] = rows.map(row => {
+    const product = row.box?.items?.[0];
+    if (uid(row.item)) return String(row.item);
+    if (uid(product?.id)) return String(product.id);
+    const nested = String(product?.detail?.animals?.[0]?.product);
+    return giantAdults.has(nested) ? nested : '0';
+  });
+  const sameAdult = allSlots && left === right && (giantAdults.get(left)
+    || catalog.find(a => String(a.product_item?.id) === left));
+  // If one copy is undated, keep only the dated giant's own details and clock.
+  if (sameAdult && giantAdults.has(left) && rows.some(placedTime))
+    rows = rows.filter(row => String(row.placed_at_ms ?? 0) !== '0');
   const start = placedTime(rows[0]);
   if (rows.some(row => placedTime(row) !== start || (!start && String(row.placed_at_ms ?? 0) !== '0'))
     || start > now + 60000) return;
@@ -281,9 +305,7 @@ function partialDisplay(rows, now, allSlots) {
     .map(row => displayProduction(row, now, start, true));
   const [first] = timers;
   const production = first && timers.every(t => t?.count === first.count && t.nextAt === first.nextAt) ? first : null;
-  const [left, right] = rows.map(row => uid(row.item) ? String(row.item) : String(row.box?.items?.[0]?.id || '0'));
-  const sameAdult = allSlots && left === right && catalog.find(a => String(a.product_item?.id) === left);
-  if (!production && !sameAdult) return;
+  if (!production && !sameAdult && !(start && (giantAdults.has(left) || giantAdults.has(right)))) return;
 
   // A placement can lose its item UID. Only the adult, breed and cub of this
   // placement may identify it. An egg, a different batch or conflicting IDs
@@ -308,6 +330,18 @@ function partialDisplay(rows, now, allSlots) {
   const [adult] = adults;
   const [speciesId] = species;
   const [cub] = cubs;
+  const giant = giantAdults.get(adult);
+  if (giant) {
+    const shineCub = breeds.find(b => b.animalId === String(giant.id))?.itemId;
+    if ((speciesId && speciesId !== String(giant.id)) || (cub && ![String(giant.cub_item_id),
+      String(giant.giant_cub_item_id), shineCub].includes(cub))) return conflictingDetail();
+    const shades = animals.map(a => a.glow?.color).filter(Boolean);
+    const consistent = shades.every(c => c.id === shades[0].id && c.tier === shades[0].tier && c.score === shades[0].score);
+    const row = consistent && rows.find(r => r.box?.items?.[0]?.detail?.animals?.[0]?.glow?.color);
+    const entry = ornament({ slot: rows[0].slot, box: row?.box, item: adult, uid: '0' }, now);
+    return { ...entry, known: false, name: `闪耀${giant.name}`, animalId: String(giant.id),
+      image: require('../config/gameConfig').getItemImageById(adult), placedAt: start, ...(production && { production }) };
+  }
   // Accept a base cub ID only when both adult records and the species
   // independently identify that cub. It is never a breeding or claim ID.
   const baseCub = sameAdult && speciesId === String(sameAdult.id) && cub === String(sameAdult.cub_item_id);
