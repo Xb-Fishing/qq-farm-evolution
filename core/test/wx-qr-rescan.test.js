@@ -618,7 +618,7 @@ test('游戏版本切换不修改微信扫码链接或回调，注册会话与 C
   const guid = 'b'.repeat(32);
   const phases = [];
   const svc = new (load('services/wx-login/service.js', {
-    './qr-registration': { async registerQrSession() { phases.push('register'); return { guid, active: () => true, release() {} }; } },
+    './qr-registration': { async registerQrSession() { phases.push('register'); return { guid, active: () => true, async check() { phases.push('pong'); }, release() {} }; } },
   }, { fetch: async (url, { headers }) => {
     const { pathname, searchParams } = new URL(url);
     phases.push(pathname);
@@ -676,7 +676,7 @@ test('游戏版本切换不修改微信扫码链接或回调，注册会话与 C
   assert.equal(await svc.poll(session), 'authorized');
   assert.equal(session.oauthCode, undefined);
   assert.deepEqual(phases, ['register', '/connect/qrconnect', '/connect/qrcode/fixture-image',
-    '/connect/l/qrconnect', '/pc_yyb/pcyyb_oauth', '/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth']);
+    '/connect/l/qrconnect', 'pong', '/pc_yyb/pcyyb_oauth', '/pc_yyb_auth/pcyyb_get_wx_login_buffer_auth']);
   svc.destroy(session);
   assert.equal(session.guid, undefined);
 });
@@ -784,4 +784,66 @@ test('a delayed phone confirmation uses the original live registration and retir
     assert.equal(exchanges, mode === 'ok' ? 1 : 0);
     assert.equal(ended, mode === 'closed' ? 0 : 1);
   }
+});
+
+test('微信 HTTP 403 按实际阶段计入运行反馈，拒绝后不改账号，后续正常续期可恢复', async () => {
+  const { randomUUID } = require('node:crypto');
+  const renewed = { accessToken: randomUUID(), refreshToken: randomUUID() };
+  const incidents = [];
+  const account = { id: 'one', wxid: 'wx', platform: 'wx', username: 'owner', credentialGeneration: 'generation',
+    loginBuffer: 'prior', accesstoken: randomUUID(), refreshtoken: randomUUID() };
+  const original = { ...account };
+  const logs = [];
+  const logger = {
+    info() {},
+    warn(_message, meta) { logs.push(meta); },
+  };
+  let failure = 'oauth_callback';
+  let callbacks = 0;
+  const serviceModule = load('services/wx-login/service.js', {}, { fetch: async url => {
+    const pathname = new URL(url).pathname;
+    const stage = pathname.endsWith('pcyyb_oauth') ? 'oauth_callback'
+      : pathname.endsWith('refresh_token_auth') ? 'refresh_token' : 'login_buffer';
+    if (stage === 'oauth_callback') callbacks++;
+    if (stage === failure) return reply({ code: -107, msg: 'private-response' }, 403);
+    if (stage === 'refresh_token') return reply({ code: 0, userInfo: renewed });
+    return reply({ code: 0, ext_info: { list_s: { login_buffer: { value: ['next'] } } } });
+  } });
+  class Scan extends serviceModule.WxLoginService {
+    async createQrSession() {
+      return { session: { guid: 'a'.repeat(32), cookies: new Map(), oauthCode: 'one-use' }, qr: Buffer.from('image') };
+    }
+  }
+  const adapter = load('services/wx-login-adapter.js', {
+    './wx-login/service': { WxLoginService: Scan },
+    './evolution-issue-inbox': { recordRuntimeIssue: (...args) => incidents.push(args) },
+    './logger': { createModuleLogger: () => logger },
+    '../models/store': { getAccounts: () => [account], addOrUpdateAccount: data => Object.assign(account, data) },
+  });
+  const id = (await adapter.getQRCode('owner')).Data.Uuid;
+  const res = await adapter.checkQR(id, 'owner');
+  assert.equal(res.definitive, true); // This QR is spent, the existing account is untouched.
+  assert.match(res.Message, /HTTP 403/);
+  assert.equal((await adapter.checkQR(id, 'owner')).Success, false);
+  assert.equal(callbacks, 1);
+  assert.deepEqual(account, original);
+  for (failure of ['refresh_token', 'login_buffer']) {
+    const result = await adapter.keepWxCredentialAlive(account);
+    assert.equal(result.Success, false);
+    assert.equal(result.definitive, false);
+    assert.match(result.Message, /HTTP 403/);
+    assert.doesNotMatch(result.Message, /REDACTED|私密|private-response|重新扫码/);
+    assert.equal(account.loginBuffer, original.loginBuffer);
+    if (failure === 'refresh_token') assert.deepEqual(account, original);
+    else assert.equal(account.refreshtoken, renewed.refreshToken);
+  }
+  assert.deepEqual(logs.map(meta => [meta.stage, meta.httpStatus]),
+    [['oauth_callback', 403], ['refresh_token', 403], ['login_buffer', 403]]);
+  assert.doesNotMatch(JSON.stringify(logs), /private-response|one-use|owner/);
+  for (const value of [original.accesstoken, original.refreshtoken, ...Object.values(renewed)])
+    assert.equal(JSON.stringify(logs).includes(value), false);
+  failure = '';
+  assert.equal((await adapter.keepWxCredentialAlive(account)).Success, true);
+  assert.equal(account.loginBuffer, 'next');
+  assert.deepEqual(incidents, ['callback', 'refresh', 'buffer'].map(stage => [`wx_login_${stage}_http_403`, 'error']));
 });

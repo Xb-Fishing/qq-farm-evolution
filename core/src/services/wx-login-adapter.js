@@ -65,11 +65,30 @@ function isDefinitiveWxCredentialError(raw) {
         || /(?:refresh[ _-]*)?(?:token|credential)\s+(?:is\s+)?(?:expired|invalid)\b/.test(message)
         || /凭证已?(?:过期|失效)/.test(message);
 }
+const refusedStages = new Map([
+    ['oauth_callback', 'wx_login_callback_http_403'],
+    ['refresh_token', 'wx_login_refresh_http_403'],
+    ['login_buffer', 'wx_login_buffer_http_403'],
+]);
+function logCredentialFailure(message, error) {
+    const detail = credentialFailureDiagnostic(error);
+    const incident = detail.httpStatus === 403 && refusedStages.get(detail.stage);
+    if (incident) {
+        // The optional reporter accepts a fixed category only, never an account or response.
+        try { require('./evolution-issue-inbox').recordRuntimeIssue(incident, 'error'); } catch { /* logging cannot change an authorization outcome */ }
+    }
+    if (detail.stage === 'oauth_callback') {
+        detail.status = detail.httpStatus;
+        detail.upstreamCode = Number.isInteger(error.upstreamCode) ? error.upstreamCode : null;
+    }
+    logger.warn(message, detail);
+}
 function credentialFailureDiagnostic(error) {
     const source = asRecord(error);
     const stage = ['oauth_callback', 'refresh_token', 'login_buffer', 'issue_code'].includes(source.wxStage)
         ? source.wxStage : 'unknown';
-    return { stage, upstreamStatus: Number.isInteger(source.wxCode) ? source.wxCode : null,
+    const httpStatus = Number.isInteger(source.httpStatus) ? source.httpStatus : null;
+    return { stage, httpStatus, upstreamStatus: Number.isInteger(source.wxCode) ? source.wxCode : httpStatus,
         refreshStageCompleted: source.tokenRefreshSucceeded === true };
 }
 function persistCredentialFields(accountId, updates) {
@@ -412,12 +431,10 @@ async function checkSession(sessionId, entry) {
     }
     catch (error) {
         if (error?.wxStage === 'oauth_callback') {
-            logger.warn('微信授权兑换未完成', {
-                stage: 'oauth_callback',
-                status: Number.isInteger(error.wxCode) ? error.wxCode : null,
-                upstreamCode: Number.isInteger(error.upstreamCode) ? error.upstreamCode : null,
-            });
+            logCredentialFailure('微信授权兑换未完成', error);
             retireQrSession(sessionId, entry);
+        } else if (error?.wxStage === 'login_buffer') {
+            logCredentialFailure('微信登录凭据兑换未完成', error);
         } else if (error?.wxStage === 'qr_registration') {
             retireQrSession(sessionId, entry);
         }
@@ -546,7 +563,7 @@ async function issueFarmCode(openid, options = {}) {
                 }
                 catch (refreshError) {
                     const rotatedError = asRotatedCredentialError(refreshError);
-                    logger.warn('wx code credential stage failed', credentialFailureDiagnostic(rotatedError));
+                    logCredentialFailure('wx code credential stage failed', rotatedError);
                     if (!supersededByGuard()) {
                         return { Success: false, superseded: true, Message: '请求已被更新的扫码取代' };
                     }
@@ -749,7 +766,7 @@ async function keepWxCredentialAlive(acc, { shouldStart } = {}) {
             }
             if (!isActive()) return cancelled;
             const message = humanizeWxCodeError(rotatedError.message);
-            logger.warn('keepWxCredentialAlive failed', credentialFailureDiagnostic(rotatedError));
+            logCredentialFailure('keepWxCredentialAlive failed', rotatedError);
             return {
                 Success: false,
                 Message: message,

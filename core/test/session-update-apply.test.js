@@ -46,6 +46,9 @@ test('the real stop-tree helper preserves the host while a new management proces
   write('.gitignore', 'tmp/\ncore/data/\ncore/node_modules\nremote.git/\nisolated-data/\n');
   write('docs/HANDOFF.md', 'Synthetic process update fixture: local fake transport, no real authentication or game requests.\n');
   write('core/client.js', '// The synthetic manager is launched separately.\n');
+  for (const file of ['core/test/wx-http-403.test.js', 'core/test/wx-qr-rescan.test.js']) {
+    write(file, fs.readFileSync(path.join(source, file)));
+  }
   write('core/test/synthetic.test.js', "require('node:test')('isolated synthetic source',()=>require('node:assert/strict').ok(process.env.FARM_DATA_DIR));\n");
   write('core/src/runtime/session-game-adapter.js', `
 const fs=require('node:fs');const path=require('node:path');const crypto=require('node:crypto');

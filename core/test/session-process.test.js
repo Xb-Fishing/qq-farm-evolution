@@ -32,6 +32,9 @@ test('real admitted host holds a lifetime flock and is adopted after manager dis
   write('.gitignore', 'tmp/\ncore/data/\ncore/node_modules\nisolated-test-data/\nremote.git/\n');
   write('core/client.js', '// Synthetic management entry. No network or game login.\n');
   write('docs/HANDOFF.md', 'Isolated session process fixture; no real accounts or gateway access.\n');
+  for (const file of ['core/test/wx-http-403.test.js', 'core/test/wx-qr-rescan.test.js']) {
+    write(file, fs.readFileSync(path.join(sourceRoot, file)));
+  }
   write('core/test/synthetic-adapter.test.js', "require('node:test')('synthetic adapter fixture is isolated',()=>require('node:assert/strict').ok(process.env.FARM_DATA_DIR));\n");
   // Only the adapter in this separately committed synthetic repository is a
   // fake. Admission, process entry, registry, socket authentication and flock

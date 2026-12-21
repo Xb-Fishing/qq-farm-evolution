@@ -53,7 +53,9 @@ async function request(url, cookies, init = {}, timeout = 35e3) {
             if (cookies.size && !headers.has("Cookie"))
                 headers.set("Cookie", cookieHeader(cookies));
             const response = await fetch(currentUrl, { ...init, method, body, headers, redirect: "manual", signal: controller.signal });
-            storeCookies(cookies, response.headers);
+            // A refused response must not replace credentials retained for a retry.
+            if (response.status >= 200 && response.status < 400)
+                storeCookies(cookies, response.headers);
             const location = response.headers.get("location");
             if (init.redirect === "manual" || response.status < 300 || response.status >= 400 || !location) {
                 return { status: response.status, body: Buffer.from(await response.arrayBuffer()), headers: response.headers };
@@ -107,8 +109,13 @@ function credentialResponseError(stage, data) {
     error.wxCode = code;
     return error;
 }
+function credentialHttpError(stage, status) {
+    const action = stage === "refresh_token" ? "微信凭据续期" : "微信登录凭据兑换";
+    const result = status === 403 ? "请求被拒绝" : "请求失败";
+    return Object.assign(new Error(`${action}${result}（HTTP ${status}）`), { wxStage: stage, httpStatus: status });
+}
 function assertRegistration(session) {
-    if (session.registration && !session.registration.active())
+    if (session.registration && (session.registration.guid !== session.guid || !session.registration.active()))
         throw Object.assign(new Error("微信扫码连接已断开，请刷新二维码后重新扫码"), { wxStage: "qr_registration" });
 }
 class WxLoginService {
@@ -188,8 +195,14 @@ class WxLoginService {
             assertRegistration(session);
             session.oauthCallbackAttempted = true;
             const guid = session.guid;
-            const params = new URLSearchParams({ login_type: "WX", code: session.oauthCode, state: guid });
+            const code = session.oauthCode;
             session.oauthCode = void 0;
+            if (session.registration) {
+                await session.registration.check();
+                // Cancellation or expiry may have won the race with the pong.
+                assertRegistration(session);
+            }
+            const params = new URLSearchParams({ login_type: "WX", code, state: guid });
             // The callback can grant credentials on a redirect. Its landing page
             // is unrelated to the exchange and must not receive these cookies.
             const cookies = new Map([["guid", guid]]);
@@ -212,10 +225,13 @@ class WxLoginService {
                     if (Number.isInteger(code) && Math.abs(code) <= 999999)
                         upstreamCode = code;
                 } catch { /* Never include response text or credentials in errors. */ }
-                throw Object.assign(new Error(callback.status >= 400
-                    ? `微信授权兑换失败（HTTP ${callback.status}），请重新获取二维码并在微信内确认`
-                    : "微信授权兑换未返回凭据，请重新获取二维码并在微信内确认"), {
-                    wxStage: "oauth_callback", wxCode: callback.status, upstreamCode,
+                const reason = callback.status === 403
+                    ? "微信已确认，应用宝拒绝授权兑换（HTTP 403）。原账号未改动，请检查应用宝登录状态后重新获取二维码"
+                    : callback.status >= 400
+                        ? `微信授权兑换失败（HTTP ${callback.status}），请重新获取二维码并在微信内确认`
+                        : "微信授权兑换未返回凭据，请重新获取二维码并在微信内确认";
+                throw Object.assign(new Error(reason), {
+                    wxStage: "oauth_callback", wxCode: callback.status, httpStatus: callback.status, upstreamCode,
                 });
             }
             session.cookies = cookies;
@@ -243,7 +259,7 @@ class WxLoginService {
             headers: { "Content-Type": "application/json", "Ual-Access-Businessid": "pc_yyb_auth", "Ual-Access-Timestamp": timestamp, "Ual-Access-Nonce": nonce, "Ual-Access-Signature": signature }
         });
         if (response.status < 200 || response.status >= 300)
-            throw new Error(`Unable to obtain WeChat login buffer (HTTP ${response.status})`);
+            throw credentialHttpError("login_buffer", response.status);
         const data = asRecord(JSON.parse(response.body.toString("utf8")));
         const loginBuffer = data.code === 0 ? pickLoginBuffer(data) : "";
         if (typeof loginBuffer !== "string" || !loginBuffer) {
@@ -313,7 +329,7 @@ class WxLoginService {
             }
         });
         if (response.status < 200 || response.status >= 300)
-            throw new Error(`Unable to refresh WeChat token (HTTP ${response.status})`);
+            throw credentialHttpError("refresh_token", response.status);
         const data = asRecord(JSON.parse(response.body.toString("utf8")));
         if (data.code !== 0)
             throw credentialResponseError("refresh_token", data);
@@ -351,7 +367,7 @@ class WxLoginService {
                 headers: { "Content-Type": "application/json", "Ual-Access-Businessid": "pc_yyb_auth", "Ual-Access-Timestamp": ts2, "Ual-Access-Nonce": nonce2, "Ual-Access-Signature": sig2, "Cookie": `openid=${session.openid}; accesstoken=${accessToken}; refreshtoken=${refreshToken}` }
             });
             if (lbResp.status < 200 || lbResp.status >= 300)
-                throw new Error(`Unable to obtain WeChat login buffer (HTTP ${lbResp.status})`);
+                throw credentialHttpError("login_buffer", lbResp.status);
             const lbData = asRecord(JSON.parse(lbResp.body.toString("utf8")));
             const loginBuffer = lbData.code === 0 ? pickLoginBuffer(lbData) : "";
             if (typeof loginBuffer !== "string" || !loginBuffer) {
