@@ -329,6 +329,72 @@ test('周额度耗尽时四种道具均不写入，省略零值时也保留库�
   }
 });
 
+test('游戏仅下发本周结束时间和明确余额时，四种互动道具都按北京时间复核后使用', async t => {
+  const end = Date.parse('2025-01-06T00:00:00+08:00') / 1000;
+  for (const id of [6001, 6002, 6011, 6012]) {
+    const f = setup(t);
+    f.items = [{ id, uid: '9007199254740993', count: 3 }];
+    f.now = (end - 604800) * 1000;
+    await f.enable(id);
+    f.onWeekly = (_, type) => type.decode(type.encode({ remaining: 73, period_end: end }).finish());
+    const panel = await f.open().panel();
+    assert.deepEqual(panel.weekly, { state: 'available', remaining: 73, resetsAt: end * 1000 });
+    assert.equal(panel.spent, 0);
+    assert.equal(f.writes.length, 0);
+    f.now = end * 1000 - 1;
+    await f.api.tick(() => true);
+    assert.deepEqual(f.checks, [['15', id], ['15', id]]);
+    assert.equal(f.writes.length, 1);
+    assert.equal(Number(f.writes[0].item.id), id);
+    assert.equal(String(f.writes[0].target.host_gid), '15');
+  }
+});
+
+test('不完整周期的边界、余额和显式起点不能猜测，失败时不扣道具或每日次数', async t => {
+  const end = Date.parse('2025-01-06T00:00:00+08:00') / 1000;
+  const f = setup(t);
+  f.now = (end - 3600) * 1000;
+  await f.enable(6011);
+  for (const value of [{ period_end: end }, { remaining: 1 }, { remaining: null, period_end: end },
+    { remaining: -1, period_end: end }, { remaining: 1, period_start: 0, period_end: end },
+    { remaining: 1, period_start: end - 86400, period_end: end },
+    ...[-604800, -86400, -1, 1, 28800, 604800].map(offset => ({ remaining: 1, period_end: end + offset }))]) {
+    f.onWeekly = () => value;
+    await f.open().tick(() => true);
+    const panel = await f.api.panel();
+    assert.deepEqual(panel.weekly, { state: 'unavailable' });
+    assert.equal(panel.spent, 0);
+    assert.equal(panel.pending, false);
+    assert.equal(f.writes.length, 0);
+  }
+  f.onWeekly = () => {
+    f.now = end * 1000;
+    return { remaining: 2, period_end: end };
+  };
+  await f.open().tick(() => true);
+  assert.equal(f.writes.length, 0);
+  f.onWeekly = () => ({ remaining: 2, period_end: end + 604800 });
+  await f.open().tick(() => true);
+  assert.equal(f.writes.length, 1);
+});
+
+test('精简周回包明确为零时跨重启暂停，新周先读再执行', async t => {
+  const end = Date.parse('2025-01-06T00:00:00+08:00') / 1000;
+  const f = setup(t);
+  f.now = (end - 60) * 1000;
+  await f.enable(6011);
+  f.onWeekly = (_, type) => type.decode(type.encode({ remaining: 0, period_end: end }).finish());
+  assert.match((await f.api.tick(() => true)).message, /已达上限/);
+  assert.deepEqual((await f.open().panel()).weekly, { state: 'reached', remaining: 0, resetsAt: end * 1000 });
+  assert.equal(f.checks.length, 1);
+  assert.equal(f.writes.length, 0);
+  f.now = end * 1000;
+  f.onWeekly = (_, type) => type.decode(type.encode({ remaining: 1, period_end: end + 604800 }).finish());
+  await f.open().tick(() => true);
+  assert.equal(f.checks.length, 2);
+  assert.equal(f.writes.length, 1);
+});
+
 test('亲密度周额度按本次好友和道具重新核对，手动确认仍能使用，换目标不沿用上个好友的暂停', async t => {
   const f = setup(t);
   await f.enable(6011);

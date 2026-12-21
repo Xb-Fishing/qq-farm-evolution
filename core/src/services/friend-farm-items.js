@@ -82,11 +82,16 @@ async function weeklyQuota(ctx, target, itemId) {
     ctx.assertCurrent();
     return unavailable;
   }
-  if (!reply || !Object.hasOwn(reply, 'period_start') || !Object.hasOwn(reply, 'period_end')) return unavailable;
-  const start = Number(decimalOf(reply.period_start));
+  if (!reply || !Object.hasOwn(reply, 'period_end')) return unavailable;
   const end = Number(decimalOf(reply.period_end));
+  const hasStart = Object.hasOwn(reply, 'period_start');
+  // 部分回包只返回余额和结束时间。仅接受北京时间下周一零点，
+  // 且必须有明确余额。显式下发的起点始终按原值校验。
+  const monday = (4 * 24 - 8) * 3600; // Unix 纪元始于周四 00:00 UTC。
+  if (!hasStart && (!Object.hasOwn(reply, 'remaining') || end % weekSeconds !== monday)) return unavailable;
+  const start = hasStart ? Number(decimalOf(reply.period_start)) : end - weekSeconds;
   if (!currentWeek(start, end, ctx.now())) return unavailable;
-  // proto3 会省略值为零的数值字段。完整的当周起止时间才能证明这是一份有效的周额度回包。
+  // 只有完整周期才允许 proto3 省略为零的余额。
   const value = Object.hasOwn(reply, 'remaining') ? decimalOf(reply.remaining) : '0';
   if (!value || !isInt(Number(value))) return unavailable;
   const remaining = Number(value);
