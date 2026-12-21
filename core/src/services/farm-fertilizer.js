@@ -1,9 +1,12 @@
 const { PlantPhase } = require('../config/config');
 const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay } = require('../utils/utils');
+const { getWs } = require('../utils/network');
 const { getAutomation } = require('../models/store');
 const { recordOperation } = require('./stats');
-const { getAllLands, fertilize, fertilizeBatch, fertilizeOrganicOnce, NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID } = require('./farm-api');
+const { getAllLands, fertilize, fertilizeBatch, fertilizeOrganicOnce,
+  isPreviousStageFertilizerRejection, NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID } = require('./farm-api');
 const { getCurrentPhase } = require('./farm-land-analyzer');
+const { cropStamp } = require('./friend-harvest-evidence');
 
 // ─── 常量 ───
 
@@ -20,6 +23,9 @@ const FERTILIZER_LAND_TYPE_LABELS = {
   red: '红土地',
   normal: '普通土地'
 };
+
+const MAX_REJECTED_NORMAL_BATCHES = 128;
+const autoNormalBatches = new WeakMap();
 
 // ─── 辅助函数 ───
 
@@ -52,6 +58,53 @@ function fertilizerLands(input) {
     if (!land || slaves.has(id) || land.unlocked === false) byId.delete(id);
   }
   return byId;
+}
+
+function normalBatchKey(ids, lands) {
+  const evidence = [];
+  for (const id of [...ids].sort((a, b) => a - b)) {
+    const plant = lands.get(id)?.plant;
+    const stamp = cropStamp(plant);
+    if (!stamp || !Object.hasOwn(plant, 'season')) return '';
+    const season = Number(plant.season);
+    const { phase, phase_id: phaseId } = plant.phases[0];
+    if (plant.season == null || !Number.isSafeInteger(season) || season < 0
+      || ![phase, phaseId].every(value => Number.isSafeInteger(Number(value)) && Number(value) > 0)) return '';
+    evidence.push([id, stamp, Number(phase), Number(phaseId), plant.phases.length]);
+  }
+  return JSON.stringify(evidence);
+}
+
+async function fertilizeAutomaticNormal(ids, lands, connection) {
+  if (getWs() !== connection) return 0;
+  const key = connection && normalBatchKey(ids, lands);
+  let batches;
+  if (key) {
+    batches = autoNormalBatches.get(connection);
+    if (!batches) {
+      batches = { pending: new Set(), rejected: new Set() };
+      autoNormalBatches.set(connection, batches);
+    }
+    if (batches.pending.has(key) || batches.rejected.has(key)) return 0;
+    batches.pending.add(key);
+  }
+  try {
+    return await fertilize(ids, NORMAL_FERTILIZER_ID, { reportPreviousStageRejection: true });
+  } catch (error) {
+    if (!isPreviousStageFertilizerRejection(error)) throw error;
+    // A batch rejection does not identify any individual plot.
+    if (batches && getWs() === connection) {
+      const { rejected } = batches;
+      if (rejected.size >= MAX_REJECTED_NORMAL_BATCHES) rejected.delete(rejected.values().next().value);
+      rejected.add(key);
+      logWarn('施肥', '普通肥被游戏明确拒绝：之前阶段已使用该化肥，暂跳过相同目标批次', {
+        module: 'farm', event: '常规施肥', result: 'rejected', type: 'normal',
+      });
+    }
+    return 0;
+  } finally {
+    batches?.pending.delete(key);
+  }
 }
 
 function organicQuota(plant) {
@@ -288,6 +341,8 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
   }
 
   const requested = new Set(explicitIds);
+  const autoStageNormal = reason === 'normal' && !requested.size && (mode === 'smart_normal' || mode === 'final_normal');
+  const targetConnection = autoStageNormal ? getWs() : null;
   async function readTargets() {
     try {
       const reply = await getAllLands();
@@ -348,13 +403,14 @@ async function runFertilizerByConfig(explicitLandIds = [], options = {}) {
 
     if (targetFertilizerLands.length > 0) {
       const typeLabel = useOrganic ? '有机' : '普通';
-      const fertId = useOrganic ? ORGANIC_FERTILIZER_ID : NORMAL_FERTILIZER_ID;
       const modeLabel = isFinalStageMode ? '最终阶段' : '快成熟';
 
       if (useOrganic) {
         organicCount = await fertilizeOrganicLoop(targetFertilizerLands, targets);
+      } else if (autoStageNormal) {
+        normalCount = await fertilizeAutomaticNormal(targetFertilizerLands, targets, targetConnection);
       } else {
-        normalCount = await fertilize(targetFertilizerLands, fertId);
+        normalCount = await fertilize(targetFertilizerLands, NORMAL_FERTILIZER_ID);
       }
 
       const totalCount = useOrganic ? organicCount : normalCount;

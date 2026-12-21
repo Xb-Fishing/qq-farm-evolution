@@ -232,9 +232,10 @@ async function insecticide(landIds) {
  * 施肥
  * @param {number[]} landIds - 地块 ID 列表
  * @param {number} fertilizerId - 化肥类型（默认普通化肥）
+ * @param {object} options - { reportPreviousStageRejection } 仅向自动普通肥路径透传该业务拒绝
  * @returns {number} 成功施肥次数
  */
-async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
+async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID, options = {}) {
   if (!landIds.length) return 0;
   if (landIds.length > 1) return (await fertilizeBatch(landIds, fertilizerId)).count;
   try {
@@ -247,7 +248,15 @@ async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
       } catch { /* Older single-plot acknowledgements can omit land details. */ }
     }
     return 1;
-  } catch { return 0; }
+  } catch (error) {
+    if (options?.reportPreviousStageRejection === true && fertilizerId === NORMAL_FERTILIZER_ID
+      && isPreviousStageFertilizerRejection(error)) throw error;
+    return 0;
+  }
+}
+
+function isPreviousStageFertilizerRejection(error) {
+  return error?.isServerBusinessError === true && error.serverErrorCode === 1001025;
 }
 
 // Do not infer success from the number of submitted ids or count a slave
@@ -376,6 +385,7 @@ module.exports = {
   weedOut,
   insecticide,
   fertilize,
+  isPreviousStageFertilizerRejection,
   removePlant,
   upgradeLand,
   unlockLand,

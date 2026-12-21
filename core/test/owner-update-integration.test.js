@@ -26,6 +26,7 @@ function fertilizerHarness(selected, readFails = false) {
     '../utils/utils': { toNum: Number, log() {}, logWarn() {}, getServerTimeSec: () => 1800000000 },
     '../models/store': { getAutomation: () => ({ fertilizer: 'normal', fertilizer_land_types: selected }) },
     './stats': { recordOperation() {} }, './farm-land-analyzer': { getCurrentPhase() {} },
+    './friend-harvest-evidence': require('../src/services/friend-harvest-evidence'),
     '../config/land-types': landTypes,
     './farm-api': { NORMAL_FERTILIZER_ID: 101, ORGANIC_FERTILIZER_ID: 102,
       getAllLands: async () => { if (readFails) throw new Error('synthetic offline'); return { lands: [1, 6, 7].map(level => ({ id: 91000 + level, level })) }; },
