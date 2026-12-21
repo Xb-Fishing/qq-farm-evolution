@@ -461,6 +461,35 @@ function hasGift(slot: number) {
 function isRaisedShine(row: any) {
   return !row.shineConflict && (row.shineCubId || row.mutation?.mutation_type === 2)
 }
+// Only the view may fill a missing line from aggregate bonuses. Keep inventory,
+// automation and gift targets on the original identified entries.
+const displayEntries = computed(() => {
+  const display = shine.value?.display
+  const entries = display?.entries || []
+  const count = display?.unnamed
+  if (!display?.readOnly || display.effectConflict || !Number.isInteger(count) || count < 1 || count > 3)
+    return entries
+  const placed = entries.filter((entry: any) => entry.slot || entry.unnumbered)
+  if (placed.length + count !== display.used || display.used > 3)
+    return entries
+  const remaining = display.effects.flatMap((effect: any) =>
+    Number.isInteger(effect.count) && effect.count > 0 && effect.count <= 3 ? Array.from({ length: effect.count }, () => effect) : [],
+  )
+  const matched = placed.every((entry: any) => {
+    const index = remaining.findIndex((effect: any) => entry.colorName && effect.colorName === entry.colorName)
+    if (index < 0)
+      return false
+    remaining.splice(index, 1)
+    return true
+  }) && remaining.length === count
+  const missing = Array.from({ length: count }, (_, i) => ({
+    unnamed: true,
+    name: '闪耀动物',
+    colorName: matched ? remaining[i].colorName : '',
+    effect: matched ? remaining[i].name : '',
+  }))
+  return [...placed, ...missing, ...entries.filter((entry: any) => !entry.slot && !entry.unnumbered)]
+})
 const storedShine = computed(() => shine.value?.display?.entries?.filter((row: any) => row.known && !row.slot && !row.unnumbered && !row.locationUnknown).length || 0)
 function displayedShineCount(count: number, placed = false) {
   const display = shine.value?.display
@@ -473,7 +502,7 @@ function displayedShineCount(count: number, placed = false) {
 function displaySlots(slots: number[] | null) {
   if (!Array.isArray(slots))
     return '未返回'
-  const positions = [1, 2, 3].filter(position => slots.includes(position))
+  const positions = [...new Set(slots.filter(id => Number.isInteger(id) && id > 0 && id <= 0x7FFFFFFF))].sort((a, b) => a - b)
   return positions.length ? positions.join('、') + ' 号位' : '未列出'
 }
 const shineStock = computed(() => {
@@ -1244,16 +1273,22 @@ defineExpose({ refresh })
           <p v-if="!shine.display.entries.length && !shine.display.unnamed && !shine.display.effectConflict" class="mt-3 text-sm opacity-75">
             {{ shine.display.readOnly ? '展示位没有可核实的成体，已暂停自动补齐和放置。' : '收获闪耀动物后，装扮会出现在这里。' }}
           </p>
-          <div v-for="(entry, idx) in shine.display.entries" :key="entry.uid || (entry.slot + '-' + idx)" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
+          <div v-for="(entry, idx) in displayEntries" :key="entry.uid || `${entry.slot}-${idx}`" class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/20 py-3 text-sm">
             <img v-if="entry.image" :src="entry.image" alt="" class="h-11 w-11 shrink-0 rounded-xl">
             <div class="min-w-0 flex-1 basis-36">
               <strong>{{ entry.name }}</strong>
               <span v-if="shinePick && entry.uid === shinePick.uid" class="ml-1 rounded-md bg-teal-500/10 px-1.5 py-0.5 text-xs font-semibold text-teal-800 dark:text-teal-200">推荐</span>
               <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
-              <p v-if="entry.known === false" class="mt-1 text-xs opacity-80">展示位未返回成色</p>
+              <p v-if="entry.unnamed" class="mt-1 text-xs opacity-80">
+                {{ entry.effect ? `${entry.effect} · ` : '' }}未返回品种
+              </p>
+              <p v-else-if="entry.known === false" class="mt-1 text-xs opacity-80">
+                展示位未返回成色
+              </p>
               <p v-else class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>
             </div>
-            <div v-if="entry.slot || entry.unnumbered" class="w-full flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 sm:block sm:w-auto sm:text-right">
+            <strong v-if="entry.unnamed" class="text-xs text-teal-800 dark:text-teal-200">已放置（加成记录）</strong>
+            <div v-else-if="entry.slot || entry.unnumbered" class="w-full flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 sm:block sm:w-auto sm:text-right">
               <strong class="text-teal-700 dark:text-teal-300">已放置 · {{ entry.slot ? `${entry.slot} 号位` : '未返回位号' }}</strong>
               <p v-if="entry.placedAt" class="text-xs tabular-nums opacity-75 sm:mt-1">{{ placedLabel(entry.placedAt) }}（北京）</p>
             </div>

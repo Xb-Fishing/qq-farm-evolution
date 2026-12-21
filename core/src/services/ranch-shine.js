@@ -245,22 +245,29 @@ function fromInventory(item) {
 }
 
 // A truncated box can identify the occupant without identifying its colour.
-// Require an explicit slot and placement time and reject contradictory IDs.
-function placedOrnament(row, now) {
+// The caller requires a slot or an independent production record.
+function placedOrnament(row, now, placedAt = placedTime(row)) {
   const items = row.box?.items || [], product = items[0];
   const animals = product?.detail?.animals || [], animal = animals[0];
-  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  let item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  if (String(item ?? 0) === '0') {
+    // A nested adult product must agree with both the species and the cub.
+    const source = byCub(animal?.cub);
+    if (!placedAt || placedAt > now + 60000 || !source || source.animalId !== String(animal.breed)
+      || adultIds.get(source.animalId) !== String(animal.product)) return null;
+    item = animal.product;
+  }
   const entry = ornament({ ...row, item }, now);
   if (entry.known) return entry;
   const breed = breeds.find(b => adultIds.get(b.animalId) === entry.itemId);
   const matches = (value, expected) => String(value ?? 0) === '0' || String(value) === expected;
-  if (!breed || !entry.placedAt || entry.placedAt > now + 60000 || items.length > 1 || animals.length > 1
+  if (!breed || !placedAt || placedAt > now + 60000 || items.length > 1 || animals.length > 1
     || !matches(product?.id, entry.itemId) || !matches(animal?.breed, breed.animalId)
     || !matches(animal?.cub, breed.itemId)) return null;
   // Do not borrow colour, effect or score from a similar animal in the bag.
   const brief = ornament({ ...row, item, box: null }, now);
-  const production = displayProduction(row, now);
-  return { ...brief, name: '闪耀' + breed.name, animalId: breed.animalId, image: cubImage(breed),
+  const production = displayProduction(row, now, placedAt);
+  return { ...brief, placedAt, name: `闪耀${breed.name}`, animalId: breed.animalId, image: cubImage(breed),
     ...(production && { production }) };
 }
 
@@ -307,11 +314,10 @@ function unnumberedOrnament(row, now, bonuses) {
   if (uid(row.uid) || uid(product?.uid)) return;
   const placedAt = placementTime(row);
   if (!placedAt || placedAt > now + 60000) return;
-  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
-  const entry = ornament({ ...row, item, slot: 0 }, now);
-  if (!entry.known || !entry.tier || !entry.score) return;
+  const entry = placedOrnament(row, now, placedAt);
+  if (!entry || (entry.known && (!entry.tier || !entry.score))) return;
   const production = displayProduction(row, now, placedAt);
-  if (!production && !bonuses?.values?.get(entry.color)?.count) return;
+  if (!production && (!entry.known || !bonuses?.values?.get(entry.color)?.count)) return;
   return { ...entry, placedAt, unnumbered: true, ...(production && { production }) };
 }
 
@@ -413,10 +419,23 @@ function readableDisplay(raw, now) {
   // A partial list cannot override a confirmed count. When the two sources
   // disagree on identities, keep only their common records and the bonuses.
   const [panelRows, sceneRows] = unnumbered;
+  // An unnumbered timer can complete one matching detailed record, never two.
+  const detailed = unnumbered.flatMap(rows => [...rows.values()]).filter(row => row.known);
+  for (const rows of unnumbered) {
+    for (const [key, brief] of rows) {
+      if (brief.known) continue;
+      const matches = detailed.filter(row => row.itemId === brief.itemId && row.placedAt === brief.placedAt);
+      if (!matches.length) continue;
+      rows.delete(key);
+      const entry = matches[0];
+      if (matches.every(row => placementKey(row) === placementKey(entry)))
+        rows.set(placementKey(entry), { ...entry, production: entry.production || brief.production });
+    }
+  }
   const others = [];
   for (const key of new Set([...panelRows.keys(), ...sceneRows.keys()])) {
     if (panelRows.size && sceneRows.size && !(panelRows.has(key) && sceneRows.has(key))) continue;
-    const extra = panelRows.get(key) || sceneRows.get(key);
+    const extra = panelRows.get(key)?.production ? panelRows.get(key) : sceneRows.get(key) || panelRows.get(key);
     if (numbered.some(row => row.itemId === extra.itemId && row.placedAt === extra.placedAt)) continue;
     others.push(extra);
   }

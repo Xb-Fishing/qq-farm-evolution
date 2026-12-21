@@ -1312,6 +1312,64 @@ test('展示编号可超过容量，真正缺少编号的成体单独保留记�
   assert.deepEqual(solo.available, []);
 });
 
+test('第三件缺少外层编号时，按有摆放时间的成体明细核对，不能用同色库存代替', () => {
+  const effects = activeColors([0, 1, 2, 0, 0]);
+  const held = displayPiece(2, { slot: 0 });
+  const other = [looseAdult(3, 3, 80, 8), looseAdult(5, 2, 32, 14)];
+  const third = looseAdult(4, 3, 56, 17);
+  const product = third.box.items[0];
+  product.detail.animals[0].product = third.item;
+  delete product.id;
+  delete third.item;
+  const panel = { effects, pieces: [...other, third, held] };
+  const current = () => sampledDisplay(panel, { ...panel, pieces: [...panel.pieces].reverse() }).display;
+  const view = current();
+  assert.deepEqual(view.entries.map(row => [row.name, row.slot]), [
+    ['闪耀鹅', 8], ['闪耀火鸡', 14], ['闪耀兔子', 17], ['闪耀鹅', 0],
+  ]);
+  assert.equal(view.used, 3);
+  assert.equal(view.unnamed, undefined);
+  assert.equal(view.readOnly, true);
+  assert.deepEqual(view.available, []);
+  for (const bad of ['1060004', '2060003', '0']) {
+    product.detail.animals[0].product = bad;
+    assert.equal(current().unnamed, 1);
+    assert.ok(!current().entries.some(row => row.slot === 17));
+  }
+});
+
+test('未编号的第三件有独立产出和成体，无成色仍显示，库存编号或缺少产出时不能挪用', () => {
+  const effects = activeColors([0, 1, 2, 0, 0]);
+  const shown = [looseAdult(3, 3, 80, 8), looseAdult(5, 2, 32, 14)];
+  const brief = { slot: 0, item: '2060002', placed_at_ms: String(now - 36000000),
+    production: Buffer.from([8, 2, 16, 2, 32, 192, 112]) };
+  const read = row => sampledDisplay({ pieces: [...shown, row], effects }, { pieces: [row], effects }).display;
+  const view = read(brief);
+  assert.equal(view.used, 3);
+  assert.equal(view.unnamed, undefined);
+  assert.equal(view.readOnly, true);
+  const third = view.entries[2];
+  assert.equal(third.name, '闪耀鸭');
+  assert.equal(third.unnumbered, true);
+  assert.equal(third.known, false);
+  assert.equal(third.production.count, 2);
+  assert.equal(third.production.nextAt, null);
+  const detail = { ...looseAdult(2, 3, 55), placed_at_ms: brief.placed_at_ms };
+  for (const [left, right] of [[detail, brief], [brief, detail]]) {
+    const rich = sampledDisplay({ pieces: [...shown, left], effects }, { pieces: [right], effects }).display;
+    assert.equal(rich.entries.length, 3);
+    assert.equal(rich.entries[2].score, 55);
+    assert.equal(rich.entries[2].production.count, 2);
+    assert.equal(rich.unnamed, undefined);
+  }
+  for (const patch of [{ uid }, { production: undefined }, { item: '1060002' },
+    { placed_at_ms: '0' }, { placed_at_ms: String(now + 120000) }]) {
+    const invalid = read({ ...brief, ...patch });
+    assert.equal(invalid.unnamed, 1);
+    assert.equal(invalid.entries.length, 2);
+  }
+});
+
 test('已标号与未标号的同一条摆放记录只计一次，独立库存不受影响', () => {
   const placed = looseAdult(2, 2, 72);
   const normal = { ...placed, slot: 2 };

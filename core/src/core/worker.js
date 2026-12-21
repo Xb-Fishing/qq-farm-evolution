@@ -467,7 +467,9 @@ function farmCheckTimes(now, auto = getAutomation()) {
     if (helpExpCapped) {
         const serverMs = require('../utils/utils').getServerTimeSec() * 1000 || now;
         const day = 86400_000;
-        helpAt = now + day - ((serverMs + 8 * 3600_000) % day);
+        const resetAt = now + day - ((serverMs + 8 * 3600_000) % day);
+        // 已启用的帮助保留原巡查间隔，由好友列表筛选护主犬。
+        helpAt = auto.friend !== false && auto.friend_help ? Math.min(helpAt, resetAt) : resetAt;
     }
     return { farmAt, dogAt, helpAt, sharedHelpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
         knownStealAt: cropDue || Infinity, helpExpCapped, partial: cropSteal && hasPartialFriendStealTimes() };
@@ -719,7 +721,7 @@ let helpTaskRunning = false;
 let nextHelpRunAt = 0;
 let helpRetryAt = 0;
 
-async function runHelpTick(autoConfig, onPatrol, farmHelpAllowed = true) {
+async function runHelpTick(autoConfig, onPatrol, helpExpCapped = false) {
     if (helpTaskRunning || friendSyncPaused) return;
     if (ownHarvestIsDue() || ownHarvestIsImminent(10_000)) return;
     if (autoConfig.friend !== false && autoConfig.friend_steal && (stealIsDue() || stealIsImminent(1500))) return;
@@ -727,13 +729,14 @@ async function runHelpTick(autoConfig, onPatrol, farmHelpAllowed = true) {
     let deferredUntil = 0;
     const sharedTurn = nextHelpRunAt <= Date.now();
     const retryBlocked = helpRetryAt > Date.now();
+    const helpEnabled = autoConfig.friend !== false && autoConfig.friend_help;
     try {
         if (sharedTurn) onPatrol?.('help');
-        if (retryBlocked || !farmHelpAllowed) return;
-        if (autoConfig.friend_help) await checkFriends({
+        if (retryBlocked) return;
+        if (helpEnabled) await checkFriends({
             onlyHelp: true, onDeferred: until => { deferredUntil = until || Date.now(); },
         });
-        if (!deferredUntil && autoConfig.friend_golden_bug) await runGoldenBugPlacement();
+        if (!helpExpCapped && !deferredUntil && autoConfig.friend_golden_bug) await runGoldenBugPlacement();
     } catch (err) {
         if (!isTransientNetworkError(err)) {
             log('系统', `帮助巡查执行失败: ${  err.message}`, {
@@ -752,7 +755,7 @@ async function runHelpTick(autoConfig, onPatrol, farmHelpAllowed = true) {
             nextHelpRunAt = Date.now() + delay;
             if (!deferredUntil) logIdleSleep(delay, horizon, { activeMs: effectiveWakeBeforeMs() });
         }
-        if (!retryBlocked && farmHelpAllowed) helpRetryAt = deferredUntil
+        if (!retryBlocked && (!helpExpCapped || helpEnabled)) helpRetryAt = deferredUntil
             ? Math.max(deferredUntil, Date.now() + Math.max(randInt(3000, 12000), ordinarySlowdownFloorMs('help')))
             : 0;
         if (autoConfig.friend !== false && autoConfig.friend_steal) armStealWake();
@@ -1303,7 +1306,7 @@ async function runUnifiedTick(onPatrol) {
         return;
     }
     if (now >= checks.farmAt) await runFarmTick(autoConfig, onPatrol);
-    if (pauseRemainMsNow() <= 0 && Date.now() >= nextHelpDispatchAt(checks)) await runHelpTick(autoConfig, onPatrol, !checks.helpExpCapped);
+    if (pauseRemainMsNow() <= 0 && Date.now() >= nextHelpDispatchAt(checks)) await runHelpTick(autoConfig, onPatrol, checks.helpExpCapped);
     if (Date.now() >= checks.dogAt) await require('../services/manual-commerce').runDogAutoFeeding().catch(() => null);
 }
 

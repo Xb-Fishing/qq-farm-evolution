@@ -61,7 +61,7 @@ test.mock.method(scheduler, 'createScheduler', scope => ({
 
 const utils = require('../src/utils/utils');
 test.mock.method(utils, 'randomDelay', async (...args) => state.delays.push(args));
-test.mock.method(utils, 'log', (_tag, _message, meta) => state?.logs.push(meta));
+test.mock.method(utils, 'log', (_tag, message, meta) => state?.logs.push({ ...meta, message }));
 test.mock.method(utils, 'logWarn', (_tag, _message, meta) => state?.logs.push(meta));
 
 const network = require('../src/utils/network');
@@ -117,7 +117,9 @@ test.mock.method(network, 'sendMsgAsync', async (_service, method, payload) => {
       },
     }];
     if (lands.length && state.extraLand) lands.push({ ...lands[0], id: 2 });
-    return response('VisitEnterReply', { lands });
+    const dog = state.enterDogs?.[gid];
+    const info = dog && require('protobufjs/minimal').Writer.create().uint32(8).uint32(dog).finish();
+    return response('VisitEnterReply', { lands, ...(info && { brief_dog_info: info }) });
   }
   if (method === 'CheckCanOperate') {
     return response('CheckCanOperateReply', { can_operate: true, can_steal_num: 1 });
@@ -316,6 +318,79 @@ test('缓存目标完成后售卖回包跨线，零新摘要', async () => {
   assert.deepEqual(state.stats, [['steal', 1]]);
   assert.equal(state.sales, 1);
   assert.equal(state.summaries, 0, '在途售卖结算后不得开始摘要');
+});
+
+function cappedHelp(t) {
+  configure({}, { friend_steal: false, friend_help: true, friend_help_exp_limit: true });
+  state.land = 'dry';
+  state.summary = friends({ dry_num: 1 });
+  store.writeFriendDogInfoCache(accountId, { [first]: { dogId: 1 }, [second]: { dogId: 90021 } });
+  state.enterDogs = { [first]: 90021, [second]: 90021 };
+  limits.autoDisableHelpByExpLimit();
+  t.after(() => {
+    limits.setCanGetHelpExp(true);
+    store.writeFriendDogInfoCache(accountId, { [first]: { dogId: 1 } });
+  });
+}
+
+test('经验满只帮护主犬，缓存中的其他狗不进门，浇水后仍保持经验限制', async t => {
+  cappedHelp(t);
+  await orchestrator.checkFriends({ onlyHelp: true });
+  assert.deepEqual(enterGids(), [second]);
+  assert.deepEqual(state.rpc.map(row => row.method), ['Enter', 'CheckCanOperate', 'WaterLand', 'Leave']);
+  assert.deepEqual(state.stats, [['helpWater', 1]]);
+  assert.equal(limits.getCanGetHelpExp(), false);
+  assert.ok(state.logs.some(row => /经验已达上限.*只帮.*护主犬/.test(row.message)));
+  assert.ok(state.logs.some(row => row.event === '护主犬好友帮助成功'));
+});
+
+test('满经验时，进场发现护主犬已换掉或没有狗，只退出不帮忙', async t => {
+  cappedHelp(t);
+  for (const dog of [90001, null]) {
+    state.enterDogs[second] = dog;
+    state.rpc = [];
+    await orchestrator.checkFriends({ onlyHelp: true });
+    assert.deepEqual(state.rpc.map(row => row.method), ['Enter', 'Leave']);
+  }
+  assert.deepEqual(state.stats, []);
+});
+
+test('满经验按最新摘要识别护主犬，黑名单、静默、无需帮忙和已换狗都不进入', async t => {
+  cappedHelp(t);
+  state.summary[0].dogId = 90021;
+  state.summary[1].dogId = 90001;
+  patchBad({ friendBlacklist: [first] });
+  await orchestrator.checkFriends({ onlyHelp: true });
+  assert.deepEqual(enterGids(), []);
+  patchBad({ friendBlacklist: [] });
+  state.summary[0].plant = {};
+  await orchestrator.checkFriends({ onlyHelp: true });
+  assert.deepEqual(enterGids(), []);
+  state.summary[0].plant = { dry_num: 1 };
+  state.now = quietStart;
+  await orchestrator.checkFriends({ onlyHelp: true });
+  assert.deepEqual(enterGids(), []);
+  state.now = quietEnd;
+  await orchestrator.checkFriends({ onlyHelp: true });
+  assert.deepEqual(enterGids(), [first]);
+  assert.deepEqual(state.stats, [['helpWater', 1]]);
+});
+
+test('普通好友帮忙时达到上限，本轮不再进入后续普通好友，跨日恢复', async t => {
+  cappedHelp(t);
+  limits.setCanGetHelpExp(true);
+  store.writeFriendDogInfoCache(accountId, { [first]: { dogId: 1 } });
+  state.enterDogs = {};
+  state.onRequest = method => {
+    if (method === 'WaterLand') limits.autoDisableHelpByExpLimit();
+  };
+  await orchestrator.checkFriends({ onlyHelp: true });
+  assert.deepEqual(enterGids(), [first]);
+  assert.equal(limits.getCanGetHelpExp(), false);
+  state.now += 86400000;
+  limits.checkDailyReset();
+  assert.equal(limits.getCanGetHelpExp(), true);
+  assert.equal(limits.getHelpAutoDisabledByLimit(), false);
 });
 
 for (const route of ['help', 'bad']) {

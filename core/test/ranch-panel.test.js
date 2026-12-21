@@ -2644,6 +2644,46 @@ test('部分装扮按来源显示展示位编号，三位都能确认时报告�
   assert.equal(f.posts.length, 0);
 });
 
+test('已放置三件只有两条明细时，逐件列出剩余加成，保留大位号，刷新后以实际明细替换', async t => {
+  const f = fixture();
+  t.after(() => h.render(null, f.root));
+  await h.flush();
+  const entries = [
+    { name: '闪耀鹅', known: true, slot: 8, colorName: '蓝晶', score: 80 },
+    { name: '闪耀火鸡', known: true, slot: 14, colorName: '紫晶', score: 32 },
+    { name: '闪耀鸭', known: true, slot: 0, colorName: '蓝晶', score: 24, uid: '52' },
+  ];
+  f.store.state = { ...state(), level: 32, animals: [], shine: {
+    unlocked: true, remaining: { pine: 1, pineTotal: 3, coupons: 0 }, animals: [], gifts: '0',
+    display: { used: 3, limit: 3, unnamed: 1, readOnly: true, entries, available: [],
+      effects: [{ name: '牧场经验', colorName: '紫晶', value: 200, count: 1 },
+        { name: '生长提速', colorName: '蓝晶', value: 560, count: 2 }],
+      slotSources: { panel: [14, 8, 8], scene: [8, 14] } },
+  } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /装扮清单8、14号位.*进场记录8、14号位/);
+  assert.match(text(), /8号位.*14号位.*蓝晶.*生长提速.*未返回品种.*闪耀鸭.*已入库/);
+  assert.match(text(), /已入库≥1已放置3/);
+  const missing = text().split('14号位').at(-1).split('闪耀鸭')[0];
+  assert.match(missing, /闪耀动物蓝晶生长提速·未返回品种已放置/);
+  assert.doesNotMatch(missing, /号位|分|展示产出|可领礼包/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  const display = f.store.state.shine.display;
+  display.entries[0].colorName = '';
+  await h.flush();
+  assert.match(text(), /未返回品种/);
+  assert.equal(text().split('14号位').at(-1).split('闪耀鸭')[0], '闪耀动物未返回品种已放置（加成记录）');
+  display.entries[0].colorName = '蓝晶';
+  display.entries.splice(2, 0, { name: '闪耀兔子', known: true, slot: 17, colorName: '蓝晶', score: 56 });
+  Object.assign(display, { unnamed: 0, slotSources: { panel: [8, 14, 17], scene: [8, 14, 17] } });
+  await h.flush();
+  assert.match(text(), /闪耀兔子.*17号位.*闪耀鸭.*已入库/);
+  assert.doesNotMatch(text(), /未返回品种/);
+  assert.equal(f.posts.length, 0);
+});
+
 test('加成独立于背包，无位号的展示保留满产信息，无法确定位置的动物不混入库存', async t => {
   const f = fixture();
   t.after(() => h.render(null, f.root));

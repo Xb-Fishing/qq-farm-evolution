@@ -348,6 +348,16 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   capped = true;
   ctx.nextHelpRunAt = now;
   ranchHelp = false;
+  // 只限制普通帮助。保留原有帮助间隔，不启用新的调度器。
+  assert.equal(status().helpExpCapped, true);
+  assert.equal(status().helpRemainSec, 0);
+  await ctx.runUnifiedTick(scheduler.offer);
+  assert.deepEqual(calls.splice(0), ['help']);
+  assert.equal(status().helpRemainSec, 450);
+  await ctx.runUnifiedTick(scheduler.offer);
+  assert.deepEqual(calls, []);
+  automation.friend_help = false;
+  ctx.nextHelpRunAt = now;
   ctx.scheduleUnifiedNextTick();
   assert.ok(timers.get(farmKey).at > now + 100);
   ranchHelp = true;
@@ -367,6 +377,7 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   assert.ok(status('ranch').helpRemainSec > 0);
   ctx.scheduleUnifiedNextTick();
   assert.ok(timers.get(farmKey).at <= ctx.nextHelpRunAt);
+  automation.friend_help = true;
   now = start + 7200000;
   ctx.nextStealRunAt = now + 400000;
   ctx.nextFarmRunAt = now + 32000;

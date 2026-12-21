@@ -67,7 +67,7 @@ const nextStealKnown = computed(() => {
       <h2 class="inline-flex items-center gap-2 text-base font-semibold">
         <span class="i-carbon-time text-lg text-[var(--theme-primary)]" />下次检查
       </h2>
-      <span v-if="helpExpCapped" class="text-xs text-amber-700 dark:text-amber-300" title="今日农场帮助经验已达上限，北京时间 0 点恢复。牧场好友清理照常。">
+      <span v-if="helpExpCapped" class="text-xs text-amber-700 dark:text-amber-300" title="今日农场帮助经验已达上限。开启自动帮忙时只帮有护主犬的好友，北京时间 0 点恢复普通帮助。牧场好友清理照常。">
         帮助经验上限
       </span>
     </header>

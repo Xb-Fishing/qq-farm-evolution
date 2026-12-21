@@ -103,16 +103,12 @@ function checkDailyReset() {
   }
 }
 
-/**
- * Disable help when daily experience limit is reached.
- * After this, no help visits are made at all (guard dogs included) to reduce request frequency;
- * the friend-list refresh for steal scheduling keeps running.
- */
+// Only ordinary help stops at the daily experience cap.
 function autoDisableHelpByExpLimit() {
   if (!canGetHelpExp) return;
   canGetHelpExp = false;
   helpAutoDisabledByLimit = true;
-  log('好友', '今日帮助经验已达上限，自动停止全部帮忙进门（含护主犬），仅保留好友列表刷新', {
+  log('好友', '今日帮助经验已达上限，只帮有护主犬且需要帮助的好友，北京时间 0 点恢复普通帮助', {
     module: 'friend',
     event: '好友巡查循环',
     result: 'ok',

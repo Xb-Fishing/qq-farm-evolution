@@ -635,7 +635,8 @@ async function checkFriends(options = {}) {
     : null;
 
   if (ownHarvestIsDue() || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return defer();
-  if (!onlyBad) await bootstrapFriendDogInfoCacheIfNeeded();
+  if (!onlyBad && (!isAutomationOn('friend_help_exp_limit') || getCanGetHelpExp()))
+    await bootstrapFriendDogInfoCacheIfNeeded();
   if (roundSeq !== friendReadLifecycleSeq) return false;
   if (ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) return defer();
   if (getPauseRemainMs(accountId) > 0) return false;
@@ -783,9 +784,6 @@ async function checkFriends(options = {}) {
     const blacklist = new Set(getFriendBlacklist(accountId));
     const watchlistSet = new Set(getWatchlistFriendGids(accountId));
     const dogInfoCache = readFriendDogInfoCache(accountId);
-    const guardDogGidSet = dogInfoCache
-      ? new Set(Object.keys(dogInfoCache).map(Number))
-      : new Set();
     const expLimitEnabled = !!isAutomationOn('friend_help_exp_limit');
     const helpExpReached = expLimitEnabled && !getCanGetHelpExp();
 
@@ -839,9 +837,8 @@ async function checkFriends(options = {}) {
       }
     }
 
-    // Help targets
-    // 帮助经验到上限后完全不再进门帮忙（含护主犬），只保留好友列表刷新，降频防封
-    if (doHelp && (!helpExpReached || ignoreExpLimit)) {
+    // 经验满后只访问已有护主犬证据且有帮忙需求的好友。
+    if (doHelp) {
       for (const friend of rawFriends) {
         const gid = toNum(friend.gid);
         if (gid === userState.gid) continue;
@@ -854,8 +851,9 @@ async function checkFriends(options = {}) {
         const insectNum = plant ? toNum(plant.insect_num) : 0;
 
         if (dryNum > 0 || weedNum > 0 || insectNum > 0) {
-          const dogId = toNum(friend.dogId);
-          const hasGuardDog = guardDogGidSet.has(gid) || dogId === 90021;
+          const dogId = toNum(friend.dogId ?? dogInfoCache?.[gid]?.dogId);
+          const hasGuardDog = dogId === 90021;
+          if (helpExpReached && !ignoreExpLimit && !hasGuardDog) continue;
           helpTargets.push({
             gid,
             name,
@@ -929,6 +927,7 @@ async function checkFriends(options = {}) {
     if (helpTargets.length > 0 && doHelp) {
       for (const target of helpTargets) {
         if (roundSeq !== friendReadLifecycleSeq) return false;
+        if (!ignoreExpLimit && expLimitEnabled && !getCanGetHelpExp() && !target.hasGuardDog) break;
         if ((stealEnabled && stealIsDue()) || ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)) { defer(); break; }
         if (getPauseRemainMs(accountId) > 0) break;
         try {

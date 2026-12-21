@@ -1119,12 +1119,11 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
   const govWarnSeq = captureGovernedWarnSeq();
   const expLimitEnabled = !!isAutomationOn('friend_help_exp_limit');
   const checkExpLimit = expLimitEnabled && !ignoreExpLimit;
-  const hasGuardDog = !!friend.hasGuardDog;
 
   if (!checkExpLimit) setCanGetHelpExp(true);
 
   // Skip if exp limit reached and no guard dog
-  if (checkExpLimit && !getCanGetHelpExp() && !hasGuardDog) {
+  if (checkExpLimit && !getCanGetHelpExp() && !friend.hasGuardDog) {
     return { acted: false, entered: false };
   }
 
@@ -1151,6 +1150,9 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
     }
     return { acted: false, entered: false };
   }
+
+  // 缓存只用于选人。换狗或缺少当次进场证据时，按普通好友的经验限制处理。
+  const hasGuardDog = toNum(enterReply.__briefDogInfo?.dogId) === 90021;
 
   // 帮助进门也产出在场证据（与其他进门路径共用 noteEnterPresence，
   // 在线证据生产/消费口径与面板 online 定义一致）
