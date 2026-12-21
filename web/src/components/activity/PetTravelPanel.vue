@@ -1779,10 +1779,15 @@ defineExpose({ refresh, busy })
 }
 @container (max-width: 29rem) {
   .trip-summary {
-    flex-direction: column;
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    column-gap: 0.5rem;
+  }
+  .trip-summary > div {
+    display: contents;
   }
   .trip-summary dt {
-    width: 4em;
+    white-space: nowrap;
   }
   .travel-hero {
     min-height: 208px;
