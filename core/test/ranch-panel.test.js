@@ -3037,3 +3037,37 @@ test('供草提示以已保存策略为准，实际清零、预算用完和金�
   assert.doesNotMatch(text(), /牧草机已空/);
   assert.equal(f.posts.length, 0);
 });
+
+test('两份清单都确认中间位，缺少品种时仍按位展示礼包，不把加成或库存当成名字', async t => {
+  const f = fixture();
+  t.after(() => h.render(null, f.root));
+  await h.flush();
+  const entries = [
+    { name: '闪耀鹅', known: true, slot: 8, colorName: '蓝晶', score: 80 },
+    { name: '闪耀火鸡', known: true, slot: 14, colorName: '紫晶', score: 32 },
+    { name: '闪耀鸭', known: true, slot: 0, colorName: '蓝晶', score: 24, uid: '52' },
+  ];
+  f.store.state = { ...state(), level: 32, animals: [], shine: {
+    unlocked: true, animals: [], gifts: '0', display: { used: 3, limit: 3, unnamed: 1, readOnly: true, entries, available: [],
+      effects: [{ name: '牧场经验', colorName: '紫晶', value: 200, count: 1 },
+        { name: '生长提速', colorName: '蓝晶', value: 560, count: 2 }],
+      slotSources: { panel: [8, 10, 14], scene: [14, 10, 8] } },
+  } };
+  f.store.view = 'shine';
+  await h.flush();
+  const text = () => h.textOf(f.root).replace(/\s+/g, '');
+  assert.match(text(), /闪耀鹅.*8号位.*闪耀动物蓝晶生长提速·未返回品种.*10号位.*闪耀火鸡.*14号位/);
+  assert.doesNotMatch(text(), /未分配位号|10号位展示产出/);
+  const display = f.store.state.shine.display;
+  display.slotSources.scene = [8, 11, 14];
+  await h.flush();
+  assert.doesNotMatch(text(), /已放置·10号位|已放置·11号位/);
+  display.unnamed = 0;
+  display.slotSources.scene = [8, 10, 14];
+  display.entries.splice(1, 0, { name: '闪耀动物', known: false, animalId: '', slot: 10,
+    production: { count: 2, intervalMs: 14400000, nextAt: null } });
+  await h.flush();
+  assert.match(text(), /闪耀动物蓝晶生长提速·未返回品种.*10号位.*展示产出×2.*产出已满.*闪耀火鸡/);
+  assert.equal(button(f.root, '放置装扮'), undefined);
+  assert.equal(f.posts.length, 0);
+});

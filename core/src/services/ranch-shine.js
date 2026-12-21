@@ -124,9 +124,9 @@ function placementTime(row) {
 
 // Production belongs to one placed ornament. It is neither an inventory
 // balance nor a receipt. An unfamiliar timer must not hide the decoration.
-function displayProduction(row, now, start = placedTime(row)) {
+function displayProduction(row, now, start = placedTime(row), allowUndated = false) {
   const bytes = row.production;
-  if (!start || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
+  if ((!start && !allowUndated) || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
   try {
     const reader = require('protobufjs/minimal').Reader.create(bytes);
     const values = new Map();
@@ -154,8 +154,8 @@ function displayProduction(row, now, start = placedTime(row)) {
   }
 }
 
-const adultIds = new Map(require('../gameConfig/RanchManual.json').animals
-  .map(row => [String(row.id), String(row.product_item?.id)]));
+const catalog = require('../gameConfig/RanchManual.json').animals;
+const adultIds = new Map(catalog.map(row => [String(row.id), String(row.product_item?.id)]));
 
 function ornament(row, now) {
   const animal = row.box?.items?.[0]?.detail?.animals?.[0];
@@ -271,6 +271,49 @@ function placedOrnament(row, now, placedAt = placedTime(row)) {
     ...(production && { production }) };
 }
 
+// Keep a numbered display's own timer even if neither response has a full
+// ornament. This projection is for reading only. Claims still use exhibit().
+function timedDisplay(rows, now) {
+  if (!rows.some(row => row.production?.length)) return;
+  const start = placedTime(rows[0]);
+  if (rows.some(row => placedTime(row) !== start || (!start && String(row.placed_at_ms ?? 0) !== '0'))
+    || start > now + 60000) return;
+  const timers = rows.filter(row => row.production?.length)
+    .map(row => displayProduction(row, now, start, true));
+  const [production] = timers;
+  if (!production || timers.some(t => t?.count !== production.count || t.nextAt !== production.nextAt)) return;
+
+  // A placement can lose its item UID. Only the adult, breed and cub of this
+  // placement may identify it. An egg, a different batch or conflicting IDs
+  // must not fill in the gap.
+  const products = rows.flatMap(row => row.box?.items || []);
+  const animals = products.flatMap(product => product.detail?.animals || []);
+  const ids = values => new Set(values.map(id => String(id ?? 0)).filter(id => id !== '0'));
+  const instances = ids([...rows.map(r => r.uid), ...products.map(p => p.uid)]);
+  if (instances.size > 1) return;
+  const adults = ids([...rows.map(r => r.item), ...products.map(p => p.id), ...animals.map(a => a.product)]);
+  const species = ids(animals.map(a => a.breed));
+  const cubs = ids(animals.map(a => a.cub));
+  if (adults.size > 1 || species.size > 1 || cubs.size > 1) return;
+  const [adult] = adults;
+  const [speciesId] = species;
+  const [cub] = cubs;
+  const breed = breeds.find(b => (!adult || adultIds.get(b.animalId) === adult)
+    && (!speciesId || speciesId === b.animalId) && (!cub || cub === b.itemId)
+    && (adult || speciesId || cub));
+  // The breeding shop is a subset of the adult catalogue. An explicit
+  // matching product and animal suffice for the label, never for buying.
+  const match = !breed && adult && speciesId && !cub && adultIds.get(speciesId) === adult
+    && catalog.find(a => String(a.id) === speciesId);
+  if (!breed && !match && (adult || speciesId || cub)) return;
+  const item = adult || (breed && adultIds.get(breed.animalId)) || '0';
+  const row = rows.find(r => r.box?.items?.[0]?.detail?.animals?.[0]?.glow?.color) || rows[0];
+  const entry = ornament({ ...row, item, uid: '0' }, now);
+  const name = breed?.name || match?.name;
+  return { ...entry, production, placedAt: start, name: name ? `闪耀${name}` : '闪耀动物',
+    animalId: breed?.animalId || (match && speciesId) || '', image: cubImage(breed) };
+}
+
 // Counts in the five active colour bonuses describe the current display,
 // not the collection book. Two snapshots describe the same slots, never add them.
 function displayEffects(panels) {
@@ -332,6 +375,7 @@ function readableDisplay(raw, now) {
   const scene = raw.sceneExhibit?.kind === 3 ? raw.sceneExhibit : null;
   const bonuses = current.length > 1 ? { conflict: true } : displayEffects([...current, scene]);
   const unnumbered = [new Map(), new Map()];
+  const sources = new Map();
   const entries = [];
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
@@ -350,6 +394,10 @@ function readableDisplay(raw, now) {
       if (shinePanel) complete = false;
       return;
     }
+    if (shinePanel && row.slot) {
+      if (!sources.has(row.slot)) sources.set(row.slot, []);
+      sources.get(row.slot).push(row);
+    }
     const nested = row.box?.items?.[0];
     const id = uid(row.uid) ? String(row.uid) : uid(nested?.uid) ? String(nested.uid) : '';
     let entry = ornament({ ...row, uid: id }, now);
@@ -367,15 +415,18 @@ function readableDisplay(raw, now) {
     // its quantity. Prefer the identified copy when the same bag supplies it.
     const traits = [entry.itemId, entry.score, entry.tier, entry.color].join(':');
     const alike = !row.slot && stored.get(traits);
-    const prior = (row.slot && placed.get(row.slot)) || (id && byInstance.get(id))
-      || (alike && (!id || !alike.uid) && alike);
+    // A bag UID can suppress a second copy in stock, never another slot.
+    const instance = id && byInstance.get(id);
+    if (row.slot && instance && instance.slot !== row.slot) complete = false;
+    const prior = row.slot ? placed.get(row.slot) : instance || (alike && (!id || !alike.uid) && alike);
     if (prior) {
       if (row.slot && prior.slot === entry.slot && prior.itemId === entry.itemId
         && (!prior.uid || !id || prior.uid === id)) {
         // Preserve the richer fields from the other response for this one
         // identifiable occupant. A partial list remains ineligible for writes.
         if (!prior.known && entry.known) {
-          const production = entry.production || prior.production;
+          const production = entry.production || (entry.placedAt === prior.placedAt && prior.production);
+          if (!production) delete prior.production;
           Object.assign(prior, entry, { uid: entry.uid || prior.uid, placedAt: entry.placedAt || prior.placedAt });
           if (production) prior.production = production;
           if (prior.uid) byInstance.set(prior.uid, prior);
@@ -413,6 +464,22 @@ function readableDisplay(raw, now) {
       if (!!row?.slot === placedFirst) include(row, false, true);
   }
   for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
+  for (const [slot, rows] of sources) {
+    const prior = placed.get(slot);
+    if (prior?.production || bonuses?.conflict || (!prior && placed.size >= DISPLAY_CAPACITY)) continue;
+    if (rows.length > 1 && (rows.length !== 2 || !scene?.pieces?.includes(rows[1])
+      || !current[0]?.pieces?.includes(rows[0]))) continue;
+    const timed = timedDisplay(rows, now);
+    if (!timed) continue;
+    if (prior) {
+      if (timed.itemId !== prior.itemId || timed.placedAt !== prior.placedAt) continue;
+      prior.production = timed.production;
+    } else {
+      placed.set(slot, timed);
+      entries.push(timed);
+    }
+    complete = false;
+  }
   const numbered = [...placed.values()];
   const conflict = !fitsEffects(numbered, bonuses);
   if (complete && !conflict && (!bonuses || bonuses.count === numbered.length)) return live;

@@ -1841,3 +1841,115 @@ test('高编号展示位同样检查场景和面板的身份、时间与产出�
     assert.equal(f.writes.length, 0);
   }
 });
+
+function slotDrop(at = now + 3600000) {
+  return require('protobufjs/minimal').Writer.create().uint32(16).uint64(2)
+    .uint32(24).uint64(at).uint32(32).uint64(14400).finish();
+}
+
+function numberedView(left, right = left) {
+  const effects = activeColors([0, 1, 2, 0, 0]);
+  const goose = looseAdult(3, 3, 80, 8);
+  const turkey = looseAdult(5, 2, 32, 14);
+  goose.box.items[0].uid = uid;
+  const stock = displayPiece(1, { slot: 0 });
+  return sampledDisplay({ pieces: [goose, left, turkey, stock], effects },
+    { pieces: [turkey, right, goose], effects }).display;
+}
+
+test('展示位 8 和 10 复用成体盒编号，两个位号和各自的礼包计时都保留', () => {
+  const rabbit = { ...looseAdult(4, 3, 58, 10), production: slotDrop() };
+  rabbit.box.items[0].uid = uid;
+  const view = numberedView(rabbit);
+  assert.deepEqual(view.entries.map(x => [x.slot, x.name]), [
+    [8, '闪耀鹅'], [10, '闪耀兔子'], [14, '闪耀火鸡'], [0, '闪耀鸭'],
+  ]);
+  assert.equal(view.entries[1].production.nextAt, now + 3600000);
+  assert.equal(view.entries[0].production, undefined);
+  assert.equal(view.readOnly, true);
+  assert.deepEqual(view.available, []);
+  assert.equal(view.unnamed, undefined);
+});
+
+test('10 号位缺外层物品号，用本位动物和闪耀幼崽核对品种，不借库存或其他位的时间', () => {
+  for (const [n, expected] of [[2, '鸭'], [3, '鹅'], [4, '兔子'], [5, '火鸡']]) {
+    const row = { ...looseAdult(n, 3, 58, 10), production: slotDrop() };
+    delete row.item;
+    delete row.box.items[0].id;
+    const view = numberedView(row);
+    assert.equal(view.used, 3);
+    assert.equal(view.unnamed, undefined);
+    const entry = view.entries.find(x => x.slot === 10);
+    assert.equal(entry?.name, `闪耀${expected}`);
+    assert.equal(entry?.colorName, '蓝晶');
+    assert.equal(entry?.production?.nextAt, now + 3600000);
+    assert.equal(view.readOnly, true);
+    assert.deepEqual(view.available, []);
+    assert.equal(view.entries.filter(x => x.slot === 0).length, 1);
+  }
+});
+
+test('同位同次摆放的品种和礼包分开返回时可互补，位号、摆放批次或品种不同不互借', () => {
+  const detail = looseAdult(4, 3, 58, 10);
+  const timer = { slot: 10, placed_at_ms: detail.placed_at_ms, production: slotDrop() };
+  const read = (left, right) => numberedView(left, right).entries.find(x => x.slot === 10);
+  for (const [left, right] of [[detail, timer], [timer, detail], [detail, { ...detail, production: slotDrop() }]]) {
+    const row = read(left, right);
+    assert.equal(row.name, '闪耀兔子');
+    assert.equal(row.production?.nextAt, now + 3600000);
+  }
+  for (const patch of [{ slot: 12 }, { placed_at_ms: String(now - 60000) }, { item: '2060002' },
+    { item: '1060004' }, { production: Buffer.from([8, 128]) }]) {
+    assert.equal(read(detail, { ...timer, ...patch }).production, undefined);
+  }
+});
+
+test('只有展示位和实际礼包，保留该位计时，不能凭同色库存补品种或生成领奖资格', () => {
+  const piece = { slot: 10, placed_at_ms: String(now - 3600000), production: slotDrop() };
+  const view = numberedView(piece);
+  const entry = view.entries.find(x => x.slot === 10);
+  assert.equal(entry?.known, false);
+  assert.equal(entry?.animalId, '');
+  assert.equal(entry?.production?.nextAt, now + 3600000);
+  assert.equal(view.unnamed, undefined);
+  assert.equal(view.readOnly, true);
+  assert.equal(require('../src/services/ranch-shine').giftIdentity(entry), null);
+  const conflict = looseAdult(4, 3, 58, 10);
+  conflict.box.items[0].detail.animals[0].cub = '67003';
+  const bad = numberedView({ ...conflict, production: slotDrop() });
+  assert.ok(!bad.entries.find(x => x.slot === 10)?.animalId);
+  assert.equal(bad.readOnly, true);
+});
+
+test('已标号的实际计时可单独读取，缺少摆放时间不补造时间，缺少完整面板不给领取', () => {
+  const timed = { slot: 10, production: slotDrop(), item: '2060004' };
+  const view = numberedView(timed);
+  const entry = view.entries.find(row => row.slot === 10);
+  assert.equal(entry.name, '闪耀兔子');
+  assert.equal(entry.placedAt, null);
+  assert.equal(entry.production.nextAt, now + 3600000);
+  assert.equal(view.readOnly, true);
+  const panel = { kind: 3, pieces: [{ ...timed, production: Buffer.from([8, 2, 16, 2, 32, 192, 112]) }] };
+  const raw = { cells: { facilities: [{ module_type: 10, facility_id: '8001001', state: 1 }] },
+    exhibit: { exhibits: [panel] }, sceneExhibit: panel };
+  assert.deepEqual(require('../src/services/ranch-shine').giftSlots(raw, 32, now), []);
+  for (const patch of [{ placed_at_ms: String(now + 120000) }, { placed_at_ms: '1' }, { production: Buffer.from([8, 128]) }]) {
+    assert.ok(!numberedView({ ...timed, ...patch }).entries.find(row => row.slot === 10)?.production);
+  }
+});
+
+test('展示只用该位的品种或幼崽核验，成体目录的只读匹配不改变培育名单', () => {
+  const version = info => {
+    const row = { slot: 10, placed_at_ms: String(now - 60000), production: slotDrop(),
+      box: { items: [{ detail: { animals: [info] } }] } };
+    return numberedView(row).entries.find(entry => entry.slot === 10);
+  };
+  assert.equal(version({ breed: '60004' }).name, '闪耀兔子');
+  assert.equal(version({ cub: '67002' }).name, '闪耀鸭');
+  const fromCatalog = version({ breed: '60006', product: '2060006' });
+  assert.equal(fromCatalog.name, '闪耀天竺鼠');
+  assert.equal(fromCatalog.known, false);
+  assert.equal(version({ breed: '60006', product: '1060006' }), undefined);
+  assert.equal(version({ breed: '60004', cub: '67002' }), undefined);
+  assert.equal(require('../src/services/ranch-shine').breeds.length, 4);
+});
