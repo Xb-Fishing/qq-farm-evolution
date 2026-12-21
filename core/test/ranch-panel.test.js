@@ -136,7 +136,9 @@ test('the ranch tab distinguishes balances, progress and daily receipts, includi
   assert.equal(h.findAll(root, node => node.tag === 'progress').length, 0);
 });
 
-test('农场和牧场倒计时使用各自的时间及成熟提示，并与当前账号同步', async () => {
+test('农场和牧场倒计时使用各自的时间及成熟提示，并与当前账号同步', async t => {
+  const at = Date.UTC(2026, 11, 21, 15, 59, 49, 900);
+  t.mock.timers.enable({ apis: ['Date'], now: at });
   const store = h.vue.reactive({ currentStatusReady: true, statusReceivedAt: Date.now(), status: {
     connection: { connected: true }, status: { platform: 'qq' },
     nextChecks: { harvestRemainSec: 3723, farmRemainSec: 32, helpRemainSec: 410, stealRemainSec: 266, stealEnabled: true },
@@ -149,8 +151,12 @@ test('农场和牧场倒计时使用各自的时间及成熟提示，并与当�
   assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Ranch.vue'), 'utf8'), /<CheckCountdowns ranch\s*\/>/);
   const farm = h.makeNode('root'), ranch = h.makeNode('root'); roots.push(farm, ranch);
   h.render(h.vue.h(card), farm); h.render(h.vue.h(card, { ranch: true }), ranch);
-  assert.match(h.textOf(farm), /最近收获.*01:02:03/s);
+  assert.match(h.textOf(farm), /最近收获.*01:01.*01:02:03/s);
   assert.match(h.textOf(ranch), /最近收获.*已到收获时间/s);
+  assert.doesNotMatch(h.textOf(ranch), /01:01/);
+  store.status.ranchNextChecks.harvestRemainSec = 10;
+  await h.flush();
+  assert.match(h.textOf(ranch), /最近收获.*23:59.*00:00:10/s);
   assert.match(h.textOf(farm), /农场.*00:00:32.*帮助.*00:06:50.*偷菜.*00:04:26/s);
   assert.doesNotMatch(h.textOf(farm), /部分好友|偷产物/);
   assert.match(h.textOf(ranch), /牧场.*00:00:19.*帮助.*00:06:50.*偷产物.*00:01:23.*部分好友成熟时刻不可见/s);
@@ -160,6 +166,7 @@ test('农场和牧场倒计时使用各自的时间及成熟提示，并与当�
   assert.match(h.textOf(ranch), /偷产物.*00:01:23/s, 'nearer background pages cannot replace the earliest known maturity');
   assert.doesNotMatch(h.textOf(ranch), /00:00:03/);
   store.currentStatusReady = false; await h.flush();
+  for (const root of [farm, ranch]) assert.doesNotMatch(h.textOf(root), /最近收获|23:59|01:01/);
   for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/--:--:--/g) || []).length, 3);
   store.currentStatusReady = true; store.status.connection.connected = false; await h.flush();
   for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/账号未登录/g) || []).length, 3);
@@ -3068,6 +3075,16 @@ test('两份清单都确认中间位，缺少品种时仍按位展示礼包，�
     production: { count: 2, intervalMs: 14400000, nextAt: null } });
   await h.flush();
   assert.match(text(), /闪耀动物蓝晶生长提速·未返回品种.*10号位.*展示产出×2.*产出已满.*闪耀火鸡/);
+  const middle = display.entries[1];
+  middle.reportedAdult = '兔子';
+  await h.flush();
+  assert.match(text(), /闪耀动物蓝晶生长提速·成体记录为兔子，品种明细不一致.*10号位.*展示产出×2.*产出已满/);
+  assert.doesNotMatch(text(), /未返回品种|领取闪耀礼包/);
+  Object.assign(middle, { name: '闪耀兔子', reportedAdult: undefined, animalId: '60004',
+    score: 4800, tierName: '耀光', colorName: '蓝晶', effect: '生长提速' });
+  await h.flush();
+  assert.match(text(), /闪耀兔子蓝晶耀光生长提速·4800分.*10号位.*展示产出×2/);
+  assert.doesNotMatch(text(), /未返回成色|品种明细不一致|领取闪耀礼包/);
   assert.equal(button(f.root, '放置装扮'), undefined);
   assert.equal(f.posts.length, 0);
 });

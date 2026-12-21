@@ -1297,10 +1297,13 @@ defineExpose({ refresh })
               <strong>{{ entry.name }}</strong>
               <span v-if="shinePick && entry.uid === shinePick.uid" class="ml-1 rounded-md bg-teal-500/10 px-1.5 py-0.5 text-xs font-semibold text-teal-800 dark:text-teal-200">推荐</span>
               <span v-if="entry.colorName" class="ml-2 inline-flex rounded-md bg-violet-500/10 px-1.5 py-0.5 text-xs font-medium">{{ entry.colorName }} {{ entry.tierName }}</span>
-              <p v-if="entry.unnamed || (entry.known === false && entry.animalId === '')" class="mt-1 text-xs opacity-80">
+              <p v-if="entry.reportedAdult" class="mt-1 text-xs opacity-80">
+                {{ entry.effect ? `${entry.effect} · ` : '' }}成体记录为{{ entry.reportedAdult }}，品种明细不一致
+              </p>
+              <p v-else-if="entry.unnamed || (entry.known === false && entry.animalId === '')" class="mt-1 text-xs opacity-80">
                 {{ entry.effect ? `${entry.effect} · ` : '' }}未返回品种
               </p>
-              <p v-else-if="entry.known === false" class="mt-1 text-xs opacity-80">
+              <p v-else-if="entry.known === false && !(entry.score && entry.tierName && entry.effect)" class="mt-1 text-xs opacity-80">
                 展示位未返回成色
               </p>
               <p v-else class="mt-1 text-xs opacity-80">{{ entry.effect || '未识别加成' }} · {{ entry.score }} 分</p>

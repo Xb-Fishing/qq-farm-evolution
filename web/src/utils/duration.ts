@@ -12,3 +12,14 @@ export function formatDuration(seconds: number) {
     return `${days}天 ${pad(hours)}:${pad(minutes)}:${pad(remainSeconds)}`
   return `${pad(hours)}:${pad(minutes)}:${pad(remainSeconds)}`
 }
+
+const beijingMinute = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+})
+
+export function formatBeijingMinute(ms: number) {
+  return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? beijingMinute.format(ms) : ''
+}

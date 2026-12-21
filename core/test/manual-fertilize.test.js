@@ -598,18 +598,18 @@ test('农场倒计时按主地合并，同秒成熟只读一次缓存，后台�
     const start = Date.now();
     let elapsed = 0;
     Date.now = () => start + elapsed;
-    const growing = { plantName: '黑布林', matureAtSec: 1005, localMaturityMs: start + 5000, matureInSec: 5 };
+    const growing = { plantName: '黑布林', matureAtSec: Date.UTC(2026, 11, 21, 16, 5, 0) / 1000, localMaturityMs: start + 5000, matureInSec: 5 };
     p.farm.lands = [land(1, { ...growing, plantName: '哈哈南瓜', occupiedLandIds: [1, 2, 7, 8], plantSize: 2 })];
     await flush();
-    assert.match(textOf(p.root).replace(/\s/g, ''), /下一批成熟哈哈南瓜1株占4格/);
+    assert.match(textOf(p.root).replace(/\s/g, ''), /下一批成熟00:05哈哈南瓜1株占4格/);
     p.farm.lands = [land(1, growing), land(2, growing),
       land(3, { ...growing, occupiedByMaster: true }), land(4, { ...growing, status: 'dead' })];
     await flush();
     const text = () => textOf(p.root).replace(/\s/g, '');
-    assert.match(text(), /下一批成熟黑布林·2块00:00:05/);
+    assert.match(text(), /下一批成熟00:05黑布林·2块00:00:05/);
     elapsed = 3000;
     h.tick(); await flush();
-    assert.match(text(), /00:00:02/);
+    assert.match(text(), /下一批成熟00:05.*00:00:02/);
     document.hidden = true;
     elapsed = 8000;
     h.tick(); await flush();

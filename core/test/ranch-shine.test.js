@@ -1953,3 +1953,79 @@ test('展示只用该位的品种或幼崽核验，成体目录的只读匹配�
   assert.equal(version({ breed: '60004', cub: '67002' }), undefined);
   assert.equal(require('../src/services/ranch-shine').breeds.length, 4);
 });
+
+test('展示位的幼崽编号是同品种的普通编号时，保留成体与本位产出，不增加自动操作资格', () => {
+  for (const [n, name] of [[2, '鸭'], [3, '鹅'], [4, '兔子'], [5, '火鸡']]) {
+    const row = { ...looseAdult(n, 3, 4800, 10), production: slotDrop() };
+    const animal = row.box.items[0].detail.animals[0];
+    animal.cub = animal.breed;
+    const view = numberedView(row);
+    const entry = view.entries.find(x => x.slot === 10);
+    assert.equal(entry?.name, `闪耀${name}`);
+    assert.equal(entry.colorName, '蓝晶');
+    assert.equal(entry.score, 4800);
+    assert.equal(entry.production.nextAt, now + 3600000);
+    assert.equal(view.unnamed, undefined);
+    assert.equal(view.readOnly, true);
+    assert.deepEqual(view.available, []);
+    assert.equal(require('../src/services/ranch-shine').giftIdentity(entry), null);
+  }
+});
+
+test('装扮清单和进场记录同一位都列出成体编号，缺少时间也能认出动物，不能从加成补时间', () => {
+  const piece = { slot: 10, item: '2060004' };
+  const view = numberedView(piece);
+  const entry = view.entries.find(x => x.slot === 10);
+  assert.equal(entry?.name, '闪耀兔子');
+  assert.equal(entry.known, false);
+  assert.equal(entry.placedAt, null);
+  assert.equal(entry.production, undefined);
+  assert.equal(view.readOnly, true);
+  assert.deepEqual(view.available, []);
+  for (const other of [{ slot: 10 }, { slot: 10, item: '2060003' }, { slot: 11, item: piece.item }]) {
+    assert.ok(!numberedView(piece, other).entries.some(e => e.slot === 10 && e.animalId));
+  }
+  const solo = sampledDisplay({ pieces: [piece], effects: activeColors([0, 0, 1, 0, 0]) }).display;
+  assert.ok(!solo.entries.some(e => e.slot === 10));
+});
+
+test('同一展示位的品种互斥时不猜品种，前后两份相同的产出与时间仍可读', () => {
+  const shine = require('../src/services/ranch-shine');
+  const piece = { ...looseAdult(4, 3, 2300, 10), production: slotDrop() };
+  piece.box.items[0].detail.animals[0].cub = '67003';
+  const view = numberedView(piece);
+  const entry = view.entries.find(e => e.slot === 10);
+  assert.equal(entry?.production?.nextAt, now + 3600000);
+  assert.equal(entry.name, '闪耀动物');
+  assert.equal(entry.animalId, '');
+  assert.equal(entry.known, false);
+  assert.equal(entry.reportedAdult, '兔子');
+  assert.equal(shine.giftIdentity(entry), null);
+  const silent = numberedView({ ...piece, production: undefined }).entries.find(e => e.slot === 10);
+  assert.equal(silent.reportedAdult, '兔子');
+  assert.equal(silent.animalId, '');
+  assert.equal(silent.production, undefined);
+  assert.equal(shine.giftIdentity(silent), null);
+  assert.equal(view.readOnly, true);
+  assert.equal(view.unnamed, undefined);
+  for (const changed of [{ production: slotDrop(now + 4200000) },
+    { placed_at_ms: String(now - 2000) }, { production: Buffer.from([8, 128]) },
+    { production: undefined }, { item: '2060002' }, { slot: 11 }]) {
+    const latest = numberedView(piece, { ...piece, ...changed });
+    const recovered = latest.entries.find(e => e.slot === 10);
+    assert.ok(!recovered?.production);
+    assert.ok(!recovered?.animalId);
+  }
+});
+
+test('只有一份记录带摆放日期时，保留它的成体、时间和产出', () => {
+  const left = { slot: 10, item: '2060004', production: slotDrop() };
+  const right = { ...left, placed_at_ms: String(now - 40000) };
+  for (const [a, b] of [[left, right], [right, left]]) {
+    const entry = numberedView(a, b).entries.find(row => row.slot === 10);
+    assert.equal(entry?.name, '闪耀兔子');
+    assert.equal(entry.production?.nextAt, now + 3600000);
+    assert.equal(entry.placedAt, Number(right.placed_at_ms));
+    assert.equal(require('../src/services/ranch-shine').giftIdentity(entry), null);
+  }
+});

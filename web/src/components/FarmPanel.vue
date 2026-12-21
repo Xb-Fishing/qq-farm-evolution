@@ -10,6 +10,7 @@ import { useAccountStore } from '@/stores/account'
 import { useFarmStore } from '@/stores/farm'
 import { useManualFertilizeStore } from '@/stores/manual-fertilize'
 import { useStatusStore } from '@/stores/status'
+import { formatBeijingMinute } from '@/utils/duration'
 import { getLandPresentation } from '@/utils/land-presentation'
 
 const farmStore = useFarmStore()
@@ -100,7 +101,8 @@ const nextHarvest = computed(() => {
     sum + (Array.isArray(land.occupiedLandIds) && land.occupiedLandIds.length ? land.occupiedLandIds.length : 1), 0)
   const time = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
     .map(part => String(part).padStart(2, '0')).join(':')
-  return { time, count: batch.length, cells, name: crops.length > 1 ? crops[0] + '等' + crops.length + '种' : crops[0] }
+  const at = formatBeijingMinute(Number(batch[0]?.matureAtSec) * 1000)
+  return { time, at, count: batch.length, cells, name: crops.length > 1 ? crops[0] + '等' + crops.length + '种' : crops[0] }
 })
 
 function checkMaturity(now: number) {
@@ -643,9 +645,12 @@ onUnmounted(() => {
       </div>
 
       <div v-if="nextHarvest" class="mx-3 mt-3 flex items-center gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-emerald-900 ring-1 ring-emerald-200/70 sm:mx-4 sm:gap-3 dark:bg-emerald-950/40 dark:text-emerald-100 dark:ring-emerald-700/50">
-        <span class="i-carbon-time shrink-0 text-xl text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+        <span class="i-carbon-time hidden shrink-0 text-xl text-emerald-600 sm:block dark:text-emerald-400" aria-hidden="true" />
         <div class="min-w-0 flex-1 text-xs sm:flex sm:items-center sm:gap-2 sm:text-sm">
-          <span class="block shrink-0 font-semibold">下一批成熟</span>
+          <span class="block shrink-0 font-semibold">
+            下一批成熟
+            <time v-if="nextHarvest.at" class="ml-1 tabular-nums" title="成熟时间（北京）">{{ nextHarvest.at }}</time>
+          </span>
           <div class="flex min-w-0 flex-wrap items-center gap-x-1 opacity-80">
             <span class="truncate">{{ nextHarvest.name }}</span>
             <span v-if="nextHarvest.cells > nextHarvest.count" class="shrink-0">{{ nextHarvest.count }} 株占 {{ nextHarvest.cells }} 格</span>

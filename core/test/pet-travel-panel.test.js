@@ -816,6 +816,33 @@ test('看家排序单独启用和确认，支持休息宠物、移动、删除�
   assert.deepEqual(api.calls.post.at(-1).body.policy.dogPriority, [1]);
 });
 
+test('游历中在宠物列表前展示一次归家、行囊和同伴，探险满级、缺值及回家分别更新', async t => {
+  const api = apiMock();
+  const trip = panel();
+  const end = Date.UTC(2026, 11, 21, 16, 8, 14) / 1000;
+  Object.assign(trip.travel, { stage: 'traveling', start: end - 3600, now: end - 900, end, level: 12,
+    exp: '1396', travelingName: '田园犬', luggage: [{ name: '川味干粮', count: 2 }], companions: ['团子', '毛球'] });
+  trip.travel.progress.nextExp = 4200;
+  api.setGet(() => response(structuredClone(trip)));
+  const { root, press } = mount(t, api, true);
+  await flush();
+  const text = () => textOf(root).replace(/\s+/g, '');
+  assert.match(text(), /探险Lv\.12.*经验1396\/4200.*预计归家.*00:08.*行囊川味干粮×2.*同行伙伴团子、毛球.*我的宠物/);
+  for (const label of ['川味干粮', '团子、毛球', '00:08']) assert.equal(text().split(label).length, 2);
+  assert.equal(api.calls.get.length, 1);
+  Object.assign(trip.travel, { level: 30, luggage: [], companions: [], end: 0 });
+  trip.travel.progress.nextExp = -1;
+  await press('刷新行程');
+  assert.match(text(), /探险Lv\.30.*已满级/);
+  assert.doesNotMatch(text(), /\/-1|预计归家|同行伙伴|川味干粮|00:08/);
+  Object.assign(trip.travel, { stage: 'home', level: 2 });
+  trip.travel.progress.nextExp = null;
+  await press('刷新行程');
+  assert.match(text(), /探险Lv\.2.*经验1396/);
+  assert.doesNotMatch(text(), /已满级|1396\/|预计归家|同行伙伴|川味干粮/);
+  assert.equal(api.calls.post.length, 0);
+});
+
 function panelClock(t) {
   const previous = global.document;
   global.document = { visibilityState: 'visible', activeElement: null };

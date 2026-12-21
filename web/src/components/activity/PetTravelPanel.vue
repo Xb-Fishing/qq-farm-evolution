@@ -823,10 +823,14 @@ defineExpose({ refresh, busy })
           </h2>
           <span class="rounded-full bg-white/65 px-2.5 py-1 text-xs font-semibold">川蜀之旅</span>
         </div>
-        <p class="mt-3 text-sm font-medium">
+        <p class="mt-3 flex flex-wrap gap-x-3 text-sm font-medium">
           <template v-if="state">
-            {{ state.travelingName }}{{ stageNames[state.stage] }}
-            <span v-if="state.level"> · 探险 Lv.{{ state.level }} · 经验 {{ state.exp }}</span>
+            <span>{{ state.travelingName }}{{ stageNames[state.stage] }}</span>
+            <span v-if="state.level">
+              探险 Lv.{{ state.level }} · 经验 {{ state.exp }}
+              <span v-if="state.progress?.nextExp === -1">（已满级）</span>
+              <span v-else-if="state.progress?.nextExp && state.progress.nextExp > 0"> / {{ state.progress.nextExp }}</span>
+            </span>
           </template>
           <template v-else>
             {{ busy ? '正在读取行程…' : '带上行囊，与小狗一起探访川蜀' }}
@@ -834,6 +838,9 @@ defineExpose({ refresh, busy })
         </p>
         <p v-if="state?.stage === 'traveling' && state.end" class="mt-1 text-sm">
           距归家 <strong class="ml-1 text-xl tabular-nums">{{ formatDuration(left) }}</strong>
+        </p>
+        <p v-else-if="state?.stage === 'traveling'" class="mt-1 text-sm">
+          已出发，等待行程时间
         </p>
         <p v-else-if="state?.stage === 'preparing' && state.preparedAt > now" class="mt-1 text-sm">
           距启程 {{ formatDuration(state.preparedAt - now) }}
@@ -850,6 +857,32 @@ defineExpose({ refresh, busy })
         </button>
       </div>
     </header>
+    <dl
+      v-if="state?.stage === 'traveling' && !stale && (state.end > 0 || state.luggage.length || state.companions.length)"
+      aria-label="本次行程"
+      class="trip-summary flex flex-wrap gap-x-6 gap-y-1.5 border-b border-emerald-800/10 bg-emerald-50/60 px-5 py-3 text-sm dark:border-emerald-200/10 dark:bg-emerald-900/20 sm:px-7"
+    >
+      <div v-if="state.end > 0" class="flex gap-2">
+        <dt class="shrink-0 text-emerald-800 dark:text-emerald-200">
+          预计归家
+        </dt>
+        <dd class="font-semibold tabular-nums">
+          {{ timeOf(state.end) }}
+        </dd>
+      </div>
+      <div v-if="state.luggage.length" class="min-w-0 flex gap-2">
+        <dt class="shrink-0 text-emerald-800 dark:text-emerald-200">
+          行囊
+        </dt>
+        <dd>{{ rewardText(state.luggage) }}</dd>
+      </div>
+      <div v-if="state.companions.length" class="min-w-0 flex gap-2">
+        <dt class="shrink-0 text-emerald-800 dark:text-emerald-200">
+          同行伙伴
+        </dt>
+        <dd>{{ state.companions.join('、') }}</dd>
+      </div>
+    </dl>
     <div class="px-4 py-4 sm:px-6 sm:py-5">
       <aside v-if="data?.goldLocked && !stale" role="status" class="mb-4 flex items-start gap-3 rounded-2xl bg-amber-50 p-4 text-amber-950 dark:bg-amber-900/25 dark:text-amber-100">
         <span aria-hidden="true" class="i-carbon-document-protected shrink-0 text-xl" />
@@ -1007,12 +1040,9 @@ defineExpose({ refresh, busy })
         <div v-if="state.reviews.length" class="text-sm text-amber-700 dark:text-amber-300">
           正在核对{{ state.reviews.join('、') }}，行程会自动刷新。
         </div>
-        <div v-if="state.stage !== 'home' || state.canClaim" class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-50 p-4 dark:bg-emerald-900/20">
+        <div v-if="(state.stage !== 'home' && state.stage !== 'traveling') || state.canClaim || state.canSettle || state.pendingRewards?.length" class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-emerald-50 p-4 dark:bg-emerald-900/20">
           <div class="min-w-0 flex-1 space-y-1">
-            <p v-if="state.stage === 'traveling'" class="text-sm font-semibold">
-              {{ state.end ? `预计 ${timeOf(state.end)} 归家` : '已出发，等待行程时间' }}
-            </p>
-            <p v-else-if="state.stage === 'preparing'" class="text-sm font-semibold">
+            <p v-if="state.stage === 'preparing'" class="text-sm font-semibold">
               行囊已装好，准备启程
             </p>
             <p v-else-if="state.stage === 'returning'" class="text-sm font-semibold">
@@ -1024,10 +1054,10 @@ defineExpose({ refresh, busy })
             <p v-if="state.pendingRewards?.length" class="text-sm">
               {{ rewardText(state.pendingRewards) }}
             </p>
-            <p v-if="state.luggage.length" class="travel-hint">
+            <p v-if="state.stage !== 'traveling' && state.luggage.length" class="travel-hint">
               {{ rewardText(state.luggage) }}
             </p>
-            <p v-if="state.companions.length" class="travel-hint">
+            <p v-if="state.stage !== 'traveling' && state.companions.length" class="travel-hint">
               同行伙伴 {{ state.companions.join('、') }}
             </p>
             <p v-if="state.canClaim" class="text-sm">
@@ -1748,6 +1778,12 @@ defineExpose({ refresh, busy })
   }
 }
 @container (max-width: 29rem) {
+  .trip-summary {
+    flex-direction: column;
+  }
+  .trip-summary dt {
+    width: 4em;
+  }
   .travel-hero {
     min-height: 208px;
   }
