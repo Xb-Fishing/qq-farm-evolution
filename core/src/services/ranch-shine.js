@@ -173,6 +173,20 @@ for (const animal of catalog) {
     giantAdults.set(String(giant.id), { ...animal, name: giant.name });
 }
 
+function matchesGiantCub(giant, cub) {
+  return [String(giant.cub_item_id), String(giant.giant_cub_item_id),
+    breeds.find(b => b.animalId === String(giant.id))?.itemId].includes(String(cub));
+}
+
+function scoredColor(color) {
+  return !!(effects[color?.id] && tiers[color.tier] && integer(color.score) && color.score > 0);
+}
+
+// The codec fills omitted numeric fields with zero.
+function colorSummary(color) {
+  return !!(effects[color?.id] && (color.tier ?? 0) === 0 && (color.score ?? 0) === 0);
+}
+
 function ornament(row, now) {
   const animal = row.box?.items?.[0]?.detail?.animals?.[0];
   const color = animal?.glow?.color;
@@ -197,8 +211,7 @@ function ornament(row, now) {
 const DISPLAY_CAPACITY = 3;
 const decorId = id => integer(id) && id <= 0x7FFFFFFF;
 
-// Gift evidence comes from a single raw ornament. Keep it separate from
-// ownership and placement, which still require the ordinary known record.
+// Keep gift evidence separate from ownership and placement.
 function exhibitGift(row, entry, now) {
   const placedAt = entry.placedAt;
   if (!row.slot || !placedAt || placedAt > now) return null;
@@ -210,16 +223,18 @@ function exhibitGift(row, entry, now) {
   const instances = [row.uid, product?.uid].filter(id => String(id ?? 0) !== '0');
   if (!itemId || reportedAdults.some(id => id !== itemId) || instances.some(id => !uid(id))) return null;
   const giant = giantAdults.get(itemId);
+  let summary = false;
   if (giant) {
-    const breed = String(giant.id);
-    const shineCub = breeds.find(b => b.animalId === breed)?.itemId;
+    const color = animal?.glow?.color;
+    summary = colorSummary(color);
     if (row.box?.items?.length !== 1 || product.detail?.animals?.length !== 1
-      || String(animal.breed) !== breed || ![String(giant.cub_item_id), String(giant.giant_cub_item_id), shineCub].includes(String(animal.cub))
-      || !effects[entry.color] || !tiers[entry.tier] || !integer(entry.score) || !entry.score) return null;
+      || String(animal.breed) !== String(giant.id) || !matchesGiantCub(giant, animal.cub)
+      || (!scoredColor(color) && !summary)) return null;
   } else if (!entry.known) return null;
 
   const production = displayProduction(row, now, placedAt, false, true);
-  return { ...entry, itemId, giftVerified: true, production, instance: instances.length ? String(instances[0]) : '' };
+  return { ...entry, itemId, giftVerified: !summary, giftSummary: summary, production,
+    instance: instances.length ? String(instances[0]) : '' };
 }
 
 function exhibit(data, now) {
@@ -358,22 +373,29 @@ function partialDisplay(rows, now, allSlots) {
     return { ...entry, reportedAdult: sameAdult.name, image: require('../config/gameConfig').getItemImageById(left), placedAt: start,
       ...(start && timers.length === 2 && production && { production }) };
   }
-  if (adults.size > 1 || species.size > 1 || cubs.size > 1) return conflictingDetail();
+  if (adults.size > 1 || species.size > 1) return conflictingDetail();
   const [adult] = adults;
   const [speciesId] = species;
   const [cub] = cubs;
   const giant = giantAdults.get(adult);
   if (giant) {
-    const shineCub = breeds.find(b => b.animalId === String(giant.id))?.itemId;
-    if ((speciesId && speciesId !== String(giant.id)) || (cub && ![String(giant.cub_item_id),
-      String(giant.giant_cub_item_id), shineCub].includes(cub))) return conflictingDetail();
-    const shades = animals.map(a => a.glow?.color).filter(Boolean);
-    const consistent = shades.every(c => c.id === shades[0].id && c.tier === shades[0].tier && c.score === shades[0].score);
-    const row = consistent && rows.find(r => r.box?.items?.[0]?.detail?.animals?.[0]?.glow?.color);
+    if ((speciesId && speciesId !== String(giant.id)) || [...cubs].some(id => !matchesGiantCub(giant, id))
+      || (cubs.size > 1 && (!start || left !== adult || right !== adult))
+      || rows.some(r => r.box?.items?.length > 1 || r.box?.items?.[0]?.detail?.animals?.length > 1))
+      return conflictingDetail();
+    const shade = row => row.box?.items?.[0]?.detail?.animals?.[0]?.glow?.color;
+    const best = rows.find(r => scoredColor(shade(r))) || rows.find(r => shade(r));
+    const color = best && shade(best);
+    const samePlacement = start && left === adult && right === adult;
+    const consistent = color && rows.map(shade).filter(Boolean).every(c =>
+      c.id === color.id && ((c.tier === color.tier && c.score === color.score)
+        || (samePlacement && scoredColor(color) && colorSummary(c))));
+    const row = consistent && best;
     const entry = ornament({ slot: rows[0].slot, box: row?.box, item: adult, uid: '0' }, now);
     return { ...entry, known: false, name: `闪耀${giant.name}`, animalId: String(giant.id),
       image: require('../config/gameConfig').getItemImageById(adult), placedAt: start, ...(production && { production }) };
   }
+  if (cubs.size > 1) return conflictingDetail();
   // Accept a base cub ID only when both adult records and the species
   // independently identify that cub. It is never a breeding or claim ID.
   const baseCub = sameAdult && speciesId === String(sameAdult.id) && cub === String(sameAdult.cub_item_id);
@@ -794,32 +816,47 @@ function refusal(failure, code) {
 
 // The game shares a harvest button but settles each ornament separately.
 // The scene can advertise a slot. A write also requires a freshly read panel.
+const giftPlacement = row => [row.slot, row.placedAt, row.itemId, row.color].join(':');
+
 function giftIdentity(row) {
   if ((!row?.known && !row?.giftVerified) || !row.slot || !decorId(row.slot) || !row.placedAt) return null;
-  return [row.slot, row.placedAt, row.itemId, row.color, row.tier, row.score].join(':');
+  return [giftPlacement(row), row.tier, row.score].join(':');
 }
 
 function currentGiftRows(raw, now) {
   const scene = raw.sceneExhibit?.kind === 3 ? exhibit({ exhibits: [raw.sceneExhibit] }, now) : null;
   const panel = raw.exhibit ? exhibit(raw.exhibit, now) : scene;
   if (!panel || (raw.sceneExhibit && !scene) || (raw.shineView && !raw.exhibit)) return [];
-  return panel.gifts.filter(row => {
-    if (!row.production) return false;
-    if (!scene || scene === panel) return true;
+  if (!scene || scene === panel) return panel.gifts.filter(row => row.giftVerified && row.production);
+
+  const proven = [];
+  for (const row of panel.gifts) {
     const other = scene.gifts.find(candidate => candidate.slot === row.slot);
     const drop = row.production, peer = other?.production;
-    return !!peer && giftIdentity(other) === giftIdentity(row)
-      && (!row.instance || !other.instance || row.instance === other.instance)
-      && peer.count === drop.count && peer.nextAt === drop.nextAt && peer.bound === drop.bound;
-  });
+    if (!drop || !peer || peer.count !== drop.count || peer.nextAt !== drop.nextAt || peer.bound !== drop.bound
+      || (row.instance && other.instance && row.instance !== other.instance)) continue;
+    const instance = row.instance || other.instance;
+    if (row.giftVerified && other.giftVerified) {
+      if (giftIdentity(row) === giftIdentity(other)) proven.push({ ...row, instance });
+    } else if (row.giftVerified !== other.giftVerified && giftPlacement(row) === giftPlacement(other)) {
+      // Carry the complete identity forward when the fresh panel is abbreviated.
+      const detail = row.giftVerified ? row : other;
+      proven.push({ ...detail, instance, matchedSummary: true, summaryPanel: !row.giftVerified });
+    }
+  }
+  return proven;
 }
 
 function giftHoldOutstanding(key, rows, now) {
-  const [slot, placedAt] = key.split(':').map(Number);
+  const fields = key.split(':');
+  const [slot, placedAt] = fields.map(Number);
+  const instance = fields[6];
   const row = rows.find(candidate => candidate.slot === slot);
   if (!row) return true;
   if (row.placedAt > placedAt) return false;
-  return giftIdentity(row) !== key || row.production.count !== 0 || row.production.nextAt <= now;
+  // Older holds contain only the six placement and rating fields.
+  return giftIdentity(row) !== fields.slice(0, 6).join(':') || (instance && instance !== row.instance)
+    || row.production.count !== 0 || row.production.nextAt <= now;
 }
 
 function giftSlots(raw, level, now) {
@@ -828,7 +865,8 @@ function giftSlots(raw, level, now) {
   for (const row of currentGiftRows(raw, now)) {
     const drop = row.production;
     if (!drop.count || (drop.nextAt && drop.nextAt <= now + 2500)) continue;
-    slots.push({ slot: row.slot, count: drop.count, nextAt: drop.nextAt, identity: giftIdentity(row) });
+    slots.push({ slot: row.slot, count: drop.count, nextAt: drop.nextAt, identity: giftIdentity(row),
+      ...(row.summaryPanel && { summaryPanel: true }), ...(row.matchedSummary && row.instance && { instance: row.instance }) });
   }
   // Free full slots first. A running timer takes precedence over a later one.
   return slots.sort((a, b) => (a.nextAt || 0) - (b.nextAt || 0) || a.slot - b.slot);
@@ -839,12 +877,20 @@ function verifyGift(plan, reply, after, now, sameItems, unknown) {
   const [settled] = reply.collected || [];
   const emptied = rows => {
     const row = rows?.find(entry => entry.slot === target.slot);
-    return giftIdentity(row) === target.identity && row.production?.count === 0 && row.production.nextAt > now;
+    const matched = giftIdentity(row) === target.identity
+      || (target.summaryPanel && row?.giftSummary && target.identity.startsWith(giftPlacement(row) + ':'));
+    if (matched && row.production?.count === 0 && row.production.nextAt > now
+      && (!target.instance || !row.instance || target.instance === row.instance)) return row;
   };
+  // A summary is usable for settlement only when the current scene already
+  // proved its complete identity during confirmation and the dispatch check.
+  const fresh = after.exhibit && (target.summaryPanel && !after.sceneExhibit
+    ? exhibit(after.exhibit, now)?.gifts : currentGiftRows(after, now));
+  const change = reply.changes?.length === 1 && emptied(exhibit({ exhibits: reply.changes }, now)?.gifts);
+  const readback = emptied(fresh);
   if (reply.collected?.length !== 1 || settled.slot !== target.slot || settled.count !== target.count
     || reply.rewards?.length !== 1 || !sameItems(reply.rewards, plan.expectedRewards)
-    || reply.changes?.length !== 1 || !emptied(exhibit({ exhibits: reply.changes }, now)?.gifts)
-    || !emptied(after.exhibit && currentGiftRows(after, now)))
+    || !change || !readback || (target.instance && change.instance !== target.instance && readback.instance !== target.instance))
     unknown('闪耀礼包的位号、产出或奖励与本次领取不符，已保留原单');
   return reply.rewards;
 }
@@ -866,7 +912,7 @@ function prepare(plan, input, state, itemDto, fail) {
     plan.payload = { slots: [gift.slot] };
     plan.expectedRewards = [itemDto({ id: '300001', count: gift.count })];
     plan.shineTerms = { gift };
-    plan.resultKeys = [gift.identity];
+    plan.resultKeys = [gift.instance ? `${gift.identity}:${gift.instance}` : gift.identity];
     return;
   }
   if (plan.action === 'research') {

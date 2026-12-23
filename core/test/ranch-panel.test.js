@@ -3207,11 +3207,18 @@ test('两份清单都确认中间位，缺少品种时仍按位展示礼包，�
   await h.flush();
   assert.match(text(), /闪耀巨大兔蓝晶生长提速已放置·10号位.*展示产出×2/);
   assert.doesNotMatch(text(), /未返回成色|未返回品种|生长提速·0分|领取闪耀礼包/);
-  Object.assign(middle, { name: '闪耀兔子', reportedAdult: undefined, animalId: '60004',
-    score: 4800, tierName: '耀光', colorName: '蓝晶', effect: '生长提速' });
+  Object.assign(middle, { name: '闪耀兔子', score: 4800, tierName: '耀光', colorName: '蓝晶', effect: '生长提速' });
   await h.flush();
   assert.match(text(), /闪耀兔子蓝晶耀光生长提速·4800分.*10号位.*展示产出×2/);
+  Object.assign(middle, { name: '闪耀巨大兔', score: 4812,
+    production: { count: 1, intervalMs: 14400000, nextAt: 1797900000000 } });
+  await h.flush();
+  assert.match(text(), /闪耀鹅.*80分.*8号位.*闪耀巨大兔蓝晶耀光生长提速·4812分.*10号位.*展示产出×1.*闪耀火鸡.*32分.*14号位/);
   assert.doesNotMatch(text(), /未返回成色|品种明细不一致|领取闪耀礼包/);
+  Object.assign(middle, { score: 0, tierName: '', colorName: '', effect: '' });
+  await h.flush();
+  assert.match(text(), /闪耀鹅.*80分.*8号位.*闪耀巨大兔蓝晶生长提速.*10号位.*展示产出×1.*闪耀火鸡.*32分.*14号位/);
+  assert.doesNotMatch(text().split('闪耀巨大兔').at(-1).split('闪耀火鸡')[0], /\d+分/);
   assert.equal(button(f.root, '放置装扮'), undefined);
   assert.equal(f.posts.length, 0);
 });

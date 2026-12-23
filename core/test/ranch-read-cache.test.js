@@ -664,6 +664,7 @@ test('多栏共享草量与展示同一时刻不重复失效，按页面、商�
 });
 
 test('空栏、停机、空机、过期或非法的耗尽时间不触发补读，展示较早时仍优先展示', async t => {
+  t.mock.method(Date, 'now', () => 10000);
   let input;
   const f = registerFixture(t, () => ({ ok: true, data: input }));
   f.status.revisions = { 'fixture-a': 0 };
