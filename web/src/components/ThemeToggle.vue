@@ -46,7 +46,7 @@ function trapFocus(event: KeyboardEvent) {
               <span class="i-carbon-close" />
             </button>
           </div>
-          <ThemePalette :current="appStore.currentTheme" @select="selectTheme" @close="closePanel" />
+          <ThemePalette :current="appStore.currentTheme" :mode="appStore.themeMode" @select="selectTheme" @select-mode="appStore.setThemeMode($event)" @close="closePanel" />
         </div>
       </div>
     </Teleport>

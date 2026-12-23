@@ -3,7 +3,7 @@ import { createApp } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useToastStore } from '@/stores/toast'
 import { installDailyFeedback, recordClientFailure } from '@/utils/daily-feedback'
-import { applyThemeToDocument, DEFAULT_THEME, readSavedTheme } from '@/utils/theme'
+import { applyThemeToDocument, resolveInitialTheme } from '@/utils/theme'
 import App from './App.vue'
 import router from './router'
 import '@unocss/reset/tailwind.css'
@@ -16,8 +16,8 @@ const pinia = createPinia()
 app.use(pinia)
 app.use(router)
 
-// The first frame and the app store use the same palette and default.
-applyThemeToDocument(readSavedTheme() || DEFAULT_THEME)
+// Resolve the first frame before mount to avoid a flash of the wrong palette.
+applyThemeToDocument(resolveInitialTheme())
 
 // Global Error Handling
 const toast = useToastStore()
