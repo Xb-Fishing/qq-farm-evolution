@@ -6,8 +6,8 @@ const { createActivityReadCache } = require('./activity-read-cache');
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
   const routeContext = { getAccountIdFromRequest, canAccessAccount };
-  const panelReads = createActivityReadCache();
   const panelChanged = new Error('面板状态已变化');
+  const panelReads = createActivityReadCache({ cacheFailure: error => error !== panelChanged });
   const inventoryReads = createActivityReadCache({ cacheFailure: error => error !== panelChanged });
   const inventories = new Map();
   const inventoryKind = {
@@ -83,63 +83,94 @@ function registerAdminGameUpdateRoutes(context) {
       }
     });
   }
-  const panelScopes = new Map();
-  for (const [kind, method] of [['dog-state', 'getDogReadPanel'], ['collection-state', 'getCollectionReadPanel']]) {
-    app.get(`/api/activity/${kind}`, async (req, res) => {
-      const accountId = getAuthorizedAccountId(req, res, routeContext);
-      if (!accountId) return;
-      try {
-        if (!requireConnectedAccount(res, provider, accountId, '账号未连接，暂时无法读取游戏状态')) return;
-        const scope = provider.getGamePanelReadScope(accountId); const slot = `${kind}:${accountId}`; const key = `${kind}:${scope}`;
-        const previous = panelScopes.get(slot);
-        if (previous && previous !== key) panelReads.clear(previous);
-        panelScopes.set(slot, key);
-        const current = () => panelScopes.get(slot) === key && provider.getGamePanelReadScope(accountId) === scope;
-        const result = await panelReads.read(key, async () => {
-          const value = await provider[method](accountId);
-          if (!current()) throw new Error('账号或连接已变化，请重新读取');
-          return value;
-        });
-        if (!current()) throw new Error('账号或连接已变化，请重新读取');
-        res.json({ ok: true, state: result.value, upstreamCached: result.upstreamCached });
-      } catch (error) { sendProviderError(res, error); }
-    });
+  const panelConnections = new Map();
+  let panelReadSequence = 0;
+
+  function clearPanelRead(connection, kind) {
+    const read = connection.reads.get(kind);
+    if (!read) return;
+    connection.reads.delete(kind);
+    panelReads.clear(read.key);
   }
 
-  app.post('/api/dog/feed', async (req, res) => {
-    const accountId = getAuthorizedAccountId(req, res, routeContext);
-    if (!accountId) return;
-    try {
-      if (!requireConnectedAccount(res, provider, accountId, '账号未连接，无法投喂')) return;
-      const result = await provider.feedDog(accountId, req.body);
-      res.json({ ok: true, data: result });
-    } catch (error) { sendProviderError(res, error); }
-    finally { const key = panelScopes.get(`dog-state:${accountId}`); if (key) panelReads.clear(key); }
-  });
-
-  app.get('/api/activity/emails', async (req, res) => {
-    const accountId = getAuthorizedAccountId(req, res, routeContext);
-    if (!accountId) return;
-    try {
-      if (!requireConnectedAccount(res, provider, accountId, '账号未连接，暂时无法读取邮箱快照')) return;
-      const snapshot = await provider.getEmailSnapshot(accountId, {});
-      res.json({ ok: true, snapshot });
-    } catch (error) {
-      sendProviderError(res, error);
+  function observePanelConnection(accountId, scope) {
+    const previous = panelConnections.get(accountId);
+    if (previous?.scope === scope) return previous;
+    if (previous) {
+      for (const kind of previous.reads.keys()) clearPanelRead(previous, kind);
+      panelConnections.delete(accountId);
     }
-  });
+    if (!scope) return null;
+    const connection = { scope, reads: new Map() };
+    panelConnections.set(accountId, connection);
+    return connection;
+  }
 
-  app.get('/api/activity/game-update-evidence', async (req, res) => {
-    const accountId = getAuthorizedAccountId(req, res, routeContext);
-    if (!accountId) return;
+  async function readPanelState(read, load, isCurrent, access) {
+    read.waiters.add(access.status);
     try {
-      if (!requireConnectedAccount(res, provider, accountId, '账号未连接，暂时无法采集更新证据')) return;
-      const evidence = await provider.getGameUpdateEvidence(accountId, {});
-      res.json({ ok: true, evidence });
-    } catch (error) {
-      sendProviderError(res, error);
+      return await panelReads.read(read.key, async () => {
+        if (!isCurrent()) throw panelChanged;
+        // The cache defers dispatch. Any still-authorized waiter can start the shared read.
+        if (![...read.waiters].some(check => check() === 200)) {
+          panelReads.clear(read.key);
+          throw panelChanged;
+        }
+        try {
+          return await load();
+        } finally {
+          if (!isCurrent()) throw panelChanged;
+        }
+      });
+    } finally {
+      read.waiters.delete(access.status);
     }
-  });
+  }
+
+  const guardedPanels = [
+    { path: '/api/activity/dog-state', method: 'getDogReadPanel', kind: 'dog-state', offline: '暂时无法读取游戏状态' },
+    { path: '/api/activity/collection-state', method: 'getCollectionReadPanel', kind: 'collection-state', offline: '暂时无法读取游戏状态' },
+    { path: '/api/activity/emails', method: 'getEmailSnapshot', field: 'snapshot', offline: '暂时无法读取邮箱快照' },
+    { path: '/api/activity/game-update-evidence', method: 'getGameUpdateEvidence', field: 'evidence', offline: '暂时无法采集更新证据' },
+    { path: '/api/dog/feed', method: 'feedDog', field: 'data', offline: '无法投喂', writing: true },
+  ];
+  for (const { path, method, kind, field, offline, writing } of guardedPanels) {
+    app[writing ? 'post' : 'get'](path, async (req, res) => {
+      const accountId = getAuthorizedAccountId(req, res, routeContext);
+      if (!accountId) return;
+      let access, connection, read, dispatchedWrite = false;
+      const isCurrent = () => panelConnections.get(accountId) === connection && (!read || connection.reads.get(kind) === read);
+      const rejectChanged = stale => access?.rejectChanged(res, stale || !isCurrent());
+      try {
+        if (!requireConnectedAccount(res, provider, accountId, `账号未连接，${offline}`)) {
+          observePanelConnection(accountId, null);
+          return;
+        }
+        access = capturePanelAccess(context, req, accountId);
+        connection = observePanelConnection(accountId, access.scope);
+        if (rejectChanged()) return;
+        if (kind) {
+          read = connection.reads.get(kind);
+          if (!read) {
+            read = { key: ++panelReadSequence, waiters: new Set() };
+            connection.reads.set(kind, read);
+          }
+          const { value, upstreamCached } = await readPanelState(read, () => provider[method](accountId), isCurrent, access);
+          if (rejectChanged()) return;
+          return res.json({ ok: true, state: value, upstreamCached });
+        }
+        dispatchedWrite = Boolean(writing);
+        const result = await provider[method](accountId, writing ? req.body : {});
+        if (rejectChanged()) return;
+        return res.json({ ok: true, [field]: result });
+      } catch (error) {
+        if (rejectChanged(error === panelChanged)) return;
+        return sendProviderError(res, error);
+      } finally {
+        if (dispatchedWrite && panelConnections.get(accountId) === connection) clearPanelRead(connection, 'dog-state');
+      }
+    });
+  }
 
   app.get('/api/activity/game-update-catalog', async (req, res) => {
     const accountId = getAuthorizedAccountId(req, res, routeContext);

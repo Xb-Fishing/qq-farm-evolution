@@ -49,6 +49,245 @@ test('changed connection discards a late read/cache and an ordinary failure has 
   f.setGate(Promise.reject(new Error('synthetic read failure'))); assert.equal((await f.query()).body.ok, false); assert.equal((await f.query()).body.ok, false); assert.equal(f.calls.length, 2);
 });
 
+const guardedRoutes = [
+  { path: '/api/activity/emails', method: 'getEmailSnapshot', field: 'snapshot', offline: '账号未连接，暂时无法读取邮箱快照', args: [{}] },
+  { path: '/api/activity/game-update-evidence', method: 'getGameUpdateEvidence', field: 'evidence', offline: '账号未连接，暂时无法采集更新证据', args: [{}] },
+  { path: '/api/dog/feed', method: 'feedDog', field: 'data', offline: '账号未连接，无法投喂' },
+  { path: '/api/activity/dog-state', method: 'getDogReadPanel', field: 'state', offline: '账号未连接，暂时无法读取游戏状态', args: [] },
+  { path: '/api/activity/collection-state', method: 'getCollectionReadPanel', field: 'state', offline: '账号未连接，暂时无法读取游戏状态', args: [] },
+];
+const [mail, update, feed, dog, collectionPanel] = guardedRoutes;
+const owner = { username: 'synthetic-owner', role: 'user' };
+const nextOwner = { username: 'synthetic-next-owner', role: 'user' };
+const admin = { username: 'synthetic-admin', role: 'admin' };
+const feedRequest = { confirmed: true, dogId: 'synthetic-dog', foodId: 90004 };
+const changed = { ok: false, error: '账号连接或状态已变化，请刷新后核对' };
+const forbidden = { ok: false, error: '无权访问此账号' };
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function guardedFixture() {
+  const handlers = new Map(), calls = [], loaders = new Map();
+  const account = { id: 'synthetic-query', username: owner.username };
+  const otherAccount = { id: 'synthetic-other', username: owner.username };
+  const accounts = [account, otherAccount];
+  const connections = new Map(accounts.map(({ id }) => [id, 'A']));
+  const provider = {
+    getAccounts: () => ({ accounts }),
+    getStatus: id => ({ connection: { connected: connections.get(id) !== null } }),
+    getGamePanelReadScope: id => `${id}:${connections.get(id)}`,
+  };
+  for (const route of guardedRoutes) {
+    provider[route.method] = (...args) => {
+      calls.push({ method: route.method, args });
+      return loaders.get(route)?.() ?? { marker: route.method };
+    };
+  }
+  const { createAdminAccountAccess } = require('../src/controllers/admin-account-access');
+  const access = createAdminAccountAccess({ store: { getGlobalWxConfig: () => ({ userIsolation: true }) }, getProvider: () => provider });
+  const register = (url, handler) => handlers.set(url, handler);
+  require('../src/controllers/admin-game-update-routes').registerAdminGameUpdateRoutes({
+    app: { get: register, post: register }, provider, ...access,
+    sendProviderError: (res, error) => res.status(502).json({ ok: false, error: error.message }),
+  });
+  function request(route, currentUser = owner, accountId = account.id) {
+    const res = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
+    return Promise.resolve(handlers.get(route.path)({
+      headers: { 'x-account-id': accountId }, currentUser, body: feedRequest,
+    }, res)).then(() => ({ code: res.code, body: res.body }));
+  }
+  function hold(route) {
+    const result = deferred(), dispatched = deferred();
+    loaders.set(route, () => {
+      dispatched.resolve();
+      return result.promise;
+    });
+    return { ...result, dispatched: dispatched.promise };
+  }
+  return {
+    account, otherAccount, calls, request, hold,
+    reset: route => loaders.delete(route),
+    connect: scope => connections.set(account.id, scope),
+    transfer: () => { account.username = nextOwner.username; },
+  };
+}
+
+for (const route of guardedRoutes) {
+  test(`${route.path} blocks a successful reply after account transfer`, async () => {
+    const f = guardedFixture(), rpc = f.hold(route);
+    const pending = f.request(route);
+    await rpc.dispatched;
+    f.transfer();
+    rpc.resolve({ marker: 'previous account state' });
+    assert.deepEqual(await pending, { code: 403, body: forbidden });
+    assert.equal(f.calls.length, 1);
+  });
+
+  test(`${route.path} hides a late error after account transfer and disconnect`, async () => {
+    const f = guardedFixture(), rpc = f.hold(route);
+    const pending = f.request(route);
+    await rpc.dispatched;
+    f.transfer();
+    f.connect(null);
+    rpc.reject(new Error('old Worker detail'));
+    assert.deepEqual(await pending, { code: 403, body: forbidden });
+    assert.equal(f.calls.length, 1);
+  });
+
+  for (const scope of [null, 'B']) {
+    for (const failed of [false, true]) {
+      test(`${route.path} blocks a late ${failed ? 'error' : 'success'} after ${scope ? 'replacement' : 'disconnect'}`, async () => {
+        const f = guardedFixture(), rpc = f.hold(route);
+        const pending = f.request(route);
+        await rpc.dispatched;
+        f.connect(scope);
+        if (failed) rpc.reject(new Error('old Worker detail'));
+        else rpc.resolve({ marker: 'previous connection state' });
+        assert.deepEqual(await pending, { code: 409, body: changed });
+        assert.equal(f.calls.length, 1);
+      });
+    }
+  }
+
+  test(`${route.path} preserves offline, successful and ordinary error responses`, async () => {
+    const f = guardedFixture();
+    f.connect(null);
+    assert.deepEqual(await f.request(route), { code: 200, body: { ok: false, error: route.offline } });
+    assert.deepEqual(f.calls, []);
+    f.connect('A');
+    const result = { ok: true, [route.field]: { marker: route.method } };
+    if (route.field === 'state') result.upstreamCached = false;
+    assert.deepEqual(await f.request(route), { code: 200, body: result });
+    assert.deepEqual(f.calls, [{ method: route.method, args: [f.account.id, ...(route.args ?? [feedRequest])] }]);
+    if (route === feed) assert.equal(f.calls[0].args[1], feedRequest);
+    f.connect('B');
+    const rpc = f.hold(route);
+    const pending = f.request(route);
+    await rpc.dispatched;
+    rpc.reject(new Error('ordinary Worker error'));
+    assert.deepEqual(await pending, { code: 502, body: { ok: false, error: 'ordinary Worker error' } });
+  });
+}
+
+for (const route of [dog, collectionPanel]) {
+  test(`${route.path} coalesces two requesters and rechecks access to the shared result and cache`, async () => {
+    const f = guardedFixture(), rpc = f.hold(route), state = { marker: 'shared' };
+    const formerOwner = f.request(route);
+    const elevated = f.request(route, admin);
+    await rpc.dispatched;
+    f.transfer();
+    rpc.resolve(state);
+    assert.deepEqual(await formerOwner, { code: 403, body: forbidden });
+    const cached = { code: 200, body: { ok: true, state, upstreamCached: true } };
+    assert.deepEqual(await elevated, cached);
+    assert.deepEqual(await f.request(route, nextOwner), cached);
+    assert.equal(f.calls.length, 1);
+  });
+
+  test(`${route.path} dispatches a coalesced read for the requester who still has access`, async () => {
+    const f = guardedFixture();
+    const formerOwner = f.request(route);
+    const elevated = f.request(route, admin);
+    f.transfer();
+    assert.deepEqual(await formerOwner, { code: 403, body: forbidden });
+    assert.equal((await elevated).body.ok, true);
+    assert.equal(f.calls.length, 1);
+  });
+
+  test(`${route.path} checks authorization before deferred dispatch without caching its rejection`, async () => {
+    const f = guardedFixture();
+    const formerOwner = f.request(route);
+    f.transfer();
+    assert.deepEqual(await formerOwner, { code: 403, body: forbidden });
+    assert.equal(f.calls.length, 0);
+    assert.equal((await f.request(route, nextOwner)).body.ok, true);
+    assert.equal(f.calls.length, 1);
+  });
+
+  for (const failed of [false, true]) {
+    test(`${route.path} isolates old ${failed ? 'failure' : 'success'} and cleanup when A returns after B`, async () => {
+      const f = guardedFixture(), old = f.hold(route);
+      const first = f.request(route);
+      await old.dispatched;
+      f.connect('B');
+      f.reset(route);
+      assert.equal((await f.request(mail)).body.ok, true);
+      f.connect('A');
+      const fresh = f.hold(route);
+      const second = f.request(route);
+      // Resolve the new gate even when the old implementation incorrectly joins the first request.
+      fresh.resolve({ marker: 'new A' });
+      await Promise.resolve();
+      if (failed) old.reject(new Error('old A detail'));
+      else old.resolve({ marker: 'old A' });
+      assert.deepEqual(await first, { code: 409, body: changed });
+      assert.deepEqual(await second, { code: 200, body: { ok: true, state: { marker: 'new A' }, upstreamCached: false } });
+      assert.equal((await f.request(route)).body.upstreamCached, true);
+      assert.equal(f.calls.length, 3);
+    });
+  }
+}
+
+for (const failed of [false, true]) {
+  test(`feeding invalidates an in-flight dog read before a late ${failed ? 'failure' : 'success'}`, async () => {
+    const f = guardedFixture(), old = f.hold(dog);
+    const pending = f.request(dog);
+    await old.dispatched;
+    assert.equal((await f.request(feed)).body.ok, true);
+
+    const fresh = f.hold(dog);
+    const next = f.request(dog);
+    await fresh.dispatched;
+    fresh.resolve({ marker: 'after feeding' });
+    if (failed) old.reject(new Error('earlier dog read failed'));
+    else old.resolve({ marker: 'before feeding' });
+
+    assert.deepEqual(await pending, { code: 409, body: changed });
+    assert.deepEqual((await next).body.state, { marker: 'after feeding' });
+    assert.deepEqual((await f.request(dog)).body.state, { marker: 'after feeding' });
+    assert.equal(f.calls.length, 3);
+  });
+
+  test(`feeding ${failed ? 'failure' : 'success'} refreshes only the same account and generation dog cache after completion`, async () => {
+    const f = guardedFixture();
+    await f.request(dog);
+    await f.request(dog, owner, f.otherAccount.id);
+    await f.request(collectionPanel);
+    const rpc = f.hold(feed);
+    const pending = f.request(feed);
+    await rpc.dispatched;
+    assert.equal((await f.request(dog)).body.upstreamCached, true);
+    if (failed) rpc.reject(new Error('ordinary feeding failure'));
+    else rpc.resolve({ fed: true });
+    assert.equal((await pending).code, failed ? 502 : 200);
+    assert.equal((await f.request(dog)).body.upstreamCached, false);
+    assert.equal((await f.request(dog, owner, f.otherAccount.id)).body.upstreamCached, true);
+    assert.equal((await f.request(collectionPanel)).body.upstreamCached, true);
+    assert.equal(f.calls.length, 5);
+  });
+
+  test(`old feeding ${failed ? 'failure' : 'success'} preserves dog and collection caches after A returns`, async () => {
+    const f = guardedFixture(), rpc = f.hold(feed);
+    const pending = f.request(feed);
+    await rpc.dispatched;
+    f.connect('B');
+    await f.request(update);
+    f.connect('A');
+    assert.equal((await f.request(dog)).body.upstreamCached, false);
+    assert.equal((await f.request(collectionPanel)).body.upstreamCached, false);
+    if (failed) rpc.reject(new Error('old feeding detail'));
+    else rpc.resolve({ fed: true });
+    assert.deepEqual(await pending, { code: 409, body: changed });
+    assert.equal((await f.request(dog)).body.upstreamCached, true);
+    assert.equal((await f.request(collectionPanel)).body.upstreamCached, true);
+    assert.equal(f.calls.length, 4);
+  });
+}
+
 test('real provider binds read cache scope to the worker, account and actual connection epochs', async () => {
   const { createDataProvider } = require('../src/runtime/data-provider');
   const account = { id: 'synthetic-query', platform: 'wx', wxid: 'synthetic-binding' }, calls = [];
