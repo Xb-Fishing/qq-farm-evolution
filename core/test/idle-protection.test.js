@@ -240,6 +240,45 @@ test('farm and help rearming cannot postpone the shared unknown-maturity discove
   assert.equal(ctx.nextStealRunAt, now + 350000);
 });
 
+test('the farm help countdown follows both friend switches while ranch help keeps its own status', () => {
+  const now = Date.UTC(2026, 11, 10, 14);
+  const automation = { friend: true, friend_help: true };
+  const ranch = { getRanchSchedule: () => ({ help: true }) };
+  const ctx = vm.createContext({
+    getAutomation: () => automation,
+    nextFarmRunAt: now + 120000,
+    nextHelpRunAt: now + 60000,
+    helpRetryAt: 0,
+  });
+  const names = ['helpExperienceCapped', 'farmCheckTimes', 'sharedCheckTimes', 'nextCheckStatus'];
+  vm.runInContext(names.map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+
+  function helpStatus() {
+    const checks = ctx.sharedCheckTimes(now, ranch);
+    const farmStatus = ctx.nextCheckStatus(now, checks, 0);
+    const ranchStatus = ctx.nextCheckStatus(now, checks.ranch, 0);
+    return [
+      [farmStatus.helpEnabled, farmStatus.helpRemainSec],
+      [ranchStatus.helpEnabled, ranchStatus.helpRemainSec],
+    ];
+  }
+
+  const enabled = helpStatus();
+  automation.friend_help = false;
+  const helpOff = helpStatus();
+  automation.friend_help = true;
+  automation.friend = false;
+  const friendsOff = helpStatus();
+  automation.friend = true;
+  const restored = helpStatus();
+  assert.deepEqual({ enabled, helpOff, friendsOff, restored }, {
+    enabled: [[true, 60], [true, 60]],
+    helpOff: [[false, 60], [true, 60]],
+    friendsOff: [[false, 60], [true, 60]],
+    restored: [[true, 60], [true, 60]],
+  });
+});
+
 test('the scheduler dispatches the farm and ranch clocks separately and shares help opportunities while only farm help observes the farm XP cap', async t => {
   let now = Date.UTC(2026, 11, 10, 14);
   const start = now;

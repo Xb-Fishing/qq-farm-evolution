@@ -462,6 +462,7 @@ function farmCheckTimes(now, auto = getAutomation()) {
     const dogAt = auto.dog_auto_feed === true && !friendSyncPaused
         ? Math.max(ordinaryFreeAt, require('../services/manual-commerce').getDogAutoFeedingAt(now)) : Infinity;
     const helpExpCapped = helpExperienceCapped(auto);
+    const helpEnabled = auto.friend !== false && !!auto.friend_help;
     const sharedHelpAt = Math.max(ordinaryFreeAt, nextHelpRunAt || now);
     let helpAt = Math.max(ordinaryFreeAt, Math.min(sharedHelpAt, helpRetryAt || Infinity));
     if (helpExpCapped) {
@@ -469,9 +470,9 @@ function farmCheckTimes(now, auto = getAutomation()) {
         const day = 86400_000;
         const resetAt = now + day - ((serverMs + 8 * 3600_000) % day);
         // 已启用的帮助保留原巡查间隔，由好友列表筛选护主犬。
-        helpAt = auto.friend !== false && auto.friend_help ? Math.min(helpAt, resetAt) : resetAt;
+        helpAt = helpEnabled ? Math.min(helpAt, resetAt) : resetAt;
     }
-    return { farmAt, dogAt, helpAt, sharedHelpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
+    return { farmAt, dogAt, helpAt, sharedHelpAt, helpEnabled, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
         knownStealAt: cropDue || Infinity, helpExpCapped, partial: cropSteal && hasPartialFriendStealTimes() };
 }
 
