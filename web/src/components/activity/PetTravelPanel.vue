@@ -159,7 +159,9 @@ const pendingGold = computed(() => {
 const stale = ref(false)
 const awaitingReceipt = ref(false)
 const manual = ref(false)
-const requestReview = ref<{ title: string, text: string, body: object, path: string } | null>(null)
+type Review = { title: string, text: string, body: object, path: string }
+const requestReview = ref<(Review & { returnFocus: HTMLElement | null }) | null>(null)
+const reviewSubmitting = ref(false)
 const diaries = ref<Diary[] | null>(null)
 const otherReceipts = ref<DiaryReceipt[]>([])
 const readCursors = new Set<string>()
@@ -349,10 +351,17 @@ async function readDiaries(cursor?: string) {
   if (!result.notice)
     viewed.value.diary = true
 }
+function openReview(review: Review) {
+  // Opening the review disables its form, so capture the opener first.
+  const active = typeof document === 'undefined' ? null : document.activeElement
+  const returnFocus = typeof HTMLElement !== 'undefined' && active instanceof HTMLElement ? active : null
+  requestReview.value = { ...review, returnFocus }
+}
+
 function reviewExtra(review: CardReview) {
   if (!state.value || stale.value || busy.value || requestReview.value)
     return
-  requestReview.value = { ...review, path: '/action', body: { ...review.body, stamp: state.value.stamp } }
+  openReview({ ...review, path: '/action', body: { ...review.body, stamp: state.value.stamp } })
 }
 function invite(person: TravelContact) {
   reviewExtra({ title: '邀请好友同游', text: `向 ${person.name} 发出本次行程的同游邀请。仅在好友接受后才会结伴。`, body: { action: 'invite', ref: person.ref } })
@@ -368,12 +377,12 @@ function reviewSupply(offer: TravelOffer) {
     error.value = '邀请或补给报价已变化，请刷新后再试。'
     return
   }
-  requestReview.value = {
+  openReview({
     title: '补足同游行囊',
     text: `${offer.name} 的邀请需要 ${offer.count} 份${quote.name}，已有 ${quote.stock} 份。${purchaseLimit(quote.remaining)}。按每份 ${amount(quote.price)} 金币补购 ${quote.count} 份，共 ${amount(quote.cost)} 金币。本次只购买，不出发，不占自动补给额度。已开启的托管仍按原设置执行。`,
     path: '/action',
     body: { action: 'buy', confirm: true, partner: offer.ref, stamp: quote.stamp, foodId: quote.foodId, count: quote.count, cost: quote.cost },
-  }
+  })
 }
 function join(offer: TravelOffer) {
   const trip = state.value
@@ -451,14 +460,14 @@ function oneTouch() {
 function guardReview(dog: Dog) {
   const current = state.value
   if (!current?.guard?.available.includes(dog.id) || busy.value || guardChanging.value || stale.value || requestReview.value) return
-  requestReview.value = {
+  openReview({
     title: '安排' + dog.name + '看家',
     text: '将直接替换当前守卫，不消耗宠物卡或狗粮。'
       + (dog.state === 'rest' ? '休息中的宠物也能看家，休息结束后才可出游。' : '')
       + (data.value?.policy.rotateGuard && data.value.policy.guardPriority?.length ? '自动换岗仍按已保存的看家顺序执行。' : ''),
     body: { stamp: current.stamp, action: 'guard', dogId: dog.id },
     path: '/action',
-  }
+  })
 }
 function guardPlan(value: Policy) {
   if (!value.rotateGuard) return '保留守卫犬。'
@@ -614,21 +623,21 @@ function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
     return
   const base = { stamp: trip.stamp, action, foodId: food.value.id, count: count.value }
   if (action === 'start' && startReady.value) {
-    requestReview.value = {
+    openReview({
       title: partner ? '接受邀请并出发' : '确认出发',
       text: `${partner ? `接受 ${partner.name} 的邀请。` : ''}派${dog.value?.name}带上${food.value.name} × ${count.value}${toy.value ? `、${toy.value.name} × 1` : ''}出发，目标${toyId.value === 70110000 ? '熊猫基地' : food.value.destination}。按每份食物约 4 小时估算，实际时长以游戏行程为准。`,
       body: { ...base, dogId: dogId.value, toyId: toyId.value, ...(partner && { partner: partner.ref }) },
       path: '/action',
-    }
+    })
   }
   if (action === 'buy' && food.value.order && trip.canBuy && count.value <= food.value.order.remaining) {
     const cost = food.value.order.price * count.value
-    requestReview.value = {
+    openReview({
       title: '购买游历食物',
       text: `手动使用 ${amount(cost)} 金币购买 ${food.value.name} × ${count.value} 并放入行囊。${purchaseLimit(food.value.order.remaining)}。手动购买独立于每日自动补给额度。`,
       body: { ...base, stamp: trip.supplyStamp || trip.stamp, cost },
       path: '/action',
-    }
+    })
   }
 }
 function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000, draft?: Policy) {
@@ -653,12 +662,12 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
   if (enabled) {
     if (stale.value)
       return
-    requestReview.value = {
+    openReview({
       title: '开启智能托管',
       text: `将自动出发、收信、结算并领取免费奖励。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
       path: '/policy',
       body,
-    }
+    })
     return
   }
   manual.value = false
@@ -710,13 +719,13 @@ function reviewPolicy() {
     acceptGold: acceptGold || (joinBudget(policy.value) && policy.value.dailyGold > 0),
   }
   if (extra && !policy.value.autoDepart) {
-    requestReview.value = { path: '/policy', title: '确认游历托管设置', body, text: extra }
+    openReview({ path: '/policy', title: '确认游历托管设置', body, text: extra })
     return
   }
   if (policy.value.autoDepart) {
     const foodName = state.value?.foods.find(row => row.id === policy.value.foodId)?.name || '可用食物'
     const toyName = state.value?.toys.find(row => row.id === policy.value.toyId)?.name
-    requestReview.value = { path: '/policy', title: '保存自动出发设置', body, text: `首次自动领取免费行囊，每次使用 ${foodName} × ${policy.value.count}${toyName ? ` 和 ${toyName} × 1` : ''}。只使用已有物品，缺货时暂停，不会自动购买。${guardPlan(policy.value)}${extra}` }
+    openReview({ path: '/policy', title: '保存自动出发设置', body, text: `首次自动领取免费行囊，每次使用 ${foodName} × ${policy.value.count}${toyName ? ` 和 ${toyName} × 1` : ''}。只使用已有物品，缺货时暂停，不会自动购买。${guardPlan(policy.value)}${extra}` })
     return
   }
   void submit('/policy', body)
@@ -763,9 +772,17 @@ async function submit(path: string, body: object) {
       message.value = result.message || '已刷新行程'
   }
 }
-function accept() {
-  if (requestReview.value)
-    void submit(requestReview.value.path, requestReview.value.body)
+async function accept() {
+  const review = requestReview.value
+  if (!review || reviewSubmitting.value)
+    return
+  reviewSubmitting.value = true
+  try {
+    await submit(review.path, review.body)
+  }
+  finally {
+    reviewSubmitting.value = false
+  }
 }
 function claim(action: 'initial' | 'letter' | 'settle' | 'album' | 'pass') {
   if (state.value && !stale.value && !requestReview.value)
@@ -1636,7 +1653,16 @@ defineExpose({ refresh, busy })
         </footer>
       </fieldset>
     </div>
-    <ConfirmModal :show="!!requestReview" :title="requestReview?.title" :message="requestReview?.text" :loading="busy" @confirm="accept" @cancel="requestReview = null" @close="requestReview = null" />
+    <ConfirmModal
+      :show="!!requestReview"
+      :title="requestReview?.title"
+      :message="requestReview?.text"
+      :loading="busy || reviewSubmitting"
+      :return-focus="requestReview?.returnFocus"
+      @confirm="accept"
+      @cancel="requestReview = null"
+      @close="requestReview = null"
+    />
   </section>
 </template>
 

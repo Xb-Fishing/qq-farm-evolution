@@ -211,6 +211,7 @@ export const useFriendStore = defineStore('friend', () => {
     loading.value = true
     try {
       const res = await api.get('/api/friends', {
+        errorFeedback: forceSync ? 'global' : 'consumer',
         headers: { 'x-account-id': accountId },
         params: forceSync ? { forceSync: 'true' } : {},
       })
@@ -220,6 +221,9 @@ export const useFriendStore = defineStore('friend', () => {
         friends.value = mergeOnlineEvidence(res.data.data)
         friendListReady.value = true
       }
+    }
+    catch {
+      // Preserve the last roster when a periodic refresh fails.
     }
     finally {
       if (seq === friendsReqSeq)

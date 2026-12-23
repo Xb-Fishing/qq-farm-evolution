@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
+const { createRequire } = require('node:module');
 
 // 好友面板入口就绪与并发合并回归（2026-09-18 启动竞态修复）：
 //
@@ -72,17 +74,26 @@ function loadRealFriendPanelChain() {
   // 上游边界：真实链路最终调用的 getAllFriends，永不自动兑现
   const removals = new Set();
   const forgotten = [];
+  const networkEvents = new EventEmitter();
+  const connection = { user: { gid: 4321 }, socket: { readyState: 1 } };
+  const knownGids = new Set();
+  const synced = [];
   const upstream = { calls: 0, forces: [], pending: [] };
-  const getAllFriends = forceRefresh => {
+  const getAllFriends = (forceRefresh, observe) => {
     upstream.calls += 1;
     upstream.forces.push(forceRefresh === true);
     return new Promise((resolve, reject) => {
-      upstream.pending.push({ resolve, reject });
+      upstream.pending.push({ resolve, reject, observe });
     });
   };
 
   require.cache[friendApiPath] = mockModule(friendApiPath, {
     getAllFriends,
+    syncKnownFriendGidsFromFriends(friends) {
+      const gids = friends.map(friend => Number(friend.gid));
+      synced.push(gids);
+      for (const gid of gids) knownGids.add(gid);
+    },
     onFriendRemoved: listener => removals.add(listener),
     extractReplyFriends: reply => (Array.isArray(reply && reply.game_friends)
       ? reply.game_friends : []),
@@ -106,17 +117,18 @@ function loadRealFriendPanelChain() {
     delFriend: async () => ({ ok: true }),
   });
   require.cache[networkPath] = mockModule(networkPath, {
-    getUserState: () => ({ gid: 4321 }),
-    isConnected: () => true,
-    networkEvents: { on: () => {}, off: () => {} },
+    getUserState: () => connection.user,
+    getWs: () => connection.socket,
+    isConnected: () => connection.socket.readyState === 1,
+    networkEvents,
     sendMsgAsync: async () => { throw new Error('unexpected direct network call'); },
   });
   require.cache[storePath] = mockModule(storePath, {
     isAutomationOn: () => true,
-    getFriendBlacklist: () => [],
+    getFriendBlacklist: () => [9999],
     getWatchlistFriendGids: () => [],
     getAutoAcceptFriendMinLevel: () => 0,
-    getKnownFriendGids: () => [],
+    getKnownFriendGids: () => [...knownGids],
     applyConfigSnapshot: () => {},
     getFriendBadRetryDate: () => null,
     readFriendDogInfoCache: () => null,
@@ -183,6 +195,7 @@ function loadRealFriendPanelChain() {
     orchestrator,
     upstream,
     forgotten,
+    networkEvents, connection, knownGids, synced,
     remove: gid => removals.forEach(listener => listener(gid)),
     restore() {
       if (previousAccountId === undefined) delete process.env.FARM_ACCOUNT_ID;
@@ -224,6 +237,7 @@ function buildWorkerEntry({ chain, isRunning, loginReady, ws, source = extractWo
     sendToMaster: message => responses.push(message),
     log: (scope, message, meta) => logs.push({ scope, message, meta }),
     friendSyncPaused: false, onRanchScheduleChanged() {},
+    collectPetDiaryErrorMeta: () => null,
     getFriendsList: chain.analyzer.getFriendsList,
     fetchFriendsDogInfo: chain.analyzer.fetchFriendsDogInfo,
     syncFriendsFromGids: chain.orchestrator.syncFriendsFromGids,
@@ -1046,4 +1060,232 @@ test('cached farm roster follows newer server logins and owner sightings indepen
     assert.equal(forced.lastLoginAt, recent.lastLoginAt);
     assert.equal(forced.lastSeenAt, recent.lastSeenAt);
   } finally { restore(); activity.resetForTest(); }
+});
+
+test('QQ 已解码好友通知同步已知名单和面板缓存，去重及过滤均不读取上游', async () => {
+  const chain = loadRealFriendPanelChain();
+  const { CONFIG } = require('../src/config/config');
+  const platform = CONFIG.platform;
+  CONFIG.platform = 'qq';
+  try {
+    const worker = buildWorkerEntry({
+      chain, isRunning: true, loginReady: true, ws: chain.connection.socket,
+    });
+    const loaded = worker.handleApiCall({ id: 'initial', method: 'getFriends', args: [false] });
+    chain.upstream.pending[0].resolve(replyWithGids([22]));
+    await loaded;
+
+    const { loadProto, types } = require('../src/utils/proto');
+    await loadProto();
+    const networkSrc = fs.readFileSync(path.join(__dirname, '../src/utils/network.js'), 'utf8');
+    const start = networkSrc.indexOf('function handleNotify(msg)');
+    const end = networkSrc.indexOf('// ============ 登录', start);
+    const handleNotify = vm.runInNewContext(`${networkSrc.slice(start, end)}
+handleNotify`, {
+      types, process, ranchSceneControl: null, sessionTransportHooks: null,
+      networkEvents: chain.networkEvents, userState: chain.connection.user, log() {}, logWarn() {},
+    });
+    const encoded = types.FriendAddedNotify.encode({ friends: [
+      { gid: 33, name: '新好友', remark: '新昵称', level: 8, avatar_url: ' avatar ' },
+      { gid: 33, name: '重复', level: 4 },
+      { gid: 44, name: '小小农夫', level: 1 },
+      { gid: 4321, name: '自己', level: 8 },
+      { gid: 9999, name: '黑名单', level: 8 },
+      { gid: '9007199254740992', name: '超范围', level: 8 },
+      { gid: 0, name: '无效', level: 8 },
+    ] }).finish();
+    const msg = { body: types.EventMessage.encode({ message_type: 'gamepb.friendpb.FriendAddedNotify', body: encoded }).finish() };
+    handleNotify(msg);
+    handleNotify(msg);
+
+    await worker.handleApiCall({ id: 'cached', method: 'getFriends', args: [false] });
+    const { result: roster, error } = worker.responses.at(-1);
+    assert.equal(error, null);
+    assert.deepEqual(roster.map(row => row.gid).sort((a, b) => a - b), [22, 33]);
+    const added = roster.find(row => row.gid === 33);
+    assert.deepEqual([added.name, added.avatarUrl, added.level, added.dogId], ['新昵称', 'avatar', 8, 0]);
+    assert.deepEqual(chain.synced, [[33]]);
+    assert.deepEqual([...chain.knownGids], [33]);
+    assert.equal(chain.upstream.calls, 1);
+  } finally {
+    CONFIG.platform = platform;
+    chain.restore();
+  }
+});
+
+test('QQ 未初始化的名单合并同代通知，完整回复优先，删除和清缓存拒绝旧代回填', async () => {
+  const chain = loadRealFriendPanelChain();
+  const { CONFIG } = require('../src/config/config');
+  const platform = CONFIG.platform;
+  CONFIG.platform = 'qq';
+  const notify = (...friends) => chain.networkEvents.emit('friendAdded', {
+    accountId: process.env.FARM_ACCOUNT_ID, selfGid: chain.connection.user.gid, friends,
+  });
+  try {
+    const read = chain.analyzer.getFriendsList();
+    notify({ gid: 21, name: '通知简报', level: 1 }, { gid: 22, name: '新好友', level: 1 });
+    assert.equal(chain.analyzer.getFriendsListCache(), null);
+    chain.upstream.pending[0].resolve({ game_friends: [{ gid: 21, name: '整表信息', level: 7 }] });
+    const rows = await read;
+    assert.equal(rows.length, 2);
+    assert.equal(rows.find(row => row.gid === 21).name, '整表信息');
+    assert.equal(rows.find(row => row.gid === 22).name, '新好友');
+
+    const old = chain.analyzer.getFriendsList(true);
+    notify({ gid: 23, name: '将删除', level: 3 });
+    chain.remove(23);
+    chain.upstream.pending[1].resolve(replyWithGids([21, 23]));
+    await old;
+    assert.deepEqual(chain.analyzer.getFriendsListCache().map(row => row.gid).sort(), [21, 22]);
+
+    const cleared = chain.analyzer.getFriendsList(true);
+    notify({ gid: 24, name: '将清缓存', level: 3 });
+    chain.analyzer.setFriendsListCache(null);
+    const fresh = chain.analyzer.getFriendsList();
+    chain.upstream.pending[2].resolve(replyWithGids([24]));
+    await cleared;
+    assert.equal(chain.analyzer.getFriendsListCache(), null);
+    chain.upstream.pending[3].resolve(replyWithGids([21]));
+    assert.deepEqual((await fresh).map(row => row.gid), [21]);
+  } finally {
+    CONFIG.platform = platform;
+    chain.restore();
+  }
+});
+
+test('QQ 冷缓存移除一名好友时仍合并另一名收到通知的好友', async () => {
+  const chain = loadRealFriendPanelChain();
+  const { CONFIG } = require('../src/config/config');
+  const platform = CONFIG.platform;
+  CONFIG.platform = 'qq';
+  try {
+    const earlier = chain.analyzer.getFriendsList();
+    chain.networkEvents.emit('friendAdded', {
+      accountId: process.env.FARM_ACCOUNT_ID, selfGid: chain.connection.user.gid,
+      friends: [{ gid: 21, name: '被删除的好友' }, { gid: 22, name: '另一位新好友' }],
+    });
+    chain.remove(21);
+    const current = chain.analyzer.getFriendsList();
+    chain.upstream.pending[0].resolve(replyWithGids([21, 23]));
+    await earlier;
+    assert.equal(chain.analyzer.getFriendsListCache(), null);
+    chain.upstream.pending[1].resolve(replyWithGids([23]));
+    assert.deepEqual((await current).map(row => row.gid).sort((a, b) => a - b), [22, 23]);
+  } finally {
+    CONFIG.platform = platform;
+    chain.restore();
+  }
+});
+
+test('QQ 旧连接与旧账号列表不能回写，其他平台和旧账号通知不合并', async () => {
+  const chain = loadRealFriendPanelChain();
+  const { CONFIG } = require('../src/config/config');
+  const platform = CONFIG.platform;
+  CONFIG.platform = 'qq';
+  try {
+    const oldAccount = process.env.FARM_ACCOUNT_ID;
+    const old = chain.analyzer.getFriendsList(true, { throwOnError: true });
+    const oldRejected = assert.rejects(old, { code: 'LOCAL_CONNECTION_CHANGED' });
+    chain.connection.socket = { readyState: 1 };
+    const afterReconnect = chain.analyzer.getFriendsList(true, { throwOnError: true });
+    const reconnectRejected = assert.rejects(afterReconnect, { code: 'LOCAL_CONNECTION_CHANGED' });
+    chain.upstream.pending[0].resolve(replyWithGids([11]));
+    await oldRejected;
+    assert.equal(chain.analyzer.getFriendsListCache(), null);
+
+    process.env.FARM_ACCOUNT_ID = 'friends-panel-next-account';
+    chain.connection.user = { gid: 5432 };
+    const fresh = chain.analyzer.getFriendsList();
+    const friends = [{ gid: 88, name: '旧通知', level: 3 }];
+    chain.networkEvents.emit('friendAdded', { accountId: oldAccount, selfGid: 4321, friends });
+    chain.upstream.pending[1].resolve(replyWithGids([22]));
+    await reconnectRejected;
+    chain.upstream.pending[2].resolve(replyWithGids([33]));
+    assert.deepEqual((await fresh).map(row => row.gid), [33]);
+    assert.deepEqual(chain.synced, []);
+
+    CONFIG.platform = 'wx';
+    chain.networkEvents.emit('friendAdded', { accountId: process.env.FARM_ACCOUNT_ID, selfGid: 5432, friends });
+    assert.deepEqual(chain.synced, []);
+  } finally {
+    CONFIG.platform = platform;
+    chain.restore();
+  }
+});
+
+test('真实 worker 传递好友上游错误，保留缓存且允许下一次真实空名单', async () => {
+  const chain = loadRealFriendPanelChain();
+  try {
+    const worker = buildWorkerEntry({
+      chain, isRunning: true, loginReady: true, ws: chain.connection.socket,
+    });
+    chain.analyzer.setFriendsListCache([{ gid: 44, name: '原好友' }]);
+    const failed = worker.handleApiCall({ id: 'failure', method: 'getFriends', args: [true] });
+    chain.upstream.pending[0].reject(new Error('请求超时'));
+    await failed;
+    assert.equal(worker.responses.at(-1).error, '请求超时');
+    assert.equal(chain.analyzer.getFriendsListCache()[0].gid, 44);
+    assert.equal(worker.sandbox.friendSyncPaused, false);
+
+    const partial = worker.handleApiCall({ id: 'partial', method: 'getFriends', args: [true] });
+    chain.upstream.pending[1].observe({ partial: true, ordinaryFailure: true });
+    chain.upstream.pending[1].resolve(replyWithGids([]));
+    await partial;
+    assert.equal(worker.responses.at(-1).error, '未收到完整好友名单');
+    assert.equal(chain.analyzer.getFriendsListCache()[0].gid, 44);
+
+    const recovered = worker.handleApiCall({ id: 'empty', method: 'getFriends', args: [true] });
+    chain.upstream.pending[2].resolve(replyWithGids([]));
+    await recovered;
+    assert.equal(worker.responses.at(-1).error, null);
+    assert.deepEqual(worker.responses.at(-1).result, []);
+    assert.deepEqual(chain.analyzer.getFriendsListCache(), []);
+  } finally {
+    chain.restore();
+  }
+});
+
+test('真实 Pinia 好友仓库消化定时读取异常，保留既有名单并接收有效空数组', async () => {
+  const web = path.join(__dirname, '../../web');
+  const webRequire = createRequire(path.join(web, 'package.json'));
+  const ts = webRequire('typescript');
+  const { createPinia } = webRequire('pinia');
+  const storeSource = fs.readFileSync(path.join(web, 'src/stores/friend.ts'), 'utf8');
+  const { outputText } = ts.transpileModule(storeSource, { compilerOptions: { module: ts.ModuleKind.CommonJS } });
+  const replies = [
+    { ok: true, data: [{ gid: 44, name: '原好友' }] },
+    new Error('请求超时'),
+    new Error('手动刷新失败'),
+    { ok: false, error: '名单读取失败' },
+    { ok: true, data: [] },
+  ];
+  const calls = [];
+  const api = {
+    async get(url, options) {
+      calls.push([url, options.errorFeedback]);
+      const reply = replies.shift();
+      if (reply instanceof Error) throw reply;
+      return { data: reply };
+    },
+  };
+  const exports = {};
+  vm.runInNewContext(outputText, {
+    exports,
+    require: name => name === '@/api' ? { default: api }
+      : name === '@/stores/account' ? { useAccountStore: () => ({ currentAccountId: 'test' }) }
+        : webRequire(name),
+  });
+  const store = exports.useFriendStore(createPinia());
+  await store.fetchFriends('test');
+  assert.equal(store.friends[0].gid, 44);
+  await store.fetchFriends('test');
+  await store.fetchFriends('test', true);
+  await store.fetchFriends('test');
+  assert.equal(store.friends[0].gid, 44);
+  assert.equal(store.loading, false);
+  await store.fetchFriends('test');
+  assert.equal(store.friends.length, 0);
+  assert.equal(store.friendListReady, true);
+  assert.deepEqual(calls.map(([url, feedback]) => ({ url, feedback })),
+    ['consumer', 'consumer', 'global', 'consumer', 'consumer'].map(feedback => ({ url: '/api/friends', feedback })));
 });

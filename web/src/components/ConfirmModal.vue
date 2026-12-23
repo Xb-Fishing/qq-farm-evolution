@@ -14,6 +14,7 @@ const props = withDefaults(defineProps<{
   isAlert?: boolean
   type?: ModalType
   confirmationCode?: string
+  returnFocus?: HTMLElement | null
 }>(), {
   title: '\u786E\u8BA4\u64CD\u4F5C',
   message: '\u786E\u5B9A\u8981\u6267\u884C\u6B64\u64CD\u4F5C\u5417\uFF1F',
@@ -32,24 +33,47 @@ const emit = defineEmits<{
 }>()
 
 const dialog = ref<HTMLElement | null>(null)
+const content = ref<HTMLElement | null>(null)
 let previousFocus: HTMLElement | null = null
-watch(() => props.show, async (show) => {
-  if (show) {
-    if (typeof document !== 'undefined') previousFocus = document.activeElement as HTMLElement | null
+let openedDialog: HTMLElement | null = null
+watch([() => props.show, () => props.loading], async ([show, loading], [wasShown]) => {
+  if (show && !wasShown) {
+    if (typeof document !== 'undefined')
+      previousFocus = props.returnFocus ?? (document.activeElement as HTMLElement | null)
     await nextTick()
-    if (props.show) dialog.value?.querySelector?.<HTMLElement>('button:not([disabled])')?.focus?.()
+    if (props.show) {
+      openedDialog = dialog.value
+      openedDialog?.querySelector?.<HTMLElement>('button:not([disabled])')?.focus?.()
+    }
+    return
   }
-  else if (previousFocus?.isConnected) previousFocus.focus()
+  if (show || loading || !previousFocus)
+    return
+
+  await nextTick()
+  if (props.show || props.loading)
+    return
+  const target = previousFocus
+  const active = document.activeElement
+  if (target?.isConnected && (!active || active === document.body || openedDialog?.contains?.(active)))
+    target.focus({ preventScroll: true })
+  previousFocus = null
+  openedDialog = null
 })
 function handleKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeModal(); return }
   if (event.key !== 'Tab') return
-  const buttons = [...(dialog.value?.querySelectorAll<HTMLElement>('button:not([disabled])') || [])]
-  if (!buttons.length) { event.preventDefault(); return }
-  const target = event.shiftKey ? buttons[buttons.length - 1] : buttons[0]
-  if ((event.shiftKey && document.activeElement === buttons[0]) || (!event.shiftKey && document.activeElement === buttons[buttons.length - 1])) {
-    event.preventDefault(); target?.focus()
-  }
+  const focusable = [...(dialog.value?.querySelectorAll<HTMLElement>('button:not([disabled])') || [])]
+  const scroller = content.value
+  if (scroller && scroller.scrollHeight > scroller.clientHeight)
+    focusable.unshift(scroller)
+  event.preventDefault()
+  if (!focusable.length) return
+  const current = focusable.indexOf(document.activeElement as HTMLElement)
+  const next = event.shiftKey
+    ? (current > 0 ? current - 1 : focusable.length - 1)
+    : (current + 1) % focusable.length
+  focusable[next]?.focus()
 }
 
 const confirmDisabled = computed(() => {
@@ -109,7 +133,7 @@ function confirm() {
           <div :class="iconClass" />
         </div>
 
-        <div class="confirm-modal-content">
+        <div ref="content" class="confirm-modal-content" tabindex="-1">
           <h3 class="confirm-modal-title">
             {{ title }}
           </h3>
@@ -152,12 +176,19 @@ function confirm() {
   align-items: center;
   justify-content: center;
   padding: 16px;
+  padding: max(16px, env(safe-area-inset-top))
+    max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
   background: rgba(15, 23, 42, 0.34);
   backdrop-filter: blur(4px);
 }
 
 .confirm-modal {
+  display: flex;
+  flex-direction: column;
   width: min(100%, 430px);
+  max-height: 100%;
   border: 1px solid rgba(102, 187, 106, 0.22);
   border-radius: 18px;
   background: rgba(255, 255, 255, 0.97);
@@ -170,6 +201,8 @@ function confirm() {
 
 .confirm-modal-icon {
   display: inline-flex;
+  flex: none;
+  align-self: center;
   width: 56px;
   height: 56px;
   align-items: center;
@@ -201,10 +234,19 @@ function confirm() {
 
 .confirm-modal-content {
   margin-top: 16px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.confirm-modal-content:focus-visible {
+  outline: 2px solid var(--theme-primary);
+  outline-offset: 2px;
 }
 
 .confirm-modal-title {
   margin: 0;
+  overflow-wrap: anywhere;
   color: #2e7d32;
   font-size: 1.25rem;
   font-weight: 700;
@@ -226,17 +268,19 @@ function confirm() {
 
 .confirm-modal-actions {
   display: grid;
+  flex: none;
   gap: 12px;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   margin-top: 24px;
 }
 
 .confirm-modal-actions.is-alert {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .confirm-modal-button {
   min-height: 44px;
+  overflow-wrap: anywhere;
   border-radius: 10px;
   font-weight: 700;
 }
@@ -261,13 +305,44 @@ function confirm() {
   transform: translateY(8px) scale(0.97);
 }
 
-@media (max-width: 480px) {
+/* 与 DefaultLayout 的底部导航断点一致，预留导航按钮、上下内边距和边框。 */
+@media (width < 1024px) and (height >= 32rem) {
   .confirm-modal-overlay {
-    align-items: flex-end;
+    padding-bottom: calc(16px + 3.64rem + 1px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (max-width: 480px) {
+  .confirm-modal {
+    padding: 24px 22px 22px;
+  }
+}
+
+@media (height < 32rem) {
+  .confirm-modal {
+    padding: 16px;
+  }
+
+  .confirm-modal-icon {
+    width: 40px;
+    height: 40px;
+  }
+
+  .confirm-modal-content,
+  .confirm-modal-actions {
+    margin-top: 12px;
+  }
+}
+
+@media (height < 16rem) {
+  .confirm-modal-overlay {
+    align-items: flex-start;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
   .confirm-modal {
-    padding: 24px 22px 22px;
+    max-height: none;
   }
 }
 </style>

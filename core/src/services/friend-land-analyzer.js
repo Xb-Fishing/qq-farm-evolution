@@ -14,7 +14,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   getFriendLandsDetail = require('./business-state').wrapBusinessFunction('services/friend-land-analyzer.js:getFriendLandsDetail', getFriendLandsDetail);
 }
-const { PlantPhase, PHASE_NAMES } = require('../config/config');
+const { CONFIG, PlantPhase, PHASE_NAMES } = require('../config/config');
 const {
   getPlantName,
   getKnownPlantName,
@@ -36,7 +36,7 @@ const {
   randomDelay,
   sleep,
 } = require('../utils/utils');
-const { getUserState } = require('../utils/network');
+const { getUserState, getWs, networkEvents } = require('../utils/network');
 const {
   getPlantBlacklist,
   getStealDelaySeconds,
@@ -48,6 +48,7 @@ const {
   enterFriendFarm,
   leaveFriendFarm,
   onFriendRemoved,
+  syncKnownFriendGidsFromFriends,
   getDogName,
   handleFriendEnterError,
 } = require('./friend-api');
@@ -309,6 +310,59 @@ let friendsListCache = null;
 // 旧代在途结果不再回填缓存，也不会释放在途引用挡住新请求。
 let friendsListInFlight = null;
 let friendsListGeneration = 0;
+let friendsListScope = null;
+const addedFriends = new Map();
+
+function currentRosterScope() {
+  const self = getUserState().gid;
+  const socket = getWs?.();
+  const accountId = process.env.FARM_ACCOUNT_ID || '';
+  const platform = CONFIG.platform;
+  const current = friendsListScope;
+  if (current && (current.accountId !== accountId || current.platform !== platform
+    || current.self !== self || current.socket !== socket)) {
+    setFriendsListCache(null);
+    friendsListScope = null;
+  }
+  return friendsListScope ||= { accountId, platform, self, socket };
+}
+
+function fakeFriend(friend) {
+  return (friend.name === '小小农夫' || friend.remark === '小小农夫') && toNum(friend.level) === 1;
+}
+
+function compareFriends(a, b) {
+  return (a.name || '').localeCompare(b.name || '', 'zh-CN') || a.gid - b.gid;
+}
+
+function addNotifiedFriends(event) {
+  const scope = currentRosterScope();
+  if (scope.platform !== 'qq' || !scope.accountId || scope.socket?.readyState !== 1
+    || !Number.isSafeInteger(scope.self) || scope.self <= 0
+    || event?.accountId !== scope.accountId || event.selfGid !== scope.self || !Array.isArray(event.friends)) return;
+
+  const blacklist = new Set((getFriendBlacklist(scope.accountId) || []).map(toNum));
+  const known = new Map(friendsListCache?.map(row => [row.gid, row]));
+  const added = new Map();
+  for (const friend of event.friends) {
+    if (!friend || !/^[1-9]\d*$/.test(String(friend.gid))) continue;
+    const gid = toNum(friend.gid);
+    if (!Number.isSafeInteger(gid) || gid <= 0 || gid === scope.self || blacklist.has(gid)
+      || fakeFriend(friend) || addedFriends.has(gid) || added.has(gid)) continue;
+    added.set(gid, friend);
+  }
+  if (!added.size) return;
+
+  syncKnownFriendGidsFromFriends([...added.values()]);
+  const dogInfoCache = readFriendDogInfoCache(scope.accountId);
+  const now = Date.now();
+  for (const [gid, friend] of added) {
+    const row = known.get(gid) || gameFriendRow(friend, dogInfoCache, now);
+    addedFriends.set(gid, row);
+    known.set(gid, row);
+  }
+  if (friendsListCache) friendsListCache = [...known.values()].sort(compareFriends);
+}
 
 function mergeRipeSnapshotIntoFriend(friend) {
   const gid = toNum(friend?.gid);
@@ -359,6 +413,7 @@ function mergeRipeSnapshotsIntoFriends(friends) {
  */
 async function getFriendsList(forceRefresh = false, { throwOnError = false } = {}) {
   try {
+    const scope = currentRosterScope();
     if (!forceRefresh && friendsListCache) {
       friendsListCache = mergeRipeSnapshotsIntoFriends(friendsListCache);
       return friendsListCache;
@@ -375,7 +430,7 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false } = {
     });
 
     const generation = friendsListGeneration;
-    const promise = fetchFriendsListOnce(forceRefresh);
+    const promise = fetchFriendsListOnce(forceRefresh, scope, generation);
     friendsListInFlight = { generation, promise };
     try {
       return await promise;
@@ -397,73 +452,66 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false } = {
   }
 }
 
-/** 实际读取好友列表；只有代次未变时才回填缓存（失败不缓存，无自动重试）。 */
-async function fetchFriendsListOnce(forceRefresh) {
-  const generation = friendsListGeneration;
-  const { getAllFriends } = require('./friend-api');
-  const allFriendsReply = await getAllFriends(forceRefresh);
-  const rawFriends = allFriendsReply.game_friends || [];
-  const now = Date.now();
-  const userState = getUserState();
-  const accountId = process.env.FARM_ACCOUNT_ID || '';
-  const dogInfoCache = accountId ? readFriendDogInfoCache(accountId) : null;
-
-  const friends = rawFriends
-    .filter(friend => {
-      // Exclude self
-      if (toNum(friend.gid) === userState.gid) return false;
-      // Exclude fake NPC
-      if (
-        (friend.name === '小小农夫' || friend.remark === '小小农夫') &&
-        toNum(friend.level) === 1
-      ) {
-        return false;
-      }
-      return true;
-    })
-    .map(friend => {
-      const gid = toNum(friend.gid);
-      const cachedDog = dogInfoCache && dogInfoCache[gid] ? dogInfoCache[gid] : null;
-      const ranch = friend.big_farm_status;
-      const lastLoginAt = require('./friend-activity').noteRosterLogin(gid, friend.last_login, now);
+function gameFriendRow(friend, dogInfoCache, now, current = true) {
+  const gid = toNum(friend.gid);
+  const cachedDog = dogInfoCache && dogInfoCache[gid] ? dogInfoCache[gid] : null;
+  const ranch = friend.big_farm_status;
+  const lastLoginAt = current ? require('./friend-activity').noteRosterLogin(gid, friend.last_login, now) : null;
+  return {
+    gid,
+    name: friend.remark || friend.name || `GID:${gid}`,
+    avatarUrl: String(friend.avatar_url || '').trim(),
+    level: toNum(friend.level),
+    gold: toNum(friend.gold),
+    lastLoginAt,
+    ...(ranch && {
+      ranchSummary: require('./ranch-patrol').ranchSummary(ranch),
+    }),
+    dogId: cachedDog ? cachedDog.dogId : 0,
+    dogName: cachedDog ? cachedDog.dogName : '',
+    plant: (() => {
+      const ripe = getFriendRipeSnapshot(gid);
+      if (!friend.plant && !ripe) return null;
       return {
-        gid,
-        name: friend.remark || friend.name || `GID:${gid}`,
-        avatarUrl: String(friend.avatar_url || '').trim(),
-        level: toNum(friend.level),
-        gold: toNum(friend.gold),
-        lastLoginAt,
-        ...(ranch && {
-          ranchSummary: require('./ranch-patrol').ranchSummary(ranch),
-        }),
-        dogId: cachedDog ? cachedDog.dogId : 0,
-        dogName: cachedDog ? cachedDog.dogName : '',
-        plant: (() => {
-          const ripe = getFriendRipeSnapshot(gid);
-          if (!friend.plant && !ripe) return null;
-          return {
-            stealNum: toNum(friend.plant?.steal_plant_num),
-            dryNum: toNum(friend.plant?.dry_num),
-            weedNum: toNum(friend.plant?.weed_num),
-            insectNum: toNum(friend.plant?.insect_num),
-            ripeAt: Number(ripe?.dueAt) || 0,
-            matureInSec: ripe?.dueAt ? Math.max(0, Math.ceil((ripe.dueAt - Date.now()) / 1000)) : 0,
-            timeSource: ripe?.source || (ripe?.dueAt ? 'summary' : 'unknown'),
-          };
-        })(),
+        stealNum: toNum(friend.plant?.steal_plant_num),
+        dryNum: toNum(friend.plant?.dry_num),
+        weedNum: toNum(friend.plant?.weed_num),
+        insectNum: toNum(friend.plant?.insect_num),
+        ripeAt: Number(ripe?.dueAt) || 0,
+        matureInSec: ripe?.dueAt ? Math.max(0, Math.ceil((ripe.dueAt - now) / 1000)) : 0,
+        timeSource: ripe?.source || (ripe?.dueAt ? 'summary' : 'unknown'),
       };
-    })
-    .sort((a, b) => {
-      const cmp = (a.name || '').localeCompare(b.name || '', 'zh-CN');
-      if (cmp !== 0) return cmp;
-      return (a.gid || 0) - (b.gid || 0);
-    });
+    })(),
+  };
+}
+
+/** Only the current roster generation can merge notifications and write the cache. */
+async function fetchFriendsListOnce(forceRefresh, scope, generation) {
+  const { getAllFriends } = require('./friend-api');
+  let partial = false;
+  const allFriendsReply = await getAllFriends(forceRefresh, observation => { partial = observation.partial; });
+  if (currentRosterScope() !== scope || (scope.socket && scope.socket.readyState !== 1))
+    throw Object.assign(new Error('好友连接已变更，请重新读取名单'), { code: 'LOCAL_CONNECTION_CHANGED' });
+  if (partial || !Array.isArray(allFriendsReply?.game_friends))
+    throw new Error('未收到完整好友名单');
+
+  const now = Date.now();
+  const current = generation === friendsListGeneration;
+  const rawFriends = allFriendsReply.game_friends;
+  const dogInfoCache = scope.accountId ? readFriendDogInfoCache(scope.accountId) : null;
+  const friends = rawFriends.filter(friend => toNum(friend.gid) !== scope.self && !fakeFriend(friend))
+    .map(friend => gameFriendRow(friend, dogInfoCache, now, current));
+  if (current && addedFriends.size) {
+    const gids = new Set(friends.map(row => row.gid));
+    const blacklist = new Set((getFriendBlacklist(scope.accountId) || []).map(toNum));
+    for (const [gid, row] of addedFriends) {
+      if (!gids.has(gid) && !blacklist.has(gid)) friends.push(row);
+    }
+  }
+  friends.sort(compareFriends);
 
   const merged = mergeRipeSnapshotsIntoFriends(friends);
-  // 缓存被外部清除/替换（代次变化）后，旧代结果不回填缓存
-  if (generation === friendsListGeneration) {
-    setFriendsListCache(merged);
-  }
+  if (current) setFriendsListCache(merged);
 
   const cachedDogCount = dogInfoCache ? Object.keys(dogInfoCache).length : 0;
   log('好友',
@@ -491,7 +539,7 @@ function rosterChanged() {
  */
 async function fetchFriendsDogInfo() {
   const accountId = process.env.FARM_ACCOUNT_ID || '';
-  let friends = friendsListCache;
+  let friends = getFriendsListCache();
 
   if (!friends || friends.length === 0) {
     friends = await getFriendsList(true);
@@ -502,8 +550,9 @@ async function fetchFriendsDogInfo() {
     return { ok: false, error: '好友列表为空，请先获取好友列表' };
   }
 
+  const scope = currentRosterScope();
   const generation = friendsListGeneration;
-  const isCurrent = () => generation === friendsListGeneration && accountId === (process.env.FARM_ACCOUNT_ID || '');
+  const isCurrent = () => currentRosterScope() === scope && generation === friendsListGeneration;
   const dogTargets = friends.map(f => ({
     gid: toNum(f.gid),
     name: f.name || `GID:${toNum(f.gid)}`,
@@ -738,20 +787,26 @@ async function getFriendLandsDetail(gid) {
 // ===== Cache accessors =====
 
 function getFriendsListCache() {
+  currentRosterScope();
   return friendsListCache;
 }
 
 function setFriendsListCache(cache) {
   friendsListCache = cache;
+  addedFriends.clear();
   // 外部清除/替换缓存时隔离旧代在途读取：旧结果不回填缓存、不释放在途引用
   friendsListGeneration += 1;
 }
 
 function removeFriendFromListCache(gid) {
-  setFriendsListCache(friendsListCache?.filter(friend => Number(friend.gid) !== gid) ?? null);
+  const cache = getFriendsListCache();
+  friendsListCache = cache?.filter(friend => Number(friend.gid) !== gid) ?? null;
+  addedFriends.delete(gid);
+  friendsListGeneration += 1;
 }
 
 onFriendRemoved?.(removeFriendFromListCache);
+networkEvents?.on('friendAdded', addNotifiedFriends);
 
 // ===== Exports =====
 module.exports = {

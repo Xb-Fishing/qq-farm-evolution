@@ -54,6 +54,8 @@ const tabs = [
 ] as const
 
 const modalVisible = ref(false)
+const modalReturnFocus = ref<HTMLElement | null>(null)
+let lastSettingsFocus: HTMLElement | null = null
 const defaultPlanApplyingId = ref('')
 const modalConfig = ref({
   title: '',
@@ -62,7 +64,16 @@ const modalConfig = ref({
   isAlert: true,
 })
 
+function rememberSettingsFocus(event: FocusEvent) {
+  if (!modalVisible.value && typeof HTMLElement !== 'undefined' && event.target instanceof HTMLElement)
+    lastSettingsFocus = event.target
+}
+
 function showAlert(message: string, type: 'primary' | 'danger' = 'primary') {
+  // Saving disables the button while the reply is pending.
+  modalReturnFocus.value = typeof document !== 'undefined' && document.activeElement === document.body
+    ? lastSettingsFocus
+    : null
   modalConfig.value = {
     title: type === 'danger' ? '错误' : '提示',
     message,
@@ -273,7 +284,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="settings-page">
+  <div class="settings-page" @focusin="rememberSettingsFocus">
     <h1 class="sr-only">
       设置
     </h1>
@@ -457,6 +468,7 @@ onMounted(async () => {
       :message="modalConfig.message"
       :type="modalConfig.type"
       :is-alert="modalConfig.isAlert"
+      :return-focus="modalReturnFocus"
       confirm-text="知道了"
       @confirm="modalVisible = false"
       @close="modalVisible = false"

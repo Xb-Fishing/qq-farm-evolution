@@ -75,13 +75,10 @@ function outstanding(guard, snapshot, raw) {
   if (action === 'sell') return keys.filter(uid => raw.bag.physical_items.some(stack =>
     String(stack.uid) === uid && BigInt(stack.count) > BigInt(limits?.[uid] || 0)));
   if (action === 'claimShineGift') {
-    const panel = snapshot.shine?.display;
-    if (!raw.exhibit || !panel || panel.readOnly) return;
-    const { giftIdentity } = require('./ranch-shine');
-    return keys.filter(key => {
-      const row = panel.entries.find(item => giftIdentity(item) === key);
-      return row && row.production?.count !== 0;
-    });
+    if (!raw.exhibit) return;
+    const { currentGiftRows, giftHoldOutstanding } = require('./ranch-shine');
+    const rows = currentGiftRows(raw, snapshot.serverTime);
+    return keys.filter(key => giftHoldOutstanding(key, rows, snapshot.serverTime));
   }
   if (action === 'claimAlbum') {
     if (!snapshot.album?.unlocked) return;
@@ -111,7 +108,8 @@ function blocks(holds, owner, plan) {
     && ((guard.action === 'taskSale' && guard.keys.includes(plan.taskSale?.id))
       || !(guard.action === 'buy' && guard.currencyReleased === true && plan.action === 'buy')
          && guard.currencies?.some(id => plan.costItems.some(item => item.id === id))
-      || guard.action === plan.action && targets(plan).some(key => guard.keys.includes(key))));
+      || guard.action === plan.action && targets(plan).some(key => guard.keys.includes(key)
+        || plan.action === 'claimShineGift' && guard.keys.some(held => held.split(':')[0] === key.split(':')[0]))));
 }
 
 module.exports = { capture, create, stalled, outstanding, blocks };

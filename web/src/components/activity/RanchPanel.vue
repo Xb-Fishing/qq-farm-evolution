@@ -1258,7 +1258,7 @@ defineExpose({ refresh })
         <section v-if="shine?.display" aria-label="现有闪耀动物" class="rounded-2xl border border-slate-400/25 bg-white p-4 shadow-sm dark:bg-slate-800">
           <h4 class="flex flex-wrap items-center justify-between gap-2 font-semibold">
             <span class="inline-flex items-center gap-1.5"><span class="i-carbon-star-filled text-amber-500" aria-hidden="true" />现有闪耀动物</span>
-            <span v-if="shine.display.readOnly" class="rounded-full bg-amber-500/10 px-2.5 py-1 text-xs text-amber-900 dark:text-amber-200">部分记录 · 只读</span>
+            <span v-if="shine.display.readOnly" class="rounded-full bg-amber-500/10 px-2.5 py-1 text-xs text-amber-900 dark:text-amber-200">部分记录 · 暂停放置</span>
             <span v-else class="text-sm tabular-nums opacity-75">闪耀装扮 {{ shine.display.used }} / {{ shine.display.limit }}</span>
           </h4>
           <div v-if="shine.display.entries.length || shine.display.used" class="mt-2 flex flex-wrap items-center gap-2 text-xs tabular-nums">

@@ -2098,7 +2098,8 @@ test('8 号鹅与 14 号火鸡之间的蓝晶巨大兔保留独立的名称、�
   const panel = { kind: 3, pieces: [ready] };
   const raw = { cells: { facilities: [{ module_type: 10, instance_id: '11', facility_id: '8001001', state: 1 }] },
     exhibit: { exhibits: [panel] }, sceneExhibit: panel };
-  assert.deepEqual(shine.giftSlots(raw, 32, now), []);
+  assert.deepEqual(shine.giftSlots(raw, 32, now).map(({ slot, count }) => [slot, count]), [[10, 2]]);
+  assert.deepEqual(shine.giftSlots({ ...raw, sceneExhibit: { kind: 3, pieces: [{ ...ready, box: undefined }] } }, 32, now), []);
   assert.equal(shine.collection({ shine: { display: view } }), null);
 });
 
@@ -2192,4 +2193,142 @@ test('两份成体记录一致时用该位的成体图标，品种冲突不借�
   const rabbit = giantAtTen(4, 67003);
   const changed = numberedView(rabbit, giantAtTen(3)).entries.find(row => row.slot === 10);
   assert.ok(!changed?.image && !changed?.reportedAdult);
+});
+
+function rabbitGiftFixture(giant, stock = 1, next = 0) {
+  const f = giftFixture([stock], next);
+  f.ids = [10];
+  f.mutate = ([row]) => {
+    const rabbit = giant ? giantAtTen() : looseAdult(4, 3, 58, 10);
+    Object.assign(row, { item: rabbit.item, box: rabbit.box });
+  };
+  const withScene = f.network.withRanchScene;
+  f.network.withRanchScene = (fn, options) => withScene(ctx => {
+    const panel = f.decor({ kind: 3, pieces: [{}] });
+    f.changeScene?.(panel.pieces);
+    return fn({ ...ctx, initial: displayScene(panel) });
+  }, options);
+  return f;
+}
+
+for (const giant of [false, true]) {
+  for (const automatic of [false, true]) {
+    test(`${giant ? '巨大兔' : '普通兔'} 10 号位单份礼包走${automatic ? '托管' : '手动确认'}并核对下一轮`, async () => {
+      const f = rabbitGiftFixture(giant);
+      result(await f.api.setAutomation({ ...autoGifts, harvest: false }));
+      const state = result(await f.api.getState('shine'));
+      assert.deepEqual(state.giftSlots.map(g => [g.slot, g.count]), [[10, 1]]);
+      await f.api.automate();
+      assert.deepEqual(f.writes, []);
+
+      let op;
+      if (automatic) {
+        result(await f.api.setAutomation(autoGifts));
+        op = result(await f.api.automate());
+        assert.equal(f.api.schedule().farmAt, f.clock + 14400500);
+      } else {
+        const quote = result(await f.api.prepare('claimShineGift', { slot: 10 }));
+        assert.deepEqual(quote.costItems, []);
+        assert.deepEqual(quote.expectedRewards.map(item => [item.id, item.count]), [['300001', '1']]);
+        assert.deepEqual(f.writes, []);
+        op = result(await f.api.execute(quote.id));
+        await f.make().execute(quote.id);
+      }
+      assert.equal(op.outcome, 'confirmed', op.message);
+      assert.deepEqual(op.rewards.map(item => [item.id, item.count]), [['300001', '1']]);
+      assert.deepEqual(f.writes, [{ method: 'ClaimDecorRewards', input: { slots: [10] } }]);
+      assert.equal(op.snapshot.shine.gifts, '1');
+      const drop = op.snapshot.shine.display.entries.find(row => row.slot === 10).production;
+      assert.equal(drop.count, 0);
+      assert.equal(drop.nextAt, f.clock + 14400000);
+      assert.deepEqual(result(await f.api.getState('shine')).giftSlots, []);
+    });
+  }
+}
+
+test('动物页用进场记录显示巨大兔一键收获，确认前仍要读取当次装扮面板', async () => {
+  for (const mismatch of [false, true]) {
+    const f = rabbitGiftFixture(true);
+    f.changeScene = ([row]) => {
+      // An older scene reports the base cub for the same giant adult.
+      row.box.items[0].detail.animals[0].cub = '60004';
+      row.placed_at_ms = String(now - 36000000);
+    };
+    const state = result(await f.api.getState('animals'));
+    assert.deepEqual(state.giftSlots.map(({ slot, count }) => [slot, count]), [[10, 1]]);
+    const read = f.decor;
+    if (mismatch) {
+      f.decor = panel => {
+        const current = read(panel);
+        current.pieces[0].placed_at_ms = String(now - 30000);
+        return current;
+      };
+    }
+    const quote = await f.api.prepare('claimShineGift', { slot: 10 });
+    if (mismatch) {
+      assert.equal(quote.ok, false);
+      assert.deepEqual(f.writes, []);
+    } else {
+      const op = result(await f.api.execute(result(quote).id));
+      assert.equal(op.outcome, 'confirmed');
+      assert.equal(op.snapshot.shine.gifts, '1');
+      assert.deepEqual(f.writes.map(row => row.input.slots), [[10]]);
+    }
+  }
+});
+
+test('10 号巨大兔的各份来源均须独立给出相符的位号、身份、摆放和有效产出', async () => {
+  const animal = row => row.box.items[0].detail.animals[0];
+  for (const change of [
+    rows => { rows[0].slot = 0; }, rows => { rows[0].slot = 11; }, rows => { rows.push(rows[0]); },
+    ([row]) => { row.placed_at_ms = '0'; }, ([row]) => { row.placed_at_ms = String(now - 120000); },
+    ([row]) => { row.box = undefined; }, ([row]) => { row.box.items.push(row.box.items[0]); },
+    ([row]) => { animal(row).cub = '67003'; }, ([row]) => { animal(row).product = '2060004'; },
+    ([row]) => { animal(row).glow.color.score++; }, ([row]) => { delete animal(row).glow.color.tier; },
+    ([row]) => { row.production = slotDrop(); },
+    ([row]) => { row.production = require('protobufjs/minimal').Writer.create()
+      .uint32(8).uint32(1).uint32(16).uint32(2).uint32(24).uint64(now + 3600000)
+      .uint32(32).uint32(14400).finish(); },
+  ]) {
+    const f = rabbitGiftFixture(true);
+    f.changeScene = change;
+    result(await f.api.setAutomation(autoGifts));
+    assert.equal((await f.api.prepare('claimShineGift', { slot: 10 })).ok, false);
+    await f.api.automate();
+    assert.deepEqual(f.writes, []);
+  }
+  for (const [count, at] of [[0, 0], [1, now + 1000], [1, now - 61000]]) {
+    const f = rabbitGiftFixture(true, count, at);
+    assert.equal((await f.api.prepare('claimShineGift', { slot: 10 })).ok, false);
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('10 号巨大兔丢回执后重开保留原位防重，双源同位归零才释放下一轮', async () => {
+  const f = rabbitGiftFixture(true);
+  result(await f.api.setAutomation(autoGifts));
+  result(await f.api.getState('shine'));
+  f.alter = () => { throw new Error('lost receipt'); };
+  const failed = result(await f.api.automate());
+  assert.equal(failed.outcome, 'unknown');
+  delete f.alter;
+  f.api = f.make();
+  f.clock += 31000;
+
+  f.stock[0] = 0;
+  f.changeScene = ([row]) => { delete row.box; };
+  result(await f.api.getState('shine'));
+  f.stock[0] = 1;
+  delete f.changeScene;
+  assert.equal((await f.api.prepare('claimShineGift', { slot: 10 })).ok, false);
+  assert.equal(f.writes.length, 1);
+
+  f.stock[0] = 0;
+  result(await f.api.getState('shine'));
+  f.stock[0] = 1;
+  const quote = result(await f.api.prepare('claimShineGift', { slot: 10 }));
+  const op = result(await f.api.execute(quote.id));
+  assert.equal(op.outcome, 'confirmed');
+  assert.equal(op.snapshot.shine.gifts, '2');
+  assert.deepEqual(f.writes.map(row => row.input.slots), [[10], [10]]);
 });

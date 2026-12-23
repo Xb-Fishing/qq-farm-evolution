@@ -127,7 +127,7 @@ function placementTime(row) {
 
 // Production belongs to one placed ornament. It is neither an inventory
 // balance nor a receipt. An unfamiliar timer must not hide the decoration.
-function displayProduction(row, now, start = placedTime(row), allowUndated = false) {
+function displayProduction(row, now, start = placedTime(row), allowUndated = false, includeBound = false) {
   const bytes = row.production;
   if ((!start && !allowUndated) || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
   try {
@@ -147,11 +147,12 @@ function displayProduction(row, now, start = placedTime(row), allowUndated = fal
     if (!integer(bound) || bound < 2 || bound > 24 || count > bound || ![14400, 14400000].includes(interval))
       return null;
     const intervalMs = 14400000;
-    if (!stamp) return count === bound ? { count, nextAt: null, intervalMs } : null;
+    const drop = { count, intervalMs, ...(includeBound && { bound }) };
+    if (!stamp) return count === bound ? { ...drop, nextAt: null } : null;
     const nextAt = stamp < 1e11 ? stamp * 1000 : stamp;
     if (!integer(nextAt) || start > now + 60000 || nextAt <= start || nextAt > now + intervalMs + 60000
       || nextAt < now - 60000) return null;
-    return { count, nextAt, intervalMs };
+    return { ...drop, nextAt };
   } catch {
     return null;
   }
@@ -161,7 +162,7 @@ const catalog = require('../gameConfig/RanchManual.json').animals;
 const adultIds = new Map(catalog.map(row => [String(row.id), String(row.product_item?.id)]));
 
 // Giant adults are separate products. Only join a documented adult to the
-// matching giant cub and species, never extend the breeding or claim lists.
+// matching cub and species, without extending the breeding catalogue.
 const giantAdults = new Map();
 const adultItems = new Map(require('../gameConfig/ItemInfo.json').filter(row => row.type === 106).map(row => [row.id, row]));
 for (const animal of catalog) {
@@ -196,12 +197,37 @@ function ornament(row, now) {
 const DISPLAY_CAPACITY = 3;
 const decorId = id => integer(id) && id <= 0x7FFFFFFF;
 
+// Gift evidence comes from a single raw ornament. Keep it separate from
+// ownership and placement, which still require the ordinary known record.
+function exhibitGift(row, entry, now) {
+  const placedAt = entry.placedAt;
+  if (!row.slot || !placedAt || placedAt > now) return null;
+
+  const product = row.box?.items?.[0];
+  const animal = product?.detail?.animals?.[0];
+  const reportedAdults = [row.item, product?.id, animal?.product].map(id => String(id ?? 0)).filter(id => id !== '0');
+  const [itemId] = reportedAdults;
+  const instances = [row.uid, product?.uid].filter(id => String(id ?? 0) !== '0');
+  if (!itemId || reportedAdults.some(id => id !== itemId) || instances.some(id => !uid(id))) return null;
+  const giant = giantAdults.get(itemId);
+  if (giant) {
+    const breed = String(giant.id);
+    const shineCub = breeds.find(b => b.animalId === breed)?.itemId;
+    if (row.box?.items?.length !== 1 || product.detail?.animals?.length !== 1
+      || String(animal.breed) !== breed || ![String(giant.cub_item_id), String(giant.giant_cub_item_id), shineCub].includes(String(animal.cub))
+      || !effects[entry.color] || !tiers[entry.tier] || !integer(entry.score) || !entry.score) return null;
+  } else if (!entry.known) return null;
+
+  const production = displayProduction(row, now, placedAt, false, true);
+  return { ...entry, itemId, giftVerified: true, production, instance: instances.length ? String(instances[0]) : '' };
+}
+
 function exhibit(data, now) {
   // The request selects the decor tab (1), which serves the shine panel (3).
   const panels = data?.exhibits?.filter(x => x?.kind === 3);
   if (panels?.length !== 1) return null;
   const panel = panels[0];
-  const entries = [], seen = new Set(), slots = new Set();
+  const entries = [], gifts = [], seen = new Set(), slots = new Set();
   if (!Array.isArray(panel.pieces)) return null;
   for (const row of panel.pieces) {
     if (!row) return null;
@@ -211,13 +237,16 @@ function exhibit(data, now) {
     if (row.slot) slots.add(row.slot);
     const nested = row.box?.items?.[0]?.uid;
     if (uid(nested) && uid(row.uid) && String(row.uid) !== String(nested)) return null;
-    entries.push(ornament(row, now));
+    const entry = ornament(row, now);
+    entries.push(entry);
+    const gift = exhibitGift(row, entry, now);
+    if (gift) gifts.push(gift);
   }
   // The panel and automation must select from the same ordered set, without
   // moving occupied slots or reordering the inventory as shown to the user.
   const available = entries.filter(row => !row.slot && row.known)
     .sort((a, b) => b.score - a.score || b.tier - a.tier || a.uid.localeCompare(b.uid));
-  return { entries, available, used: slots.size, limit: DISPLAY_CAPACITY,
+  return { entries, gifts, available, used: slots.size, limit: DISPLAY_CAPACITY,
     effects: (panel.effects || []).filter(row => effects[row?.color] && row.count > 0)
       .map(row => ({ name: effects[row.color], value: row.value, count: row.count })) };
 }
@@ -532,7 +561,10 @@ function readableDisplay(raw, now) {
   }
   const numbered = [...placed.values()];
   const conflict = !fitsEffects(numbered, bonuses);
-  if (complete && !conflict && (!bonuses || bonuses.count === numbered.length)) return live;
+  if (complete && !conflict && (!bonuses || bonuses.count === numbered.length)) {
+    const { entries, available, used, limit, effects } = live;
+    return { entries, available, used, limit, effects };
+  }
   // A partial list cannot override a confirmed count. When the two sources
   // disagree on identities, keep only their common records and the bonuses.
   const [panelRows, sceneRows] = unnumbered;
@@ -763,26 +795,40 @@ function refusal(failure, code) {
 // The game shares a harvest button but settles each ornament separately.
 // The scene can advertise a slot. A write also requires a freshly read panel.
 function giftIdentity(row) {
-  if (!row?.known || !row.slot || !decorId(row.slot) || !row.placedAt) return null;
+  if ((!row?.known && !row?.giftVerified) || !row.slot || !decorId(row.slot) || !row.placedAt) return null;
   return [row.slot, row.placedAt, row.itemId, row.color, row.tier, row.score].join(':');
+}
+
+function currentGiftRows(raw, now) {
+  const scene = raw.sceneExhibit?.kind === 3 ? exhibit({ exhibits: [raw.sceneExhibit] }, now) : null;
+  const panel = raw.exhibit ? exhibit(raw.exhibit, now) : scene;
+  if (!panel || (raw.sceneExhibit && !scene) || (raw.shineView && !raw.exhibit)) return [];
+  return panel.gifts.filter(row => {
+    if (!row.production) return false;
+    if (!scene || scene === panel) return true;
+    const other = scene.gifts.find(candidate => candidate.slot === row.slot);
+    const drop = row.production, peer = other?.production;
+    return !!peer && giftIdentity(other) === giftIdentity(row)
+      && (!row.instance || !other.instance || row.instance === other.instance)
+      && peer.count === drop.count && peer.nextAt === drop.nextAt && peer.bound === drop.bound;
+  });
+}
+
+function giftHoldOutstanding(key, rows, now) {
+  const [slot, placedAt] = key.split(':').map(Number);
+  const row = rows.find(candidate => candidate.slot === slot);
+  if (!row) return true;
+  if (row.placedAt > placedAt) return false;
+  return giftIdentity(row) !== key || row.production.count !== 0 || row.production.nextAt <= now;
 }
 
 function giftSlots(raw, level, now) {
   if (!active(level) || building(raw)?.state !== 1) return [];
-  const scene = raw.sceneExhibit?.kind === 3 ? exhibit({ exhibits: [raw.sceneExhibit] }, now) : null;
-  const panel = raw.exhibit ? exhibit(raw.exhibit, now) : scene;
-  if (!panel || (raw.sceneExhibit && !scene) || (raw.shineView && !raw.exhibit)) return [];
   const slots = [];
-  for (const entry of panel.entries) {
-    const identity = giftIdentity(entry);
-    const drop = entry.production;
-    if (!identity || !drop?.count || entry.placedAt > now || (drop.nextAt && drop.nextAt <= now + 2500)) continue;
-    if (scene && scene !== panel) {
-      const other = scene.entries.find(row => row.slot === entry.slot);
-      if (giftIdentity(other) !== identity || other.production?.count !== drop.count
-        || other.production.nextAt !== drop.nextAt) continue;
-    }
-    slots.push({ slot: entry.slot, count: drop.count, nextAt: drop.nextAt, identity });
+  for (const row of currentGiftRows(raw, now)) {
+    const drop = row.production;
+    if (!drop.count || (drop.nextAt && drop.nextAt <= now + 2500)) continue;
+    slots.push({ slot: row.slot, count: drop.count, nextAt: drop.nextAt, identity: giftIdentity(row) });
   }
   // Free full slots first. A running timer takes precedence over a later one.
   return slots.sort((a, b) => (a.nextAt || 0) - (b.nextAt || 0) || a.slot - b.slot);
@@ -791,14 +837,14 @@ function giftSlots(raw, level, now) {
 function verifyGift(plan, reply, after, now, sameItems, unknown) {
   const target = plan.shineTerms.gift;
   const [settled] = reply.collected || [];
-  const emptied = panel => {
-    const row = panel?.entries.find(entry => entry.slot === target.slot);
+  const emptied = rows => {
+    const row = rows?.find(entry => entry.slot === target.slot);
     return giftIdentity(row) === target.identity && row.production?.count === 0 && row.production.nextAt > now;
   };
   if (reply.collected?.length !== 1 || settled.slot !== target.slot || settled.count !== target.count
     || reply.rewards?.length !== 1 || !sameItems(reply.rewards, plan.expectedRewards)
-    || reply.changes?.length !== 1 || !emptied(exhibit({ exhibits: reply.changes }, now))
-    || !emptied(exhibit(after.exhibit, now)))
+    || reply.changes?.length !== 1 || !emptied(exhibit({ exhibits: reply.changes }, now)?.gifts)
+    || !emptied(after.exhibit && currentGiftRows(after, now)))
     unknown('闪耀礼包的位号、产出或奖励与本次领取不符，已保留原单');
   return reply.rewards;
 }
@@ -1001,4 +1047,4 @@ function allows(policy, state, plan, usage) {
     && plan.costItems[1].id === '1007' && plan.costItems[1].count === String(choice.tickets);
 }
 
-module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, building, giftSlots, giftIdentity, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, needsCoopCheck, checkCoops, openSlots };
+module.exports = { SCHEMA, ROUTES, album, active, byCub, breeds, sceneDisplay, summarize, building, giftSlots, giftIdentity, currentGiftRows, giftHoldOutstanding, collection, prepare, verify, inspect, allows, refusal, observePlacements, markCub, sceneCub, needsCoopCheck, checkCoops, openSlots };

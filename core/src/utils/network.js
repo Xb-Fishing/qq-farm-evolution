@@ -734,6 +734,9 @@ function handleNotify(msg) {
                 if (friends.length > 0) {
                     const names = friends.map(f => f.name || f.remark || `GID:${toNum(f.gid)}`).join(', ');
                     log('好友', `新好友: ${names}`);
+                    networkEvents.emit('friendAdded', {
+                        friends, selfGid: userState.gid, accountId: process.env.FARM_ACCOUNT_ID || '',
+                    });
                 }
             } catch { }
             return;
