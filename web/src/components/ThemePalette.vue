@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import type { Theme } from '@/utils/theme'
+import type { Theme, ThemeMode } from '@/utils/theme'
 import { onMounted, ref } from 'vue'
-import { THEMES } from '@/utils/theme'
+import { systemPrefersDark, THEMES } from '@/utils/theme'
 
-const props = defineProps<{ current: Theme }>()
-const emit = defineEmits<{ select: [theme: Theme], close: [] }>()
+const props = defineProps<{ current: Theme, mode: ThemeMode }>()
+const emit = defineEmits<{ select: [theme: Theme], selectMode: [mode: ThemeMode], close: [] }>()
 const root = ref<HTMLElement | null>(null)
 const groups = [
   { label: '日间 · 清爽明亮', themes: Object.keys(THEMES).filter(key => !THEMES[key as Theme].isDark) as Theme[] },
   { label: '夜间 · 柔和护眼', themes: Object.keys(THEMES).filter(key => THEMES[key as Theme].isDark) as Theme[] },
 ]
+const autoPressed = () => props.mode === 'auto'
+const systemScheme = () => systemPrefersDark() ? '深色' : '浅色'
 
 function moveFocus(event: KeyboardEvent) {
   const options = Array.from(root.value?.querySelectorAll<HTMLButtonElement>('button[data-theme]') || [])
@@ -37,6 +39,22 @@ onMounted(() => {
 
 <template>
   <section ref="root" class="theme-palette" aria-label="界面主题" @keydown="moveFocus" @keydown.esc.stop.prevent="emit('close')">
+    <div class="palette-group">
+      <h4 class="palette-group-title">
+        自动 · 跟随系统
+      </h4>
+      <button
+        type="button" class="palette-option palette-auto" data-theme="auto"
+        :aria-pressed="autoPressed()"
+        @click="emit('selectMode', autoPressed() ? 'manual' : 'auto')"
+      >
+        <span class="palette-auto-row">
+          <span class="i-carbon-laptop" />
+          <span class="palette-option-name">跟随系统深浅</span>
+        </span>
+        <span class="palette-selected">{{ autoPressed() ? `✓ 当前${systemScheme()}，点击停止跟随` : `系统当前为${systemScheme()}，点击启用` }}</span>
+      </button>
+    </div>
     <div v-for="group in groups" :key="group.label" class="palette-group">
       <h4 class="palette-group-title">
         {{ group.label }}
@@ -149,5 +167,19 @@ onMounted(() => {
   margin-top: 3px;
   color: var(--muted-text);
   font-size: 10px;
+}
+.palette-auto {
+  width: 100%;
+}
+.palette-auto-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--theme-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+.palette-auto-row .palette-option-name {
+  margin-top: 0;
 }
 </style>

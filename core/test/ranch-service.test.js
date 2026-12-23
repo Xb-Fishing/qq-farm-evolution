@@ -235,7 +235,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
   const make = getFriendTargets => createRanchService({ network, file: () => file, wallNow: () => f.wallNow(), stealDelay: () => f.delayMs || 0,
     readFarmBag: async () => f.farmBag ? f.farmBag() : { item_bag: { items: [] } },
     rediscoveryMinutes: () => f.rediscoveryMinutes ?? null,
-    randomInterval: (min, max) => f.randomInterval ? f.randomInterval(min, max) : Math.floor((min + max) / 2), now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed,
+    randomInterval: (min, max) => f.randomInterval ? f.randomInterval(min, max) : Math.floor((min + max) / 2), now: () => now + gameOffset, quoteNow: () => now, canAutomate: () => allowed && !f.quiet, canQuiet: () => allowed && f.quiet === true,
     getFriendTargets: getFriendTargets || (known => { f.usedKnownRoster = known; if (f.rosterError) throw f.rosterError; return f.friendRoster; }),
     canVisitFriend: gid => !f.friendQuiet && !f.blockedFriends.includes(gid) });
   const f = { service: make(), make, time: () => now + gameOffset, wallNow: Date.now, calls, leases, scene, file, cubs, facilities, lockedCubs: [], products: [], tasks: [], friendRanches: [], upgradeCost: 14000,
@@ -5301,4 +5301,171 @@ test('多栏罐头不接受重复、缺少主栏、非法阶段和损失精度�
   await f.service.setAutomation({ ...canRule, enabled: true });
   assert.deepEqual((await f.make().getAutomation()).data.policy.canAdditional, []);
   assert.equal(f.writes, 0);
+});
+
+test('静默期只派发自家到点工作，农场抢收优先，退出后仍处理积压的好友和普通巡查', async () => {
+  const { createRanchScheduler } = require('../src/services/ranch-scheduler');
+  let at = 10000;
+  let quietAt = 14000;
+  let priority = true;
+  let delay;
+  const turns = [];
+  const scheduler = createRanchScheduler({
+    now: () => at, ready: () => true, pauseMs: () => Math.max(0, 30000 - at),
+    read: () => ({ farm: true, help: true, steal: true, quietAt }),
+    retryMs: () => 2000, farmStrikeDue: () => priority,
+    run: lane => { turns.push(lane); quietAt = Infinity; },
+    arm: ms => { delay = ms; }, cancel() {},
+  });
+  scheduler.start();
+  for (const lane of ['help', 'farm', 'steal']) scheduler.offer(lane);
+  assert.equal(delay, 4000);
+  at += delay;
+  await scheduler.tick();
+  assert.deepEqual(turns, []);
+  assert.equal(delay, 2000);
+  priority = false;
+  at += delay;
+  await scheduler.tick();
+  assert.deepEqual(turns, ['quiet']);
+  assert.equal(at + delay, 30000);
+  at += delay;
+  for (let i = 0; i < 3; i++) await scheduler.tick();
+  assert.deepEqual(turns.slice(1).sort(), ['farm', 'help', 'steal']);
+  scheduler.stop();
+});
+
+function quietRanch() {
+  const f = fixture();
+  f.wallNow = f.time;
+  f.quiet = true;
+  f.realScene = true;
+  f.fillMachine = true;
+  f.gold(1000000);
+  f.facilities[1].feed_machine = { feed_count: 0, status: 3 };
+  return f;
+}
+
+test('静默期收产物、背包草不足整机、窝棚各自补栏都走实际确认，零购买、零好友操作', async () => {
+  const f = quietRanch();
+  f.grass(7);
+  f.cubs.set('60001', 2);
+  f.cubs.set('70001', 1);
+  f.facilities.push(stockRoom('33', 2, 3));
+  await setOnlyAutomation(f, { harvest: true, smartFeed: true, stockCoop: true, stockShed: true, buyMissingCubs: true,
+    sellProducts: true, friendSteal: true, friendClean: true, produce: true, tasks: true, clean: true, mallGift: true });
+  for (const lane of ['farm', 'steal', 'help']) assert.equal((await f.service.automate(lane)).data.deferred, true);
+  assert.equal(f.calls.length, 0);
+  const actions = [];
+  for (let i = 0; i < 4; i++) {
+    const result = await f.service.automate('quiet');
+    assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+    actions.push(result.data.action);
+    if (result.data.action === 'harvest') f.facilities[0].ranch.animals[0].can_harvest = false;
+    f.advance(16000);
+  }
+  assert.deepEqual(actions.sort(), ['addGrass', 'harvest', 'place', 'place']);
+  assert.equal(f.facilities[1].feed_machine.feed_count, 7);
+  assert.equal(f.facilities[0].ranch.animal_count, 3);
+  assert.equal(f.facilities[2].ranch.animal_count, 1);
+  assert.equal((await f.service.automate('quiet')).data.skipped, true);
+  assert.equal(f.writes, 4);
+  assert.deepEqual([...new Set(f.calls)].sort(), ['AddFeed', 'AllCells', 'GetBag', 'HarvestRanch', 'PlaceAnimal', 'PlayerSceneLogin']);
+  assert.equal(f.service.schedule().quietAt, Infinity);
+});
+
+test('静默期空库存不查商店，不买草或幼崽，静默结束允许原补购策略继续', async () => {
+  const f = quietRanch();
+  f.grass(0);
+  await setOnlyAutomation(f, { stockCoop: true, smartFeed: true, buyMissingCubs: true });
+  assert.equal((await f.service.automate('quiet')).data.skipped, true);
+  assert.equal(f.writes, 0);
+  assert.equal(f.calls.includes('ShopInfo'), false);
+  assert.equal(f.service.schedule().quietAt, Infinity);
+  f.quiet = false;
+  f.advance(60000);
+  await f.service.automate();
+  assert.equal(f.calls.includes('ShopInfo'), true);
+});
+
+test('静默期按成熟时间和供草余量提前唤醒，普通生产和已到期的礼包不能抢占', async () => {
+  const f = quietRanch();
+  await setOnlyAutomation(f, { harvest: true, produce: true, smartFeed: true, smartFeedThreshold: 10, mallGift: true });
+  Object.assign(f.facilities[0].ranch.animals[0], { can_harvest: false, mature_ready_at_ms: String(f.time() + 90000) });
+  f.facilities[1].feed_machine = { feed_count: 20, status: 1, remaining_secs: '120' };
+  assert.equal((await f.service.automate('quiet')).data.skipped, true);
+  assert.equal(f.service.schedule().quietAt, f.time() + 60000);
+  f.advance(60000);
+  f.facilities[1].feed_machine.feed_count = 10;
+  assert.equal((await f.service.automate('quiet')).data.action, 'addGrass');
+  assert.equal(f.service.schedule().quietAt, f.time() + 30000);
+  assert.equal(f.writes, 1);
+});
+
+test('静默期不处理其他开关，换号、取消授权和手动占用时不能写入', async () => {
+  const f = quietRanch();
+  await setOnlyAutomation(f, { produce: true, clean: true, sellProducts: true, tasks: true, mallGift: true, friendSteal: true });
+  assert.equal((await f.service.automate('quiet')).data.skipped, true);
+  assert.equal(f.calls.length, 0);
+  for (const change of ['reconnect', 'pause', 'disable', 'manual']) {
+    const r = quietRanch();
+    await setOnlyAutomation(r, { smartFeed: true });
+    if (change === 'manual') {
+      assert.ok((await r.service.prepare('addGrass', { facilityId: '22', count: 5 })).ok);
+    } else {
+      let reads = 0;
+      r.onRead = async method => {
+        if (method !== 'GetBag' || ++reads !== 2) return;
+        if (change === 'reconnect') r.reconnect(87);
+        if (change === 'pause') r.allow(false);
+        if (change === 'disable') await setOnlyAutomation(r, { enabled: false });
+      };
+    }
+    await r.service.automate('quiet');
+    assert.equal(r.writes, 0, change);
+  }
+});
+
+test('静默期等待手动供草确认到期再补，不占用普通轮次', async () => {
+  const f = quietRanch();
+  await setOnlyAutomation(f, { smartFeed: true });
+  const quote = await f.service.prepare('addGrass', { facilityId: '22', count: 5 });
+  assert.equal(quote.ok, true);
+  assert.equal(f.service.schedule().quietAt, f.time() + quote.data.validForMs);
+  assert.equal((await f.service.automate('quiet')).data.skipped, true);
+  assert.equal(f.writes, 0);
+  f.advance(quote.data.validForMs + 1);
+  assert.equal((await f.service.automate('quiet')).data.action, 'addGrass');
+  assert.equal(f.writes, 1);
+});
+
+test('静默期收获超时只核对原单，不重复收取或顺带购买', async () => {
+  const f = quietRanch();
+  await setOnlyAutomation(f, { harvest: true, smartFeed: true, buyMissingCubs: true, stockCoop: true });
+  f.timeout();
+  const result = await f.service.automate('quiet');
+  assert.equal(result.data.outcome, 'unknown');
+  assert.equal(f.writes, 1);
+  f.timeout(false);
+  await f.service.automate('quiet');
+  f.advance(120000);
+  await f.service.automate('quiet');
+  assert.equal(f.calls.filter(method => method === 'HarvestRanch').length, 1);
+  assert.equal(f.calls.includes('ShopInfo'), false);
+  assert.equal(f.writes, 1);
+});
+
+test('静默期多个幼崽均有库存时只从背包选择，保留数量和当日上限继续生效', async () => {
+  const f = quietRanch();
+  f.cubs.set('60001', 4);
+  f.cubs.set('60002', 3);
+  await setOnlyAutomation(f, { stockCoop: true, stockBudgetMode: 'manual', currencyDailyLimit: 100, cubDailyLimit: 1,
+    cubReserve: 2, buyMissingCubs: true });
+  const turn = await f.service.automate('quiet');
+  assert.equal(turn.data?.action, 'place', JSON.stringify(turn));
+  assert.equal(f.facilities[0].ranch.animal_count, 2);
+  f.advance(30000);
+  await f.service.automate('quiet');
+  assert.equal(f.writes, 1);
+  assert.equal(f.calls.includes('ShopInfo'), false);
 });

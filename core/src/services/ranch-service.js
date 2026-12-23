@@ -60,7 +60,7 @@ function selectRanchFriend(candidates, cursor, actions, now) {
 }
 
 /** Intents are persisted before writes; a late response or process replacement never replays them. */
-function createRanchService({ network, file, readFarmBag, now = Date.now, quoteNow = now, canAutomate = () => false,
+function createRanchService({ network, file, readFarmBag, now = Date.now, quoteNow = now, canAutomate = () => false, canQuiet = () => false,
   getFriendTargets, canVisitFriend = () => true, wallNow = Date.now, stealDelay = () => 0,
   randomInterval = gaussianInt, rediscoveryMinutes = () => null, scheduleChanged: notifyScheduler = () => {} }) {
   const sockets = new WeakMap();
@@ -72,6 +72,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   const husbandry = createHusbandryQueue();
   let ownStage = { at: Infinity };
   let harvest;
+  let quietAt;
   let displayRetryAt = 0;
   let canFollow;
   let automaticRevision = 0;
@@ -118,6 +119,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (!scheduleRecord?.automation?.policy.enabled || !scheduleRecord.automation.policy.growGrass) return;
     grass.invalidate();
     husbandry.grassHarvested(now());
+    quietAt = Math.min(quietAt ?? Infinity, now() + 3000);
     scheduleChanged();
   }
   const { noteAutoStatus, resetReportedStatuses } = createAutomationStatus({ read, save, wallNow });
@@ -154,6 +156,18 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const canVisit = !quote.cleanDeferredAt || canVisitFriend(op.friendGid);
     return reviewDelay(quote, op, quoteNow(), canVisit);
   }
+  function quietSlots(data, includeHeld = false) {
+    const policy = data.automation?.policy;
+    return policy?.enabled ? policyTools.quietSlots.filter(index => {
+      const slot = policyTools.SLOTS[index];
+      return policyTools.slotEnabled(policy, slot) && (includeHeld || !manualReviewExpiry(data, slot, true));
+    }) : [];
+  }
+
+  function quietReview(quote) {
+    return quote?.autoRevision !== undefined && policyTools.quietAction(quote.autoSlot, quote.action);
+  }
+
   function schedule() {
     scheduleRecord ??= read();
     const state = scheduleRecord.automation;
@@ -164,7 +178,9 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (unresolved(scheduleRecord)) {
       const op = scheduleRecord.lastOperation;
       const quote = scheduleRecord.quotes.find(row => row.id === op.id);
-      const due = Math.min(reviewAt, wallNow() + operationReviewDelay(quote, op));
+      const checkAt = wallNow() + operationReviewDelay(quote, op);
+      const due = Math.min(reviewAt, checkAt);
+      if (canQuiet() && quietReview(quote)) return { farm: true, farmAt: due, quietAt: checkAt };
       return Number.isFinite(due) ? { farm: true, farmAt: due } : { farm: true };
     }
     if (!state?.policy.enabled) return (review || gift) ? { farm: true, farmAt: reviewAt } : {};
@@ -195,10 +211,18 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       const expires = manualReviewExpiry(scheduleRecord, policyTools.SLOTS[i]);
       return expires ? at + Math.max(0, expires - quoteNow()) : 0;
     }, at);
+    const jobs = canQuiet() ? quietSlots(scheduleRecord, true) : [];
+    let quietDue = Infinity;
+    if (jobs.length) {
+      quietAt ??= at + 30000;
+      const releases = jobs.map(index => manualReviewExpiry(scheduleRecord, policyTools.SLOTS[index], true));
+      const firstRelease = Math.min(...releases);
+      quietDue = firstRelease ? at + Math.max(0, firstRelease - quoteNow()) : quietAt;
+    }
     const pageAt = timedSteal && readRoster.nextPageAt?.();
     const rosterAt = Math.min(discover ? friendDiscoveryAt : Infinity, pageAt ? pageAt - offset : Infinity);
     const nextSteal = Math.min(knownStealAt, Math.max(rosterRetryAt, rosterAt));
-    return { farm: farm || !!review || !!gift, help: policy.friendClean || !!policy.friendMosquito, steal,
+    return { ...(jobs.length && { quietAt: quietDue + offset }), farm: farm || !!review || !!gift, help: policy.friendClean || !!policy.friendMosquito, steal,
       farmAt: Math.min(reviewAt, supplies.at + offset, timedFarm ? ownStage.at + offset : Infinity,
         gifts.dueAt(scheduleRecord, at) + offset, displayDeadline(scheduleRecord, at) + offset,
         canDeadline(scheduleRecord, at) + offset),
@@ -293,6 +317,13 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     grass.observed(data);
     ownStage = ownDeadline(snapshot, data.automation.policy, now());
     husbandry.observe(snapshot, data.automation, now());
+    // A due alarm only triggers a fresh read. Do not poll for purchases when
+    // stock is empty, or let an earlier upgrade/production hide a feed deadline.
+    const { policy, usage } = data.automation;
+    const jobs = quietSlots(data, true);
+    quietAt = ownDeadline(snapshot, { ...policy, produce: false, upgradeEnabled: false }, at).at;
+    if (jobs.some(index => policyTools.inspectAction(policy, snapshot, index, usage, true).selected))
+      quietAt = Math.min(quietAt, at + 15000);
   }
   function updateOwner() {
     const owner = String(network.getUserState().gid);
@@ -308,6 +339,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     patrol.reset(record.friendPatrol?.owner === owner ? record.friendPatrol.transitions : []);
     ownStage = { at: Infinity };
     husbandry.reset();
+    quietAt = undefined;
     gifts.reset();
     friendRetryAt = 0;
     rosterRetryAt = 0;
@@ -426,6 +458,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     }
     ownStage = { at: Infinity };
     husbandry.reset();
+    quietAt = undefined;
     if (!state.policy.enabled || !state.policy.mallGift || !policy.mallGift) gifts.reset();
     friendRetryAt = 0;
     if (!policy.enabled || !policy.friendSteal) friendDiscoveryAt = 0;
@@ -436,7 +469,11 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   function manualReviewOwns(data, slot) {
     return Boolean(manualReviewExpiry(data, slot));
   }
-  function manualReviewExpiry(data, slot) {
+  function manualReviewExpiry(data, slot, quiet = false) {
+    if (quiet && ['harvest', 'addGrass', 'place'].includes(slot?.action)) {
+      return data.quotes.findLast(quote => quote.action === slot.action && quote.origin === origin()
+        && quote.autoRevision === undefined && quote.status === 'prepared' && quote.expiresAt > quoteNow())?.expiresAt || 0;
+    }
     if (!slot?.shine && !slot?.type && !slot?.feed && !slot?.friend && !slot?.upgrade && !slot?.cans && !['sell', 'claimMallGift', 'claimAlbum'].includes(slot?.action)) return 0;
     const held = data.quotes.findLast(quote => {
       if (quote.autoRevision !== undefined || quote.status !== 'prepared' || quote.expiresAt <= quoteNow()) return false;
@@ -455,10 +492,13 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     });
     return held?.expiresAt || 0;
   }
-  function checkAutomaticAction(data, action, revision, slot, input) {
+  function admitted(action, slot, quiet) {
+    return quiet ? policyTools.quietAction(slot, action) && canQuiet() : canAutomate();
+  }
+  function checkAutomaticAction(data, action, revision, slot, input, quiet) {
     const state = autoState(data);
     const automationSlot = policyTools.SLOTS[slot];
-    if (manualReviewOwns(data, automationSlot))
+    if (manualReviewExpiry(data, automationSlot, quiet))
       throw error('RANCH_AUTOMATION_PAUSED', automationSlot.feed ? '牧草操作正在手动确认，智能供草暂缓'
         : automationSlot.action === 'sell' ? '出售正在手动确认，自动出售暂缓'
           : automationSlot.action === 'claimAlbum' ? '正在确认图鉴奖励，自动领取暂缓'
@@ -466,7 +506,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
           : automationSlot.upgrade ? '设施升级正在手动确认，自动升级暂缓'
             : automationSlot.cans ? '罐头使用正在手动确认，自动加速暂缓'
             : automationSlot.friend ? '好友牧场操作正在手动确认，自动巡查暂缓' : '同类幼崽正在手动确认，智能补栏暂缓');
-    if (!canAutomate() || state.revision !== revision || !policyTools.isAutomaticActionEnabled(state.policy, action, slot))
+    if (!admitted(action, slot, quiet) || state.revision !== revision || !policyTools.isAutomaticActionEnabled(state.policy, action, slot))
       throw error('RANCH_AUTOMATION_PAUSED', '该动作的自动化设置已变化或已由智能规则接管');
     if (automationSlot?.friend && !canVisitFriend(input?.hostGid))
       throw error('RANCH_AUTOMATION_PAUSED', '好友巡查已暂停或目标已不适用');
@@ -923,7 +963,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     }
     return snapshot;
   }
-  async function loadAction(initial, action, input, assertCurrent, rechecking = false, autoSlot, autoRevision, friend, activeScene) {
+  async function loadAction(initial, action, input, assertCurrent, rechecking = false, autoSlot, autoRevision, friend, activeScene, quiet) {
     if (friend && social.ACTIONS.has(action)) return { raw: null, plan: friend.taskPlan };
     if (friend) {
       if (autoRevision !== undefined && action === 'stealFriend')
@@ -938,7 +978,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (activeScene?.taskPlan?.action === action) return { raw, plan: activeScene.taskPlan };
     try {
       const stockType = action === 'place' && policyTools.SLOTS[autoSlot]?.type;
-      if (stockType) {
+      if (stockType && !quiet) {
         const { policy, usage } = checkAutomaticAction(read(), action, autoRevision, autoSlot);
         const state = model.normalizeState(raw, now());
         if (policyTools.chooseStock(policy, state, stockType, usage).needsShop === 'place') {
@@ -1117,7 +1157,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       return { ...snapshot, view, automaticRevision, upgradePending: upgradePending(data),
         dailyEarnings: dailyEarnings.summary(data, network.getUserState().gid, snapshot.serverTime),
         lastOperation: targetedReview ? null : latest };
-    }, READ_CALLS[scan ? 'shop' : view] + Number(includeDisplay));
+    }, READ_CALLS[scan && !scan.inventoryOnly ? 'shop' : view] + Number(includeDisplay));
     const state = await readView().catch(failure => {
       // Only a refused admission can drop the optional read. Never re-enter a scene.
       if (!includeDisplay || entered || failure.code !== 'RANCH_BUDGET_BUSY') throw failure;
@@ -1129,7 +1169,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (!autoRunning) scheduleChanged();
     return state;
   }
-  async function prepare(action, input = {}, autoRevision, autoSlot, activeScene) {
+  async function prepare(action, input = {}, autoRevision, autoSlot, activeScene, quiet = false) {
     if (!['activateLab', 'research', 'displayShine', 'claimShineGift', 'buy', 'place', 'addGrass', 'produce', 'harvest', 'clean', 'sell', 'claimTasks', 'claimMallGift', 'claimAlbum', 'upgrade', 'completeUpgrade'].includes(action)
       && !(action === 'exchange' && autoRevision !== undefined)
       && !friends.actions.has(action) && !(social.ACTIONS.has(action) && activeScene?.friend?.taskPlan)
@@ -1141,9 +1181,9 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const previous = read();
     if (unresolved(previous)) throw error('RANCH_RESULT_UNCONFIRMED', previous.lastOperation.action === 'cleanFriend'
       ? '程序正在核对上一次好友牧场清理' : '上一笔操作结果待核对，请先刷新并确认');
-    if (autoRevision !== undefined) checkAutomaticAction(previous, action, autoRevision, autoSlot, input);
+    if (autoRevision !== undefined) checkAutomaticAction(previous, action, autoRevision, autoSlot, input, quiet);
     const prepared = await inActionScene(action, input, async ({ initial, assertCurrent, friend }) => {
-      const { raw, plan } = await loadAction(initial, action, input, assertCurrent, false, autoSlot, autoRevision, friend, activeScene);
+      const { raw, plan } = await loadAction(initial, action, input, assertCurrent, false, autoSlot, autoRevision, friend, activeScene, quiet);
       if (ownAudit.blocks(read().autoOperationHolds, accountOrigin.split(':')[0], plan))
         throw error('RANCH_TARGET_HELD', '程序已核验原目标，等待目标状态变化后再安排同一操作');
       if (origin() !== accountOrigin) throw error('RANCH_SESSION_CHANGED', '账号连接已变化，请重新确认');
@@ -1155,10 +1195,11 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       const data = read(); if (unresolved(data)) throw error('RANCH_RESULT_UNCONFIRMED', '上一笔操作尚未确认');
       checkUpgradeHold(data, accountOrigin.split(':')[0], plan);
       if (autoRevision !== undefined) {
-        const state = checkAutomaticAction(data, action, autoRevision, autoSlot, input);
-        if (!policyTools.allowance(state.policy, plan, raw, state.usage, autoSlot, now(), state.nextCanRanchId))
+        const state = checkAutomaticAction(data, action, autoRevision, autoSlot, input, quiet);
+        if (!policyTools.allowance(state.policy, plan, raw, state.usage, autoSlot, now(), state.nextCanRanchId, quiet))
           throw error('RANCH_AUTOMATION_PAUSED', '自动化设置或可用额度已变化');
         quote.autoRevision = autoRevision;
+        if (quiet) quote.quiet = true;
         if (autoSlot !== undefined) quote.autoSlot = autoSlot;
       }
       data.quotes = data.quotes.filter(row => row.status !== 'prepared' || row.expiresAt > quoteNow()).slice(-19);
@@ -1167,7 +1208,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         ...(plan.shineTerms?.gift && { gift: plan.shineTerms.gift }),
         costItems: action === 'sell' ? sumItems(plan.costItems, { bySource: true }) : plan.costItems,
         expectedRewards: sumItems(plan.expectedRewards), expiresAt: quote.expiresAt };
-    }, READ_CALLS[policyTools.SLOTS[autoSlot]?.type ? 'shop' : viewFor(action, input, autoRevision)]
+    }, READ_CALLS[!quiet && policyTools.SLOTS[autoSlot]?.type ? 'shop' : viewFor(action, input, autoRevision)]
       + (action === 'upgrade' || (action === 'completeUpgrade' && autoRevision !== undefined) ? 1 : 0), activeScene);
     // Device clocks can differ from the game clock. Report time left after scene restoration.
     return { ...prepared, validForMs: Math.min(QUOTE_TTL_MS, Math.max(0, prepared.expiresAt - quoteNow())) };
@@ -1207,7 +1248,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       throw error('RANCH_INVALID_ARGUMENT', '请从成长手册执行该任务');
     if (Object.hasOwn(cans.ROUTES, quote.action) && (!activeScene?.taskPlan || !activeScene.taskAdmission))
       throw error('RANCH_INVALID_ARGUMENT', '请从成长手册使用罐头');
-    if (quote.autoRevision !== undefined) checkAutomaticAction(data, quote.action, quote.autoRevision, quote.autoSlot, quote.input);
+    if (quote.autoRevision !== undefined) checkAutomaticAction(data, quote.action, quote.autoRevision, quote.autoSlot, quote.input, quote.quiet);
     const reward = market.farmReward(quote.plan);
     let farmBefore = null; let delivery;
     if (reward && readFarmBag && !activeScene) {
@@ -1219,7 +1260,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     let operationAttempted = false;
     const result = await inActionScene(quote.action, quote.input, async ({ initial, assertCurrent, friend }) => {
       const { raw: before, plan } = await loadAction(initial, quote.action, quote.input, assertCurrent, true, quote.autoSlot, quote.autoRevision,
-        friend, activeScene);
+        friend, activeScene, quote.quiet);
       data = read(); quote = data.quotes.find(row => row.id === id);
       const settled = checkQuote(data, quote, id);
       if (settled) return settled;
@@ -1233,8 +1274,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       if (planIdentity(plan) !== quote.fingerprint) throw error('RANCH_STATE_CHANGED', '数量、费用或目标状态已变化，请重新核对');
       let allMarketGoods = false;
       if (quote.autoRevision !== undefined) {
-        const state = checkAutomaticAction(data, quote.action, quote.autoRevision, quote.autoSlot, quote.input);
-        if (!policyTools.allowance(state.policy, plan, before, state.usage, quote.autoSlot, now(), state.nextCanRanchId))
+        const state = checkAutomaticAction(data, quote.action, quote.autoRevision, quote.autoSlot, quote.input, quote.quiet);
+        if (!policyTools.allowance(state.policy, plan, before, state.usage, quote.autoSlot, now(), state.nextCanRanchId, quote.quiet))
           throw error('RANCH_AUTOMATION_PAUSED', '自动化已暂停或超出费用上限');
         allMarketGoods = state.policy.marketAllGoods;
         // Reserve before dispatch, in the same durable record as the operation intent.
@@ -1303,7 +1344,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
                   throw Object.assign(error('RANCH_AUTOMATION_PAUSED', orderKey ? '集市报价或剩余额度已变更' : '罐头目标或剩余额度已变更'),
                     { isLocalRequestRejection: true });
               }
-              if (manualReviewOwns(latest, policyTools.SLOTS[quote.autoSlot]) || !canAutomate() || state.revision !== quote.autoRevision || state.day !== quote.autoReservation.day
+              if (manualReviewExpiry(latest, policyTools.SLOTS[quote.autoSlot], quote.quiet) || !admitted(plan.action, quote.autoSlot, quote.quiet) || state.revision !== quote.autoRevision || state.day !== quote.autoReservation.day
                 || !policyTools.isAutomaticActionEnabled(state.policy, plan.action, quote.autoSlot)
                 || (friend && !canVisitFriend(friend.host))
                 || (plan.action === 'stealFriend' && !plan.friendOffers.every(offer => {
@@ -1976,13 +2017,13 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       save(data);
     } catch { /* The saved regular schedule can continue. */ }
   }
-  async function performAutomatic(selected, revision, slot, target, markOperationNotSent, activeScene) {
+  async function performAutomatic(selected, revision, slot, target, markOperationNotSent, activeScene, quiet = false) {
     const config = policyTools.SLOTS[slot];
     const context = { action: selected.action, label: config?.upgrade || config?.cans ? undefined : automaticLabel(config),
       target, requested: selected.input.count };
     let quoteId;
     try {
-      const quote = await prepare(selected.action, selected.input, revision, slot, activeScene);
+      const quote = await prepare(selected.action, selected.input, revision, slot, activeScene, quiet);
       quoteId = quote.id;
       context.requested = quote.count;
       const result = await execute(quoteId, markOperationNotSent, activeScene);
@@ -2181,7 +2222,37 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       }
     }
   }
+  async function automateQuiet(markOperationNotSent) {
+    if (autoRunning || !canQuiet()) return { skipped: true, deferred: true };
+    updateOwner();
+    const data = read();
+    const state = autoState(data);
+    autoRunning = true;
+    try {
+      if (unresolved(data)) {
+        const quote = data.quotes.find(row => row.id === data.lastOperation.id);
+        return quietReview(quote) ? await recheckUnknownOperation(data) : { skipped: true };
+      }
+      if (!quietSlots(data).length) return { skipped: true };
+      const owner = origin();
+      const snapshot = await getState('animals', undefined, { inventoryOnly: true });
+      const latest = read();
+      const fresh = autoState(latest);
+      if (!canQuiet() || owner !== origin() || fresh.revision !== state.revision || unresolved(latest))
+        return { skipped: true };
+      if (snapshot.sceneRecoveryRequired) return { skipped: true, deferred: true };
+      for (const index of quietSlots(latest)) {
+        const { selected } = policyTools.inspectAction(fresh.policy, snapshot, index, fresh.usage, true);
+        if (!selected || !policyTools.quietAction(index, selected.action)) continue;
+        return await performAutomatic(selected, fresh.revision, index, automationTarget(selected, snapshot),
+          markOperationNotSent, undefined, true);
+      }
+      return { skipped: true };
+    } finally { autoRunning = false; }
+  }
+
   async function automate(markOperationNotSent, lane = 'farm') {
+    if (lane === 'quiet') return automateQuiet(markOperationNotSent);
     if (autoRunning || !canAutomate()) return { skipped: true, deferred: true };
     updateOwner();
     const data = read(); const state = autoState(data);
@@ -2383,6 +2454,7 @@ function service() {
     instance = createRanchService({ network: require('../utils/network'),
       readFarmBag: () => require('./bag-reader').getBag(2500),
       canAutomate: () => typeof automationAdmission === 'function' && automationAdmission(),
+      canQuiet: () => automationAdmission?.('quiet') === true,
       canVisitFriend: gid => !require('./friend-api').inFriendQuietHours()
         && (gid === undefined || !require('../models/store').getFriendBlacklist(account).some(value => String(value) === gid)),
       file: () => require('../config/runtime-paths').getDataFile(`ranch-operations-${suffix}.json`),

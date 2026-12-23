@@ -1,8 +1,8 @@
-import type { Theme } from '@/utils/theme'
+import type { Theme, ThemeMode } from '@/utils/theme'
 import { defineStore } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import api from '@/api'
-import { applyThemeToDocument, DEFAULT_THEME, isTheme, normalizeTheme, pairedTheme, readSavedTheme, saveTheme, THEMES } from '@/utils/theme'
+import { applyThemeToDocument, DEFAULT_THEME, isTheme, normalizeTheme, pairedTheme, readSavedTheme, readSavedThemeMode, readSavedThemePair, saveTheme, saveThemeMode, saveThemePair, systemPrefersDark, THEMES, watchSystemTheme } from '@/utils/theme'
 
 export type { Theme } from '@/utils/theme'
 
@@ -23,12 +23,17 @@ const defaultLoginPageConfig: LoginPageConfig = {
 export const useAppStore = defineStore('app', () => {
   const sidebarOpen = ref(false)
   const restoredTheme = readSavedTheme()
+  const restoredMode = readSavedThemeMode()
+  const restoredPair = readSavedThemePair()
   const currentTheme = ref<Theme>(restoredTheme || DEFAULT_THEME)
+  const themeMode = ref<ThemeMode>(restoredMode)
   let themeRevision = 0
   let themeRequest = 0
-  let hasLocalChoice = restoredTheme !== null
-  let lastLight: Theme = THEMES[currentTheme.value].isDark ? pairedTheme(currentTheme.value) : currentTheme.value
-  let lastDark: Theme = THEMES[currentTheme.value].isDark ? currentTheme.value : pairedTheme(currentTheme.value)
+  let hasLocalChoice = restoredTheme !== null || restoredMode === 'auto'
+  let lastLight: Theme = restoredPair?.light ?? (THEMES[currentTheme.value].isDark ? pairedTheme(currentTheme.value) : currentTheme.value)
+  let lastDark: Theme = restoredPair?.dark ?? (THEMES[currentTheme.value].isDark ? currentTheme.value : pairedTheme(currentTheme.value))
+  let stopSystemWatch: (() => void) | null = null
+  onScopeDispose(() => stopSystemWatch?.())
   const showThemePanel = ref(false)
   const loginPageConfig = ref<LoginPageConfig>({ ...defaultLoginPageConfig })
   let loginPageConfigPromise: Promise<void> | null = null
@@ -87,14 +92,35 @@ export const useAppStore = defineStore('app', () => {
       lastDark = theme
     else
       lastLight = theme
+    saveThemePair({ light: lastLight, dark: lastDark })
   }
 
   function applyTheme(value: Theme) {
     themeRevision += 1
     hasLocalChoice = true
     const theme = normalizeTheme(value)
+    // Palette selection updates its own light/dark slot without changing modes.
     currentTheme.value = theme
     syncTheme(theme)
+  }
+
+  function applySystemTheme() {
+    if (themeMode.value === 'auto')
+      currentTheme.value = systemPrefersDark() ? lastDark : lastLight
+  }
+
+  function setThemeMode(mode: ThemeMode) {
+    themeMode.value = mode
+    saveThemeMode(mode)
+    hasLocalChoice = true
+    themeRevision += 1
+    stopSystemWatch?.()
+    stopSystemWatch = null
+    if (mode === 'auto') {
+      applySystemTheme()
+      stopSystemWatch = watchSystemTheme(applySystemTheme)
+    }
+    syncTheme(currentTheme.value)
   }
 
   function toggleThemePanel() {
@@ -116,16 +142,22 @@ export const useAppStore = defineStore('app', () => {
     syncTheme(theme)
   })
 
+  if (themeMode.value === 'auto') {
+    applySystemTheme()
+    stopSystemWatch = watchSystemTheme(applySystemTheme)
+  }
   applyThemeToDocument(currentTheme.value)
 
   return {
     sidebarOpen,
     isDark,
     currentTheme,
+    themeMode,
     showThemePanel,
     loginPageConfig,
     themes,
     applyTheme,
+    setThemeMode,
     toggleThemePanel,
     toggleDark,
     toggleSidebar,

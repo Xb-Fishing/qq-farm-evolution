@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import type { NapcatLoginConfig } from '@/composables/settings/useNapcatLoginSettings'
 import type { NeedsRescanAccount, WxLoginReminderConfig } from '@/composables/settings/useWxLoginReminder'
 import type { OfflineConfigSavePayload } from '@/stores/setting'
 import { computed, ref } from 'vue'
 import DeviceProtocolCard from '@/components/settings/DeviceProtocolCard.vue'
+import NapcatQqLoginCard from '@/components/settings/NapcatQqLoginCard.vue'
 import OfflineReminderCard from '@/components/settings/OfflineReminderCard.vue'
 import PasswordChangeCard from '@/components/settings/PasswordChangeCard.vue'
 import WxLoginReminderCard from '@/components/settings/WxLoginReminderCard.vue'
@@ -45,12 +47,18 @@ const props = defineProps<{
   wxReminderSaving: boolean
   wxReminderTesting: boolean
   needsRescanAccounts: NeedsRescanAccount[]
+  napcatLoginLoading: boolean
+  napcatLoginReady: boolean
+  napcatLoginSaving: boolean
+  napcatLoginAdminOnly: boolean
 }>()
 
 const emit = defineEmits<{
   retryOffline: []
   retryWxReminder: []
   retryDeviceProtocol: []
+  retryNapcatLogin: []
+  saveNapcatLogin: []
   applyDevicePreset: [value: string | number | undefined]
   randomMac: []
   randomDeviceId: []
@@ -69,11 +77,13 @@ const selectedDevicePreset = defineModel<string>('selectedDevicePreset', { requi
 const passwordForm = defineModel<PasswordForm>('passwordForm', { required: true })
 const offlineConfig = defineModel<OfflineConfigSavePayload>('offlineConfig', { required: true })
 const wxReminderConfig = defineModel<WxLoginReminderConfig>('wxReminderConfig', { required: true })
+const napcatConfig = defineModel<NapcatLoginConfig>('napcatConfig', { required: true })
 
 const section = ref(props.needsRescanAccounts.length ? 'wx' : 'alerts')
 const sections = computed(() => [
   { key: 'alerts', label: '下线', icon: 'i-carbon-notification', detail: '下线提醒' },
   { key: 'wx', label: '重扫', icon: 'i-carbon-qr-code', detail: props.needsRescanAccounts.length ? '有账号需重扫' : '微信重扫提醒' },
+  { key: 'napcat', label: '扫码', icon: 'i-carbon-qr-code', detail: 'QQ 扫码取码' },
   { key: 'device', label: '设备', icon: 'i-carbon-mobile', detail: '设备协议' },
   { key: 'password', label: '密码', icon: 'i-carbon-locked', detail: '修改登录密码' },
 ])
@@ -124,6 +134,19 @@ const sections = computed(() => [
         @save="emit('saveWxReminder')"
         @test="emit('testWxReminder')"
       />
+    </div>
+    <div v-else-if="section === 'napcat'" data-auto-pane="napcat">
+      <div class="user-form">
+        <NapcatQqLoginCard
+          v-model:config="napcatConfig"
+          :loading="napcatLoginLoading"
+          :ready="napcatLoginReady"
+          :saving="napcatLoginSaving"
+          :admin-only="napcatLoginAdminOnly"
+          @retry="emit('retryNapcatLogin')"
+          @save="emit('saveNapcatLogin')"
+        />
+      </div>
     </div>
     <div v-else-if="section === 'device'" data-auto-pane="device">
       <div v-if="!deviceProtocolLoading && !deviceProtocolReady" class="auto-block auto-row">

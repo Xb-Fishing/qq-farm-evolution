@@ -2,6 +2,7 @@
 import { useIntervalFn } from '@vueuse/core'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
+import AccountHttpApiPanel from '@/components/AccountHttpApiPanel.vue'
 import MengkaNtLoginGuide from '@/components/MengkaNtLoginGuide.vue'
 import QqLoginPanel from '@/components/QqLoginPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
@@ -132,6 +133,16 @@ function acceptQqCode(value: { code: string, nickname: string }) {
   if (!form.name.trim() && !props.editData)
     form.name = value.nickname.trim().slice(0, 32) || 'QQ扫码账号'
   activeTab.value = 'manual'
+}
+
+function handleHttpApiCodeUpdated(value: { code?: string }) {
+  if (!props.show || activeTab.value !== 'qq' || !props.editData || props.editData.platform === 'wx')
+    return
+  if (typeof value?.code !== 'string' || !value.code.trim())
+    return
+  form.code = value.code
+  form.platform = 'qq'
+  qqCodeContext = { session: panelSession(), target: qqTarget() }
 }
 
 const captureHelpSteps = computed(() => captureHelpMode.value === 'first'
@@ -760,6 +771,14 @@ onUnmounted(() => {
         </div>
 
         <QqLoginPanel v-if="show && activeTab === 'qq' && (!editData || editData.platform !== 'wx')" :key="editData?.id || 'new'" @ready="acceptQqCode" />
+        <AccountHttpApiPanel
+          v-if="show && activeTab === 'qq' && editData?.platform === 'qq' && editData.httpApiEditable === true"
+          :key="`httpapi-${editData.id}`"
+          :account-id="String(editData.id)"
+          :initial-enabled="editData.httpApiEnabled === true"
+          :initial-configured="editData.httpApiConfigured === true"
+          @code-updated="handleHttpApiCodeUpdated"
+        />
         <MengkaNtLoginGuide v-if="activeTab === 'mengka_nt'" />
 
         <div v-if="activeTab === 'wx'" class="space-y-4">

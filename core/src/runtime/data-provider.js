@@ -565,6 +565,8 @@ function createDataProvider(deps) {
                 acc.needsWxRescan = acc.platform === 'wx'
                     && typeof needsWxRescan === 'function'
                     && needsWxRescan(acc.id) === true;
+                if (acc.httpApiUrl) acc.httpApiConfigured = true;
+                delete acc.httpApiUrl;
                 delete acc.loginBuffer;
                 delete acc.refreshtoken;
                 delete acc.accesstoken;
@@ -617,10 +619,24 @@ function createDataProvider(deps) {
             });
         },
 
-        startAccount: async (ref) => {
+        hasCodeRefresh: id => pendingStarts.has(String(id)) || deps.hasCodeRefresh?.(id) === true,
+        accountActionGuard: id => {
+            const generation = connectionRecoveryGeneration.get(id);
+            return () => generation === connectionRecoveryGeneration.get(id);
+        },
+        startAccount: async (ref, options = {}) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account || pendingStarts.has(id)) return false;
+            if (options.savedHttpApiCode) {
+                if (account.platform !== 'qq' || !options.isCurrent?.() || deps.hasCodeRefresh?.(id)
+                    || account.code !== options.savedHttpApiCode) return false;
+                invalidateConnectionRecovery(id);
+                deps.cancelAccountRecovery?.(id);
+                enableAccountAutoLogin(id);
+                const latest = findAccount(id);
+                return options.isCurrent() && latest?.code === options.savedHttpApiCode && startWorker(latest);
+            }
             if (deps.getAccountRecovery?.(id)?.state === 'retrying') {
                 // Joining a live exchange must happen before enabling auto-login
                 // resets its generation. A dispatched Worker is already starting.
@@ -646,6 +662,11 @@ function createDataProvider(deps) {
                     const refreshed = await refreshAccountCode(latest.id, 'manual_start');
                     if (!isCurrent()) return false;
                     return refreshed === true || refreshed?.ok === true;
+                }
+                if (latest.platform === 'qq' && latest.httpApiEnabled === true) {
+                    if (typeof refreshAccountCode !== 'function') return false;
+                    const refreshed = await refreshAccountCode(latest.id, 'manual_start', { isCurrent });
+                    return isCurrent() && (refreshed === true || refreshed?.ok === true);
                 }
                 return await startWorker(latest);
             } finally { pendingStarts.delete(id); }

@@ -2,6 +2,15 @@ const fetch = require('node-fetch');
 const { createScheduler } = require('../services/scheduler');
 const { getTodayKey } = require('../services/stats');
 const wxLoginAdapter = require('../services/wx-login-adapter');
+let defaultQqHttpApiClient = null;
+
+function defaultGetAccountHttpApiCode(config) {
+  if (!defaultQqHttpApiClient) {
+    defaultQqHttpApiClient = require('../services/napcat-qq-login').createNapcatClient();
+  }
+  return defaultQqHttpApiClient.getHttpApiCode(config);
+}
+
 const { bindingIdentity } = require('./session-registry');
 
 const WX_KEEPALIVE_AHEAD_MIN_MS = 35 * 60000;
@@ -74,6 +83,9 @@ function createAutoCodeRefreshService(deps) {
   const getCredentialKeepaliveDelayMs = typeof deps.getCredentialKeepaliveDelayMs === 'function'
     ? deps.getCredentialKeepaliveDelayMs
     : nextCredentialKeepaliveDelayMs;
+  const getAccountHttpApiCode = typeof deps.getAccountHttpApiCode === 'function'
+    ? deps.getAccountHttpApiCode
+    : defaultGetAccountHttpApiCode;
 
   const scheduler = createScheduler('auto_code_refresh');
   // Announcements describe management setup, never a new game login.
@@ -95,6 +107,7 @@ function createAutoCodeRefreshService(deps) {
   const credentialGeneration = new Map();
   const definitiveCredentialFailures = new Map();
   const codeRefreshes = new Map();
+  const qqHttpApiRefreshes = new Map();
   let nextCodeRefreshIntent = 0;
   const MAX_DAILY_RECOVERIES = 5;
   const MAX_CONSECUTIVE_FAILURES = 3;
@@ -295,21 +308,146 @@ function createAutoCodeRefreshService(deps) {
       && !isCredentialBlocked(accountId);
   }
 
-  function canRefreshAccount(account) {
-    return account?.platform === 'wx' && account.autoLogin !== false
+  function canAutoLoginAccount(account) {
+    return !!account && account.autoLogin !== false
       && (!store.isAccountAutoLogin || store.isAccountAutoLogin(account));
+  }
+
+  function canRefreshAccount(account) {
+    return account?.platform === 'wx' && canAutoLoginAccount(account);
+  }
+
+  function isQqHttpApiAccount(account) {
+    return account?.platform === 'qq' && account.httpApiEnabled === true && canAutoLoginAccount(account)
+      && require('../services/napcat-qq-login').isAccountHttpApiConfigured(account);
+  }
+
+  function findRecoveryAccount(accountId) {
+    const account = findAccount(accountId);
+    return isQqHttpApiAccount(account) ? account : findWxAuthorization(accountId);
   }
 
   function refreshBinding(account) {
     // A host handoff can rotate the session without changing the authorization.
     return JSON.stringify([bindingIdentity({ ...account, sessionGeneration: '' }),
-      account.ownerId, account.userId, account.credentialGeneration]);
+      account.ownerId, account.userId, account.credentialGeneration,
+      account.platform === 'qq' ? account.httpApiUrl : null]);
+  }
+
+
+  async function performQqHttpApiRefresh(initialAccount, reason, stillCurrent, options, markSaved) {
+    const accountId = initialAccount.id;
+    const recovery = (options.recovery || isRecoveryReason(reason)) ? getRecoveryState(accountId) : null;
+    const recoveryLimit = options.recovery?.kind === 'kickout' || (!options.recovery && /^kickout(?::|$)/.test(reason))
+      ? kickoutAttemptLimit(accountId)
+      : MAX_DAILY_RECOVERIES;
+    if (recovery && (recovery.attempts >= recoveryLimit || recovery.failures >= MAX_CONSECUTIVE_FAILURES)) {
+      addAccountLog('auto_relogin_blocked', '自动重登已熔断，请检查网络或重新配置 HTTPAPI',
+        initialAccount.id, initialAccount.name, { reason, ...recovery });
+      return false;
+    }
+    if (recovery) recovery.attempts += 1;
+    try {
+      const account = findAccount(accountId);
+      if (!stillCurrent() || !isQqHttpApiAccount(account) || isCredentialBlocked(accountId)) return false;
+      const code = await getAccountHttpApiCode({ id: account.id, httpApiEnabled: true, httpApiUrl: account.httpApiUrl });
+      if (!stillCurrent()) return false;
+      if (typeof options.confirmConnection === 'function') {
+        const current = await options.confirmConnection();
+        if (!stillCurrent()) return false;
+        if (current?.state !== 'offline') {
+          const connected = current?.connected === true;
+          if (current?.state === 'restored' && connected && current.businessReady === true) {
+            return { ok: true, mode: 'existing_connection', connected: true, businessReady: true };
+          }
+          return { ok: false, recoveryPending: true, connected };
+        }
+      }
+      const previousCode = String(account.code || '');
+      addOrUpdateAccount({ id: account.id, code });
+      markSaved(code);
+      const persistedAccount = findAccount(accountId);
+      if (!persistedAccount || persistedAccount.code !== code || !stillCurrent()) return false;
+      if (previousCode !== String(code)) {
+        try {
+          require('../services/daily-events').recordAutomationEvent(account.id, 'login',
+            '已通过账号 HTTPAPI 更新 Code；账号恢复结果请查看运行日志');
+        } catch { /* 观测失败不影响取码与恢复 */ }
+      }
+      const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
+      if (typeof controls.restartWorker !== 'function') throw new Error('账号启动服务不可用');
+      const started = await controls.restartWorker(persistedAccount, {
+        isCurrent: stillCurrent,
+        preserveRecovery: true,
+        ...(options.recovery && { onWorkerRegistered: worker => { options.recovery.worker = worker; } }),
+      });
+      if (started === false) throw new Error('账号启动被拒绝');
+      if (!stillCurrent()) return false;
+      addAccountLog('auto_code_refresh', `HTTPAPI 自动取码成功，已提交账号启动: ${account.name}`,
+        account.id, account.name, { reason });
+      log('系统', `HTTPAPI 自动取码成功: ${account.name}`, {
+        accountId: String(account.id),
+        accountName: account.name,
+      });
+      if (recovery && !options.recovery) recovery.failures = 0;
+      return true;
+    } catch {
+      if (!stillCurrent()) return false;
+      if (recovery) recovery.failures += 1;
+      recordEvolutionIssue('code_refresh_failed', 'error');
+      addAccountLog('auto_code_refresh_failed', 'HTTPAPI 自动取码失败，请检查取码服务和账号状态',
+        initialAccount.id, initialAccount.name, { reason });
+      log('错误', `HTTPAPI 自动取码失败: ${initialAccount.name}`, {
+        accountId: String(initialAccount.id),
+        accountName: initialAccount.name,
+      });
+      return false;
+    }
+  }
+
+  async function refreshQqHttpApiAccountCode(accountId, reason, options) {
+    const key = String(accountId);
+    const account = findAccount(key);
+    if (!isQqHttpApiAccount(account) || options.isCurrent?.() === false) return false;
+    const generation = keepaliveGeneration.get(key) || 0;
+    const binding = refreshBinding(account);
+    let expected = account.code;
+    let saved = false;
+    const session = account.sessionGeneration;
+    const stillCurrent = () => {
+      const current = findAccount(key);
+      return (keepaliveGeneration.get(key) || 0) === generation
+        && isQqHttpApiAccount(current) && current.code === expected
+        && (saved || current.sessionGeneration === session)
+        && refreshBinding(current) === binding
+        && (saved ? (options.isLoginCurrent || options.isCurrent)?.() : options.isCurrent?.()) !== false
+        && !isCredentialBlocked(key);
+    };
+    const existing = qqHttpApiRefreshes.get(key);
+    if (existing && existing.binding === binding && existing.stillCurrent()) {
+      if (options.recovery && existing.recovery !== options.recovery) return false;
+      return existing.task;
+    }
+    const task = performQqHttpApiRefresh(account, reason, stillCurrent, options, code => {
+      expected = code;
+      saved = true;
+    });
+    const entry = { binding, task, recovery: options.recovery, stillCurrent };
+    qqHttpApiRefreshes.set(key, entry);
+    try {
+      return await task;
+    } finally {
+      if (qqHttpApiRefreshes.get(key) === entry) qqHttpApiRefreshes.delete(key);
+    }
   }
 
   async function refreshAccountCode(accountId, reason = 'timer', options = {}) {
     const key = String(accountId);
     const account = findWxAuthorization(key);
-    if (!canRefreshAccount(account) || options.isCurrent?.() === false) return false;
+    if (!canRefreshAccount(account) || options.isCurrent?.() === false) {
+      const qqAccount = findAccount(key);
+      return isQqHttpApiAccount(qqAccount) ? refreshQqHttpApiAccountCode(key, reason, options) : false;
+    }
     // 收到登录失效时的首次换码也受断线自动恢复开关控制。
     if (reason === 'ws_400' && (!normalizeConfig(key).enabled || !String(account.wxid || '').trim())) return false;
     const generation = keepaliveGeneration.get(key) || 0;
@@ -592,6 +730,12 @@ function createAutoCodeRefreshService(deps) {
       else if (task.state === 'waiting') armRecovery(task);
     }
     const account = findAccount(key);
+    if (isQqHttpApiAccount(account)) {
+      logEnableNotice('recovery', key, `HTTPAPI 断线自动取码已启用: ${account.name}，掉线或 Code 失效时会自动取码并启动`, {
+        accountId: key, accountName: account.name,
+      });
+      return;
+    }
     if (!cfg.enabled) enableNotices.delete(`${key}:recovery`);
     else if (canRefreshAccount(account) && account.wxid && !isCredentialBlocked(key)) {
       logEnableNotice('recovery', key, `断线自动恢复已启用: ${account.name}，失败后约 ${cfg.intervalMinutes} 分钟重试`, {
@@ -694,6 +838,7 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function recoveryAllowed(account, singleAttempt) {
+    if (isQqHttpApiAccount(account)) return !isCredentialBlocked(account.id);
     return canRefreshAccount(account) && !!String(account.wxid || '').trim()
       && (singleAttempt ? !account.loginBuffer && getWxConfig().enabled !== false : !!account.loginBuffer)
       && normalizeConfig(account.id).enabled && !isCredentialBlocked(account.id);
@@ -725,7 +870,7 @@ function createAutoCodeRefreshService(deps) {
     }
 
     const kickCfg = kickout ? store.getKickoutRelogin?.(task.key) : null;
-    const interval = normalizeConfig(task.key).intervalMinutes;
+    const interval = isQqHttpApiAccount(account) ? 1 : normalizeConfig(task.key).intervalMinutes;
     const timing = JSON.stringify([task.immediate, kickout ? kickCfg : interval, recovery.attempts]);
     if (task.state === 'waiting' && task.timing === timing) return true;
     const now = Date.now();
@@ -788,10 +933,10 @@ function createAutoCodeRefreshService(deps) {
 
   function queueRecovery(accountId, kind, reason, { sessionMs = 0, immediate = false, isOnline } = {}) {
     const key = String(accountId);
-    const account = findWxAuthorization(key);
+    const account = findRecoveryAccount(key);
     // Bufferless compatibility accounts previously had one immediate 400
     // exchange only. They do not qualify for a scheduled retry or takeover.
-    const singleAttempt = reason === 'ws_400' && immediate && !account?.loginBuffer;
+    const singleAttempt = !isQqHttpApiAccount(account) && reason === 'ws_400' && immediate && !account?.loginBuffer;
     if (!recoveryAllowed(account, singleAttempt)) return false;
     const current = offlineRecoveries.get(key);
     if (current && isRecoveryCurrent(current)) return true;
@@ -856,7 +1001,7 @@ function createAutoCodeRefreshService(deps) {
     sessionReplaced,
     getRecovery,
     cancelRecovery,
-    hasCodeRefresh: id => codeRefreshes.has(String(id)),
+    hasCodeRefresh: id => codeRefreshes.has(String(id)) || qqHttpApiRefreshes.has(String(id)),
     scheduleInvalidCodeRecovery: (id, isOnline) => queueRecovery(id, 'disconnect', 'ws_400', { immediate: true, isOnline }),
     rescheduleAll,
     stopAccount,

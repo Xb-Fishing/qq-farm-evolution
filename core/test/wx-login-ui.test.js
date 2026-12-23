@@ -181,6 +181,7 @@ function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture'
         '@/api': { __esModule: true, default: { get: async () => ({ data: {} }), post: async (_url, body) => { saves.push(body); return saveResponder(); } } },
         '@/components/ui/BaseButton.vue': stub, '@/components/ui/BaseInput.vue': stub, '@/components/ui/BaseTextarea.vue': stub,
         '@/components/MengkaNtLoginGuide.vue': stub, '@/components/QqLoginPanel.vue': stub,
+        '@/components/AccountHttpApiPanel.vue': stub,
         '@/stores/toast': { useToastStore: () => ({ info: message => notices.push(message) }) },
         '@/stores/wx-login': { useWxLoginStore: () => wx }, '@/utils/gateway-url': { parseManualLoginInput: () => ({}) },
     }, { localStorage: storage }).default;

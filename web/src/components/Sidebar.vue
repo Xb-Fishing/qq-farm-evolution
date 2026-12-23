@@ -630,7 +630,7 @@ async function copyToken() {
             <span class="i-carbon-close" />
           </button>
         </div>
-        <ThemePalette :current="appStore.currentTheme" @select="appStore.applyTheme($event); closeThemeDropdown()" @close="closeThemeDropdown" />
+        <ThemePalette :current="appStore.currentTheme" :mode="appStore.themeMode" @select="appStore.applyTheme($event); closeThemeDropdown()" @select-mode="appStore.setThemeMode($event); closeThemeDropdown()" @close="closeThemeDropdown" />
       </div>
     </div>
   </aside>

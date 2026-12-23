@@ -1,6 +1,11 @@
 const { prepareMengkaNtAccount } = require('./mengka-nt-bridge');
 const { hasAccountSubject } = require('./admin-account-access');
 const { stripHarvestLinkFields } = require('../models/harvest-links');
+const {
+  sanitizeAccountHttpApiConfig,
+  isAccountHttpApiConfigured,
+  createNapcatClient,
+} = require('../services/napcat-qq-login');
 
 const LOG_SNAPSHOT_LIMIT = 100;
 const logAccountId = log => String(log.accountId || log.id || "");
@@ -180,7 +185,10 @@ function registerAdminAccountRoutes({
   sendProviderError,
   store,
   updateRuntimeConfig,
+  httpApiClient,
+  requireAdminToken,
 }) {
+  const napcatClient = httpApiClient || createNapcatClient();
   const snapshotOptions = { provider, getSocketSession, canAccessAccount, getAccessibleAccountIdsForUser };
 
   function accountView(req) {
@@ -192,6 +200,8 @@ function registerAdminAccountRoutes({
       : data.accounts.filter(account => account.username === currentUser.username);
     return { ...data, accounts: visible.map(account => {
       const safe = stripProtectedWxCredentials(account);
+      delete safe.httpApiUrl;
+      if (safe.platform === "qq" && isAdminUser(currentUser) && !req.mengkaNtBridge) safe.httpApiEditable = true;
       delete safe.sessionGeneration;
       delete safe.credentialGeneration;
       return safe;
@@ -349,6 +359,12 @@ function registerAdminAccountRoutes({
       const nextAccount = isUpdate
         ? { ...body, id: resolvedId || String(body.id) }
         : body;
+      // HTTPAPI destinations are privileged. A general account edit cannot
+      // install a server-side request or replace an existing login endpoint.
+      if (Object.hasOwn(body, "httpApiEnabled") || Object.hasOwn(body, "httpApiUrl"))
+        return res.status(400).json({ ok: false, error: "请通过单账号 HTTPAPI 设置保存" });
+      delete nextAccount.httpApiConfigured;
+      delete nextAccount.httpApiEditable;
 
       const wxScan = Boolean(body.wxSessionId && body.wxid && currentUser && nextAccount.platform === "wx");
       const existingWxScan = isUpdate && wxScan;
@@ -661,6 +677,105 @@ function registerAdminAccountRoutes({
       });
     } catch (error) {
       res.status(error.statusCode || 500).json({ ok: false, error: error.message });
+    }
+  });
+
+  const manualCodes = new Set();
+  function storedAccount(id) {
+    return store.getAccounts().accounts.find(row => String(row.id) === id);
+  }
+  function httpTarget(req, res) {
+    if (!hasAccountSubject(req.currentUser)) {
+      res.status(401).json({ ok: false, error: "未登录" });
+      return null;
+    }
+    const id = String(req.params.id || "");
+    if (!isAdminUser(req.currentUser) || req.mengkaNtBridge || !canAccessAccount(req, id)) {
+      res.status(403).json({ ok: false, error: "需要管理员权限和账号访问权" });
+      return null;
+    }
+    const account = storedAccount(id);
+    if (!account) res.status(404).json({ ok: false, error: "账号不存在" });
+    else if (account.platform !== "qq") res.status(400).json({ ok: false, error: "仅 QQ 账号支持 HTTPAPI 取码" });
+    else return account;
+    return null;
+  }
+
+  app.post("/api/accounts/:id/httpapi", (req, res) => {
+    try {
+      const account = httpTarget(req, res);
+      if (!account) return;
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body) || !Object.keys(body).length
+        || Object.keys(body).some(key => !["httpApiEnabled", "httpApiUrl"].includes(key)))
+        return res.status(400).json({ ok: false, error: "HTTPAPI 配置参数无效" });
+      const config = sanitizeAccountHttpApiConfig(body, account);
+      addOrUpdateAccount({ id: account.id, ...config });
+      const saved = storedAccount(account.id);
+      if (saved?.httpApiEnabled !== config.httpApiEnabled || saved.httpApiUrl !== config.httpApiUrl)
+        throw new Error("保存失败");
+      return res.json({ ok: true, data: { id: account.id, httpApiEnabled: config.httpApiEnabled,
+        httpApiConfigured: !!config.httpApiUrl } });
+    } catch (error) {
+      if (error.code === "CONFIG_INVALID") return res.status(400).json({ ok: false, error: error.message });
+      return res.status(500).json({ ok: false, error: "无法保存账号取码设置" });
+    }
+  });
+
+  app.post("/api/accounts/:id/httpapi-code", async (req, res) => {
+    let locked;
+    try {
+      const account = httpTarget(req, res);
+      if (!account) return;
+      if (!req.body || typeof req.body !== "object" || Array.isArray(req.body) || Object.keys(req.body).length)
+        return res.status(400).json({ ok: false, error: "请求参数无效" });
+      if (!isAccountHttpApiConfigured(account))
+        return res.status(400).json({ ok: false, error: "请先启用并保存当前账号的 HTTPAPI 请求地址" });
+      const { id, username, credentialGeneration, sessionGeneration, httpApiUrl, code: previous } = account;
+      const session = req.adminToken;
+      const active = provider.accountActionGuard?.(id);
+      if (manualCodes.has(id) || provider.hasCodeRefresh?.(id))
+        return res.status(409).json({ ok: false, error: "当前账号正在取码" });
+      locked = id;
+      manualCodes.add(id);
+      let code;
+      try {
+        code = await napcatClient.getHttpApiCode({ id, httpApiEnabled: true, httpApiUrl });
+      } catch {
+        return res.status(502).json({ ok: false, error: "HTTPAPI 取码失败，请检查地址和网络" });
+      }
+      if (req.aborted || res.destroyed || res.writableEnded) return;
+      let valid = false;
+      requireAdminToken(req, res, () => { valid = true; });
+      if (!valid) return;
+      const matches = current => current && current.platform === "qq" && current.username === username
+        && current.credentialGeneration === credentialGeneration && current.httpApiUrl === httpApiUrl
+        && current.httpApiEnabled === true;
+      const current = storedAccount(id);
+      if (!session || req.adminToken !== session || !isAdminUser(req.currentUser) || !canAccessAccount(req, id)
+        || active?.() === false || !matches(current) || current.code !== previous || current.sessionGeneration !== sessionGeneration)
+        return res.status(409).json({ ok: false, error: "登录会话、账号或取码设置已变化" });
+      addOrUpdateAccount({ id, code });
+      const isCurrent = () => {
+        const latest = storedAccount(id);
+        return matches(latest) && latest.code === code;
+      };
+      if (!isCurrent()) return res.status(409).json({ ok: false, error: "账号已变更，未能保存登录码" });
+      const restarting = provider.isAccountRunning(id);
+      let result;
+      try {
+        result = restarting ? await provider.restartAccount(id, { isCurrent })
+          : await provider.startAccount(id, { savedHttpApiCode: code, isCurrent });
+      } catch { result = false; }
+      if (result === false || (!restarting && result !== true))
+        return res.status(500).json({ ok: false, error: "Code 已更新，但账号自动启动失败，请核对账号状态" });
+      if (!isCurrent()) return res.status(409).json({ ok: false, error: "账号已变更，请刷新" });
+      provider.addAccountLog?.("update", "HTTPAPI 取码成功，已提交账号启动", id, account.name || "");
+      return res.json({ ok: true, data: { accountId: id, started: true, queued: result === undefined, restarted: restarting } });
+    } catch {
+      return res.status(500).json({ ok: false, error: "无法完成当前账号的取码登录" });
+    } finally {
+      if (locked) manualCodes.delete(locked);
     }
   });
 

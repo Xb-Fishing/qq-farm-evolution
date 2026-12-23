@@ -10,6 +10,7 @@ const busy = ref(false)
 const state = ref('idle')
 const message = ref('正在检查 QQ 扫码是否可用…')
 const qrImage = ref('')
+let provider: 'napcat' | 'gateway' | '' = ''
 let taskId = ''
 let deadline = 0
 let generation = 0
@@ -18,6 +19,10 @@ let codeRequested = false
 let controller: AbortController | null = null
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let expiryTimer: ReturnType<typeof setTimeout> | undefined
+
+function qrApi(action: string) {
+  return provider === 'gateway' ? `/api/qq-login/${action}` : `/api/qq-login/napcat/${action}`
+}
 function sessionKey() {
   try {
     return typeof localStorage === 'undefined' ? '' : localStorage.getItem('admin_token') || ''
@@ -51,8 +56,7 @@ function options(signal?: AbortSignal, timeout = 20000, cleanup = false) {
     signal,
     timeout,
     errorFeedback: 'consumer' as const,
-    // Auth failures stay in this session-bound consumer, so an old 401 cannot
-    // clear a replacement session in the shared response interceptor.
+    // 扫码会话内的 401/403 就地处理，避免共享拦截器误清掉新的面板登录会话。
     validateStatus: (status: number) => (status >= 200 && status < 300) || status === 401 || status === 403,
     transformRequest: [(body: any, headers: any) => {
       if (sessionKey() !== openedSession || (!cleanup && !current(requestGeneration))) {
@@ -81,7 +85,7 @@ function stopTimers() {
   clearTimeout(expiryTimer)
 }
 async function cancelRemote(id: string) {
-  const result = await api.post('/api/qq-login/cancel', { taskId: id }, options(undefined, 20000, true))
+  const result = await api.post(qrApi('cancel'), { taskId: id }, options(undefined, 20000, true))
   if (result.data?.ok !== true || result.data.data?.cancelled !== true)
     throw new Error('cancel unconfirmed')
 }
@@ -89,12 +93,23 @@ function current(g: number) {
   sessionChanged()
   return mounted && !sessionInvalidated && g === generation
 }
+function friendlyError(error: any, fallback: string) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : ''
+  return message && message.length <= 120 && /[\u4E00-\u9FFF]/.test(message) ? message : fallback
+}
+function taskError(result: { data?: any }, fallback: string) {
+  const error = typeof result.data?.error === 'string' ? result.data.error.trim() : ''
+  // 只展示后端约定的中文错误提示，避免把上游响应或网络异常原文渲染到页面。
+  return new Error(error && error.length <= 120 && /[\u4E00-\u9FFF]/.test(error) ? error : fallback)
+}
 function displayTask(data: any) {
+  const needsQr = ['waiting_scan', 'scanned'].includes(data?.status)
+  const validQrImage = typeof data?.qrImage === 'string' && data.qrImage.length <= 2800000
+    && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(data.qrImage)
   if (typeof data?.taskId !== 'string' || !data.taskId || typeof data.expiresAt !== 'number'
     || !Number.isFinite(data.expiresAt) || data.expiresAt <= Date.now() || data.expiresAt > Date.now() + 180000
-    || typeof data.qrImage !== 'string' || data.qrImage.length > 2800000
-    || !/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(data.qrImage)
-    || !['waiting_scan', 'scanned', 'confirmed', 'cancelled', 'expired', 'failed'].includes(data.status)) {
+    || !['waiting_scan', 'scanned', 'confirmed', 'cancelled', 'expired', 'failed'].includes(data.status)
+    || (needsQr ? !validQrImage : (data.qrImage !== '' && !validQrImage))) {
     throw new Error('invalid task')
   }
   if (taskId && taskId !== data.taskId)
@@ -103,18 +118,37 @@ function displayTask(data: any) {
   deadline = deadline ? Math.min(deadline, data.expiresAt) : data.expiresAt
   state.value = data.status
   qrImage.value = ['waiting_scan', 'scanned'].includes(data.status) ? data.qrImage : ''
-  message.value = ({ waiting_scan: '请使用 QQ 扫码', scanned: '已扫码，请在 QQ 中确认', confirmed: '扫码已确认，请点击获取农场登录码', cancelled: '扫码已取消', expired: '二维码已过期', failed: '扫码失败，请取消后重新开始' } as Record<string, string>)[data.status]!
+  message.value = ({
+    waiting_scan: '请使用手机 QQ 扫码登录',
+    scanned: '已扫码，请在手机 QQ 中确认登录',
+    confirmed: '扫码已确认，正在获取登录 Code…',
+    cancelled: '扫码已取消',
+    expired: '二维码已过期，请重新获取',
+    failed: '扫码失败，请重新获取二维码',
+  } as Record<string, string>)[data.status]!
   const g = generation
   clearTimeout(expiryTimer)
+  if (data.status === 'confirmed') {
+    if (!busy.value)
+      void getCode(g)
+    return
+  }
+  if (!['waiting_scan', 'scanned'].includes(data.status)) {
+    taskId = ''
+    clearTimeout(pollTimer)
+    return
+  }
   expiryTimer = setTimeout(() => {
     if (current(g))
       void expire()
   }, Math.max(1, deadline - Date.now()))
+  queuePoll(g)
 }
 async function expire() {
-  await cancel('二维码已过期，停止查询')
+  await cancel('二维码已过期，请重新获取')
 }
 function queuePoll(g: number) {
+  clearTimeout(pollTimer)
   if (current(g) && ['waiting_scan', 'scanned'].includes(state.value))
     pollTimer = setTimeout(() => { void poll(g) }, 2000)
 }
@@ -127,7 +161,7 @@ async function poll(g: number) {
   }
   controller = new AbortController()
   try {
-    const result = await api.post('/api/qq-login/status', { taskId }, options(controller.signal))
+    const result = await api.post(qrApi('status'), { taskId }, options(controller.signal))
     if (!current(g))
       return
     if (!requirePanelSession(result))
@@ -137,30 +171,43 @@ async function poll(g: number) {
       return
     }
     if (result.data?.ok !== true)
-      throw new Error('status failed')
+      throw taskError(result, '扫码状态查询失败，请重新获取二维码')
     displayTask(result.data.data)
-    queuePoll(g)
   }
-  catch {
+  catch (error: any) {
     if (current(g)) {
-      state.value = 'error'
+      stopTimers()
       qrImage.value = ''
-      message.value = '扫码状态查询失败，请取消任务后重新开始'
+      taskId = ''
+      state.value = 'error'
+      message.value = friendlyError(error, '扫码状态查询失败，请重新获取二维码')
     }
   }
 }
 async function create() {
-  if (!enabled.value || busy.value || state.value !== 'idle')
+  if (!enabled.value || busy.value)
     return
   const g = ++generation
+  controller?.abort()
+  stopTimers()
+  const oldTaskId = taskId
+  taskId = ''
   deadline = 0
   codeRequested = false
+  qrImage.value = ''
   busy.value = true
   state.value = 'creating'
-  message.value = '正在获取 QQ 二维码…'
+  message.value = provider === 'gateway'
+    ? '正在通过授权网关获取二维码…'
+    : '正在用 NapCat 静默登录并刷新二维码…'
   controller = new AbortController()
   try {
-    const result = await api.post('/api/qq-login/create', {}, options(controller.signal))
+    if (oldTaskId) {
+      await cancelRemote(oldTaskId)
+      if (!current(g))
+        return
+    }
+    const result = await api.post(qrApi('create'), {}, options(controller.signal, provider === 'napcat' ? 50000 : 20000))
     const id = result.data?.data?.taskId
     if (!current(g)) {
       if (typeof id === 'string' && id)
@@ -172,57 +219,65 @@ async function create() {
     if (typeof id === 'string' && id)
       taskId = id
     if (result.data?.ok !== true)
-      throw new Error('create failed')
+      throw taskError(result, '获取 QQ 二维码失败，请检查设置后重试')
     displayTask(result.data.data)
-    queuePoll(g)
   }
-  catch {
+  catch (error: any) {
     if (current(g)) {
-      state.value = 'unknown'
-      message.value = '二维码创建结果未确认，请取消或等待服务器限时清理'
+      stopTimers()
+      qrImage.value = ''
+      taskId = ''
+      state.value = 'error'
+      message.value = friendlyError(error, '获取 QQ 二维码失败，请检查设置后重试')
     }
   }
   finally {
-    if (current(g))
+    if (current(g)) {
       busy.value = false
+      if (state.value === 'confirmed' && !codeRequested)
+        void getCode(g)
+    }
   }
 }
-async function getCode() {
+async function getCode(g: number) {
   if (state.value !== 'confirmed' || codeRequested || busy.value || !taskId)
     return
   if (Date.now() >= deadline) {
     await expire()
     return
   }
-  const g = generation
   codeRequested = true
   busy.value = true
   stopTimers()
-  message.value = '正在获取登录码并等待 QQ 注销确认…'
-  // Absolute expiry still applies while the 90 second gateway request is in flight.
+  message.value = '扫码成功，正在获取登录 Code…'
+  // 绝对过期时间在取码请求期间仍然生效。
   expiryTimer = setTimeout(() => {
     if (current(g))
       void expire()
   }, Math.max(1, deadline - Date.now()))
   controller = new AbortController()
+  const timeout = provider === 'gateway' ? 100000 : 40000
   try {
-    const result = await api.post('/api/qq-login/code', { taskId }, options(controller.signal, 100000))
+    const result = await api.post(qrApi('code'), { taskId }, options(controller.signal, timeout))
     if (!current(g))
       return
     if (!requirePanelSession(result))
       return
     const code = result.data?.data?.code
     if (Date.now() >= deadline || result.data?.ok !== true || typeof code !== 'string' || !code.trim() || code.length > 512)
-      throw new Error('code unconfirmed')
+      throw taskError(result, '获取登录 Code 失败，请重新获取二维码')
     stopTimers()
     taskId = ''
     state.value = 'done'
     emit('ready', { code, nickname: typeof result.data.data.nickname === 'string' ? result.data.data.nickname : '' })
   }
-  catch {
+  catch (error: any) {
     if (current(g)) {
-      state.value = 'unknown'
-      message.value = '取码结果未确认，请勿重复取码，取消或等待服务器限时清理'
+      stopTimers()
+      qrImage.value = ''
+      taskId = ''
+      state.value = 'error'
+      message.value = friendlyError(error, '获取登录 Code 失败，请重新获取二维码')
     }
   }
   finally {
@@ -240,7 +295,7 @@ async function cancel(reason = '已取消 QQ 扫码') {
   state.value = 'cancelling'
   try {
     if (!id)
-      throw new Error('create pending')
+      throw new Error('no task')
     await cancelRemote(id)
     if (current(g)) {
       taskId = ''
@@ -250,8 +305,9 @@ async function cancel(reason = '已取消 QQ 扫码') {
   }
   catch {
     if (current(g)) {
-      state.value = 'cancel_unknown'
-      message.value = '取消尚未确认，请等待服务器限时清理后再进入'
+      taskId = ''
+      state.value = 'idle'
+      message.value = reason
     }
   }
   finally {
@@ -265,13 +321,37 @@ onMounted(async () => {
   const g = generation
   controller = new AbortController()
   try {
-    const result = await api.get('/api/qq-login/config', options(controller.signal))
+    const result = await api.get('/api/qq-login/napcat/config', options(controller.signal))
     if (!current(g))
       return
     if (!requirePanelSession(result))
       return
-    enabled.value = result.data?.ok === true && result.data.data?.enabled === true
-    message.value = enabled.value ? '点击获取二维码开始 QQ 扫码；取码后仍需手动保存账号' : 'QQ 扫码未启用：需要管理员配置独立授权网关，也可使用手动填码'
+    const napcatData = result.data?.ok === true ? result.data.data : null
+    const napcatReady = napcatData?.enabled === true && napcatData.adminOnly !== true
+    let gatewayReady = false
+    try {
+      const gatewayResult = await api.get('/api/qq-login/config', options(controller.signal))
+      if (!current(g))
+        return
+      if (!requirePanelSession(gatewayResult))
+        return
+      gatewayReady = gatewayResult.data?.ok === true && gatewayResult.data.data?.enabled === true
+    }
+    catch {
+      if (!current(g))
+        return
+    }
+    provider = napcatReady ? 'napcat' : gatewayReady ? 'gateway' : ''
+    enabled.value = !!provider
+    if (provider === 'napcat') {
+      message.value = '请使用未登录的专用 NapCat。扫码取码成功后将填入 Code 并请求重启该实例。'
+    }
+    else if (provider === 'gateway') {
+      message.value = '点击「获取QQ二维码」通过授权网关扫码；扫码成功后会自动填入 Code'
+    }
+    else {
+      message.value = 'QQ 扫码取码服务尚未配置或已关闭：请在「设置 → 用户管理 → 扫码」中配置 NapCat 或授权网关；单账号 HTTPAPI 请在编辑已有账号时单独配置'
+    }
   }
   catch {
     if (current(g))
@@ -302,18 +382,20 @@ onUnmounted(() => {
     </p>
     <img v-if="qrImage" :src="qrImage" alt="QQ 登录二维码" class="mx-auto h-auto max-w-full w-56 rounded bg-white p-2">
     <div class="flex flex-wrap gap-2">
-      <BaseButton class="min-h-11" :disabled="!configured || !enabled || busy || state !== 'idle'" :loading="busy && state === 'creating'" @click="create">
-        获取QQ二维码
+      <BaseButton
+        class="min-h-11"
+        :disabled="!configured || !enabled || busy"
+        :loading="busy && (state === 'creating' || state === 'confirmed')"
+        @click="create"
+      >
+        {{ qrImage || taskId ? '刷新二维码' : '获取QQ二维码' }}
       </BaseButton>
-      <BaseButton v-if="state === 'confirmed'" class="min-h-11" :disabled="busy || codeRequested" :loading="busy" @click="getCode">
-        获取农场登录码
-      </BaseButton>
-      <BaseButton v-if="state !== 'idle' && state !== 'done'" class="min-h-11" variant="secondary" :disabled="state === 'cancelling' || state === 'cancel_unknown'" @click="cancel()">
+      <BaseButton v-if="taskId" class="min-h-11" variant="secondary" :disabled="busy || state === 'cancelling'" @click="cancel()">
         取消扫码
       </BaseButton>
     </div>
     <p class="text-xs opacity-70">
-      登录码会填入手动表单，请检查账号信息并点击保存。不会自动添加或连接账号。
+      扫码登录成功后会自动获取 Code 并填入手动表单，请检查账号信息后点击保存。不会自动添加或连接账号。
     </p>
   </div>
 </template>

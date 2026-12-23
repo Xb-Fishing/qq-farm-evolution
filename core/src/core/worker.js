@@ -404,8 +404,10 @@ function startDailyRoutineTimer() {
     workerScheduler.setIntervalTask('daily_routine_interval', 60000, onTimer_daily_routine_interval);
 }
 
-function canRunRanchAutomation() {
-    return isRunning && loginReady && !friendSyncPaused && pauseRemainMsNow() <= 0;
+function canRunRanchAutomation(mode) {
+    if (!isRunning || !loginReady || friendSyncPaused) return false;
+    if (mode === 'quiet') return unifiedSchedulerRunning && pauseRemainMsNow() > 0 && !getIdleProtectionUntil();
+    return pauseRemainMsNow() <= 0;
 }
 let unifiedTickActive = false;
 const ranchScheduler = require('../services/ranch-scheduler').createRanchScheduler({
@@ -429,7 +431,7 @@ const ranchScheduler = require('../services/ranch-scheduler').createRanchSchedul
     cancel: () => workerScheduler.clear('ranch_next_tick'),
     retryMs: () => randInt(3000, 12000),
     onStatus(reason, lane, knownAt) {
-        const action = { farm: '自家牧场巡查', help: '好友牧场清理', steal: '好友牧场采摘' }[lane];
+        const action = { quiet: '静默期自家牧场', farm: '自家牧场巡查', help: '好友牧场清理', steal: '好友牧场采摘' }[lane];
         const message = reason === 'farm_priority' ? `${action}暂缓，等待到点抢收结束`
             : reason === 'discover' ? '好友牧场暂无已知成熟时刻，按名单分批核对'
             : knownAt <= Date.now() ? '好友牧场已到采摘时刻，准备检查货架'
@@ -489,7 +491,7 @@ function sharedCheckTimes(now, ranch) {
     const hints = ranch.getRanchSchedule();
     return { ...farm, helpAt: farm.helpExpCapped ? farm.helpAt : farm.sharedHelpAt, ranch: {
         farmEnabled: !!hints.farm, helpEnabled: !!hints.help, stealEnabled: !!hints.steal,
-        farmAt: hints.farm ? farm.farmAt : Infinity,
+        farmAt: hints.farm ? farm.farmAt : Infinity, quietAt: hints.quietAt,
         helpAt: hints.help ? farm.sharedHelpAt : Infinity,
         helpExpCapped: false,
         stealAt: hints.steal ? hints.stealAt ?? Infinity : Infinity,
@@ -501,7 +503,7 @@ function sharedCheckTimes(now, ranch) {
 function nextCheckStatus(now, checks, pauseMs) {
     const remaining = at => Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : 0;
     const resumeAt = now + pauseMs;
-    const farmRemainSec = remaining(Math.max(resumeAt, checks.farmAt));
+    const farmRemainSec = remaining(Math.min(checks.quietAt ?? Infinity, Math.max(resumeAt, checks.farmAt)));
     const helpRemainSec = remaining(Math.max(resumeAt, checks.helpAt));
     const nextSteal = remaining(Math.max(resumeAt, checks.stealAt));
     const stealPending = checks.knownStealAt <= now;
@@ -1267,7 +1269,7 @@ async function runUnifiedTick(onPatrol) {
         if (now - lastPauseAnnounceAt > 10 * 60_000) {
             lastPauseAnnounceAt = now;
             const idleProtected = getIdleProtectionUntil(now) > now;
-            log('系统', `${idleProtected ? '重点防护中' : '免打扰中'}，${formatIdleRemain(pauseRemain)}内暂停常规业务，自己的成熟收获与补种照常`, {
+            log('系统', `${idleProtected ? '重点防护中' : '免打扰中'}，${formatIdleRemain(pauseRemain)}内暂停常规业务，按设置保留自家收获与补种${idleProtected ? '' : '、牧场库存供草和补栏'}`, {
                 module: 'system',
                 event: '免打扰',
                 pauseRemainMs: pauseRemain,
@@ -1350,6 +1352,7 @@ function scheduleUnifiedNextTick() {
     if (pauseRemain > 0) {
         markIdleQuietUntil(now + pauseRemain);
         pauseAceReports();
+        if (typeof ranchScheduler !== 'undefined') ranchScheduler.refresh?.();
         const nextTrip = getFriendQuietHours().enabled === true
             ? require('../services/shop-travel-actions').nextQuietAt?.() ?? Infinity : Infinity;
         const travelDelay = Number.isFinite(nextTrip) ? Math.max(100, quietTravelDue(now, nextTrip) - now) : Infinity;

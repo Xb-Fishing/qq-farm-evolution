@@ -16,6 +16,7 @@ function createRanchScheduler(options) {
   let running = false;
   let armedAt = 0;
   let lastLane = -1;
+  let quietRetryAt = 0;
   let waitForFarmUntil = 0;
   let lastKnownAt;
   let lastKnownDue = false;
@@ -48,6 +49,18 @@ function createRanchScheduler(options) {
       .sort((a, b) => a.at - b.at);
   }
 
+  function nextTurn(schedule, time) {
+    const pause = options.pauseMs();
+    const ordinary = dueTurns(schedule)[0];
+    if (!(pause > 0)) return ordinary;
+    // Keep ordinary opportunities pending. A quiet turn never advances a
+    // friend cursor, consumes a normal retry, or waits behind an overdue visit.
+    const resume = time + pause;
+    const quietAt = Math.max(schedule.quietAt ?? Infinity, quietRetryAt, waitForFarmUntil);
+    if (quietAt < resume) return { lane: 'quiet', at: quietAt };
+    return ordinary && { ...ordinary, at: Math.max(resume, ordinary.at) };
+  }
+
   function refresh() {
     if (!active || running) return;
     const time = now();
@@ -62,9 +75,9 @@ function createRanchScheduler(options) {
         report(known ? 'maturity' : 'discover', 'steal', known);
       }
     } else lastKnownAt = undefined;
-    const turn = dueTurns(schedule)[0];
+    const turn = nextTurn(schedule, time);
     if (!turn || !options.ready()) { if (armedAt) cancel(); return; }
-    const next = Math.max(time + 1, turn.at, time + options.pauseMs(), waitForFarmUntil);
+    const next = Math.max(time + 1, turn.at, waitForFarmUntil);
     if (armedAt === next) return;
     if (armedAt) cancel();
     armedAt = next;
@@ -80,9 +93,8 @@ function createRanchScheduler(options) {
   async function tick() {
     armedAt = 0;
     if (!active || running || !options.ready()) return;
-    if (options.pauseMs() > 0) { refresh(); return; }
     const time = now();
-    const turn = dueTurns()[0];
+    const turn = nextTurn(getRanchSchedule(), time);
     if (!turn || turn.at > time) { refresh(); return; }
     if (options.farmStrikeDue()) {
       if (!waitForFarmUntil) report('farm_priority', turn.lane);
@@ -94,13 +106,20 @@ function createRanchScheduler(options) {
     const { lane } = turn;
     const owner = generation;
     running = true;
-    lastLane = LANES.indexOf(lane);
+    const quiet = lane === 'quiet';
     const opportunity = pending[lane];
-    pending[lane] = 0;
+    if (!quiet) {
+      lastLane = LANES.indexOf(lane);
+      pending[lane] = 0;
+    }
     try {
       const result = await options.run(lane);
       if (generation !== owner) return;
-      if (result?.deferred || result?.data?.deferred || TRANSIENT.has(result?.code)) {
+      const deferred = result?.deferred || result?.data?.deferred || TRANSIENT.has(result?.code);
+      if (quiet) {
+        const due = (getRanchSchedule().quietAt ?? Infinity) <= now();
+        quietRetryAt = deferred || due || result?.ok === false ? now() + options.retryMs() : 0;
+      } else if (deferred) {
         pending[lane] ||= opportunity || time;
         retryAt[lane] = now() + options.retryMs();
       } else if (!(result?.anotherFriendDue || result?.data?.anotherFriendDue) && getRanchSchedule()[lane + 'At'] <= now()) {
@@ -111,7 +130,8 @@ function createRanchScheduler(options) {
       }
     } catch (error) {
       if (generation === owner) {
-        retryAt[lane] = now() + options.retryMs();
+        if (quiet) quietRetryAt = now() + options.retryMs();
+        else retryAt[lane] = now() + options.retryMs();
         options.onError(error);
       }
     } finally {
@@ -127,6 +147,7 @@ function createRanchScheduler(options) {
     lastKnownAt = undefined;
     running = false;
     waitForFarmUntil = 0;
+    quietRetryAt = 0;
     generation++;
     pending = empty();
     retryAt = empty();

@@ -346,7 +346,7 @@ function fixedBuy(policy, state, usage) {
   return { selected: { action: 'buy', input: { shopId: policy.shopId, goodsId: policy.goodsId, count: Number(count) } } };
 }
 
-function chooseStock(policy, state, type, usage) {
+function chooseStock(policy, state, type, usage, inventoryOnly = false) {
   if (policy.shineRaise && type === 1) {
     const priority = shine.inspect(policy, state, 'place');
     if (priority.selected) return { reason: 'shine_priority' };
@@ -360,7 +360,7 @@ function chooseStock(policy, state, type, usage) {
   if (need.usable.length) {
     const giant = need.usable.filter(([id]) => model.giantCub(id));
     const choices = giant.length ? giant : need.usable;
-    if (choices.length > 1 && state.shop?.shopId !== STOCK_SHOP) return { needsShop: 'place' };
+    if (!inventoryOnly && choices.length > 1 && state.shop?.shopId !== STOCK_SHOP) return { needsShop: 'place' };
     const levels = new Map();
     for (const card of state.shop?.goods || []) {
       const level = Number(card.requiredLevel);
@@ -374,7 +374,7 @@ function chooseStock(policy, state, type, usage) {
     const room = need.rooms.reduce((best, next) => next.count > best.count ? next : best);
     return { selected: { action: 'place', input: { ranchId: room.id, itemId, count: Number(least(count, room.count, quota, 50n)) } } };
   }
-  if (!policy.buyMissingCubs) return { reason: 'no_inventory' };
+  if (inventoryOnly || !policy.buyMissingCubs) return { reason: 'no_inventory' };
   const missing = least(need.missing, quota);
   const budget = buyBudget(policy, state, usage, useLiveBudget);
   if (missing <= 0n) return { reason: 'inventory_covers_vacancy' };
@@ -471,7 +471,19 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
   return { selected: { action: 'buy', input: { shopId: FEED_SHOP, goodsId: FEED_GOODS, count: Number(quantity.count) } } };
 }
 
-function allowance(policy, plan, raw, usage, slot, now, nextCanRanchId) {
+// Keep this list explicit. Other slots can share an action name (e.g. shineRaise)
+// or a switch (e.g. harvest also enables display gifts).
+const quietActions = new Map([
+  ['harvest', 'harvest'], ['smartFeed', 'addGrass'], ['grassEnabled', 'addGrass'],
+  ['stockCoop', 'place'], ['stockShed', 'place'], ['placeEnabled', 'place'],
+]);
+const quietSlots = SLOTS.flatMap((slot, index) => quietActions.has(slot.key) ? [index] : []);
+function quietAction(index, action) {
+  return !!action && quietActions.get(SLOTS[index]?.key) === action;
+}
+
+function allowance(policy, plan, raw, usage, slot, now, nextCanRanchId, inventoryOnly = false) {
+  if (inventoryOnly && !quietAction(slot, plan.action)) return false;
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
   if (currentSlot.key === 'albumRewards') {
@@ -517,7 +529,7 @@ function allowance(policy, plan, raw, usage, slot, now, nextCanRanchId) {
     const state = model.normalizeState(raw, now);
     const candidate = currentSlot.feed ? chooseSmartFeed(policy, state, plan.action === 'addGrass').selected
       : plan.action === 'addGrass' ? chooseAction(policy, state, slot, usage)
-      : currentSlot.type ? chooseStock(policy, state, currentSlot.type, usage).selected : fixedBuy(policy, state, usage).selected;
+      : currentSlot.type ? chooseStock(policy, state, currentSlot.type, usage, inventoryOnly).selected : fixedBuy(policy, state, usage).selected;
     if (candidate?.action !== plan.action
       || (currentSlot.feed ? plan.count > candidate.input.count : plan.count !== candidate.input.count)) return false;
     if (plan.action === 'buy' && (plan.payload.goods_id !== candidate.input.goodsId || String(raw.shopId) !== candidate.input.shopId)) return false;
@@ -599,7 +611,7 @@ function inspectUpgrade({ facilityId, targetLevel }, state) {
     : { reason: step.status === 'in_progress' ? 'upgrade_in_progress' : 'upgrade_unavailable' };
 }
 
-function inspectAction(policy, state, slot, usage) {
+function inspectAction(policy, state, slot, usage, inventoryOnly = false) {
   const config = SLOTS[slot];
   if (!slotEnabled(policy, config)) return {};
   if (config.shine) return shine.inspect(policy, state, config.action, usage);
@@ -616,8 +628,8 @@ function inspectAction(policy, state, slot, usage) {
     return choice;
   }
   if (config.action === 'exchange') return market.inspect(policy, state, usage);
-  if (config.feed) return chooseSmartFeed(policy, state);
-  if (config.type) return chooseStock(policy, state, config.type, usage);
+  if (config.feed) return chooseSmartFeed(policy, state, inventoryOnly);
+  if (config.type) return chooseStock(policy, state, config.type, usage, inventoryOnly);
   if (config.action === 'buy') return fixedBuy(policy, state, usage);
   const selected = chooseAction(policy, state, slot, usage);
   if (selected) return { selected };
@@ -650,4 +662,4 @@ function inspectAction(policy, state, slot, usage) {
 }
 
 module.exports = { DEFAULT_POLICY, SLOTS, STOCK_SHOP, FEED_SHOP, FEED_GOODS, targetTypes, normalizePolicy, dayKey, mosquitoAllowed, allowance, chooseAction,
-  upgradeTargets, chooseStock, chooseSmartFeed, feedDemand, inspectAction, slotEnabled, isAutomaticActionEnabled, upgradeActions };
+  upgradeTargets, chooseStock, chooseSmartFeed, feedDemand, quietAction, quietSlots, inspectAction, slotEnabled, isAutomaticActionEnabled, upgradeActions };

@@ -82,7 +82,8 @@ test('首屏、store和非法缓存统一默认蓝，保留全部八个已有主
     assert.equal(invalidTheme.classes.has('dark'), false);
   }
   const main = fs.readFileSync(path.join(web, 'src/main.ts'), 'utf8');
-  assert.match(main, /applyThemeToDocument\(readSavedTheme\(\) \|\| DEFAULT_THEME\)/);
+  assert.match(main, /applyThemeToDocument\(resolveInitialTheme\(\)\)/);
+  assert.equal(h.themes.resolveInitialTheme(), h.store.currentTheme);
   assert.doesNotMatch(main, /const themes:/);
 });
 
@@ -220,7 +221,18 @@ test('真实主题弹窗：八款分组预览、当前焦点、键盘换焦点�
   await vue.nextTick();
   assert.match(textOf(mounted.body), /日间 · 清爽明亮/);
   assert.match(textOf(mounted.body), /夜间 · 柔和护眼/);
-  assert.equal(mounted.body.querySelectorAll('button[data-theme]').length, 8);
+  const controls = mounted.body.querySelectorAll('button[data-theme]');
+  assert.equal(controls.filter(node => node.props['data-theme'] !== 'auto').length, 8);
+  const follow = controls.find(node => node.props['data-theme'] === 'auto');
+  assert.equal(follow.props['aria-pressed'], false);
+  dispatch(follow, 'onClick');
+  await vue.nextTick();
+  assert.equal(h.store.themeMode, 'auto');
+  assert.match(textOf(follow), /停止跟随/);
+  dispatch(follow, 'onClick');
+  await vue.nextTick();
+  assert.equal(h.store.themeMode, 'manual');
+  assert.equal(h.storage.get('ui_theme_mode'), 'manual');
   assert.equal(h.document.activeElement.props['data-theme'], 'light-green');
   const dialog = find(mounted.body, node => node.props.role === 'dialog');
   const buttons = dialog.querySelectorAll('button');

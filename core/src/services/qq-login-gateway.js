@@ -1,6 +1,5 @@
 'use strict';
 const { randomUUID } = require('node:crypto');
-const axios = require('axios');
 
 // Optional independent gateway: configure FARM_QQ_AUTH_ENABLED=1 together with
 // FARM_QQ_AUTH_ENDPOINT and a private FARM_QQ_AUTH_SIGNATURE at startup.
@@ -24,19 +23,57 @@ function boundedString(value, max) {
   // eslint-disable-next-line no-control-regex
   return typeof value === 'string' && value.length > 0 && value.length <= max && value.trim() === value && !/[\x00-\x1F\x7F-\x9F]/.test(value);
 }
-function readConfig(env) {
-  if (env.FARM_QQ_AUTH_ENABLED !== '1') return null;
-  const signature = env.FARM_QQ_AUTH_SIGNATURE;
-  if (!boundedString(signature, 512) || signature.length < 32 || new Set(signature).size < 12
-    || signature === 'qq-miniapp-auth-default-signing-secret') return null;
+function isValidGatewaySignature(signature) {
+  return boundedString(signature, 512) && signature.length >= 32 && new Set(signature).size >= 12
+    && signature !== 'qq-miniapp-auth-default-signing-secret';
+}
+function normalizeGatewayEndpoint(value) {
+  if (typeof value !== 'string' || value.trim() !== value || /[?#]/.test(value)) return '';
   try {
-    if (typeof env.FARM_QQ_AUTH_ENDPOINT !== 'string' || env.FARM_QQ_AUTH_ENDPOINT.trim() !== env.FARM_QQ_AUTH_ENDPOINT || /[?#]/.test(env.FARM_QQ_AUTH_ENDPOINT)) return null;
-    const url = new URL(env.FARM_QQ_AUTH_ENDPOINT);
+    const url = new URL(value);
     const loopback = url.hostname === 'localhost' || url.hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
     if (url.username || url.password || url.search || url.hash || !['https:', 'http:'].includes(url.protocol)
-      || (url.protocol === 'http:' && !loopback) || (url.pathname !== '/' && url.pathname !== '')) return null;
-    return Object.freeze({ endpoint: url.origin, signature });
-  } catch { return null; }
+      || (url.protocol === 'http:' && !loopback) || (url.pathname !== '/' && url.pathname !== '')) return '';
+    return url.origin;
+  } catch { return ''; }
+}
+function readEnvGatewayConfig(env) {
+  if (!env || env.FARM_QQ_AUTH_ENABLED !== '1') return null;
+  const signature = env.FARM_QQ_AUTH_SIGNATURE;
+  if (!isValidGatewaySignature(signature)) return null;
+  const endpoint = normalizeGatewayEndpoint(env.FARM_QQ_AUTH_ENDPOINT);
+  if (!endpoint) return null;
+  return Object.freeze({ endpoint, signature });
+}
+function readGatewayConfig(config) {
+  if (!config || typeof config !== 'object' || config.enabled !== true) return null;
+  if (!isValidGatewaySignature(config.signature)) return null;
+  const endpoint = normalizeGatewayEndpoint(config.endpoint);
+  if (!endpoint) return null;
+  return Object.freeze({ endpoint, signature: config.signature });
+}
+function sanitizeQqAuthGatewayConfig(input, current = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('配置参数无效');
+  const base = current && typeof current === 'object' ? current : {};
+  const enabled = input.enabled === true;
+  const endpointInput = input.endpoint === undefined || input.endpoint === null ? base.endpoint : input.endpoint;
+  if (Object.keys(input).some(key => !['enabled', 'endpoint', 'signature'].includes(key)
+    || (key === 'enabled' ? typeof input[key] !== 'boolean' : typeof input[key] !== 'string'))) throw new Error('配置参数无效');
+  const endpointRaw = String(endpointInput ?? '').trim();
+  let endpoint = '';
+  if (endpointRaw) {
+    endpoint = normalizeGatewayEndpoint(endpointRaw);
+    if (!endpoint) throw new Error('授权网关根地址须为 HTTPS 根地址（同机回环地址可使用 HTTP），且不能包含路径、查询参数或登录信息');
+  } else if (enabled) {
+    throw new Error('请填写授权网关根地址');
+  }
+  const signature = input.signature?.trim() || (endpoint === base.endpoint ? base.signature : '') || '';
+  if (signature && !isValidGatewaySignature(signature)) throw new Error('随机签名至少 32 字符、需有足够随机性且不能使用默认值');
+  if (enabled && !signature) throw new Error('请填写随机签名');
+  return { enabled, endpoint, signature };
+}
+function readConfig(env) {
+  return readEnvGatewayConfig(env);
 }
 function validPng(value) {
   if (typeof value !== 'string' || value.length > Math.ceil(LIMIT / 3) * 4 + 22 || !value.startsWith('data:image/png;base64,')) return false;
@@ -63,9 +100,12 @@ function validPng(value) {
   return false;
 }
 
-function createQqLoginGateway({ env = process.env, request = config => axios.request(config), now = Date.now,
+function createQqLoginGateway({ env = process.env, configProvider = null, request = config => require('axios').request(config), now = Date.now,
   schedule = (fn, ms) => setTimeout(fn, ms), unschedule = timer => clearTimeout(timer) } = {}) {
   let slot = null;
+  const currentConfig = () => (typeof configProvider === 'function'
+    ? readGatewayConfig(configProvider())
+    : readConfig(env));
   const arm = (job, ms) => {
     if (job.timer) unschedule(job.timer);
     job.timer = schedule(() => { job.timer = null; void expire(job); }, Math.max(1, ms));
@@ -123,9 +163,9 @@ function createQqLoginGateway({ env = process.env, request = config => axios.req
     arm(job, job.deadline - now());
   }
   return {
-    config: () => ({ enabled: !!readConfig(env) }),
+    config: () => ({ enabled: !!currentConfig() }),
     async create(owner) {
-      const config = readConfig(env);
+      const config = currentConfig();
       if (!config) throw failure('DISABLED');
       if (!boundedString(owner, 512)) throw failure('NOT_FOUND');
       if (slot) throw failure('BUSY');
@@ -178,4 +218,10 @@ function createQqLoginGateway({ env = process.env, request = config => axios.req
   };
 }
 const qqLoginGateway = createQqLoginGateway();
-module.exports = { createQqLoginGateway, qqLoginGateway, safeError, validPng };
+module.exports = {
+  createQqLoginGateway,
+  qqLoginGateway,
+  safeError,
+  validPng,
+  sanitizeQqAuthGatewayConfig,
+};

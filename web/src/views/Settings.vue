@@ -10,6 +10,7 @@ import StrategySettingsTab from '@/components/settings/StrategySettingsTab.vue'
 import UserSettingsTab from '@/components/settings/UserSettingsTab.vue'
 import { useAccountSettings } from '@/composables/settings/useAccountSettings'
 import { useAutomationSettings } from '@/composables/settings/useAutomationSettings'
+import { useNapcatLoginSettings } from '@/composables/settings/useNapcatLoginSettings'
 import { useStrategySettings } from '@/composables/settings/useStrategySettings'
 import { useUserSettings } from '@/composables/settings/useUserSettings'
 import { useWxLoginReminder } from '@/composables/settings/useWxLoginReminder'
@@ -109,6 +110,16 @@ const {
   handleSaveOffline,
   handleTestOffline,
 } = useUserSettings(showAlert)
+
+const {
+  loading: napcatLoginLoading,
+  ready: napcatLoginReady,
+  saving: napcatLoginSaving,
+  adminOnly: napcatLoginAdminOnly,
+  config: napcatLoginConfig,
+  fetchConfig: fetchNapcatLoginConfig,
+  saveConfig: saveNapcatLoginConfig,
+} = useNapcatLoginSettings(showAlert)
 
 const {
   accounts,
@@ -273,6 +284,7 @@ onMounted(async () => {
   // The user-level panels load independently of farm data and each other.
   void fetchDeviceProtocol()
   void fetchReminderConfig()
+  void fetchNapcatLoginConfig()
   await fetchAccounts()
   syncNeedsRescanAccounts()
   selectFirstAccountIfNeeded()
@@ -429,7 +441,12 @@ onMounted(async () => {
           v-model:password-form="passwordForm"
           v-model:offline-config="localOffline"
           v-model:wx-reminder-config="wxReminderConfig"
+          v-model:napcat-config="napcatLoginConfig"
           :device-protocol-ready="deviceProtocolReady"
+          :napcat-login-loading="napcatLoginLoading"
+          :napcat-login-ready="napcatLoginReady"
+          :napcat-login-saving="napcatLoginSaving"
+          :napcat-login-admin-only="napcatLoginAdminOnly"
           :wx-reminder-loading="wxReminderLoading"
           :wx-reminder-ready="wxReminderReady"
           :offline-read-failed="readState === 'failed'"
@@ -447,6 +464,8 @@ onMounted(async () => {
           :wx-reminder-saving="wxReminderSaving"
           :wx-reminder-testing="wxReminderTesting"
           :needs-rescan-accounts="needsRescanAccounts"
+          @retry-napcat-login="fetchNapcatLoginConfig"
+          @save-napcat-login="saveNapcatLoginConfig"
           @apply-device-preset="applyDevicePreset"
           @random-mac="fillRandomDeviceMac"
           @random-device-id="fillRandomDeviceId"

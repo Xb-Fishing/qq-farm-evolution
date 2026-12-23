@@ -16,7 +16,7 @@ assert.equal(path.dirname(fixtureLogDir), path.resolve(data)); assert.equal(path
 process.env.FARM_LOG_DIR = fixtureLogDir; process.env.FARM_PRIVATE_CONFIG_FILE = fixtureConfig; process.env.FARM_ACCOUNT_ID = 'synthetic-qq-fixture';
 const source = require.resolve('../src/services/qq-login-gateway');
 const before = fs.readFileSync(source), mode = fs.statSync(source).mode;
-const { createQqLoginGateway, safeError, validPng } = require(source);
+const { createQqLoginGateway, safeError, validPng, sanitizeQqAuthGatewayConfig } = require(source);
 test.after(() => {
   for (const [key, value] of Object.entries(savedOverrides)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   assert.deepEqual(fs.readFileSync(source), before); assert.equal(fs.statSync(source).mode, mode);
@@ -37,6 +37,37 @@ function fixture(env = config()) {
   });
   return { manager, env, calls, timers, advance: ms => { clock += ms; }, respond: fn => { respond = fn; }, task: (overrides = {}) => ({ ok: true, task: { id: 'upstream-fixture', status: 'waiting_scan', qrImage: png, expiresAt: clock + 120000, ...overrides } }) };
 }
+test('store-backed gateway config provider and UI sanitizer keep endpoint and signature validation', async () => {
+  const state = { enabled: false, endpoint: fixtureOrigin('auth.example', 'https:'), signature: validSignature() };
+  function validSignature() { return 'SyntheticProviderSignature0123456789'; }
+  const clock = 1000000;
+  const calls = [];
+  const manager = createQqLoginGateway({
+    configProvider: () => state,
+    now: () => clock,
+    request: async config => {
+      calls.push(config);
+      return { status: 200, data: { ok: true, task: { id: 'provider-task', status: 'waiting_scan', qrImage: png, expiresAt: clock + 120000 } } };
+    },
+  });
+  assert.equal(manager.config().enabled, false);
+  await assert.rejects(() => manager.create('owner'), { code: 'DISABLED' });
+  state.enabled = true;
+  assert.equal(manager.config().enabled, true);
+  const task = await manager.create('owner');
+  assert.equal(task.status, 'waiting_scan');
+  assert.equal(calls[0].url, `${fixtureOrigin('auth.example', 'https:')}/api/qq/login/qrcode`);
+  assert.equal(calls[0].headers['X-API-Signature'], state.signature);
+  assert.deepEqual(sanitizeQqAuthGatewayConfig({ enabled: true, endpoint: `${fixtureOrigin('auth.example', 'https:')}/`, signature: '' }, {
+    enabled: false, endpoint: fixtureOrigin(), signature: state.signature,
+  }), { enabled: true, endpoint: fixtureOrigin('auth.example', 'https:'), signature: state.signature });
+  assert.throws(() => sanitizeQqAuthGatewayConfig({ enabled: true, endpoint: fixtureOrigin('auth.example', 'http:'), signature: state.signature }));
+  assert.throws(() => sanitizeQqAuthGatewayConfig({ enabled: true, endpoint: fixtureOrigin('auth.example', 'https:'), signature: 'short' }));
+  assert.throws(() => sanitizeQqAuthGatewayConfig({ enabled: true, endpoint: fixtureOrigin('other.example') }, state));
+  const disabled = sanitizeQqAuthGatewayConfig({ enabled: false, endpoint: '', signature: '' }, { enabled: true, endpoint: '', signature: state.signature });
+  assert.deepEqual(disabled, { enabled: false, endpoint: '', signature: state.signature });
+});
+
 test('configuration defaults closed; rejects unsafe endpoints and default signatures without a request', async () => {
   const credentialUrl = new URL(fixtureOrigin()); credentialUrl.username = 'bad'; credentialUrl.password = 'bad';
   for (const overrides of [{ FARM_QQ_AUTH_ENABLED: '' }, { FARM_QQ_AUTH_ENDPOINT: fixtureOrigin('auth.example', 'http:') },

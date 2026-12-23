@@ -1,6 +1,10 @@
 export const THEME_KEY = 'ui_theme'
+export const THEME_LIGHT_KEY = 'ui_theme_light'
+export const THEME_DARK_KEY = 'ui_theme_dark'
+export const THEME_MODE_KEY = 'ui_theme_mode'
 export const DEFAULT_THEME = 'light-blue'
 export type Theme = 'light-blue' | 'light-green' | 'light-pink' | 'dark-blue' | 'dark-purple' | 'dark-teal' | 'dark-orange' | 'dark-red'
+export type ThemeMode = 'auto' | 'manual'
 
 export interface ThemeDefinition {
   name: string
@@ -47,6 +51,77 @@ export function saveTheme(theme: Theme) {
     localStorage.setItem(THEME_KEY, theme)
   }
   catch { /* Theme controls remain usable when browser storage is restricted. */ }
+}
+
+export interface ThemePair {
+  light: Theme
+  dark: Theme
+}
+
+export function readSavedThemePair(): ThemePair | null {
+  try {
+    const light = localStorage.getItem(THEME_LIGHT_KEY)
+    const dark = localStorage.getItem(THEME_DARK_KEY)
+    if (isTheme(light) && isTheme(dark) && !THEMES[light].isDark && THEMES[dark].isDark)
+      return { light, dark }
+  }
+  catch { /* Theme controls remain usable when browser storage is restricted. */ }
+  return null
+}
+
+export function saveThemePair(pair: ThemePair) {
+  try {
+    localStorage.setItem(THEME_LIGHT_KEY, pair.light)
+    localStorage.setItem(THEME_DARK_KEY, pair.dark)
+  }
+  catch { /* Theme controls remain usable when browser storage is restricted. */ }
+}
+
+export function readSavedThemeMode(): ThemeMode {
+  try {
+    return localStorage.getItem(THEME_MODE_KEY) === 'auto' ? 'auto' : 'manual'
+  }
+  catch {
+    return 'manual'
+  }
+}
+
+export function saveThemeMode(mode: ThemeMode) {
+  try {
+    localStorage.setItem(THEME_MODE_KEY, mode)
+  }
+  catch { /* Theme controls remain usable when browser storage is restricted. */ }
+}
+
+export function systemPrefersDark(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+export function watchSystemTheme(onChange: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function')
+    return () => {}
+  const media = window.matchMedia('(prefers-color-scheme: dark)')
+  if (typeof media.addEventListener === 'function') {
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }
+  media.addListener?.(onChange)
+  return () => media.removeListener?.(onChange)
+}
+
+// First-frame palette: honor the saved manual choice, or resolve the system
+// scheme against the remembered light/dark pair (falling back to the paired
+// themes used by the app store).
+export function resolveInitialTheme(): Theme {
+  const saved = readSavedTheme() || DEFAULT_THEME
+  if (readSavedThemeMode() !== 'auto')
+    return saved
+  const pair = readSavedThemePair()
+  const dark = pair?.dark ?? (THEMES[saved].isDark ? saved : pairedTheme(saved))
+  const light = pair?.light ?? (THEMES[saved].isDark ? pairedTheme(saved) : saved)
+  return systemPrefersDark() ? dark : light
 }
 
 export function applyThemeToDocument(value: unknown): Theme {

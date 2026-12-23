@@ -245,7 +245,7 @@ test('current common catalog rejects missing source metadata and preserves the l
 
 test('startup retires the old ranch and sweet potato intervals without replacing other tasks', () => {
   const code = source();
-  const start = code.indexOf('function canRunRanchAutomation()');
+  const start = code.indexOf('function canRunRanchAutomation(');
   const end = code.indexOf('\n}', code.indexOf('function startRanchAutomationTimer()', start));
   assert.ok(start >= 0 && end > start);
   const other = () => {};
@@ -271,6 +271,16 @@ test('startup retires the old ranch and sweet potato intervals without replacing
   sandbox.startRanchAutomationTimer();
   assert.deepEqual([...timers], [['status_sync', other]]);
   assert.equal(admit(), true);
+  assert.equal(admit('quiet'), false);
+  sandbox.pauseRemainMsNow = () => 60000;
+  sandbox.getIdleProtectionUntil = () => 0;
+  assert.equal(admit(), false);
+  assert.equal(admit('quiet'), true);
+  sandbox.getIdleProtectionUntil = () => Date.now() + 60000;
+  assert.equal(admit('quiet'), false);
+  sandbox.getIdleProtectionUntil = () => 0;
   sandbox.friendSyncPaused = true;
+  assert.equal(admit('quiet'), false);
+  sandbox.pauseRemainMsNow = () => 0;
   assert.equal(admit(), false);
 });
