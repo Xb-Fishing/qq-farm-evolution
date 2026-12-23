@@ -1,6 +1,11 @@
 const { prepareMengkaNtAccount } = require('./mengka-nt-bridge');
 const { hasAccountSubject } = require('./admin-account-access');
 const { stripHarvestLinkFields } = require('../models/harvest-links');
+const {
+  sanitizeAccountHttpApiConfig,
+  isAccountHttpApiConfigured,
+  createNapcatClient,
+} = require('../services/napcat-qq-login');
 
 const LOG_SNAPSHOT_LIMIT = 100;
 const logAccountId = log => String(log.accountId || log.id || "");
@@ -180,7 +185,9 @@ function registerAdminAccountRoutes({
   sendProviderError,
   store,
   updateRuntimeConfig,
+  httpApiClient,
 }) {
+  const napcatClient = httpApiClient || createNapcatClient();
   const snapshotOptions = { provider, getSocketSession, canAccessAccount, getAccessibleAccountIdsForUser };
 
   function accountView(req) {
@@ -349,6 +356,24 @@ function registerAdminAccountRoutes({
       const nextAccount = isUpdate
         ? { ...body, id: resolvedId || String(body.id) }
         : body;
+      if (Object.hasOwn(body, "httpApiEnabled") || Object.hasOwn(body, "httpApiUrl")) {
+        const existingForHttpApi = isUpdate
+          ? getAccountsForUser().find(account => String(account.id) === String(nextAccount.id))
+          : null;
+        if (String(nextAccount.platform || existingForHttpApi?.platform || "qq") === "wx") {
+          return res.status(400).json({ ok: false, error: "仅 QQ 账号支持 HTTPAPI 取码" });
+        }
+        try {
+          const httpConfig = sanitizeAccountHttpApiConfig({
+            ...(Object.hasOwn(body, "httpApiEnabled") ? { httpApiEnabled: body.httpApiEnabled } : {}),
+            ...(Object.hasOwn(body, "httpApiUrl") ? { httpApiUrl: body.httpApiUrl } : {}),
+          }, existingForHttpApi);
+          nextAccount.httpApiEnabled = httpConfig.httpApiEnabled;
+          nextAccount.httpApiUrl = httpConfig.httpApiUrl;
+        } catch (error) {
+          return res.status(400).json({ ok: false, error: error.message });
+        }
+      }
 
       const wxScan = Boolean(body.wxSessionId && body.wxid && currentUser && nextAccount.platform === "wx");
       const existingWxScan = isUpdate && wxScan;
@@ -413,8 +438,8 @@ function registerAdminAccountRoutes({
         );
         if (existing) {
           const keys = Object.keys(nextAccount);
-          onlyRenaming =
-            keys.length === 2 && keys.includes("id") && keys.includes("name");
+          const nonRestartKeys = new Set(["id", "name", "httpApiEnabled", "httpApiUrl"]);
+          onlyRenaming = keys.includes("id") && keys.every(key => nonRestartKeys.has(key));
         }
       }
 
@@ -661,6 +686,147 @@ function registerAdminAccountRoutes({
       });
     } catch (error) {
       res.status(error.statusCode || 500).json({ ok: false, error: error.message });
+    }
+  });
+
+
+  app.post("/api/accounts/:id/httpapi", (req, res) => {
+    try {
+      if (!hasAccountSubject(req.currentUser)) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const accountId = resolveAccountReference(req.params.id) || String(req.params.id || "");
+      if (!canAccessAccount(req, accountId)) {
+        return res.status(403).json({ ok: false, error: "无权访问此账号" });
+      }
+      const account = getAccountsForUser().find(item => String(item.id) === String(accountId));
+      if (!account) return res.status(404).json({ ok: false, error: "账号不存在" });
+      if (String(account.platform || "qq") === "wx") {
+        return res.status(400).json({ ok: false, error: "仅 QQ 账号支持 HTTPAPI 取码" });
+      }
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({ ok: false, error: "HTTPAPI 配置参数无效" });
+      }
+      const keys = Object.keys(body);
+      if (!keys.length || keys.some(key => !["httpApiEnabled", "httpApiUrl"].includes(key))) {
+        return res.status(400).json({ ok: false, error: "HTTPAPI 配置参数无效" });
+      }
+      let config;
+      try {
+        config = sanitizeAccountHttpApiConfig(body, account);
+      } catch (error) {
+        return res.status(400).json({ ok: false, error: error.message });
+      }
+      addOrUpdateAccount({ id: accountId, ...config });
+      if (provider.addAccountLog) {
+        try {
+          provider.addAccountLog("update", "更新单账号 HTTPAPI 取码设置", accountId, account.name || "");
+        } catch { /* 配置已保存 */ }
+      }
+      return res.json({ ok: true, data: { id: accountId, ...config } });
+    } catch (error) {
+      return res.status(500).json({ ok: false, error: error.message });
+    }
+  });
+
+  app.post("/api/accounts/:id/httpapi-code", async (req, res) => {
+    try {
+      if (!hasAccountSubject(req.currentUser)) {
+        return res.status(401).json({ ok: false, error: "未登录" });
+      }
+      const accountId = resolveAccountReference(req.params.id) || String(req.params.id || "");
+      if (!canAccessAccount(req, accountId)) {
+        return res.status(403).json({ ok: false, error: "无权访问此账号" });
+      }
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) {
+        return res.status(400).json({ ok: false, error: "请求参数无效" });
+      }
+      const account = getAccountsForUser().find(item => String(item.id) === String(accountId));
+      if (!account) return res.status(404).json({ ok: false, error: "账号不存在" });
+      if (String(account.platform || "qq") === "wx") {
+        return res.status(400).json({ ok: false, error: "仅 QQ 账号支持 HTTPAPI 取码" });
+      }
+      if (!isAccountHttpApiConfigured(account)) {
+        return res.status(400).json({ ok: false, error: "请先启用并保存当前账号的 HTTPAPI 请求地址" });
+      }
+      const expected = {
+        url: account.httpApiUrl,
+        owner: String(account.username || ""),
+        name: account.name || "",
+      };
+      let code;
+      try {
+        code = await napcatClient.getHttpApiCode({ httpApiEnabled: true, httpApiUrl: expected.url });
+      } catch (error) {
+        return res.status(error?.code === "HTTP_API_DISABLED" ? 400 : 502).json({
+          ok: false,
+          error: error?.message || "HTTPAPI 取码失败",
+          code: error?.code || "HTTP_API_FAILED",
+        });
+      }
+      if (!hasAccountSubject(req.currentUser)) {
+        return res.status(401).json({ ok: false, error: "登录状态已失效" });
+      }
+      const current = getAccountsForUser().find(item => String(item.id) === String(accountId));
+      if (!current || String(current.platform || "qq") === "wx"
+          || String(current.username || "") !== expected.owner
+          || !isAccountHttpApiConfigured(current)
+          || current.httpApiUrl !== expected.url
+          || !canAccessAccount(req, accountId)) {
+        return res.status(409).json({ ok: false, error: "账号或 HTTPAPI 配置已变化，请重试" });
+      }
+      addOrUpdateAccount({ id: accountId, code });
+      const saved = getAccountsForUser().find(item => String(item.id) === String(accountId));
+      if (!saved || saved.code !== code) {
+        return res.status(500).json({ ok: false, error: "Code 写入账号失败" });
+      }
+      let restarting = false;
+      let started = false;
+      let queued = false;
+      let startError = "";
+      try {
+        restarting = typeof provider.isAccountRunning === "function"
+          && provider.isAccountRunning(accountId) === true;
+        if (restarting) {
+          if (typeof provider.restartAccount !== "function") throw new Error("账号重启服务不可用");
+          const result = await provider.restartAccount(accountId);
+          queued = result === undefined;
+          started = result !== false;
+        } else {
+          if (typeof provider.startAccount !== "function") throw new Error("账号启动服务不可用");
+          started = (await provider.startAccount(accountId)) === true;
+        }
+      } catch (error) {
+        startError = error?.message || "账号启动失败";
+      }
+      if (provider.addAccountLog) {
+        try {
+          provider.addAccountLog(
+            "update",
+            started
+              ? `HTTPAPI 取码成功，已更新 Code 并${queued ? "提交重启" : "启动"}账号: ${saved.name || accountId}`
+              : "HTTPAPI 取码成功并更新 Code，但账号自动启动失败",
+            accountId,
+            saved.name || "",
+          );
+        } catch { /* 账号已更新 */ }
+      }
+      if (!started) {
+        return res.status(500).json({
+          ok: false,
+          error: startError
+            ? `Code 已更新，但账号自动启动失败: ${startError}`
+            : "Code 已更新，但账号自动启动失败，请稍后手动点击立即登录",
+        });
+      }
+      return res.json({
+        ok: true,
+        data: { accountId, code, started: true, queued, restarted: restarting },
+      });
+    } catch (error) {
+      return res.status(500).json({ ok: false, error: error.message });
     }
   });
 

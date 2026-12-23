@@ -35,4 +35,7 @@ fi
 
 echo "[INFO] 正在启动 QQ 农场..."
 echo "[INFO] 面板：http://localhost:$BOT_PORT"
-exec env ADMIN_PORT="$BOT_PORT" "${PNPM[@]}" -C core dev
+nohup env ADMIN_PORT="$BOT_PORT" "${PNPM[@]}" -C core dev \
+  > "$ROOT_DIR/farm.log" 2>&1 < /dev/null &
+echo "[INFO] 已后台启动，PID: $!"
+echo "[INFO] 日志文件：$ROOT_DIR/farm.log"

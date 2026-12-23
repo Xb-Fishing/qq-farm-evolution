@@ -26,6 +26,9 @@ export interface Account {
   }
   /** false = 不自动登录，重启 bot 也不会拉起 */
   autoLogin?: boolean
+  /** 单账号 HTTPAPI 取码配置 */
+  httpApiEnabled?: boolean
+  httpApiUrl?: string
 }
 
 export interface RefreshWxCodesResult {

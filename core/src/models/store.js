@@ -7,6 +7,7 @@ const { configuredClientVersion } = require('../runtime/client-runtime-version')
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const { normalizeFriendBadTarget, validFriendBadControl } = require('./friend-bad-target');
+const { DEFAULT_NAPCAT_LOGIN_CONFIG } = require('../services/napcat-qq-login');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
 const { parsePauseUntilMs, normalizePauseUntil, getDailyQuietRemainMs } = require('../utils/pause-until');
 const {
@@ -807,6 +808,8 @@ const globalConfig = {
     deviceProtocol: null,
     userDeviceProtocols: {},
     accountDeviceProtocols: {},
+    napcatLogin: null,
+    qqAuthGateway: null,
     antiResaleConfig: null
 };
 
@@ -1197,6 +1200,14 @@ function loadGlobalConfig() {
                 apiToken: String(data.captureConfig.apiToken || '').trim(),
                 autoImportQqGids: data.captureConfig.autoImportQqGids !== false
             };
+        }
+
+        // NapCat QQ 扫码取码配置
+        if (data.napcatLogin && typeof data.napcatLogin === 'object') {
+            globalConfig.napcatLogin = normalizeNapcatLoginConfig(data.napcatLogin);
+        }
+        if (data.qqAuthGateway && typeof data.qqAuthGateway === 'object') {
+            globalConfig.qqAuthGateway = normalizeQqAuthGatewayConfig(data.qqAuthGateway);
         }
 
         // 设备协议
@@ -2199,6 +2210,8 @@ function addOrUpdateAccount(account, options = {}) {
             wxRefreshTokenObservedAt: Math.max(0, Number(account.wxRefreshTokenObservedAt) || 0),
             wxCredentialLastSuccessAt: Math.max(0, Number(account.wxCredentialLastSuccessAt) || 0),
             wxDefaultsApplied: account.wxDefaultsApplied === true,
+            httpApiEnabled: account.httpApiEnabled === true,
+            httpApiUrl: account.httpApiUrl ? String(account.httpApiUrl) : '',
             uin: account.uin ? String(account.uin) : '',
             qq: account.qq ? String(account.qq) : (account.uin ? String(account.uin) : ''),
             gid: account.gid ? String(account.gid) : '',
@@ -2493,6 +2506,61 @@ function setCaptureConfig(config) {
     return { ...globalConfig.captureConfig };
 }
 
+// ==================== NapCat QQ 扫码取码配置 ====================
+
+function normalizeNapcatLoginConfig(raw) {
+    const input = raw && typeof raw === 'object' ? raw : {};
+    const pick = (key) => (input[key] === undefined || input[key] === null
+        ? DEFAULT_NAPCAT_LOGIN_CONFIG[key]
+        : String(input[key]).trim());
+    return {
+        enabled: input.enabled === undefined || input.enabled === null
+            ? DEFAULT_NAPCAT_LOGIN_CONFIG.enabled === true
+            : input.enabled === true,
+        napcatBase: pick('napcatBase') || DEFAULT_NAPCAT_LOGIN_CONFIG.napcatBase,
+        napcatToken: pick('napcatToken'),
+        packetBase: pick('packetBase') || DEFAULT_NAPCAT_LOGIN_CONFIG.packetBase,
+        packetToken: pick('packetToken'),
+        packetCmd: pick('packetCmd') || DEFAULT_NAPCAT_LOGIN_CONFIG.packetCmd,
+        packetData: pick('packetData') || DEFAULT_NAPCAT_LOGIN_CONFIG.packetData
+    };
+}
+
+function getNapcatLoginConfig() {
+    if (!globalConfig.napcatLogin) return { ...DEFAULT_NAPCAT_LOGIN_CONFIG };
+    return normalizeNapcatLoginConfig({ ...DEFAULT_NAPCAT_LOGIN_CONFIG, ...globalConfig.napcatLogin });
+}
+
+function setNapcatLoginConfig(config) {
+    if (!config || typeof config !== 'object') return null;
+    globalConfig.napcatLogin = normalizeNapcatLoginConfig({ ...getNapcatLoginConfig(), ...config });
+    saveGlobalConfig();
+    return { ...globalConfig.napcatLogin };
+}
+
+// ==================== QQ 授权网关配置 ====================
+
+function normalizeQqAuthGatewayConfig(raw) {
+    const input = raw && typeof raw === 'object' ? raw : {};
+    return {
+        enabled: input.enabled === true,
+        endpoint: String(input.endpoint ?? '').trim(),
+        signature: String(input.signature ?? '').trim()
+    };
+}
+
+function getQqAuthGatewayConfig() {
+    if (!globalConfig.qqAuthGateway) return null;
+    return normalizeQqAuthGatewayConfig(globalConfig.qqAuthGateway);
+}
+
+function setQqAuthGatewayConfig(config) {
+    if (!config || typeof config !== 'object') return null;
+    globalConfig.qqAuthGateway = normalizeQqAuthGatewayConfig(config);
+    saveGlobalConfig();
+    return { ...globalConfig.qqAuthGateway };
+}
+
 // ==================== 设备协议 ====================
 
 const DEFAULT_DEVICE_PROTOCOL = {
@@ -2749,6 +2817,11 @@ module.exports = {
     DEFAULT_CAPTURE_CONFIG,
     getDeviceProtocol,
     setDeviceProtocol,
+    DEFAULT_NAPCAT_LOGIN_CONFIG,
+    getNapcatLoginConfig,
+    setNapcatLoginConfig,
+    getQqAuthGatewayConfig,
+    setQqAuthGatewayConfig,
     DEFAULT_DEVICE_PROTOCOL,
     getUserDeviceProtocol,
     getDeviceProtocolForAccount,

@@ -647,6 +647,13 @@ function createDataProvider(deps) {
                     if (!isCurrent()) return false;
                     return refreshed === true || refreshed?.ok === true;
                 }
+                if (latest.platform !== 'wx' && latest.httpApiEnabled === true
+                    && /^https?:\/\//i.test(String(latest.httpApiUrl || '').trim())
+                    && typeof refreshAccountCode === 'function') {
+                    const refreshed = await refreshAccountCode(latest.id, 'manual_start');
+                    if (!isCurrent()) return false;
+                    if (refreshed === true || refreshed?.ok === true) return true;
+                }
                 return await startWorker(latest);
             } finally { pendingStarts.delete(id); }
         },

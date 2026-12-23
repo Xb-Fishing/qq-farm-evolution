@@ -63,11 +63,15 @@ function registerAdminAccountRuntimeRoutes({
         const data = typeof store.getAccounts === "function" ? store.getAccounts() : {};
         const account = (Array.isArray(data.accounts) ? data.accounts : [])
           .find(item => String(item.id) === String(accountId));
-        const needScan = refreshed?.needScan === true || !account || !account.refreshtoken;
+        const isWxAccount = String(account?.platform || "") === "wx";
+        const needScan = refreshed?.needScan === true || !account
+          || (isWxAccount ? !account.refreshtoken : true);
         return res.status(409).json({
           ok: false,
           needScan,
-          error: needScan ? "微信刷新凭证缺失或已失效，需扫码重新授权" : "登录未完成，请查看账号日志",
+          error: !isWxAccount
+            ? "QQ 账号自动取码失败，请检查单账号 HTTPAPI 配置或重新扫码授权"
+            : needScan ? "微信刷新凭证缺失或已失效，需扫码重新授权" : "登录未完成，请查看账号日志",
         });
       }
 
