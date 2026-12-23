@@ -574,10 +574,8 @@ test('the real sale controls show the three choices only when enabled and recove
   assert.deepEqual([sell, savedScope], [false, 'both']);
 });
 
-test('the account sale controls publish the switch and scope together and retry a failed disk save', async t => {
+async function mountAccountAutomation(t, id) {
   const backend = require('../src/models/store');
-  const id = 'synthetic-sale-settings';
-  backend.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false, automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
   const broadcasts = [];
   let revision = 0;
   const provider = require('../src/runtime/data-provider').createDataProvider({
@@ -629,6 +627,38 @@ test('the account sale controls publish the switch and scope together and retry 
       settings: form.localAutomationSettings.value, autoCodeRefresh: form.localAutoCodeRefresh.value,
       fertilizerOptions: [], fertilizerLandTypeOptions: [], onSave: form.saveAutomationSettings });
   } }), page.root);
+  return { page, broadcasts, notifications };
+}
+
+test('当前账号开启与关闭场上清理后能从持久化设置恢复，不覆盖烟花选择', async t => {
+  const backend = require('../src/models/store');
+  const id = 'synthetic-placements';
+  const props = '巡田时清理自家小兔子和发疯大葱';
+  const fireworks = '巡田时点燃自家烟花（点燃后移除）';
+  const { page } = await mountAccountAutomation(t, id);
+  for (const name of [props, fireworks]) assert.equal(input(page.root, name).checked, false);
+  await setSwitch(page, props, true);
+  click(button(page.root, '保存自动控制'));
+  await flush();
+  assert.equal(backend.getAutomation(id).farm_clear_props, true);
+  assert.equal(backend.getAutomation(id).farm_light_fireworks, false);
+  const { page: reload } = await mountAccountAutomation(t, id);
+  assert.equal(input(reload.root, props).checked, true);
+  await setSwitch(reload, props, false);
+  await setSwitch(reload, fireworks, true);
+  click(button(reload.root, '保存自动控制'));
+  await flush();
+  const { page: latest } = await mountAccountAutomation(t, id);
+  assert.equal(input(latest.root, props).checked, false);
+  assert.equal(input(latest.root, fireworks).checked, true);
+  assert.equal(backend.getAutomation('another-account').farm_light_fireworks, false);
+});
+
+test('the account sale controls publish the switch and scope together and retry a failed disk save', async t => {
+  const backend = require('../src/models/store');
+  const id = 'synthetic-sale-settings';
+  backend.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false, automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
+  const { page, broadcasts, notifications } = await mountAccountAutomation(t, id);
   // Another settings page saves a planting strategy after this automation form loaded.
   backend.applyConfigSnapshot({ bagSeedSkip: [20533], shopWhenBagSeedsSkipped: true }, { accountId: id });
   await setSwitch(page, '自动卖果实', true);
@@ -730,4 +760,28 @@ test('默认方案按实际购肥范围校验，隐藏的自动控制错误也�
   }
   const saved = await save(page);
   assert.deepEqual([saved.fertilizerBuyOrganicCount, saved.fertilizerBuyOrganicThresholdHours, saved.fertilizerBuyCheckIntervalMinutes], [999, 720, 1440]);
+});
+
+test('默认方案独立保存自家道具清理与点燃烟花，旧设置两项均关闭', async t => {
+  const page = await mountPage(t, completeConfig());
+  await section(page, '自动控制');
+  const props = '巡田时清理自家小兔子和发疯大葱';
+  const fireworks = '巡田时点燃自家烟花（点燃后移除）';
+  for (const name of [props, fireworks]) assert.equal(input(page.root, name).checked, false);
+  await setSwitch(page, props, true);
+  assert.equal((await save(page)).automation.farm_clear_props, true);
+  await page.reload();
+  await section(page, '自动控制');
+  assert.equal(input(page.root, props).checked, true);
+  assert.equal(input(page.root, fireworks).checked, false);
+  await setSwitch(page, props, false);
+  await setSwitch(page, fireworks, true);
+  const { automation } = await save(page);
+  assert.equal(automation.farm_clear_props, false);
+  assert.equal(automation.farm_light_fireworks, true);
+  assert.equal(automation.golden_bug_clear, true);
+  await page.reload();
+  await section(page, '自动控制');
+  assert.equal(input(page.root, fireworks).checked, true);
+  assert.equal(input(page.root, props).checked, false);
 });

@@ -304,7 +304,9 @@ const DEFAULT_AUTOMATION = {
     fertilizer_land_types: [...DEFAULT_FERTILIZER_LAND_TYPES],
     fertilizer_smart_seconds: 300,
     skip_own_weed_bug: true,
-    golden_bug_clear: true
+    golden_bug_clear: true,
+    farm_clear_props: false,
+    farm_light_fireworks: false
 };
 
 /** 默认间隔配置（秒） */
@@ -452,6 +454,13 @@ const DEFAULT_ACCOUNT_CONFIG = {
     goldenBugRoundLimit: 24
 };
 
+// Stored values and incoming patches must agree. A string such as "false"
+// cannot grant permission for an automatic action.
+const STRICT_AUTOMATION_SWITCHES = new Set([
+    'dog_auto_feed', 'dog_auto_supply', 'gold_bean_gift', 'farm_clear_props',
+    'farm_light_fireworks', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade',
+    'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost',
+]);
 const ALLOWED_AUTOMATION_KEYS = new Set(Object.keys(DEFAULT_ACCOUNT_CONFIG.automation));
 
 // ==================== 标准化函数 ====================
@@ -674,7 +683,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
             auto[key] = normalizeFertilizerLandTypes(srcAuto[key], DEFAULT_FERTILIZER_LAND_TYPES);
             continue;
         }
-        if (['dog_auto_feed', 'dog_auto_supply', 'gold_bean_gift', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+        if (STRICT_AUTOMATION_SWITCHES.has(key)) {
             auto[key] = srcAuto[key] === true;
             continue;
         }
@@ -812,7 +821,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
         for (const [key, value] of Object.entries(input.automation)) {
             if (!ALLOWED_AUTOMATION_KEYS.has(key)) continue;
 
-            if (['dog_auto_feed', 'dog_auto_supply', 'gold_bean_gift', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+            if (STRICT_AUTOMATION_SWITCHES.has(key)) {
                 cfg.automation[key] = value === true;
             } else if (key === 'milk_tea_seed_policy') {
                 cfg.automation[key] = milkTeaPolicy.normalizeSeedPolicy(value, cfg.automation[key]);
@@ -1411,7 +1420,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.automation && typeof patch.automation === 'object') {
         for (const [key, value] of Object.entries(patch.automation)) {
             if (cfg.automation[key] === undefined) continue;
-            if (['dog_auto_feed', 'dog_auto_supply', 'gold_bean_gift', 'milk_tea_auto_seeds', 'milk_tea_auto_work', 'milk_tea_auto_upgrade', 'milk_tea_auto_craft', 'milk_tea_auto_hire', 'milk_tea_auto_open', 'milk_tea_auto_boost'].includes(key)) {
+            if (STRICT_AUTOMATION_SWITCHES.has(key)) {
                 cfg.automation[key] = value === true;
             } else if (key === 'milk_tea_seed_policy') {
                 cfg.automation[key] = milkTeaPolicy.normalizeSeedPolicy(value, cfg.automation[key]);

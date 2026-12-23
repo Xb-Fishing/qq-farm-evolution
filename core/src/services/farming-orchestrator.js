@@ -570,6 +570,12 @@ async function runFarmOperation(opType, options = {}) {
   if (ownQuietPriority.isActive()) return { hadWork: false, actions: [], harvestedCount: 0 };
   const automaticPaused = () => options.automatic === true && (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0 || ownQuietPriority.isActive());
   if (automaticPaused()) return { hadWork: false, actions: [], harvestedCount: 0 };
+  // Capture the owner before reading. A manual farm action never lights fireworks.
+  let cleanup;
+  if (opType === 'all' && options.automatic === true && process.env.FARM_ACCOUNT_ID
+    && (isAutomationOn('farm_clear_props') || isAutomationOn('farm_light_fireworks'))) {
+    try { cleanup = require('./farm-placement-cleanup').begin(); } catch { /* Connection not ready. */ }
+  }
   const landsReply = await getAllLands();
   if (automaticPaused()) return { hadWork: false, actions: [], harvestedCount: 0 };
   if (!landsReply.lands || landsReply.lands.length === 0) {
@@ -814,6 +820,18 @@ async function runFarmOperation(opType, options = {}) {
       } catch (err) {
         logWarn('施肥', `巡田时施肥失败: ${err.message}`);
       }
+    }
+  }
+
+  // Reuse this patrol's scene and the next natural read for confirmation.
+  if (cleanup) {
+    try {
+      const ready = () => !automaticPaused() && isAutomationOn('farm') && !ownHarvestIsImminent(10000)
+        && !stealIsDue() && !stealIsImminent(800);
+      actions.push(...await cleanup(landsReply, ready));
+    } catch (error) {
+      if (!['COMMERCE_OWNER', 'COMMERCE_BUSY'].includes(error?.code))
+        logWarn('场上道具', '本轮未能核对清理记录，保留原操作状态');
     }
   }
 

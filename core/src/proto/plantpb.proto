@@ -151,9 +151,18 @@ message AllLandsRequest {
     int64 host_gid = 1;      // 0或自己的GID=查看自己
 }
 
+// 农场级互动道具，与地块上的 PlantInfo.social_items 分开。
+message FarmPlacement {
+    int64 item_id = 1;
+    int64 visitor_gid = 2;
+    int64 timestamp = 3;
+    int64 expire_time = 4;
+}
+
 message AllLandsReply {
     repeated LandInfo lands = 1;
     repeated OperationLimit operation_limits = 2;
+    repeated FarmPlacement social_events = 3;
 }
 
 // --- 收获 ---
@@ -185,12 +194,21 @@ message WaterLandReply {
 message FarmingRequest {
     repeated int64 land_ids = 1;
     int64 host_gid = 2;
+    int32 field_3 = 3;
+    int32 field_4 = 4;
+    repeated int64 social_event_item_ids = 5 [packed = true];
+}
+
+message FarmPlacementReward {
+    int64 item_id = 1;
+    corepb.Item reward = 2;
 }
 
 message FarmingReply {
     repeated LandInfo land = 1;
     repeated OperationLimit operation_limits = 2;
     repeated SocialItemResult social_rewards = 3;
+    repeated FarmPlacementReward social_event_rewards = 4;
 }
 
 // --- 除草 ---

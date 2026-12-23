@@ -123,6 +123,8 @@ function createAutomationSettings() {
       friend_golden_bug: false,
       friend_help_exp_limit: false,
       golden_bug_clear: true,
+      farm_clear_props: false,
+      farm_light_fireworks: false,
       fertilizer_gift: false,
       gold_bean_gift: false,
       fertilizer_buy_organic: false,

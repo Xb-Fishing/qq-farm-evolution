@@ -29,6 +29,8 @@ interface AutomationSettings {
     friend_golden_bug: boolean
     friend_help_exp_limit: boolean
     golden_bug_clear: boolean
+    farm_clear_props: boolean
+    farm_light_fireworks: boolean
     fertilizer_gift: boolean
     gold_bean_gift: boolean
     fertilizer_buy_organic: boolean
@@ -197,6 +199,8 @@ const allowedCurrencies = computed(() => {
             <BaseSwitch v-model="settings.automation.land_upgrade" label="自动升级土地" />
             <BaseSwitch v-model="settings.automation.skip_own_weed_bug" label="不除自己草虫" />
             <BaseSwitch v-model="settings.automation.golden_bug_clear" label="自动清除黄金虫" />
+            <BaseSwitch v-model="settings.automation.farm_clear_props" label="巡田时清理自家小兔子和发疯大葱" />
+            <BaseSwitch v-model="settings.automation.farm_light_fireworks" label="巡田时点燃自家烟花（点燃后移除）" />
           </div>
         </section>
         <section class="auto-block">

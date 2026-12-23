@@ -66,6 +66,8 @@ export interface AutomationConfig {
   friend_golden_bug?: boolean
   friend_help_exp_limit?: boolean
   golden_bug_clear?: boolean
+  farm_clear_props?: boolean
+  farm_light_fireworks?: boolean
   skip_own_weed_bug?: boolean
 }
 

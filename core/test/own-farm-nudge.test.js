@@ -25,7 +25,7 @@ const base = 1_800_000_000;
 
 // Run the complete production module, real phase analyzer and wire decoder.
 // Only external effects are replaced: no fixture can send a game request.
-function fixture(snapshot) {
+function fixture(snapshot, props) {
   let now = base;
   let lands = [];
   let harvestReply = { land: [] };
@@ -63,6 +63,22 @@ function fixture(snapshot) {
     './business-state': state,
     './own-quiet-priority': require('../src/services/own-quiet-priority'),
   };
+  if (props) {
+    dependencies['../models/store'].getPauseRemainMs = () => 0;
+    dependencies['../models/store'].isAutomationOn = key => props.policy[key] === true;
+    dependencies['./farm-api'].getAllLands = async () => {
+      props.reads++;
+      return { lands, social_events: props.events };
+    };
+    dependencies['./farm-placement-cleanup'] = { begin: require('../src/services/farm-placement-cleanup').createCleanup({
+      dir: dataDir, now: () => now * 1000, gid: () => 8, policy: () => ({ ...props.policy }),
+      ownership: () => ({ account: 'placement', valid: () => true }),
+      send: async (service, method, bytes) => {
+        props.calls.push([method, ...require('../src/utils/proto').types.FarmingRequest.decode(bytes).social_event_item_ids.map(Number)]);
+        return { body: Buffer.alloc(0) };
+      },
+    }) };
+  }
   sandbox.module = { exports: {} };
   sandbox.require = name => {
     assert.ok(Object.hasOwn(dependencies, name), `Unexpected dependency ${name}`);
@@ -87,11 +103,11 @@ function fixture(snapshot) {
   return {
     farm, logs, calls, state,
     advance(seconds) { now += seconds; },
-    async run(nextLands, op = 'upgrade', reply = { land: [] }) {
+    async run(nextLands, op = 'upgrade', reply = { land: [] }, options) {
       lands = nextLands;
       harvestReply = reply;
       utils.syncServerTime(now * 1000);
-      return farm.runFarmOperation(op);
+      return farm.runFarmOperation(op, options);
     },
   };
 }
@@ -246,4 +262,17 @@ test('legacy warm snapshots only prime the new lifecycle-aware baseline', async 
   assert.deepEqual(nudgeLogs(after), []);
   await after.run([land(1, base + 7000, { left_inorc_fert_times: 1 })]);
   assert.equal(nudgeLogs(after).length, 1);
+});
+
+test('场上道具只随自动巡田处理，无杂草也能触发，每轮复用原有土地读取', async () => {
+  await require('../src/utils/proto').loadProto();
+  const props = { policy: { farm: true, farm_light_fireworks: true }, reads: 0, calls: [],
+    events: [{ item_id: 6001, visitor_gid: 81, timestamp: base - 20, expire_time: base + 600 }] };
+  const f = fixture(null, props);
+  const lands = [land(1, base + 3600)];
+  for (const op of ['clear', 'all', 'upgrade']) await f.run(lands, op);
+  assert.deepEqual(props.calls, []);
+  for (let n = 0; n < 2; n++) await f.run(lands, 'all', undefined, { automatic: true });
+  assert.equal(props.reads, 5);
+  assert.deepEqual(props.calls, [['Farming', 6001]]);
 });
