@@ -1,6 +1,7 @@
 'use strict';
 
 const { isInt, fingerprint } = require('./feature-journal');
+const { personalSupplies } = require('./pet-travel-model');
 
 function inspect(state, info) {
   const current = Number(info?.current ?? 0);
@@ -162,8 +163,8 @@ function next(record, panel) {
   if (!panel.canStart || !p.autoDepart || record.guardReleased || (preferred && preferred !== current)) return null;
   const guardDog = panel.dogs.find(d => d.id === current);
   if (!guardDog?.canLeave || (!preferred && !guard.available.includes(record.lastDog))) return null;
-  if (!panel.foods.some(food => food.unlocked && (p.smart ? food.count > 0 : (!p.foodId || p.foodId === food.id) && food.count >= p.count))) return null;
-  if (!p.smart && p.toyId && !panel.toys.some(toy => toy.id === p.toyId && toy.count)) return null;
+  const { options, missingToy } = personalSupplies(p, panel);
+  if (!options.length || missingToy) return null;
   return { action: 'guard', dogId: guard.available.includes(record.lastDog) ? record.lastDog : idle[0] || resting[0],
     reason: '安排宠物接班，原守卫准备出游' };
 }

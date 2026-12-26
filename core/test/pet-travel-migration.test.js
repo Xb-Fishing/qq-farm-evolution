@@ -272,7 +272,8 @@ test('旧游历金币汇总不一致只锁补购，现货、手动设置和原�
     await assert.rejects(f.make().action({ stamp: p.travel.supplyStamp, action: 'buy', foodId: 8010011,
       count: 1, cost: 5000, confirm: true }), /金币记录|补购|不满足/);
     for (let i = 0; i < 3; i++) await f.make().tick(() => true);
-    assert.equal(f.writes.length, 0);
+    assert.deepEqual(f.writes.map(w => [w.method, w.input.food, w.input.toy]), [['PlaceItem', undefined, undefined]]);
+    assert.ok(f.writes[0].input.host);
     assert.equal(backups(f).length, 1);
     f.now = Date.parse('2026-12-12T15:59:59Z') / 1000;
     assert.equal((await f.make().panel()).goldLocked, true);
@@ -282,7 +283,7 @@ test('旧游历金币汇总不一致只锁补购，现货、手动设置和原�
     assert.equal(p.travel.canBuy, true);
     assert.deepEqual([p.goldDay, p.spent, p.confirmedGold], ['2026-12-13', 0, 0]);
     assert.equal(p.policy.dailyGold, 100000);
-    assert.equal(f.writes.length, 0);
+    assert.equal(f.writes.length, 1);
     assert.equal(backups(f).length, 1);
   }
 });

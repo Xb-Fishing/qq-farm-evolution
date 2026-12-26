@@ -3,7 +3,7 @@ const { getUpdateCatalog: readLocalUpdateCatalog } = require('../services/update
 const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 const { getActivityUpdateState } = require('../services/activity-update-monitor');
-const { getSnowyWishSummary } = require('../services/snowy-wish-summary');
+const { getSnowyWishSummary, snowyWishPhase, readSnowyWish } = require('../services/snowy-wish-summary');
 
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
@@ -112,17 +112,18 @@ function registerAdminGameUpdateRoutes(context) {
     read.waiters.add(access.status);
     try {
       return await panelReads.read(read.key, async () => {
-        if (!isCurrent()) throw panelChanged;
-        // The cache defers dispatch. Any still-authorized waiter can start the shared read.
-        if (![...read.waiters].some(check => check() === 200)) {
-          panelReads.clear(read.key);
-          throw panelChanged;
-        }
-        try {
-          return await load();
-        } finally {
+        // Deferred dispatch and each subsequent read need a still-authorized waiter.
+        const checkAccess = () => {
           if (!isCurrent()) throw panelChanged;
-        }
+          if (![...read.waiters].some(check => check() === 200)) {
+            panelReads.clear(read.key);
+            throw panelChanged;
+          }
+        };
+        checkAccess();
+        const value = await load(checkAccess);
+        if (!isCurrent()) throw panelChanged;
+        return value;
       });
     } finally {
       read.waiters.delete(access.status);
@@ -130,6 +131,7 @@ function registerAdminGameUpdateRoutes(context) {
   }
 
   const guardedPanels = [
+    { path: '/api/activity/snowy-wish', kind: 'snowy-wish', offline: '暂时无法读取雪乡进度' },
     { path: '/api/activity/dog-state', method: 'getDogReadPanel', kind: 'dog-state', offline: '暂时无法读取游戏状态' },
     { path: '/api/activity/collection-state', method: 'getCollectionReadPanel', kind: 'collection-state', offline: '暂时无法读取游戏状态' },
     { path: '/api/activity/emails', method: 'getEmailSnapshot', field: 'snapshot', offline: '暂时无法读取邮箱快照' },
@@ -140,8 +142,11 @@ function registerAdminGameUpdateRoutes(context) {
     app[writing ? 'post' : 'get'](path, async (req, res) => {
       const accountId = getAuthorizedAccountId(req, res, routeContext);
       if (!accountId) return;
-      let access, connection, read, dispatchedWrite = false;
-      const isCurrent = () => panelConnections.get(accountId) === connection && (!read || connection.reads.get(kind) === read);
+      let access, connection, read;
+      let dispatchedWrite = false;
+      const wishPhase = kind === 'snowy-wish' ? snowyWishPhase() : null;
+      const cacheKind = wishPhase === null ? kind : `${kind}:${wishPhase}`;
+      const isCurrent = () => panelConnections.get(accountId) === connection && (!read || connection.reads.get(cacheKind) === read);
       const rejectChanged = stale => access?.rejectChanged(res, stale || !isCurrent());
       try {
         if (!requireConnectedAccount(res, provider, accountId, `账号未连接，${offline}`)) {
@@ -152,13 +157,18 @@ function registerAdminGameUpdateRoutes(context) {
         connection = observePanelConnection(accountId, access.scope);
         if (rejectChanged()) return;
         if (kind) {
-          read = connection.reads.get(kind);
+          if (wishPhase === '') return res.json({ ok: true, state: { available: false } });
+          read = connection.reads.get(cacheKind);
           if (!read) {
             read = { key: ++panelReadSequence, waiters: new Set() };
-            connection.reads.set(kind, read);
+            connection.reads.set(cacheKind, read);
           }
-          const { value, upstreamCached } = await readPanelState(read, () => provider[method](accountId), isCurrent, access);
+          const load = wishPhase
+            ? checkAccess => readSnowyWish(provider, accountId, wishPhase, checkAccess)
+            : () => provider[method](accountId);
+          const { value, upstreamCached } = await readPanelState(read, load, isCurrent, access);
           if (rejectChanged()) return;
+          if (wishPhase && snowyWishPhase() !== wishPhase) return res.json({ ok: true, state: { available: false } });
           return res.json({ ok: true, state: value, upstreamCached });
         }
         dispatchedWrite = Boolean(writing);

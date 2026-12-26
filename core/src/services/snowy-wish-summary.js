@@ -3,6 +3,7 @@
 // Beijing time. ActivityService sends inclusive end times in seconds.
 const SNOWY_WISH_GROUP_ID = 2026122200;
 const SNOWY_WISH_EXCHANGE_ID = 2026122202;
+const SNOWY_WISH_SHARE_ID = 2026122204;
 const title = '雪乡围炉';
 const startsAt = Date.parse('2026-12-24T10:00:00+08:00');
 const mainEndsAt = Date.parse('2027-01-11T00:00:00+08:00');
@@ -63,6 +64,14 @@ function shareMilestone(row) {
     return rewards?.length ? { threshold: row.threshold, rewards } : null;
 }
 
+function currentShareOf(children, readAt, now) {
+    // Some early responses used the group deadline for the share node.
+    const share = uniqueById(children, SNOWY_WISH_SHARE_ID);
+    if (now >= mainEndsAt || readAt >= mainEndsAt) return null;
+    return (matches(share, SNOWY_WISH_GROUP_ID, 24, mainEndsAt)
+        || matches(share, SNOWY_WISH_GROUP_ID, 24, exchangeEndsAt)) ? share.details?.shareReward : null;
+}
+
 function getSnowyWishSummary(report, now = Date.now()) {
     const online = report?.online;
     const readAt = online?.scannedAt;
@@ -74,20 +83,67 @@ function getSnowyWishSummary(report, now = Date.now()) {
     const group = uniqueById(online.groups, SNOWY_WISH_GROUP_ID);
     const children = matches(group, 0, 1, exchangeEndsAt) ? group.children : null;
     const exchange = uniqueById(children, SNOWY_WISH_EXCHANGE_ID);
-    const share = uniqueById(children, 2026122204);
-    // The early snapshot used the group deadline on the share node. The
-    // official main period ends earlier and still caps what we display.
-    const currentShare = now < mainEndsAt && readAt < mainEndsAt
-        && (matches(share, SNOWY_WISH_GROUP_ID, 24, mainEndsAt) || matches(share, SNOWY_WISH_GROUP_ID, 24, exchangeEndsAt));
+    const currentShare = currentShareOf(children, readAt, now);
     const shop = exchange?.details?.exchangeShop;
     const quotes = matches(exchange, SNOWY_WISH_GROUP_ID, 3, exchangeEndsAt) && shop?.amountsVerified === true
         ? projectList(shop.items, 24, exchangeQuote, 'id') : null;
     return {
         startsAt, mainEndsAt, exchangeEndsAt, readAt,
         exchangeQuotes: quotes && (now < mainEndsAt ? quotes : quotes.filter(quote => !quote.mainPeriodOnly)),
-        shareMilestones: currentShare
-            ? projectList(share.details?.shareReward?.milestones, 16, shareMilestone, 'threshold') : null,
+        shareMilestones: projectList(currentShare?.milestones, 16, shareMilestone, 'threshold'),
     };
 }
 
-module.exports = { getSnowyWishSummary, SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID };
+function snowyWishPhase(now = Date.now()) {
+    if (!Number.isSafeInteger(now) || now < startsAt || now >= exchangeEndsAt) return '';
+    return now < mainEndsAt ? 'main' : 'exchange';
+}
+
+function inventoryCount(bag, id) {
+    if (!Array.isArray(bag?.originalItems)) return null;
+    const rows = bag.originalItems.filter(row => row?.id === id);
+    if (!rows.length) return null;
+    let total = 0n;
+    for (const row of rows) {
+        if (typeof row.countDec !== 'string' || !/^[1-9]\d{0,18}$/.test(row.countDec)) return null;
+        total += BigInt(row.countDec);
+    }
+    return total.toString();
+}
+
+// Personal facts must come from this connected account, never the monitor's
+// first-online-account report. Recheck ownership before every upstream read.
+async function readSnowyWish(provider, accountId, phase, checkAccess) {
+    const unavailable = { available: false };
+    const active = () => phase && phase === snowyWishPhase();
+    if (!active()) return unavailable;
+    const activities = await provider.getActivityDiscoveryList(accountId);
+    checkAccess();
+    if (!active() || !matches(uniqueById(activities, SNOWY_WISH_GROUP_ID), 0, 1, exchangeEndsAt)) return unavailable;
+    const group = await provider.getActivityGroupSnapshot(accountId, SNOWY_WISH_GROUP_ID, '');
+    checkAccess();
+    if (!active() || group?.id !== SNOWY_WISH_GROUP_ID || !matches(group, 0, 1, exchangeEndsAt)) return unavailable;
+    const scannedAt = Date.now();
+    const summary = getSnowyWishSummary({ online: { available: true, activities, groups: [group], scannedAt } }, scannedAt);
+    if (!summary) return unavailable;
+    let bag;
+    try { bag = await provider.getBag(accountId); } catch { /* Inventory can be unavailable independently. */ }
+    checkAccess();
+    if (!active()) return unavailable;
+    const state = { available: true, ...summary, starDust: inventoryCount(bag, 1055) };
+    if (phase === 'main') {
+        const info = currentShareOf(group.children, scannedAt, Date.now());
+        const score = info?.scoreVerified === true && Number.isSafeInteger(info.currentScore)
+            && info.currentScore >= 0 ? info.currentScore : null;
+        state.currentScore = score;
+        state.nextThreshold = score !== null && summary.shareMilestones?.length === thresholds.size
+            ? [...thresholds].find(value => value > score) ?? null : null;
+        state.tickets = inventoryCount(bag, 1056);
+    }
+    return state;
+}
+
+module.exports = {
+    getSnowyWishSummary, snowyWishPhase, readSnowyWish,
+    SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID,
+};

@@ -2,10 +2,10 @@
 
 const { fingerprint, isInt } = require('./feature-journal');
 const { uint } = require('./pet-travel-season');
-const { canFundJoin, contactKey, included, explicitlyIncluded, allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
+const { contactKey, included, explicitlyIncluded, allowed, contacts, keyOf, optional, ref, seconds } = require('./pet-travel-access');
 const { withInvitation } = require('./shop-travel-rpc');
 const { rememberReply, saveResult, logPartyStatus } = require('./pet-travel-events');
-const { smartPlan, manualSupply } = require('./pet-travel-planner');
+
 
 const windowSeconds = 3600;
 const guardSeconds = 15;
@@ -61,7 +61,7 @@ function offersOf(ctx, data, roster, at) {
     if (ends <= seconds(ctx) + guardSeconds) continue;
     const key = fingerprint([gid, trip]);
     if (groups.has(key)) groups.set(key, null);
-    else groups.set(key, { key, gid, trip, count, ends, name: f.name, token: row.token,
+    else groups.set(key, { key, gid, trip, count, ends, started: at - elapsed, name: f.name, token: row.token,
       ref: ref(ctx, 'join', key, row.token, count) });
   }
   return [...groups.values()].filter(Boolean).sort((a, b) => a.ends - b.ends);
@@ -74,40 +74,17 @@ async function inbox(ctx, roster, observedAt = seconds(ctx)) {
   return offersOf(ctx, received, roster, at);
 }
 
-function fits(state, amount, foodId) {
-  return state.foods.some(f => f.unlocked && f.count >= amount && (!foodId || foodId === f.id));
-}
-
-async function panel(ctx, state, travel, gold) {
+async function panel(ctx, state, travel) {
   const list = await contacts(ctx);
   const offers = list.quiet ? [] : await optional(ctx, () => inbox(ctx, list));
   const ready = travel.canStart && state.dogs.some(d => d.state === 'idle');
   const now = seconds(ctx);
   const quiet = list.quiet || !allowed(ctx);
   const incoming = quiet ? [] : (offers || []).filter(offer => live(ctx, offer)).map(offer => {
-    const { gid, ref, name, count, ends } = offer;
-    const reason = !travel.canStart ? '正在游历或核对行程与行囊'
-      : !ready ? '暂无空闲宠物' : !fits(state, count) ? '同一种食物库存不足' : '';
-    let supply;
-    let topUp;
-    if (reason && ready) {
-      const quote = manualSupply(ctx.record, travel, gold, count);
-      if (quote.action === 'buy') {
-        const food = travel.foods.find(row => row.id === quote.foodId);
-        topUp = { stamp: travel.stamp, name: food.name, foodId: food.id, stock: food.count,
-          count: quote.count, cost: quote.cost, price: food.order.price, remaining: food.order.remaining };
-      }
-      if (!topUp) supply = quote.reason;
-      else if (!canFundJoin(ctx.record.policy)) supply = '未开启自动补给或今日上限为零';
-      else if (!included(ctx, 'joinList', gid)) supply = '不在自动接受名单';
-      else if (!matchesAutoJoin(ctx, offer) || !canAttemptAutoJoin(ctx) || ctx.record.blocked.buy?.until > now)
-        supply = '上次操作被拒绝，自动补给暂缓';
-      else {
-        const plan = smartPlan(ctx.record, { ...travel, canClaim: false }, gold, count, true);
-        supply = plan.action === 'buy' ? '自动补给计划：' + plan.reason : plan.reason;
-      }
-    }
-    return { ref, name, count, ends, available: !reason, reason, supply, topUp };
+    const { ref, name, count, ends } = offer;
+    const reason = !travel.canStart ? '正在游历或核对行程' : !ready ? '暂无空闲宠物' : '';
+    // Keep count for older panels as duration units only. Never quote a top-up.
+    return { ref, name, count, minutes: count * 240, ends, available: !reason, reason };
   });
   const friends = quiet ? [] : inviteTargets(ctx, state, list).map(({ id, name, ref, level, stateName, available }) =>
     ({ key: contactKey(ctx, id), name, ref, level, stateName, available }));
@@ -143,28 +120,25 @@ function rejectAutoJoin(ctx, offer, now) {
   (ctx.record.joinRejections ||= {})[offer.key] = Math.max(offer.ends, now + 1800);
 }
 
-async function selectPartner(ctx, state, selection, {
-  selectedRef, automatic = false, currentRoster, eligible = offer => fits(state, offer.count, selection.foodId),
-} = {}) {
-  if (!automatic && !selectedRef) return null;
-  if (!allowed(ctx)) return null;
-  const roster = currentRoster ?? await contacts(ctx);
+async function selectPartner(ctx, { selectedRef, automatic = false, original } = {}) {
+  if ((!automatic && !selectedRef) || !allowed(ctx)) return null;
+  const roster = await contacts(ctx);
   if (!roster.friends.length) return null;
-  // 补给核价过程中经过的时间不能加回邀请的有效期。
-  const offers = await inbox(ctx, roster, currentRoster ? state.now : undefined);
-  const candidates = offers.filter(offer => (!selectedRef || selectedRef === offer.ref) && (!automatic || matchesAutoJoin(ctx, offer))
-    && (!selection.count || selection.count === offer.count) && live(ctx, offer) && eligible(offer));
-  // Within each group the earliest expiring invitation still wins.
-  return candidates.find(offer => fits(state, offer.count, selection.foodId)) || candidates[0] || null;
+  const offers = await inbox(ctx, roster);
+  // Earliest expiry first, with no bias from the guest's inventory.
+  return offers.find(offer => live(ctx, offer)
+    && (!original || (offer.key === original.key && offer.count === original.count))
+    && (automatic ? matchesAutoJoin(ctx, offer) : offer.ref === selectedRef)) || null;
 }
 
 const live = (ctx, offer) => offer.ends > seconds(ctx) + guardSeconds && allowed(ctx, offer.gid);
 
 function attach(ctx, plan, partner) {
-  if (!live(ctx, partner) || plan.payload.food.count !== partner.count)
+  if (!live(ctx, partner) || plan.method !== 'PlaceItem' || plan.payload.food || plan.payload.toy)
     throw new Error('邀请已变化，本次没有派出宠物');
   plan.payload = withInvitation(plan.payload, partner);
   plan.hold.partner = fingerprint(partner.gid);
+  plan.hold.hostStart = partner.started;
 }
 
 function mark(ctx, trip, message, source, confirmed = false) {

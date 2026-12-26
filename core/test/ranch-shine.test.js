@@ -2502,3 +2502,113 @@ for (const summarySource of ['none', 'scene', 'panel']) {
     assert.deepEqual(f.writes.map(row => row.input.slots), [[10], [10]]);
   });
 }
+
+function sourcedGiant(n, count = 1) {
+  const row = giantAtTen(n);
+  row.production = slotDrop(now + 3600000, count);
+  row.box.items[0].detail.animals[0].product = String(2060000 + n);
+  return row;
+}
+
+function sourcedGiftFixture(n = 4, count = 1) {
+  const f = rabbitGiftFixture(true, count);
+  f.mutate = ([row]) => {
+    const { item, box } = sourcedGiant(n);
+    Object.assign(row, { item, box, uid: '23' });
+  };
+  return f;
+}
+
+test('巨大成体两份记录同指本品种普通来源时保留同位实报分值，产出为零不领', async () => {
+  for (const [n, name] of [[2, '巨大鸭'], [3, '巨大鹅'], [4, '巨大兔'], [5, '巨大火鸡']]) {
+    const left = sourcedGiant(n, 0);
+    const right = sourcedGiant(n, 0);
+    const entry = () => numberedView(left, right).entries.find(row => row.slot === 10);
+    const actual = entry();
+    assert.equal(actual?.name, `闪耀${name}`);
+    assert.equal(actual.colorName, '蓝晶');
+    assert.equal(actual.score, 4812);
+    assert.equal(actual.known, false);
+    assert.equal(actual.production.count, 0);
+    right.box.items[0].detail.animals[0].glow.color.score++;
+    assert.equal(entry().score, 0);
+    for (const row of [left, right]) row.box.items[0].detail.animals[0].glow.color = { id: 3 };
+    assert.equal(entry().score, 0);
+  }
+  const f = sourcedGiftFixture(4, 0);
+  result(await f.api.setAutomation(autoGifts));
+  const state = result(await f.api.getState('shine'));
+  assert.equal(state.shine.display.entries[0].score, 4812);
+  assert.deepEqual(state.giftSlots, []);
+  await f.api.automate();
+  assert.deepEqual(f.writes, []);
+});
+
+test('巨大成体同品种普通来源须双份互证，按自动收获开关领取并核对回执和背包', async () => {
+  for (const n of [2, 3, 4, 5]) {
+    const f = sourcedGiftFixture(n);
+    result(await f.api.setAutomation({ ...autoGifts, harvest: false }));
+    await f.api.automate();
+    assert.deepEqual(f.writes, []);
+    const state = result(await f.api.getState('shine'));
+    assert.deepEqual(state.giftSlots.map(g => [g.slot, g.count]), [[10, 1]]);
+    result(await f.api.setAutomation(autoGifts));
+    const op = result(await f.api.automate());
+    assert.equal(op.outcome, 'confirmed', op.message);
+    assert.equal(op.snapshot.shine.gifts, '1');
+    assert.equal(op.snapshot.shine.display.entries[0].production.count, 0);
+    assert.deepEqual(result(await f.api.getState('shine')).giftSlots, []);
+    assert.deepEqual(f.writes, [{ method: 'ClaimDecorRewards', input: { slots: [10] } }]);
+    assert.ok(f.sceneCosts.every(({ used, allowed }) => used <= allowed));
+  }
+});
+
+test('巨大成体来源不明、内外不符、异品种、冲突和单份记录均不触发领取', async () => {
+  const animal = row => row.box.items[0].detail.animals[0];
+  for (const change of [
+    f => { f.omitSceneDisplay = true; },
+    f => { f.changeScene = ([row]) => { animal(row).product = row.item; }; },
+    f => { f.changeScene = ([row]) => { animal(row).glow.color.score++; }; },
+    f => { f.changeScene = ([row]) => { row.uid = '24'; }; },
+    f => { f.changeScene = ([row]) => { row.placed_at_ms = String(now - 50000); }; },
+    ...[row => { animal(row).product = '2060003'; }, row => { animal(row).product = '1060004'; },
+      row => { animal(row).breed = '60003'; }, row => { animal(row).cub = '67003'; },
+      row => { row.box.items[0].id = '2060004'; }, row => { row.item = '0'; },
+      row => { animal(row).glow.color = { id: 3 }; },
+    ].map(edit => f => {
+      const before = f.mutate;
+      f.mutate = rows => { before(rows); edit(rows[0]); };
+    }),
+  ]) {
+    const f = sourcedGiftFixture();
+    change(f);
+    result(await f.api.setAutomation(autoGifts));
+    assert.equal((await f.api.prepare('claimShineGift', { slot: 10 })).ok, false);
+    await f.api.automate();
+    assert.deepEqual(f.writes, []);
+  }
+});
+
+test('巨大成体普通来源确认前缺少互证不发，回执或复读换来源和实例不记成到账', async () => {
+  const f = sourcedGiftFixture();
+  const quote = result(await f.api.prepare('claimShineGift', { slot: 10 }));
+  f.omitSceneDisplay = true;
+  assert.equal((await f.api.execute(quote.id)).ok, false);
+  assert.deepEqual(f.writes, []);
+  for (const phase of ['receipt', 'fresh', 'instance']) {
+    const sample = sourcedGiftFixture();
+    const q = result(await sample.api.prepare('claimShineGift', { slot: 10 }));
+    sample.alter = receipt => {
+      if (phase === 'instance') receipt.changes[0].pieces[0].uid = '24';
+      else if (phase === 'receipt') receipt.changes[0].pieces[0].box.items[0].detail.animals[0].product = '2065004';
+      else {
+        const before = sample.mutate;
+        sample.mutate = rows => { before(rows); rows[0].box.items[0].detail.animals[0].product = '2065004'; };
+      }
+    };
+    const op = result(await sample.api.execute(q.id));
+    assert.equal(op.outcome, 'unknown');
+    await sample.make().execute(q.id);
+    assert.equal(sample.writes.length, 1);
+  }
+});

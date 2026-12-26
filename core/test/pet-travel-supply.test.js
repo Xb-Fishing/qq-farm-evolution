@@ -16,18 +16,23 @@ function shortage(t) {
 
 const joinOnly = { autoJoin: true, buyJoinFood: true, dailyGold: 200000 };
 const receipt = n => ({ received: [{ id: 8010011, count: n }], paid: [{ id: 1001, count: 5000 * n }] });
-function request(offer) {
-  assert.ok(offer?.topUp, 'mark a live invitation with an explicit manual supply quote');
-  const { stamp, foodId, count, cost } = offer.topUp;
-  return { stamp, action: 'buy', foodId, count, cost, partner: offer.ref, confirm: true };
+const solo = { smart: true, smartCount: 3, dailyGold: 200000, buyFoodIds: [8010011] };
+async function request(f, dogId = 90003) {
+  const { joinStamp } = (await f.api.panel()).travel;
+  const [offer] = (await f.api.friends()).incoming;
+  assert.equal(offer.topUp, undefined);
+  assert.equal(offer.available, true);
+  return { stamp: joinStamp, action: 'start', dogId, partner: offer.ref };
+}
+async function order(f) {
+  const { supplyStamp } = (await f.api.panel()).travel;
+  return { stamp: supplyStamp, action: 'buy', foodId: 8010011, count: 2, cost: 10000 };
 }
 
 test('an unrelated listing cannot mask the unique approved food, including after an account restart', async t => {
   const f = shortage(t);
   f.data.supplies.unshift({ food: 8010011, goods: 30005, unlocked: false, price: 100 });
-  const { friends } = await f.api.friends();
-  const inviter = f.ListSentInvites.friends.find(row => row.friend.gid === friend).friend;
-  await f.configure({ ...joinOnly, joinList: [friends.find(row => row.name === inviter.name).key] });
+  await f.configure(solo);
   f.onWrite = () => {
     f.data.inventory[0].count += 2;
     return receipt(2);
@@ -42,7 +47,7 @@ test('an unrelated listing cannot mask the unique approved food, including after
   f.onWrite = null;
   f.now += 5;
   await f.make().tick(() => true);
-  assert.equal(f.writes[1]?.input.host, friend);
+  assert.equal(f.writes[1]?.input.host, undefined);
   assert.deepEqual(f.writes[1]?.input.food, { id: 8010011, count: 3 });
   f.now += 86400;
   const tomorrow = await f.make().panel();
@@ -66,20 +71,19 @@ test('foreign goods collisions, malformed quantities, expiring terms and disable
     if (mode === 'limit') row.bought++;
     if (mode === 'quiet') f.quiet = true;
     if (mode === 'no-stock-needed') f.data.inventory[0].count = 3;
-    await f.configure({ ...joinOnly, ...(mode === 'empty-list' && { joinList: [] }), ...(mode === 'off' && { buyJoinFood: false }),
-      ...(mode === 'wallet' && { dailyGold: 9999 }) });
-    const offer = (await f.api.friends()).incoming[0];
-    if (!['empty-list', 'off', 'wallet'].includes(mode)) assert.equal(offer?.topUp, undefined, mode);
-    await f.tick();
+    await f.configure({ ...solo, ...(mode === 'empty-list' && { buyFoodIds: [] }), ...(mode === 'off' && { smart: false }),
+      ...(mode === 'wallet' && { dailyGold: 9999 }), quietTravel: mode === 'quiet' });
+    if (mode === 'quiet') await f.api.tick(() => true, { quietTrip: true });
+    else await f.tick();
     assert.deepEqual(f.writes.map(row => row.method), mode === 'no-stock-needed' ? ['PlaceItem'] : [], mode);
     assert.equal(f.record().spent, 0, mode);
   }
 });
 
-test('an automatic purchase stops on a changed price even inside the cap, changed invitation or late permission loss', async t => {
+test('solo orders stop on changed prices and limits, guest departures stop on changed invitations and permissions', async t => {
   for (const mode of ['price', 'limit', 'replacement', 'permission', 'ends', 'owner']) {
     const f = shortage(t);
-    await f.configure(joinOnly);
+    await f.configure(['price', 'limit'].includes(mode) ? solo : joinOnly);
     let reads = 0;
     f.onRead = method => {
       if (method === 'ListReceivedInvites' && mode === 'replacement' && f.calls.filter(m => m === method).length === 2)
@@ -99,25 +103,25 @@ test('an automatic purchase stops on a changed price even inside the cap, change
 });
 
 test('wallet amounts must be exact, verified and sufficient in manual and automatic plans', () => {
-  const { smartPlan, manualSupply } = require('../src/services/pet-travel-planner');
+  const { smartPlan, affordsGold } = require('../src/services/pet-travel-planner');
   const record = { policy: { dailyGold: 5000 }, spent: 0 };
-  const panel = { guardKnown: true, canStart: true, canBuy: true, dogs: [{ state: 'idle' }],
+  const panel = { guardKnown: true, canStart: true, canBuy: true, toys: [], dogs: [{ state: 'idle' }],
     foods: [{ id: 8010011, count: 0, unlocked: true, order: { remaining: 2, price: 5000 } }] };
   for (const amount of [['5000'], '05', 1e20, '9223372036854775808', '5e3', 4999, null]) {
     const balance = () => ({ known: true, amount });
     assert.equal(smartPlan(record, panel, balance).action, undefined);
-    assert.equal(manualSupply(record, panel, balance, 1).action, undefined);
+    assert.equal(affordsGold(balance(), 5000), false);
   }
 });
 
-test('manual top up buys only the confirmed shortfall, independent of the automatic switch, with no departure', async t => {
+test('legacy guest purchases are rejected while independent manual orders still require their own confirmation', async t => {
   const f = shortage(t);
   await f.configure({ dailyGold: 0 });
   const [offer] = (await f.api.friends()).incoming;
-  const input = request(offer);
-  assert.deepEqual([offer.topUp.stock, offer.topUp.price, offer.topUp.remaining, input.count, input.cost], [1, 5000, 2, 2, 10000]);
-  for (const change of [{ confirm: false }, { cost: 5000, count: 1 }, { foodId: 8010021 }, { partner: '' }])
-    await assert.rejects(f.api.action({ ...input, ...change }), /确认|变化/);
+  const input = await order(f);
+  assert.equal(offer.topUp, undefined);
+  for (const partner of [offer.ref, '', null])
+    await assert.rejects(f.api.action({ ...input, partner, confirm: true }), /无需补给/);
   assert.equal(f.writes.length, 0);
   f.onWrite = () => {
     f.data.inventory[0].count = 3;
@@ -131,10 +135,12 @@ test('manual top up buys only the confirmed shortfall, independent of the automa
   assert.deepEqual(f.writes.map(row => [row.method, row.input]), [['BuyGoods', { goods: 30001, quantity: 2 }]]);
 });
 
-test('manual invitation quotes expire with their owner, quantity, price, permission, inventory or offer', async t => {
-  for (const mode of ['logout', 'owner', 'withdrawn', 'late', 'price', 'inventory', 'busy', 'changed', 'quiet']) {
+test('manual guest acceptance binds session, dog, permissions and offer, independent of stock and prices', async t => {
+  for (const mode of ['logout', 'owner', 'withdrawn', 'late', 'price', 'inventory', 'busy', 'changed', 'quiet', 'empty', 'legacy']) {
     const f = shortage(t);
-    const input = request((await f.api.friends()).incoming[0]);
+    if (mode === 'empty') f.data.inventory = [];
+    const input = await request(f);
+    if (mode === 'legacy') Object.assign(input, { foodId: 8010011, count: 3, toyId: 70110001 });
     if (mode === 'logout') f.socket = {};
     if (mode === 'owner') f.owner = 'two';
     if (mode === 'withdrawn') f.ListReceivedInvites.invites = [];
@@ -148,17 +154,23 @@ test('manual invitation quotes expire with their owner, quantity, price, permiss
       if (mode === 'late') f.now += 3600;
       if (mode === 'quiet') f.quiet = true;
     };
-    await assert.rejects(f.api.action(input), /变化|过期|失效/, mode);
-    assert.equal(f.writes.length, 0, mode);
+    if (['price', 'inventory', 'empty', 'legacy'].includes(mode)) {
+      await f.api.action(input);
+      assert.deepEqual(f.writes.map(w => [w.method, w.input.host, w.input.dog, w.input.food, w.input.toy]),
+        [['PlaceItem', friend, 90003, undefined, undefined]], mode);
+    } else {
+      await assert.rejects(f.api.action(input), /变化|过期|失效|邀请/, mode);
+      assert.equal(f.writes.length, 0, mode);
+    }
   }
 });
 
-test('a withdrawal during the last guard or supply read cancels both types of top-up within the same read budget', async t => {
+test('a withdrawal during the last guard or inventory read cancels manual and automatic guest departures', async t => {
   for (const method of ['GetDogInfo', 'GetTravelInfo']) {
     for (const manual of [false, true]) {
       const f = shortage(t);
       await f.configure(joinOnly);
-      const input = manual && request((await f.api.friends()).incoming[0]);
+      const input = manual && await request(f);
       f.calls.length = 0;
       f.onRead = name => {
         if (name === method && f.calls.filter(call => call === method).length === 2)
@@ -169,7 +181,7 @@ test('a withdrawal during the last guard or supply read cancels both types of to
       assert.equal(f.writes.length, 0, method);
       assert.equal(f.record().spent, 0);
       for (const call of ['GetTravelInfo', 'GetDogInfo', 'ListSentInvites', 'ListReceivedInvites'])
-        assert.equal(f.calls.filter(name => name === call).length, manual && call.startsWith('List') ? 1 : 2, call);
+        assert.equal(f.calls.filter(name => name === call).length, 2, call);
     }
   }
 });
@@ -205,13 +217,13 @@ test('a changed invitation or failed check cannot redirect a smart purchase to a
 test('partial or absent receipts remain reserved across restart and only a matching inventory releases the purchase fence', async t => {
   for (const manual of [true, false]) {
     const f = shortage(t);
-    if (!manual) await f.configure(joinOnly);
+    if (!manual) await f.configure(solo);
     f.onWrite = () => {
       f.data.inventory[0].count++;
       if (manual) throw new Error('unknown');
       return receipt(1);
     };
-    if (manual) await f.api.action(request((await f.api.friends()).incoming[0]));
+    if (manual) await f.api.action(await order(f));
     else await f.tick();
     for (const seconds of [30, 120, 200]) {
       f.now += seconds;
@@ -232,7 +244,7 @@ test('partial or absent receipts remain reserved across restart and only a match
 
 test('an old gold ledger keeps its occupied budget and does not invent historical receipts', async t => {
   const f = shortage(t);
-  await f.configure(joinOnly);
+  await f.configure(solo);
   const old = f.record();
   old.spent = 195000;
   delete old.confirmedGold;
@@ -249,7 +261,7 @@ test('an old gold ledger keeps its occupied budget and does not invent historica
 test('new automatic receipts stay visible alongside the unclassified balance from before the upgrade', async t => {
   for (const confirmed of [true, false]) {
     const f = shortage(t);
-    await f.configure(joinOnly);
+    await f.configure(solo);
     const old = f.record();
     old.spent = 57000;
     delete old.confirmedGold;
@@ -389,14 +401,14 @@ test('malformed diaries are not an empty success and a dog mismatch never attach
   assert.equal(page.otherReceipts?.length, 1);
 });
 
-test('automatic invitation top-ups respect the gold list and manual supply stays independent', async t => {
+test('the automatic shopping list does not prevent free guest departures', async t => {
   for (const buyFoodIds of [[], [8010021]]) {
     const f = shortage(t);
     await f.configure({ ...joinOnly, buyFoodIds });
     const offer = (await f.api.friends()).incoming[0];
-    assert.equal(request(offer).foodId, 8010011);
+    assert.equal(offer.topUp, undefined);
     await f.tick();
-    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.writes.map(w => [w.method, w.input.host, w.input.food]), [['PlaceItem', friend, undefined]]);
     assert.equal(f.record().spent, 0);
   }
 });
@@ -408,7 +420,7 @@ test('clearing the friend filter preserves a separate empty automatic purchase l
   assert.equal(f.record().policy.joinList, null);
   assert.deepEqual(f.record().policy.buyFoodIds, []);
   await f.tick();
-  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.writes.map(w => [w.method, w.input.host, w.input.food]), [['PlaceItem', friend, undefined]]);
 });
 
 async function directed(t, smart) {
@@ -429,7 +441,7 @@ async function directed(t, smart) {
   return f;
 }
 
-test('定向同游空行囊兼容同趟凭据刷新和连续读取失败，只补一次并按最新邀请出发', async t => {
+test('定向同游空行囊兼容同趟凭据刷新和连续读取失败，按最新邀请派出宠物', async t => {
   for (const smart of [false, true]) {
     for (const mode of ['rotate', 'inbox', 'roster']) {
       const f = await directed(t, smart);
@@ -444,12 +456,6 @@ test('定向同游空行囊兼容同趟凭据刷新和连续读取失败，只�
         if (mode !== 'rotate' && method === (mode === 'roster' ? 'ListSentInvites' : 'ListReceivedInvites')
           && ++reads > 1) throw Error('read throttled');
       };
-      f.onWrite = (method, input) => {
-        assert.equal(method, 'BuyGoods');
-        assert.deepEqual(input, { goods: 30009, quantity: 1 });
-        f.data.inventory = [{ id: 8010031, count: 1 }];
-        return { received: f.data.inventory, paid: [{ id: 1001, count: 10000 }] };
-      };
       const initial = await f.tick();
       if (mode !== 'rotate') {
         assert.match(initial.message, /复查读取失败/);
@@ -460,23 +466,20 @@ test('定向同游空行囊兼容同趟凭据刷新和连续读取失败，只�
         await f.tick();
         assert.equal(reads, 1);
       }
-      assert.equal(f.record().confirmedGold, 10000);
-      f.now += 5;
-      reads = 0;
-      f.onWrite = null;
-      await f.tick();
-      assert.deepEqual(f.writes.map(x => x.method), ['BuyGoods', 'PlaceItem']);
-      const trip = f.writes[1].input;
+      assert.equal(f.record().confirmedGold, 0);
+      assert.deepEqual(f.writes.map(x => x.method), ['PlaceItem']);
+      const trip = f.writes[0].input;
       assert.equal(trip.invite, row.token);
       assert.equal(trip.host, friend);
       assert.equal(trip.dog, 90004);
-      assert.deepEqual(trip.food, { id: 8010031, count: 1 });
+      assert.equal(trip.food, undefined);
+      assert.equal(trip.toy, undefined);
       for (const code of tokens) assert.ok(!JSON.stringify(f.record()).includes(code));
     }
   }
 });
 
-test('定向补给跨轮仍核实会话、名单、行程、份数、时限、守卫、库存和报价', async t => {
+test('定向同游跨轮仍核实会话、名单、行程、时长、时限和守卫，无需库存和报价', async t => {
   for (const change of ['quiet', 'session', 'withdrawn', 'blocked', 'trip', 'count', 'expired', 'offer',
     'price', 'guard', 'stock', 'owner', 'revise', 'rollback', 'late', 'duplicate']) {
     const f = await directed(t, false);
@@ -511,16 +514,16 @@ test('定向补给跨轮仍核实会话、名单、行程、份数、时限、�
       if (change === 'guard') f.GetDogInfo = undefined;
     };
     await f.tick();
-    assert.equal(f.writes.length, 0, change);
+    assert.deepEqual(f.writes.map(w => w.method), ['price', 'stock', 'offer'].includes(change) ? ['PlaceItem'] : [], change);
     if (change === 'owner') assert.equal(fs.existsSync(f.file()), false);
     else assert.equal(f.record().spent, 0, change);
   }
 });
 
-test('临时凭据仅可在自动核价时刷新，手动确认必须匹配原邀请', async t => {
+test('同游临时凭据仅可在自动出发时刷新，手动确认必须匹配原邀请', async t => {
   const f = await directed(t, false);
-  const offer = (await f.api.friends()).incoming[0];
+  const input = await request(f, 90004);
   f.ListReceivedInvites.invites[0].token = randomUUID();
-  await assert.rejects(f.api.action(request(offer)), /邀请|变化/);
+  await assert.rejects(f.api.action(input), /邀请|变化/);
   assert.equal(f.writes.length, 0);
 });

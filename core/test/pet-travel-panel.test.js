@@ -333,6 +333,7 @@ test('mounted travel settings edit inventory order and gold choices locally, con
   const portions = byLabel('智能托管个人出游份数');
   assert.ok(portions);
   portions.props['onUpdate:modelValue'](4);
+  byLabel('智能托管个人出游玩具').props['onUpdate:modelValue'](0);
   await flush();
   await addFood(8010021);
   await addFood(8010014);
@@ -346,7 +347,7 @@ test('mounted travel settings edit inventory order and gold choices locally, con
   byLabel('补购红薯干').props.onChange();
   await flush();
   await press('保存游历设置');
-  assert.match(textOf(root), /个人出游每次使用 4 份食物/);
+  assert.match(textOf(root), /个人出游每次使用 4 份食物，不带玩具/);
   assert.match(textOf(root), /麻婆豆腐 → 红薯干.*12,000.*允许补购：红薯干/);
   await press('取消');
   assert.deepEqual(api.calls.post, []);
@@ -359,6 +360,7 @@ test('mounted travel settings edit inventory order and gold choices locally, con
   assert.equal(api.calls.post[0].accountId, 'one');
   assert.equal(api.calls.post[0].body.revision, 'first');
   assert.equal(api.calls.post[0].body.policy.smartCount, 4);
+  assert.equal(api.calls.post[0].body.policy.smartToyId, 0);
   assert.equal(api.calls.post[0].body.acceptGold, true);
   assert.deepEqual(api.calls.post[0].body.policy.foodPriority, [8010014, 8010021]);
   assert.deepEqual(api.calls.post[0].body.policy.buyFoodIds, [8010021]);
@@ -397,7 +399,7 @@ test('a user choice of no toy survives refresh and is respected by departure con
   assert.equal(api.calls.post.length, 0);
 });
 
-test('join-only confirmation names the shared daily gold cap and does not enable solo departure', async t => {
+test('join-only confirmation does not authorize gold spending or solo departure', async t => {
   const api = apiMock();
   const data = panel();
   data.policy.dailyGold = 18000;
@@ -407,14 +409,17 @@ test('join-only confirmation names the shared daily gold cap and does not enable
   await flush();
   await press('托管设置');
   await press('选中同游与互助');
-  assert.match(textOf(root), /同游缺粮时补足本次行囊/);
+  assert.match(textOf(root), /接受邀请只需空闲宠物，不带食物和玩具，也不会购买补给/);
+  assert.doesNotMatch(textOf(root), /同游缺粮时补足本次行囊/);
   assert.match(textOf(root), /没有合适邀请就留在家里/);
   await press('保存游历设置');
-  assert.match(textOf(root), /每天最多花费 18,000 金币/);
+  const modal = findAll(root, n => n.props.role === 'dialog')[0];
+  assert.match(textOf(modal), /接受邀请只派出宠物，不携带食物或玩具，不购买补给/);
+  assert.doesNotMatch(textOf(modal), /每天最多花费/);
   assert.equal(api.calls.post.length, 0);
   await press('确定');
   const { policy, acceptGold } = api.calls.post[0].body;
-  assert.ok(policy.autoJoin && policy.buyJoinFood && acceptGold);
+  assert.ok(policy.autoJoin && !policy.buyJoinFood && !acceptGold);
   assert.ok(!policy.smart && !policy.autoDepart);
 });
 
@@ -433,7 +438,7 @@ test('selecting automatic cooperation is a draft until the owner confirms, and p
   await press('托管设置');
   await press('选中同游与互助');
   await press('保存游历设置');
-  assert.match(textOf(root), /接受邀请会消耗行囊并直接出发/);
+  assert.match(textOf(root), /接受邀请只派出宠物，不携带食物或玩具，不购买补给/);
   assert.match(textOf(root), /每种至少保留一张/);
   await press('取消');
   assert.equal(api.calls.post.length, 0);
@@ -460,13 +465,12 @@ test('manual join and card receipts use opaque references, cancel never sends an
   await flush();
   await press('好友同游');
   await press('接受并出发');
-  assert.match(textOf(root), /接受 小满 的邀请/);
+  assert.match(textOf(root), /与 小满 同游，邀请时长 8 小时/);
   await press('取消');
   assert.equal(api.calls.post.length, 0);
   await press('接受并出发');
   await press('确定');
-  assert.deepEqual(api.calls.post[0].body, { stamp: 'first', action: 'start', partner: 'scope-one',
-    foodId: 8010011, count: 2, dogId: 1, toyId: 70110000 });
+  assert.deepEqual(api.calls.post[0].body, { stamp: 'first', action: 'start', partner: 'scope-one', dogId: 1 });
   await press('明信片');
   await press('收下');
   await press('确定');
@@ -592,7 +596,7 @@ test('the party panel shows operation sources and the actual restriction on an i
   const data = panel();
   api.setGet(url => response(url.endsWith('/friends') ? {
     friends: [], incoming: [{ name: '小满', ref: 'party-scope', count: 4, ends: 1797057400,
-      available: false, reason: '同一种食物库存不足', supply: '今日金币补给额度不足' }],
+      available: false, reason: '暂无空闲宠物' }],
     result: { message: '同游邀请已发出，等待好友回应', source: 'auto' },
     joinResult: { message: '农场正在忙，本次未提交', source: 'manual' },
   } : data));
@@ -601,39 +605,35 @@ test('the party panel shows operation sources and the actual restriction on an i
   await press('好友同游');
   assert.match(textOf(root), /自动\s*·\s*同游邀请已发出/);
   assert.match(textOf(root), /手动\s*·\s*农场正在忙/);
-  assert.match(textOf(root), /同一种食物库存不足\s*·\s*今日金币补给额度不足/);
+  assert.match(textOf(root), /暂无空闲宠物/);
   assert.equal(button(root, '接受并出发').props.disabled, true);
 });
 
-test('an invitation supply quote confirms cost, reopens after cancel and cannot move to a new account', async t => {
+test('an empty bag allows a guest departure even with a legacy quotation, cancel and account switches discard it', async t => {
   const api = apiMock();
-  const offer = { ref: 'live', count: 3, name: '同行', ends: panel().travel.now + 120, available: false,
+  const offer = { ref: 'live', count: 3, minutes: 720, name: '同行', ends: panel().travel.now + 120, available: true,
     topUp: { stamp: 'fresh', foodId: 8010011, name: '宠物香肠', price: 5000, cost: 10000, count: 2, stock: 1, remaining: 2 } };
   const team = { friends: [], incoming: [offer] };
-  api.setGet(url => response(url.endsWith('/friends') ? structuredClone(team) : panel()));
-  api.setPost(() => {
-    team.incoming = [{ ...offer, topUp: undefined, available: true }];
-    return response({ ...panel(), message: '已购入游历食物' });
-  });
+  const data = panel();
+  Object.assign(data.travel, { joinStamp: 'guest', foods: [], toys: [] });
+  api.setGet(url => response(url.endsWith('/friends') ? structuredClone(team) : structuredClone(data)));
+  api.setPost(() => response({ ...data, message: '已接受邀请' }));
   const { root, press, account } = mount(t, api);
   await flush();
   await press('好友同游');
-  const buy = '补足行囊 · 10,000 金币';
-  await press(buy);
-  assert.match(textOf(root), /同行 的邀请需要 3 份宠物香肠，已有 1 份.*每份 5,000 金币补购 2 份，共 10,000 金币.*不出发/);
+  assert.equal(button(root, '补足行囊 · 10,000 金币'), undefined);
+  await press('接受并出发');
+  assert.match(textOf(root), /与 同行 同游，邀请时长 12 小时。无需食物和玩具，不会购买补给/);
   await press('取消');
-  await press(buy);
+  await press('接受并出发');
   account.value = 'two';
   await flush();
-  assert.doesNotMatch(textOf(root), /补足同游行囊|同行 的邀请/);
+  assert.doesNotMatch(textOf(root), /接受邀请并出发|与 同行 同游/);
   assert.equal(api.calls.post.length, 0);
   await press('好友同游');
-  await press(buy);
+  await press('接受并出发');
   await press('确定');
-  assert.deepEqual(api.calls.post.map(row => row.body), [{ action: 'buy', confirm: true, partner: 'live', stamp: 'fresh',
-    foodId: 8010011, count: 2, cost: 10000 }]);
-  assert.ok(button(root, '接受并出发'));
-  assert.equal(button(root, buy), undefined);
+  assert.deepEqual(api.calls.post.map(row => row.body), [{ action: 'start', dogId: 1, partner: 'live', stamp: 'guest' }]);
 });
 
 test('the upgrade day shows new confirmed and pending amounts without calling the old balance a payment', async t => {

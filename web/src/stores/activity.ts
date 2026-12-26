@@ -540,20 +540,21 @@ export interface ClaimAllItemResult {
 
 // Expired seasonal runtime has been removed; these independent reads remain.
 export const useActivityStore = defineStore('activity', () => {
-  type UpdateKind = 'evidence' | 'emails' | 'catalog' | 'dog' | 'collections'
+  type UpdateKind = 'evidence' | 'wish' | 'emails' | 'catalog' | 'dog' | 'collections'
   const updateReads = ref<Record<UpdateKind, { data: any, loading: boolean, error: string }>>({
     evidence: { data: null, loading: false, error: '' },
+    wish: { data: null, loading: false, error: '' },
     emails: { data: null, loading: false, error: '' },
     catalog: { data: null, loading: false, error: '' },
     dog: { data: null, loading: false, error: '' },
     collections: { data: null, loading: false, error: '' },
   })
-  const updateSeq: Record<UpdateKind, number> = { evidence: 0, emails: 0, catalog: 0, dog: 0, collections: 0 }
+  const updateSeq: Record<UpdateKind, number> = { evidence: 0, wish: 0, emails: 0, catalog: 0, dog: 0, collections: 0 }
   function cancelUpdateReads(clear = false) {
-    for (const key of ['evidence', 'emails', 'catalog', 'dog', 'collections'] as UpdateKind[]) {
+    for (const key of ['evidence', 'wish', 'emails', 'catalog', 'dog', 'collections'] as UpdateKind[]) {
       ++updateSeq[key]
       updateReads.value[key].loading = false
-      if (clear)
+      if (clear || key === 'wish')
         updateReads.value[key] = { data: null, loading: false, error: '' }
     }
   }
@@ -564,14 +565,16 @@ export const useActivityStore = defineStore('activity', () => {
     const current = () => seq === updateSeq[kind] && isCurrentAccount(accountId)
     updateReads.value[kind].loading = true
     updateReads.value[kind].error = ''
-    const endpoint = { evidence: 'game-update-evidence', emails: 'emails', catalog: 'game-update-catalog', dog: 'dog-state', collections: 'collection-state' }[kind]
+    if (kind === 'wish')
+      updateReads.value.wish.data = null
+    const endpoint = { evidence: 'game-update-evidence', wish: 'snowy-wish', emails: 'emails', catalog: 'game-update-catalog', dog: 'dog-state', collections: 'collection-state' }[kind]
     try {
       const { data } = await api.get(`/api/activity/${endpoint}`, { headers: { 'x-account-id': accountId }, timeout: 120000 })
       if (!current())
         return { ok: false, cancelled: true }
       if (data?.ok !== true)
         throw new Error(data?.error || '读取失败，请稍后刷新')
-      const value = data[{ evidence: 'evidence', emails: 'snapshot', catalog: 'catalog', dog: 'state', collections: 'state' }[kind]]
+      const value = data[{ evidence: 'evidence', wish: 'state', emails: 'snapshot', catalog: 'catalog', dog: 'state', collections: 'state' }[kind]]
       if (!value || typeof value !== 'object')
         throw new Error('状态不完整，请稍后刷新')
       if (kind === 'catalog' && (typeof value.source?.alias !== 'string' || !Array.isArray(value.series) || !Array.isArray(value.scores) || !Array.isArray(value.milestones)
@@ -588,6 +591,22 @@ export const useActivityStore = defineStore('activity', () => {
         throw new Error('动态状态不完整，请稍后刷新')
       }
       const isCount = (count: unknown) => typeof count === 'string' && /^(?:0|[1-9]\d*)$/.test(count)
+      if (kind === 'wish') {
+        const validItems = (items: any) => Array.isArray(items) && items.every(row =>
+          typeof row?.name === 'string' && Number.isSafeInteger(row.count) && row.count > 0)
+        if (typeof value.available !== 'boolean' || (value.available && (
+          ![value.startsAt, value.readAt, value.mainEndsAt, value.exchangeEndsAt].every(Number.isSafeInteger)
+          || !(value.startsAt <= value.readAt && value.readAt < value.exchangeEndsAt)
+          || (value.currentScore != null && (!Number.isSafeInteger(value.currentScore) || value.currentScore < 0))
+          || (value.nextThreshold != null && (!Number.isSafeInteger(value.nextThreshold) || value.nextThreshold <= value.currentScore))
+          || (value.tickets != null && !isCount(value.tickets)) || (value.starDust != null && !isCount(value.starDust))
+          || (value.exchangeQuotes != null && !validItems(value.exchangeQuotes))
+          || (value.shareMilestones != null && (!Array.isArray(value.shareMilestones)
+            || value.shareMilestones.some((tier: any) => !Number.isSafeInteger(tier?.threshold) || !validItems(tier.rewards))))
+        ))) {
+          throw new Error('雪乡活动数据不完整，请稍后再试')
+        }
+      }
       if (kind === 'dog' && (!Array.isArray(value.dogs) || !Array.isArray(value.foods) || typeof value.currentDogName !== 'string'
         || typeof value.foodInventoryKnown !== 'boolean' || !isCount(value.pendingGiftCountDec) || typeof value.feedingEnabled !== 'boolean'
         || value.foods.some((food: any) => !food || typeof food.name !== 'string' || !isCount(food.countDec)))) {

@@ -289,16 +289,16 @@ test('真实今日动态沿用刷新，跨主期和兑换截止只更新显示',
   const { getSnowyWishSummary } = require('../src/services/snowy-wish-summary');
   let now = wishMainEnd - 100;
   t.mock.method(Date, 'now', () => now);
-  const nativeTimeout = global.setTimeout;
-  const nativeClear = global.clearTimeout;
+  const nativeTimeout = globalThis.setTimeout;
+  const nativeClear = globalThis.clearTimeout;
   const timers = new Map();
-  t.mock.method(global, 'setTimeout', (fn, delay, ...args) => {
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) => {
     if (delay !== 100 && delay !== wishEnd - wishMainEnd) return nativeTimeout(fn, delay, ...args);
-    const id = Symbol();
+    const id = Symbol('wish-boundary');
     timers.set(id, fn);
     return id;
   });
-  t.mock.method(global, 'clearTimeout', id => {
+  t.mock.method(globalThis, 'clearTimeout', id => {
     if (typeof id === 'symbol') timers.delete(id);
     else nativeClear(id);
   });
@@ -352,5 +352,229 @@ test('真实今日动态沿用刷新，跨主期和兑换截止只更新显示',
   } finally {
     render(null, page.root);
     assert.equal(timers.size, 0);
+  }
+});
+
+const wishRoute = '/api/activity/snowy-wish';
+function personalWishGroup(score) {
+  const { normalizeDiscoveryActivity } = require('../src/services/activity');
+  const group = wishReport().online.groups[0];
+  const share = group.children[1];
+  const summary = { milestones: share.details.shareReward.milestones.map((tier, index) => ({
+    tier_id: index + 1, threshold: tier.threshold, state: 99,
+    rewards: tier.rewards.map(row => ({ id: row.itemId, count: row.itemCount })),
+  })) };
+  if (score !== undefined) summary.current_score = score;
+  else Object.setPrototypeOf(summary, { current_score: 0 }); // Proto3 prototype default.
+  group.children[1] = normalizeDiscoveryActivity({
+    activity: { ...share, parent_id: group.id, start_time: share.startTime, end_time: share.endTime },
+    share_reward: { summary },
+  });
+  return group;
+}
+
+function wishPanelFixture() {
+  const { registerAdminGameUpdateRoutes } = require('../src/controllers/admin-game-update-routes');
+  const routes = new Map();
+  const calls = [];
+  const context = {
+    scope: 'first', allowed: true, connected: true,
+    activities: () => wishReport().online.activities,
+    group: id => personalWishGroup(id === 'a' ? 17 : 0),
+    bag: () => ({ originalItems: [
+      { id: 1055, countDec: '9007199254740993' }, { id: 1055, countDec: '12', locked: true },
+      { id: 1056, countDec: '4' }, { id: 1001, countDec: '99999999999999' },
+    ] }),
+  };
+  registerAdminGameUpdateRoutes({
+    app: {
+      get: (path, handler) => routes.set(path, handler),
+      post: path => assert.notEqual(path, wishRoute),
+    },
+    provider: {
+      getStatus: () => ({ connection: { connected: context.connected } }),
+      getGamePanelReadScope: id => id + context.scope,
+      async getActivityDiscoveryList(id) { calls.push(['list', id]); return context.activities(); },
+      async getActivityGroupSnapshot(id, root, uid) {
+        calls.push(['group', id, root, uid]);
+        return context.group(id);
+      },
+      async getBag(id) { calls.push(['bag', id]); return context.bag(); },
+    },
+    getAccountIdFromRequest: req => req.id,
+    canAccessAccount: (_req, id) => context.allowed && ['a', 'b'].includes(id),
+    sendProviderError: res => res.status(502).json({ ok: false }),
+  });
+  const handler = routes.get(wishRoute);
+  assert.ok(handler, '所选账号需要独立的雪乡进度读取入口');
+  async function read(id = 'a') {
+    const response = { statusCode: 200, status(value) { this.statusCode = value; return this; }, json(body) { this.body = body; } };
+    await handler({ id }, response);
+    return { status: response.statusCode, ...response.body };
+  }
+  return { context, calls, read };
+}
+
+test('雪乡进度按所选账号合并读取，保留明确零分和精确库存，不返回个人原始快照', async t => {
+  t.mock.method(Date, 'now', () => wishStart + 5_000);
+  const { calls, read, context } = wishPanelFixture();
+  assert.equal((await read('c')).status, 403);
+  context.connected = false;
+  assert.equal((await read()).ok, false);
+  assert.deepEqual(calls, []);
+  context.connected = true;
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.equal(first.state.currentScore, 17);
+  assert.equal(first.state.nextThreshold, 20);
+  assert.equal(first.state.starDust, '9007199254741005');
+  assert.equal(first.state.tickets, '4');
+  assert.deepEqual(first.state, second.state);
+  assert.equal((await read()).upstreamCached, true);
+  assert.deepEqual(calls, [['list', 'a'], ['group', 'a', 2026122200, ''], ['bag', 'a']]);
+  assert.doesNotMatch(JSON.stringify(first), /SECRET|owned|raw|statusLabel|99999999999999|tierId|claimedCount/);
+  const other = await read('b');
+  assert.equal(other.state.currentScore, 0);
+  assert.equal(other.state.nextThreshold, 5);
+  for (const score of [undefined, null, -1, 'invalid', 2.5]) {
+    context.scope += 'x';
+    context.group = () => personalWishGroup(score);
+    context.bag = () => ({ originalItems: [{ id: 1055, countDec: '7' }, { id: 1055, countDec: 'wrong' }] });
+    const result = await read();
+    assert.equal(result.state.currentScore, null);
+    assert.equal(result.state.nextThreshold, null);
+    assert.equal(result.state.starDust, null);
+    assert.equal(result.state.tickets, null);
+    assert.equal(result.state.exchangeQuotes[0].price, 388);
+  }
+});
+
+test('雪乡只读本期根活动，变更归属、换连接、跨期时不继续下一项读取', async t => {
+  let now = wishStart - 1;
+  t.mock.method(Date, 'now', () => now);
+  const { context, calls, read } = wishPanelFixture();
+  assert.equal((await read()).state.available, false);
+  assert.equal(calls.length, 0);
+  now = wishStart;
+  const listed = wishReport().online.activities[0];
+  for (const rows of [[], [listed, listed], [{ ...listed, visible: false }], [{ ...listed, startTime: listed.startTime - 1 }]]) {
+    context.activities = () => rows;
+    context.scope += 'x';
+    assert.equal((await read()).state.available, false);
+  }
+  assert.equal(calls.some(row => row[0] !== 'list'), false);
+  context.scope += 'x';
+  context.activities = () => { context.allowed = false; return [listed]; };
+  assert.equal((await read()).status, 403);
+  assert.equal(calls.at(-1)[0], 'list');
+  context.allowed = true;
+  context.activities = () => [listed];
+  context.group = () => { context.scope += 'x'; return personalWishGroup(33); };
+  assert.equal((await read()).status, 409);
+  assert.equal(calls.at(-1)[0], 'group');
+  context.group = () => ({ ...personalWishGroup(33), parentId: 10 });
+  assert.equal((await read()).state.available, false);
+  assert.equal(calls.at(-1)[0], 'group');
+  context.scope += 'x';
+  context.group = () => personalWishGroup(33);
+  context.bag = () => { throw new Error('unavailable'); };
+  now = wishMainEnd - 10;
+  const main = (await read()).state;
+  assert.equal(main.currentScore, 33);
+  assert.equal(main.starDust, null);
+  now = wishMainEnd;
+  const extension = await read();
+  assert.equal(extension.upstreamCached, false);
+  assert.equal(extension.state.shareMilestones, null);
+  assert.equal(extension.state.exchangeQuotes.some(row => row.itemId === 1056), false);
+  assert.equal(Object.hasOwn(extension.state, 'tickets'), false);
+  assert.equal(Object.hasOwn(extension.state, 'currentScore'), false);
+  context.scope += 'x';
+  context.group = () => { now = wishEnd; return personalWishGroup(10); };
+  assert.equal((await read()).state.available, false);
+  assert.equal(calls.at(-1)[0], 'group');
+  const count = calls.length;
+  assert.equal((await read()).state.available, false);
+  assert.equal(calls.length, count);
+});
+
+test('雪乡进度先于后台扫描可用，切号后同账号的迟到结果也不得覆盖新读数', async t => {
+  t.mock.method(Date, 'now', () => wishStart + 3000);
+  const { read } = wishPanelFixture();
+  const progress = (await read()).state;
+  const { api, page } = fixture();
+  t.after(() => render(null, page.root));
+  await flush();
+  const gate = deferred();
+  let stale = false;
+  let state = progress;
+  api.setGet(async url => {
+    if (url !== wishRoute) return { data: { ok: true, activity: h.snapshot() } };
+    const captured = state;
+    if (stale) await gate.promise;
+    return { data: { ok: true, state: captured } };
+  });
+  const request = () => click(button(page.root, '读取雪乡进度'));
+  const reads = () => api.calls.get.filter(row => row.url === wishRoute);
+  assert.equal(reads().length, 0);
+  request();
+  await flush();
+  assert.match(textOf(page.root), /本账号福气值 17.*距 20 档还差 3.*星尘 9,007,199,254,741,005.*祈愿券 4/s);
+  assert.match(textOf(page.root), /388 星尘/);
+  stale = true;
+  request();
+  await flush();
+  page.accountRef.value = 'acc-2';
+  await flush();
+  assert.doesNotMatch(textOf(page.root), /本账号福气值|9,007,199/);
+  page.accountRef.value = 'acc-1';
+  await flush();
+  state = { ...progress, currentScore: 0, nextThreshold: 5, starDust: null, tickets: null };
+  stale = false;
+  request();
+  await flush();
+  gate.resolve();
+  await flush();
+  assert.match(textOf(page.root), /本账号福气值 0.*距 5 档还差 5.*星尘 未知.*祈愿券 未知/s);
+  assert.doesNotMatch(textOf(page.root), /本账号福气值 17|9,007,199/);
+  state = { ...progress, currentScore: null, nextThreshold: null };
+  request();
+  await flush();
+  assert.match(textOf(page.root), /本账号福气值 未知/);
+  assert.doesNotMatch(textOf(page.root), /档还差/);
+  state = { ...progress, shareMilestones: [{}] };
+  request();
+  await flush();
+  assert.match(textOf(page.root), /雪乡进度读取失败/);
+  assert.doesNotMatch(textOf(page.root), /本账号福气值/);
+  assert.equal(reads().every(row => row.accountId === 'acc-1'), true);
+  assert.equal(api.calls.post.length, 0);
+});
+
+test('雪乡福气值区分协议里的零和省略，离开活动页清空个人读数', async t => {
+  const proto = require('../src/utils/proto');
+  await proto.loadProto();
+  const summaryType = proto.getRoot().lookupType('gamepb.activitypb.ShareRewardSummary');
+  const { normalizeDiscoveryActivity } = require('../src/services/activity');
+  const { read, context } = wishPanelFixture();
+  t.mock.method(Date, 'now', () => wishStart + 1000);
+  for (const [bytes, score] of [[[], null], [[16, 0], 0], [[16, 8], 8]]) {
+    const summary = summaryType.decode(Buffer.from(bytes));
+    const group = personalWishGroup(7);
+    const row = group.children[1];
+    group.children[1] = normalizeDiscoveryActivity({
+      activity: { ...row, parent_id: group.id, start_time: row.startTime, end_time: row.endTime },
+      share_reward: { summary },
+    });
+    context.scope += 'x';
+    context.group = () => group;
+    const { state } = await read();
+    assert.equal(state.currentScore, score);
+    assert.equal(state.nextThreshold, null, '档位不完整不能推算下个目标');
+    const { store, api } = h.storeHarness();
+    api.setGet(async () => ({ data: { ok: true, state } }));
+    await store.loadUpdate('wish', 'acc-1');
+    assert.equal(store.updateReads.wish.data.currentScore, score);
+    store.cancelActivityReads();
+    assert.equal(store.updateReads.wish.data, null);
   }
 });

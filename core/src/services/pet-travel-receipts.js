@@ -66,8 +66,8 @@ function stopUnverified(record, key, hold) {
   if (key === 'initial') record.stoppedInitial = { at: hold.at, total: hold.total };
   if (key === 'settle') record.stoppedTrip = { key: hold.key, at: hold.at };
   if (key === 'start') {
-    // Protect a possibly consumed pack until the trip or supplies change.
-    record.stoppedStart = { key: hold.target, at: hold.at };
+    // A stock change cannot prove whether a guest departure took place.
+    record.stoppedStart = { key: hold.target, at: hold.at, ...(hold.partner && { guest: true }) };
     if (hold.partner && record.policy.autoJoin && !record.policy.smart) {
       record.policy.autoJoin = false;
       record.revision++;
@@ -127,9 +127,14 @@ function checkedReceipt(record, state, key, hold, reply) {
       action: !state.starter && increased ? 'travel_initial' : null };
   }
   if (key === 'start') {
+    // A joined trip may retain the host's earlier start time. Require a new
+    // live trip matching that invitation, the selected dog and the companion.
+    const hostClock = hold.partner && isInt(hold.hostStart, 1) && state.end > state.now
+      && Math.abs(state.start - hold.hostStart) <= 30 && state.tripProof.key !== hold.previousTrip
+      && state.tripProof.partners.includes(hold.partner);
     const inTrip = state.stage === 'preparing' ||
-      (state.stage === 'traveling' && state.end > state.start && state.start >= hold.at - 30);
-    if (inTrip && (state.travelingId === hold.dog || (!state.travelingId && state.luggage.some(row => row.id === hold.food)))) {
+      (state.stage === 'traveling' && state.end > state.start && (state.start >= hold.at - 30 || hostClock));
+    if (inTrip && (state.travelingId === hold.dog || (hold.food && !state.travelingId && state.luggage.some(row => row.id === hold.food)))) {
       record.lastDog = hold.dog;
       if (hold.partner) {
         if (state.tripProof.partners.includes(hold.partner)) return { message: '已接受邀请，宠物正与好友同游',
@@ -161,7 +166,8 @@ function checkedReceipt(record, state, key, hold, reply) {
 // apart, then let the *next* tick replan from scratch with today's limits.
 function reconsider(record, state, name, delay, eligible) {
   const fence = record[name];
-  if (!fence || !record.policy.smart || state.now - fence.at < delay) return '';
+  const resumedJoin = name === 'stoppedStart' && fence?.guest && record.policy.autoJoin;
+  if (!fence || !(record.policy.smart || resumedJoin) || state.now - fence.at < delay) return '';
   if (!eligible) {
     if (!fence.checked) return '';
     delete fence.checked;
@@ -209,6 +215,7 @@ function reconcile(ctx, state, direct) {
       logPartyStatus(hold.source, result.message);
     }
     if (result.action) {
+      if (key === 'start' && record.stoppedStart?.guest) delete record.stoppedStart;
       if (result.action === 'travel_buy' && matchesPurchase(purchase, hold) && purchase.count === hold.count)
         purchase.confirmed = true;
       history.remember(record, key, hold, state.now, result.rewards);
@@ -231,7 +238,7 @@ function reconcile(ctx, state, direct) {
     const checks = [
       reconsider(record, state, 'stoppedInitial', 1800, state.starter && state.stage === 'home'
         && initialStock(state) === record.stoppedInitial?.total),
-      reconsider(record, state, 'stoppedStart', 6 * 3600, home && hasFood),
+      reconsider(record, state, 'stoppedStart', 6 * 3600, home && (hasFood || record.stoppedStart?.guest)),
       reconsider(record, state, 'stoppedTrip', 1800, state.hasSettlement && state.settlementKey === record.stoppedTrip?.key),
     ];
     if (checks.some(Boolean)) changed = true;

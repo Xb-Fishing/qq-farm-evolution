@@ -8,8 +8,7 @@ export interface TravelOffer {
   count: number
   available: boolean
   reason?: string
-  supply?: string
-  topUp?: { stamp: string, foodId: number, name: string, stock: number, count: number, price: number, cost: number, remaining: number }
+  minutes?: number
   ends: number
   ref: string
 }
@@ -41,7 +40,7 @@ const props = defineProps<{
   companions: string[]
   busy: boolean
 }>()
-const emit = defineEmits<{ invite: [person: TravelContact], join: [person: TravelOffer], supply: [person: TravelOffer], settings: [] }>()
+const emit = defineEmits<{ invite: [person: TravelContact], join: [person: TravelOffer], settings: [] }>()
 const search = ref('')
 const availableOnly = ref(false)
 const visible = ref(12)
@@ -74,7 +73,7 @@ const headline = computed(() => {
           {{ headline }}
         </h3>
         <p class="mt-1 text-xs leading-relaxed opacity-85">
-          {{ info.quiet ? '恢复后再读取好友和邀请。' : '可在启程后 1 小时内邀请。接受邀请会带上行囊直接出发。' }}
+          {{ info.quiet ? '恢复后再读取好友和邀请。' : '可在启程后 1 小时内邀请。接受邀请时只派宠物，不带食物和玩具。' }}
         </p>
       </div>
       <BaseButton variant="outline" :disabled="busy" @click="emit('settings')">
@@ -112,20 +111,13 @@ const headline = computed(() => {
               {{ offer.name }}
             </h4>
             <p class="mt-1 text-xs">
-              食物 × {{ offer.count }} · {{ offer.ends > now + 15 ? `剩余 ${formatDuration(offer.ends - now)}` : '已到截止时间' }}
+              邀请时长 {{ (offer.minutes ?? offer.count * 240) / 60 }} 小时 · {{ offer.ends > now + 15 ? `剩余 ${formatDuration(offer.ends - now)}` : '已到截止时间' }}
             </p>
             <p v-if="!offer.available" class="mt-1 text-xs">
-              {{ offer.reason || '需要空闲宠物、足量食物并完成上一趟行程。' }}
-              <span v-if="offer.supply"> · {{ offer.supply }}</span>
-            </p>
-            <p v-if="offer.topUp" class="mt-1 text-xs">
-              {{ offer.topUp.name }}已有 {{ offer.topUp.stock }} 份，还差 {{ offer.topUp.count }} 份。补足后再接受邀请。
+              {{ offer.reason || '请完成上一趟行程并选择空闲宠物。' }}
             </p>
           </div>
-          <BaseButton v-if="offer.topUp" variant="outline" :disabled="busy || offer.ends <= now + 15" @click="emit('supply', offer)">
-            补足行囊 · {{ offer.topUp.cost.toLocaleString('zh-CN') }} 金币
-          </BaseButton>
-          <BaseButton v-else :disabled="busy || !offer.available || offer.ends <= now + 15" @click="emit('join', offer)">
+          <BaseButton :disabled="busy || !offer.available || offer.ends <= now + 15" @click="emit('join', offer)">
             接受并出发
           </BaseButton>
         </div>

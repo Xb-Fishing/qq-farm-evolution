@@ -52,6 +52,7 @@ interface Travel {
   now: number
   stamp: string
   supplyStamp?: string
+  joinStamp?: string
   level: number
   exp: string
   travelingName: string
@@ -96,6 +97,7 @@ interface Policy extends ExtraPolicy {
   buyFoodIds?: number[]
   smart: boolean
   smartCount: number
+  smartToyId: number | 'auto'
   dailyGold: number
   autoClaim: boolean
   autoRewards: boolean
@@ -148,7 +150,7 @@ function unseen(key: Tab) {
     return false
   return state.value?.unread?.[key] && !viewed.value[key]
 }
-const policy = ref<Policy>({ ...extras, smart: false, smartCount: 1, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
+const policy = ref<Policy>({ ...extras, smart: false, smartCount: 1, smartToyId: 'auto', dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
 const goldPresets = [0, 60000, 200000, 500000, 1000000]
 const goldRemaining = computed(() => data.value?.policy.smart ? Math.max(0, data.value.policy.dailyGold - data.value.spent) : 0)
 const pendingGold = computed(() => {
@@ -367,37 +369,20 @@ function reviewExtra(review: CardReview) {
 function invite(person: TravelContact) {
   reviewExtra({ title: '邀请好友同游', text: `向 ${person.name} 发出本次行程的同游邀请。仅在好友接受后才会结伴。`, body: { action: 'invite', ref: person.ref } })
 }
-function reviewSupply(offer: TravelOffer) {
-  if (!state.value || stale.value || busy.value || requestReview.value)
+function join(offer: TravelOffer) {
+  const trip = state.value
+  if (!trip || stale.value || busy.value || requestReview.value)
     return
-  const quote = offer.topUp
-  if (!quote?.stamp || !offer.ref || offer.available || offer.ends <= now.value + 15
-    || ![quote.stock, quote.count, quote.price, quote.remaining, quote.cost].every(Number.isSafeInteger)
-    || quote.stock < 0 || quote.count < 1 || quote.count > 9 || quote.remaining < quote.count || quote.price <= 0
-    || quote.stock + quote.count !== offer.count || quote.count * quote.price !== quote.cost) {
-    error.value = '邀请或补给报价已变化，请刷新后再试。'
+  if (!trip.canStart || !offer.available || !offer.ref || offer.ends <= now.value + 15 || dog.value?.state !== 'idle') {
+    error.value = '请确认邀请仍然有效，并在行囊中选择空闲宠物。'
     return
   }
   openReview({
-    title: '补足同游行囊',
-    text: `${offer.name} 的邀请需要 ${offer.count} 份${quote.name}，已有 ${quote.stock} 份。${purchaseLimit(quote.remaining)}。按每份 ${amount(quote.price)} 金币补购 ${quote.count} 份，共 ${amount(quote.cost)} 金币。本次只购买，不出发，不占自动补给额度。已开启的托管仍按原设置执行。`,
+    title: '接受邀请并出发',
+    text: `派${dog.value.name}与 ${offer.name} 同游，邀请时长 ${(offer.minutes ?? offer.count * 240) / 60} 小时。无需食物和玩具，不会购买补给。`,
     path: '/action',
-    body: { action: 'buy', confirm: true, partner: offer.ref, stamp: quote.stamp, foodId: quote.foodId, count: quote.count, cost: quote.cost },
+    body: { action: 'start', partner: offer.ref, dogId: dog.value.id, stamp: trip.joinStamp || trip.stamp },
   })
-}
-function join(offer: TravelOffer) {
-  const trip = state.value
-  if (!trip || !offer.available || stale.value || busy.value)
-    return
-  const options = trip.foods.filter(f => f.unlocked && f.count >= offer.count)
-  const choice = options.find(f => f.id === foodId.value) || options.find(f => f.id === trip.plan?.foodId) || options[0]
-  if (!choice || !trip.canStart || offer.ends <= now.value + 15 || dog.value?.state !== 'idle') {
-    error.value = '邀请或行囊条件已变化，请刷新后再试。'
-    return
-  }
-  foodId.value = choice.id
-  count.value = offer.count
-  confirmAction('start', offer)
 }
 function useFood(id: number) {
   foodId.value = id
@@ -406,14 +391,11 @@ function useFood(id: number) {
   tab.value = 'trip'
   message.value = '已选好食物，可在行囊中调整宠物、玩具和份数。'
 }
-function joinBudget(value: Policy) {
-  return !value.smart && !value.autoDepart && value.autoJoin && value.buyJoinFood
-}
 function setSocialControl(key: typeof controls[number]['key'], enabled = false) {
   const draft = policy.value
   draft[key] = enabled
   if (key === 'autoJoin') {
-    draft.buyJoinFood = enabled && !draft.smart && !draft.autoDepart
+    draft.buyJoinFood = false
     if (enabled && !draft.joinWaitMinutes)
       draft.joinWaitMinutes = 5
   }
@@ -431,11 +413,7 @@ function socialText(value: Policy) {
     .map(row => `${row.label}仅限所选 ${value[row.key]?.length} 位好友。`)
     .join('')
   const cost = value.dailyFragments ? `每天最多使用 ${amount(value.dailyFragments)} 枚碎片解锁缺卡。` : ''
-  const permitted = value.buyFoodIds?.length !== 0 && value.dailyGold > 0
-  const supply = joinBudget(value) && permitted
-    ? `只为有效邀请补足同一种食物。${goldText(value)}没有合适邀请就留在家里。`
-    : value.smart && permitted ? '同游缺粮时可在已确认的金币上限内补足同一种食物。' : '同游只使用库存。'
-  const join = value.autoJoin ? `接受邀请会消耗行囊并直接出发。${supply}` : ''
+  const join = value.autoJoin ? '接受邀请只派出宠物，不携带食物或玩具，不购买补给。' : ''
   return enabled.length ? `将启用${enabled.join('、')}。${limits}${join}${value.autoGive ? '只送多余卡，每种至少保留一张。' : ''}${cost}` : cost
 }
 function checkBudget(value: Policy) {
@@ -443,7 +421,7 @@ function checkBudget(value: Policy) {
     error.value = '同游等待时间应为 0 至 30 分钟之间的整数。'
     return false
   }
-  if ((value.smart || joinBudget(value)) && (!Number.isInteger(value.dailyGold) || value.dailyGold < 0 || value.dailyGold > 1000000)) {
+  if (value.smart && (!Number.isInteger(value.dailyGold) || value.dailyGold < 0 || value.dailyGold > 1000000)) {
     error.value = '每日金币补给上限应为 0 至 100 万之间的整数。'
     return false
   }
@@ -499,7 +477,7 @@ const policyGroup = ref('journey')
 const hasPolicyChanges = computed(() => JSON.stringify(policy.value) !== savedDraft.value)
 const supplySummary = computed(() => {
   const p = policy.value
-  if ((!p.smart && !joinBudget(p)) || !p.dailyGold || p.buyFoodIds?.length === 0)
+  if (!p.smart || !p.dailyGold || p.buyFoodIds?.length === 0)
     return '只用库存'
   return `每日 ${amount(p.dailyGold)} 金币`
 })
@@ -521,7 +499,7 @@ const awaitingRead = computed(() => {
   return !trip.dailyQuiet && (guardChanging.value || trip.guardDispatch || (data.value?.policy.rotateGuard && trip.plan?.action === 'guard'))
 })
 function resetDraft(value: Policy) {
-  policy.value = { ...extras, ...value, smartCount: value.smartCount ?? 1, autoRewards: value.autoRewards === true }
+  policy.value = { ...extras, ...value, smartCount: value.smartCount ?? 1, smartToyId: value.smartToyId ?? 'auto', autoRewards: value.autoRewards === true }
   savedDraft.value = JSON.stringify(policy.value)
 }
 function apply(value: Panel, resetPolicy = false) {
@@ -618,16 +596,16 @@ function purchaseLimit(remaining: number) {
   return remaining === 99 ? '本次最多选择 9 份' : `当前还可购买 ${remaining} 份`
 }
 
-function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
+function confirmAction(action: 'start' | 'buy') {
   const trip = state.value
   if (!trip || !food.value || stale.value || busy.value || requestReview.value)
     return
   const base = { stamp: trip.stamp, action, foodId: food.value.id, count: count.value }
   if (action === 'start' && startReady.value) {
     openReview({
-      title: partner ? '接受邀请并出发' : '确认出发',
-      text: `${partner ? `接受 ${partner.name} 的邀请。` : ''}派${dog.value?.name}带上${food.value.name} × ${count.value}${toy.value ? `、${toy.value.name} × 1` : ''}出发，目标${toyId.value === 70110000 ? '熊猫基地' : food.value.destination}。按每份食物约 4 小时估算，实际时长以游戏行程为准。`,
-      body: { ...base, dogId: dogId.value, toyId: toyId.value, ...(partner && { partner: partner.ref }) },
+      title: '确认出发',
+      text: `派${dog.value?.name}带上${food.value.name} × ${count.value}${toy.value ? `、${toy.value.name} × 1` : ''}出发，目标${toyId.value === 70110000 ? '熊猫基地' : food.value.destination}。按每份食物约 4 小时估算，实际时长以游戏行程为准。`,
+      body: { ...base, dogId: dogId.value, toyId: toyId.value },
       path: '/action',
     })
   }
@@ -641,11 +619,17 @@ function confirmAction(action: 'start' | 'buy', partner?: TravelOffer) {
     })
   }
 }
+function smartToyLabel(id: Policy['smartToyId']) {
+  if (id === undefined || id === 'auto') return '自动选择玩具'
+  if (id === 0) return '不带玩具'
+  return `携带${state.value?.toys.find(row => row.id === id)?.name || '指定玩具'}，缺货时暂停个人出游和补购食物`
+}
 function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000, draft?: Policy) {
   if (!data.value || busy.value || requestReview.value)
     return
   const selected = enabled ? { ...extras, ...(draft || data.value.policy) } : { ...data.value.policy, ...extras }
   selected.smartCount ??= 1
+  selected.smartToyId ??= 'auto'
   if (!enabled) delete selected.travelFirst
   if (!checkBudget(selected))
     return
@@ -666,7 +650,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
       return
     openReview({
       title: '开启智能托管',
-      text: `将自动出发、收信、结算并领取免费奖励。个人出游每次使用 ${selected.smartCount} 份食物。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
+      text: `将自动出发、收信、结算并领取免费奖励。个人出游每次使用 ${selected.smartCount} 份食物，${smartToyLabel(selected.smartToyId)}。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
       path: '/policy',
       body,
     })
@@ -709,8 +693,7 @@ function reviewPolicy() {
   }
   const social = socialText(policy.value)
   const acceptGold = needsGoldConfirmation(policy.value, data.value.policy)
-  const showsJoinCost = joinBudget(policy.value) && policy.value.dailyGold > 0 && policy.value.buyFoodIds?.length !== 0
-  const extra = social + timingText(policy.value) + (acceptGold && !showsJoinCost ? goldText(policy.value) : '')
+  const extra = social + timingText(policy.value) + (acceptGold ? goldText(policy.value) : '')
     + (policy.value.rotateGuard && !policy.value.autoDepart ? guardPlan(policy.value) : '')
   const body = {
     policy: { ...policy.value },
@@ -718,7 +701,7 @@ function reviewPolicy() {
     revision: data.value.revision,
     acceptSocial: !!social,
     acceptFragments: policy.value.dailyFragments > 0,
-    acceptGold: acceptGold || (joinBudget(policy.value) && policy.value.dailyGold > 0),
+    acceptGold,
   }
   if (extra && !policy.value.autoDepart) {
     openReview({ path: '/policy', title: '确认游历托管设置', body, text: extra })
@@ -973,7 +956,7 @@ defineExpose({ refresh, busy })
             </template>
           </p>
           <p class="travel-hint mt-1">
-            <template v-if="data.policy.smart">个人出游 · {{ data.policy.smartCount ?? 1 }} 份 · </template>
+            <template v-if="data.policy.smart">个人出游 · {{ data.policy.smartCount ?? 1 }} 份 · {{ smartToyLabel(data.policy.smartToyId) }} · </template>
             <span v-if="data.goldLocked">今日只用库存</span>
             <template v-else>
               {{ data.policy.smart ? `本日已占用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
@@ -1000,7 +983,7 @@ defineExpose({ refresh, busy })
           <div class="h-full bg-teal-600" :style="{ width: Math.min(100, 100 * invitationLeft / Math.max(1, (data?.policy.joinWaitMinutes || 0) * 60)) + '%' }" />
         </div>
         <p class="text-xs leading-relaxed">
-          {{ state?.dailyQuiet ? '静默时段不检查好友邀请。' : '每分钟核对邀请，沿用同游名单和行囊设置。' }}到时按原设置单独出发。
+          {{ state?.dailyQuiet ? '静默时段不检查好友邀请。' : '每分钟按同游名单核对邀请，受邀出发无需行囊。' }}到时按原设置单独出发。
         </p>
       </section>
       <nav aria-label="游历内容" class="grid grid-cols-3 mb-4 gap-1 rounded-xl bg-slate-100 p-1 lg:grid-cols-6 dark:bg-slate-900/60">
@@ -1203,7 +1186,7 @@ defineExpose({ refresh, busy })
       <TravelParty
         v-else-if="tab === 'party' && state && !state.starter && party"
         :info="party" :now="now" :busy="busy || stale || !!requestReview" :companions="state.companions"
-        @invite="invite" @join="join" @supply="reviewSupply" @settings="showTab('policy')"
+        @invite="invite" @join="join" @settings="showTab('policy')"
       />
       <TravelPostcards
         v-else-if="tab === 'book' && state && !state.starter && book"
@@ -1289,7 +1272,7 @@ defineExpose({ refresh, busy })
                   优先探索新城市，补齐明信片
                 </p>
                 <p class="travel-hint">
-                  结合宠物特长、休息时间和库存安排下一趟。个人食物不足时按设置补足缺量，同游按有效邀请份数。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
+                  结合宠物特长、休息时间和库存安排下一趟。个人食物不足时按设置补足缺量，接受邀请时只派宠物，不带食物和玩具。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
                 </p>
                 <label class="auto-fields">
                   智能托管个人出游份数
@@ -1297,6 +1280,17 @@ defineExpose({ refresh, busy })
                     <option v-for="n in 9" :key="n" :value="n">{{ n }} 份</option>
                   </select>
                 </label>
+                <label class="auto-fields">
+                  个人出游玩具偏好
+                  <select v-model="policy.smartToyId" aria-label="智能托管个人出游玩具">
+                    <option value="auto">自动选择</option>
+                    <option :value="0">不带玩具</option>
+                    <option v-for="row in state?.toys" :key="row.id" :value="row.id">{{ row.name }} × {{ row.count }}</option>
+                  </select>
+                </label>
+                <p v-if="typeof policy.smartToyId === 'number' && policy.smartToyId" class="travel-hint">
+                  指定玩具缺货时暂停个人出游和补购食物，仍可接受同游邀请。
+                </p>
                 <div class="auto-row auto-note" :class="{ 'is-cost': policy.dailyGold > 0 && policy.buyFoodIds?.length !== 0 }">
                   <span>自动补给 · {{ supplySummary }}</span>
                   <button type="button" class="auto-button" @click="policyGroup = 'supplies'">
@@ -1495,23 +1489,16 @@ defineExpose({ refresh, busy })
                 名单为空，跳过等待。
               </template>
               <template v-else-if="policy.joinWaitMinutes">
-                行囊允许时先匹配同游，每分钟检查一次。最多等 {{ policy.joinWaitMinutes }} 分钟，未匹配到合适邀请就按原设置单独出发。刷新不会延长等待。
+                有空闲宠物时先匹配同游，每分钟检查一次。最多等 {{ policy.joinWaitMinutes }} 分钟，未匹配到合适邀请就按原设置单独出发。刷新不会延长等待。
               </template>
               <template v-else>
                 优先匹配当前邀请，无匹配时直接按原设置出发。
               </template>
             </p>
           </fieldset>
-          <div v-if="policy.autoJoin && !policy.smart && !policy.autoDepart" class="grid gap-2 rounded-xl bg-white p-3 dark:bg-slate-800">
-            <BaseSwitch v-model="policy.buyJoinFood" label="同游缺粮时补足本次行囊" />
-            <label v-if="policy.buyJoinFood">每日补给上限（金币）
-              <input v-model.number="policy.dailyGold" type="number" required min="0" max="1000000" step="1" inputmode="numeric">
-              <span class="travel-hint">填 0 仅用库存 · 与智能托管共用当日额度，已占用 {{ amount(data.spent) }} 金币</span>
-            </label>
-            <p class="travel-hint">
-              先匹配库存够用的邀请。{{ policy.buyJoinFood && policy.dailyGold && policy.buyFoodIds?.length !== 0 ? '库存不足时，从补购名单中选一种已解锁的食物，只买本次缺少的份数。' : '库存不足时不购买。' }}没有合适邀请就留在家里。
-            </p>
-          </div>
+          <p v-if="policy.autoJoin" class="travel-hint">
+            接受邀请只需空闲宠物，不带食物和玩具，也不会购买补给。{{ !policy.smart && !policy.autoDepart ? '没有合适邀请就留在家里。' : '' }}
+          </p>
           <p class="travel-hint">
             每趟最多自动邀请一位。指定好友可在新行程再次邀请。赠卡至少保留一张，求卡只选有多余卡的好友。
           </p>
@@ -1567,7 +1554,7 @@ defineExpose({ refresh, busy })
               <span v-if="pendingGold"> · 待核对 {{ amount(pendingGold) }} 金币</span>
             </p>
             <p class="travel-hint">
-              智能托管与同游共用额度，零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
+              个人智能出游的补购额度在零点重置。用库存出发、手动购买和游戏内消费均不计入。刷新行程可更新金额。
             </p>
           </section>
           <section v-if="policy.smart" class="auto-block space-y-3">
@@ -1589,13 +1576,13 @@ defineExpose({ refresh, busy })
           </section>
           <section v-else class="auto-block space-y-3">
             <h3 class="auto-title">
-              {{ joinBudget(policy) ? '只为同游补给' : '当前只用库存' }}
+              当前只用库存
             </h3>
             <p class="auto-muted">
-              {{ joinBudget(policy) ? '同游额度在「同游」中设置，下面可限制允许补购的食物。' : '智能托管可以按每日金币上限补充食物。单独使用自动出发时只消耗库存。' }}
+              智能托管可以按每日金币上限补充食物。单独使用自动出发时只消耗库存。
             </p>
-            <button type="button" class="auto-button" @click="policyGroup = joinBudget(policy) ? 'social' : 'journey'">
-              {{ joinBudget(policy) ? '查看同游设置' : '查看出行设置' }}<span class="i-carbon-arrow-right" aria-hidden="true" />
+            <button type="button" class="auto-button" @click="policyGroup = 'journey'">
+              查看出行设置<span class="i-carbon-arrow-right" aria-hidden="true" />
             </button>
           </section>
           <div v-if="policy.smart && foodCatalog.length" class="auto-block auto-columns">
@@ -1627,7 +1614,7 @@ defineExpose({ refresh, busy })
               </p>
             </div>
           </div>
-          <fieldset v-if="policy.smart || joinBudget(policy)" class="auto-block space-y-2">
+          <fieldset v-if="policy.smart" class="auto-block space-y-2">
             <legend class="px-1 font-semibold">
               允许金币补购的食物
             </legend>
@@ -1642,7 +1629,7 @@ defineExpose({ refresh, busy })
               仅用库存
             </BaseButton>
             <p class="travel-hint">
-              自动补购只选勾选的食物，同游也遵守此名单。空名单仅用库存，不影响手动购买。
+              个人自动补购只选勾选的食物。空名单仅用库存，不影响手动购买。
             </p>
           </fieldset>
         </div>

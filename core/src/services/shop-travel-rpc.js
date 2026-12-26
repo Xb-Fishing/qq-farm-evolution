@@ -48,9 +48,10 @@ const type = name => root.lookupType(`farm.panel.${name}`);
 // inbox. A plain request body, even with matching property names, stays solo.
 const jointTrips = new WeakSet();
 function withInvitation(luggage, offer) {
-  const payload = { ...luggage, host: offer.gid, companionTrip: offer.trip, invite: offer.token };
+  // Never copy a solo loadout into a guest request, even from a legacy caller.
+  const payload = { dog: luggage.dog, host: offer.gid, companionTrip: offer.trip, invite: offer.token };
   jointTrips.add(payload);
-  return payload;
+  return Object.freeze(payload);
 }
 
 async function rpc(method, input = {}, send = require('../utils/network').sendMsgAsync) {

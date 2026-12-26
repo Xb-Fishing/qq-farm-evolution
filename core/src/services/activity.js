@@ -92,7 +92,7 @@ const { toNum } = require('../utils/utils');
 const { getItemImageById, getItemById, registerRuntimeItem } = require('../config/gameConfig');
 const { createModuleLogger } = require('./logger');
 const { getBag, getBagItems } = require('./bag-reader');
-const { SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID } = require('./snowy-wish-summary');
+const { SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID } = require('./snowy-wish-summary');
 
 const activityLogger = createModuleLogger('activity');
 // 退役奶茶的旧声明与材料预留由兼容模块保留；通用发现不再加载其专属玩法。
@@ -373,9 +373,14 @@ function normalizeDiscoveryActivity(node) {
   }
   if (node?.share_reward?.summary) {
     const summary = node.share_reward.summary;
+    const snowy = toNum(raw.id) === SNOWY_WISH_SHARE_ID && toNum(raw.parent_id) === SNOWY_WISH_GROUP_ID;
     details.shareReward = {
       scoreItemId: toNum(summary.score_item_id),
       currentScore: toNum(summary.current_score),
+      // A missing proto3 scalar reads as zero on the prototype. Only an
+      // explicitly encoded, valid score belongs on a personal progress panel.
+      ...(snowy && { scoreVerified: Object.hasOwn(summary, 'current_score')
+        && Number.isInteger(summary.current_score) && summary.current_score >= 0 && summary.current_score <= 2147483647 }),
       dailyReward: toNum(summary.daily_reward),
       firstShareReward: toNum(summary.first_share_reward),
       daily: {

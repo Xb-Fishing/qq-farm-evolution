@@ -1,6 +1,6 @@
 'use strict';
 
-const { cities, foods } = require('./pet-travel-model');
+const { cities, foods, personalSupplies } = require('./pet-travel-model');
 const { isInt } = require('./feature-journal');
 
 const { quantity, rewardsAt, travelPass, passOf, albumOf: readAlbum } = require('./pet-travel-season');
@@ -88,7 +88,18 @@ function affordsGold(wallet, cost) {
   return balance !== null && isInt(cost, 1) && BigInt(balance) >= BigInt(cost);
 }
 
-function travelPlan(record, panel, gold, { count, forJoin, manual }) {
+// Only the host packs luggage. A guest chooses an eligible dog independently
+// of the personal trip's duration, stock, destination and purchase budget.
+function guestPlan(record, panel) {
+  const p = record.policy;
+  const idle = panel.dogs.filter(d => d.state === 'idle' && d.id !== panel.reservedGuard);
+  const dog = !p.smart && p.autoDepart && p.dogId ? idle.find(d => d.id === p.dogId)
+    : (p.rotateGuard && idle.find(d => d.id === record.guardReleased))
+      || chooseDog(idle, null, panel.level, record.lastDog, p.dogPriority);
+  return dog ? { action: 'start', dogId: dog.id } : null;
+}
+
+function smartPlan(record, panel, gold) {
   const progress = record.progress;
   const wait = reason => ({ reason });
   if (panel.canInitial) return { action: 'initial', reason: '先领取免费的初始行囊' };
@@ -100,13 +111,16 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
   if (panel.stage === 'returning') return wait('正在同步归家行程');
   if (!panel.guardKnown) return wait('稍后核对守卫犬，保留当前守卫');
   if (!panel.canStart) return wait('正在核对上一趟行程与行囊');
-  const dogs = manual || !panel.reservedGuard ? panel.dogs : panel.dogs.filter(d => d.id !== panel.reservedGuard);
-  if (panel.reservedGuard && !manual && !dogs.some(d => d.state === 'idle'))
+  const dogs = !panel.reservedGuard ? panel.dogs : panel.dogs.filter(d => d.id !== panel.reservedGuard);
+  if (panel.reservedGuard && !dogs.some(d => d.state === 'idle'))
     return wait('已为看家首选留岗，其他宠物空闲后再出发');
   if (!dogs.some(dog => dog.state === 'idle')) return wait('暂无空闲宠物，休息结束后自动接班');
-  const applyPolicy = !manual && (record.policy.smart || forJoin);
-  const buyFoodIds = manual ? undefined : record.policy.buyFoodIds;
-  const options = panel.foods.filter(row => row.unlocked && row.count >= count);
+  const applyPolicy = record.policy.smart;
+  // A specific toy is required for this personal trip. Check before any food purchase.
+  const { choice, requested, missingToy, count, options } = personalSupplies(applyPolicy ? record.policy : { smart: true }, panel);
+  if (missingToy)
+    return wait(`指定玩具${requested?.name || ''}不足，暂停个人出游和补购食物`);
+  const buyFoodIds = record.policy.buyFoodIds;
   if (!options.length) {
     const cost = food => (count - food.count) * food.order.price;
     if (buyFoodIds?.length === 0) return wait('补购名单为空，仅使用已有库存');
@@ -116,27 +130,18 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
     if (!cheap.length) return wait('食物不足，等待金币商品上架或限购恢复');
     if (panel.goldLocked) return wait('今日游历只使用库存，明日按原设置恢复补购');
     if (!panel.canBuy || record.replenishment) return wait('正在核对补给，暂不重复下单');
-    const affordable = manual ? cheap : cheap.filter(row => cost(row) <= record.policy.dailyGold - record.spent);
+    const affordable = cheap.filter(row => cost(row) <= record.policy.dailyGold - record.spent);
     if (!affordable.length) return wait('今日金币补给额度不足，有库存或明日额度恢复后继续');
     const wallet = gold();
     const safe = affordable.filter(row => affordsGold(wallet, cost(row)));
     if (!safe.length) return wait('金币余额不足或暂时不可读，稍后再检查');
-    // Invitations fix the duration. Use as much of a single existing food as
-    // possible, then minimize the price before considering destination goals.
-    let candidates = safe;
-    if (forJoin) {
-      const stock = Math.max(...safe.map(row => row.count));
-      const cheapest = Math.min(...safe.filter(row => row.count === stock).map(cost));
-      candidates = safe.filter(row => row.count === stock && cost(row) === cheapest);
-    }
-    const { food } = preferredFood(candidates, progress);
+    const { food } = preferredFood(safe, progress);
     return { action: 'buy', foodId: food.id, count: count - food.count, cost: cost(food), remaining: food.order.remaining, city: food.destination,
-      reason: forJoin ? `本次同游需 ${count} 份${food.name}，用 ${cost(food)} 金币补足 ${count - food.count} 份`
-        : `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
+      reason: `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
   }
   const preferred = applyPolicy && record.policy.foodPriority?.map(id => options.find(food => food.id === id)).find(Boolean);
   const { food, route, missing, visits } = preferredFood(preferred ? [preferred] : options, progress);
-  const toy = chooseToy(panel.toys, route, progress);
+  const toy = choice === 'auto' ? chooseToy(panel.toys, route, progress) : requested;
   const dog = chooseDog(dogs, toy, panel.level, record.lastDog, record.policy.dogPriority);
   const secret = toy?.id === 70110000;
   const city = secret ? cities[hidden] : food.destination;
@@ -148,12 +153,4 @@ function travelPlan(record, panel, gold, { count, forJoin, manual }) {
     reason: `${goal}，派${dog.name}带上${food.name}${toy ? `和${toy.name}` : ''}` };
 }
 
-function smartPlan(record, panel, gold, count = 1, forJoin = false) {
-  return travelPlan(record, panel, gold, { count, forJoin, manual: false });
-}
-
-function manualSupply(record, panel, gold, count) {
-  return travelPlan(record, { ...panel, canClaim: false, canInitial: false }, gold, { count, forJoin: true, manual: true });
-}
-
-module.exports = { routes, smartPlan, preferredDog, manualSupply, affordsGold, mapOf, albumOf, passOf, travelPass, rewardsAt };
+module.exports = { routes, smartPlan, preferredDog, guestPlan, affordsGold, mapOf, albumOf, passOf, travelPass, rewardsAt };

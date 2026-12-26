@@ -24,8 +24,26 @@ interface WishSummary {
   exchangeQuotes: WishQuote[] | null
   shareMilestones: { threshold: number, rewards: WishItem[] }[] | null
 }
-const wishSummary = computed<WishSummary | undefined>(() => store.updateReads.evidence.data?.snowyWish)
+interface PersonalWish extends WishSummary {
+  currentScore?: number | null
+  nextThreshold?: number | null
+  starDust: string | null
+  tickets?: string | null
+}
+// Allow an explicit read before the background monitor has its first snapshot.
+const wishStart = Date.parse('2026-12-24T10:00:00+08:00')
+const wishMainEnd = Date.parse('2027-01-11T00:00:00+08:00')
+const wishEnd = Date.parse('2027-01-14T00:00:00+08:00')
 const wishClock = ref(Date.now())
+const wishWindow = computed(() => wishClock.value >= wishStart && wishClock.value < wishEnd)
+const personalWish = computed<PersonalWish | undefined>(() => {
+  const state = store.updateReads.wish?.data
+  return state?.available === true && state.startsAt === wishStart && state.mainEndsAt === wishMainEnd
+    && state.exchangeEndsAt === wishEnd
+    ? state
+    : undefined
+})
+const wishSummary = computed<WishSummary | undefined>(() => personalWish.value ?? store.updateReads.evidence.data?.snowyWish)
 const snowyWish = computed(() => {
   const wish = wishSummary.value
   return wish && wishClock.value >= wish.startsAt && wishClock.value < wish.exchangeEndsAt ? wish : undefined
@@ -35,25 +53,37 @@ const wishQuotes = computed(() => snowyWish.value?.exchangeQuotes?.filter(row =>
 const starDustQuotes = computed(() => wishQuotes.value?.filter(row => row.starDustQuote) || [])
 const otherWishQuotes = computed(() => wishQuotes.value?.filter(row => !row.starDustQuote) || [])
 const wishTime = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  timeZone: 'Asia/Shanghai',
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
 })
 let wishTimer: ReturnType<typeof setTimeout> | undefined
 function scheduleWishBoundary() {
   clearTimeout(wishTimer)
   wishClock.value = Date.now()
-  const wish = wishSummary.value
-  if (!expanded.value || !wish)
-    return
-  const next = [wish.startsAt, wish.mainEndsAt, wish.exchangeEndsAt].find(at => Number.isSafeInteger(at) && at > wishClock.value)
+  const next = [wishStart, wishMainEnd, wishEnd].find(at => at > wishClock.value)
   if (next !== undefined)
     wishTimer = setTimeout(scheduleWishBoundary, Math.min(next - wishClock.value, 2_147_483_647))
 }
-watch([expanded, wishSummary], scheduleWishBoundary)
+async function openWish() {
+  scheduleWishBoundary()
+  if (!wishWindow.value)
+    return
+  expanded.value = true
+  await store.loadUpdate('wish', props.accountId)
+  wishClock.value = Date.now()
+}
 function refreshWishOnReturn() {
   if (globalThis.document?.visibilityState === 'visible')
     scheduleWishBoundary()
 }
-onMounted(() => globalThis.document?.addEventListener?.('visibilitychange', refreshWishOnReturn))
+onMounted(() => {
+  scheduleWishBoundary()
+  globalThis.document?.addEventListener?.('visibilitychange', refreshWishOnReturn)
+})
 const catalog = computed(() => store.updateReads.catalog.data)
 const dog = computed(() => store.updateReads.dog.data)
 const dogSection = ref<HTMLElement | null>(null)
@@ -128,6 +158,9 @@ onBeforeUnmount(() => {
     <div class="update-heading">
       <div><h2>游戏更新与邮箱</h2><p>查看采集时间、邮件、守卫犬与珍藏室。</p></div>
       <div class="flex flex-wrap gap-2">
+        <BaseButton v-if="wishWindow" variant="secondary" :disabled="!accountId" :loading="store.updateReads.wish?.loading" @click="openWish">
+          {{ wishClock < wishMainEnd ? '读取雪乡进度' : '读取雪乡报价' }}
+        </BaseButton>
         <BaseButton variant="primary" :disabled="!accountId" @click="openDog">
           守卫犬与喂食
         </BaseButton>
@@ -151,8 +184,21 @@ onBeforeUnmount(() => {
             {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 已核 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && !source.outdated ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
           </li>
         </ul>
+        <p v-if="wishWindow && store.updateReads.wish?.error" role="alert">
+          雪乡进度读取失败，请稍后重试。
+        </p>
+        <p v-else-if="wishWindow && store.updateReads.wish?.data?.available === false">
+          本次未读取到当前账号的雪乡活动，稍后可重新读取。
+        </p>
         <div v-if="snowyWish" aria-label="雪乡围炉">
           <h4>雪乡围炉</h4>
+          <template v-if="personalWish">
+            <p v-if="wishMain">
+              本账号福气值 {{ personalWish.currentScore ?? '未知' }}<span v-if="personalWish.nextThreshold != null && personalWish.currentScore != null">，距 {{ personalWish.nextThreshold }} 档还差 {{ personalWish.nextThreshold - personalWish.currentScore }}</span>
+            </p>
+            <p>背包总数（含锁定） · 星尘 {{ exactCount(personalWish.starDust) }}<span v-if="wishMain"> · 祈愿券 {{ exactCount(personalWish.tickets) }}</span></p>
+            <p>读取于北京时间 {{ wishTime.format(personalWish.readAt) }}，一分钟内复用同次结果。可用数量及领取资格请在游戏中核对。</p>
+          </template>
           <p v-if="wishMain">
             活动主期截止至北京时间 1 月 11 日 00:00。4 品及以上作物有机会变成三种冰雕之一，产量变为 4 倍。
             收获一株雪乡变异作物可得 1 张祈愿券，每日最多 10 张。单抽消耗 10 张，十连消耗 100 张。
@@ -161,11 +207,20 @@ onBeforeUnmount(() => {
             活动主期已结束，当前为兑换延长期。
           </p>
           <p>星尘兑换截止至北京时间 1 月 14 日 00:00。活动结束后，已达标但尚未领取的福气值奖励由游戏邮件补发。</p>
-          <p>以上为活动公告。以下为 {{ wishTime.format(snowyWish.readAt) }}（北京时间）读取的活动配置，个人进度及领取、兑换资格请以游戏内为准。</p>
+          <p v-if="personalWish">
+            {{ wishMain ? '分享、领奖、祈愿和兑换请在游戏内完成。' : '兑换请在游戏内完成。' }}
+          </p>
+          <p v-else>
+            以下为北京时间 {{ wishTime.format(snowyWish.readAt) }} 读取的公共配置。可在上方单独读取当前账号的雪乡活动。
+          </p>
           <div v-if="wishMain">
             <h5>分享福气值奖励</h5>
-            <p v-if="snowyWish.shareMilestones == null">尚未读取到分享档位配置。</p>
-            <p v-else-if="snowyWish.shareMilestones.length === 0">本次配置返回 0 个分享档位。</p>
+            <p v-if="snowyWish.shareMilestones == null">
+              尚未读取到分享档位配置。
+            </p>
+            <p v-else-if="snowyWish.shareMilestones.length === 0">
+              本次配置返回 0 个分享档位。
+            </p>
             <ul v-else>
               <li v-for="tier in snowyWish.shareMilestones" :key="tier.threshold">
                 福气值 {{ tier.threshold }}：{{ tier.rewards.map(item => `${item.name} × ${item.count}`).join('、') }}
@@ -173,9 +228,15 @@ onBeforeUnmount(() => {
             </ul>
           </div>
           <h5>兑换报价</h5>
-          <p v-if="snowyWish.exchangeQuotes == null">尚未读取到兑换报价。</p>
-          <p v-else-if="snowyWish.exchangeQuotes.length === 0">本次配置返回 0 条报价。</p>
-          <p v-else-if="!wishQuotes?.length">本阶段未显示兑换报价。</p>
+          <p v-if="snowyWish.exchangeQuotes == null">
+            尚未读取到兑换报价。
+          </p>
+          <p v-else-if="snowyWish.exchangeQuotes.length === 0">
+            本次配置返回 0 条报价。
+          </p>
+          <p v-else-if="!wishQuotes?.length">
+            本阶段未显示兑换报价。
+          </p>
           <ul v-if="starDustQuotes.length">
             <li v-for="row in starDustQuotes" :key="row.id">
               {{ row.name }} × {{ row.count }} · {{ row.price }} {{ row.currency }}

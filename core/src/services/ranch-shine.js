@@ -178,6 +178,19 @@ function matchesGiantCub(giant, cub) {
     breeds.find(b => b.animalId === String(giant.id))?.itemId].includes(String(cub));
 }
 
+// The inner ranch product carries src_item_id. A normal source can identify
+// a giant only when both outer item fields, the species and its cub agree.
+// Claims still require independent evidence for this placement.
+function giantSource(row) {
+  const giant = giantAdults.get(String(row.item));
+  const product = row.box?.items?.[0];
+  const animal = product?.detail?.animals?.[0];
+  if (!giant || row.box?.items?.length !== 1 || String(product?.id) !== String(row.item)
+    || product.detail?.animals?.length !== 1 || String(animal?.breed) !== String(giant.id)
+    || !matchesGiantCub(giant, animal.cub) || String(animal.product) !== String(giant.product_item.id)) return;
+  return String(animal.product);
+}
+
 function scoredColor(color) {
   return !!(effects[color?.id] && tiers[color.tier] && integer(color.score) && color.score > 0);
 }
@@ -218,7 +231,8 @@ function exhibitGift(row, entry, now) {
 
   const product = row.box?.items?.[0];
   const animal = product?.detail?.animals?.[0];
-  const reportedAdults = [row.item, product?.id, animal?.product].map(id => String(id ?? 0)).filter(id => id !== '0');
+  const source = giantSource(row);
+  const reportedAdults = [row.item, product?.id, source ? null : animal?.product].map(id => String(id ?? 0)).filter(id => id !== '0');
   const [itemId] = reportedAdults;
   const instances = [row.uid, product?.uid].filter(id => String(id ?? 0) !== '0');
   if (!itemId || reportedAdults.some(id => id !== itemId) || instances.some(id => !uid(id))) return null;
@@ -229,11 +243,11 @@ function exhibitGift(row, entry, now) {
     summary = colorSummary(color);
     if (row.box?.items?.length !== 1 || product.detail?.animals?.length !== 1
       || String(animal.breed) !== String(giant.id) || !matchesGiantCub(giant, animal.cub)
-      || (!scoredColor(color) && !summary)) return null;
+      || (!scoredColor(color) && (!summary || source))) return null;
   } else if (!entry.known) return null;
 
   const production = displayProduction(row, now, placedAt, false, true);
-  return { ...entry, itemId, giftVerified: !summary, giftSummary: summary, production,
+  return { ...entry, itemId, ...(source && { source }), giftVerified: !summary, giftSummary: summary, production,
     instance: instances.length ? String(instances[0]) : '' };
 }
 
@@ -362,7 +376,11 @@ function partialDisplay(rows, now, allSlots) {
   const ids = values => new Set(values.map(id => String(id ?? 0)).filter(id => id !== '0'));
   const instances = ids([...rows.map(r => r.uid), ...products.map(p => p.uid)]);
   if (instances.size > 1) return;
-  const adults = ids([...rows.map(r => r.item), ...products.map(p => p.id), ...animals.map(a => a.product)]);
+  // A readback may contain only the freshly queried panel. Keep its own
+  // details for display, but never combine different source records.
+  const sameSource = start && (rows.length === 1 || left === right) && rows.every(giantSource);
+  const adults = ids([...rows.map(r => r.item), ...products.map(p => p.id),
+    ...animals.map(a => sameSource ? null : a.product)]);
   const species = ids(animals.map(a => a.breed));
   const cubs = ids(animals.map(a => a.cub));
   // The timer is a slot field. If both snapshots agree on the placement
@@ -827,13 +845,13 @@ function currentGiftRows(raw, now) {
   const scene = raw.sceneExhibit?.kind === 3 ? exhibit({ exhibits: [raw.sceneExhibit] }, now) : null;
   const panel = raw.exhibit ? exhibit(raw.exhibit, now) : scene;
   if (!panel || (raw.sceneExhibit && !scene) || (raw.shineView && !raw.exhibit)) return [];
-  if (!scene || scene === panel) return panel.gifts.filter(row => row.giftVerified && row.production);
+  if (!scene || scene === panel) return panel.gifts.filter(row => !row.source && row.giftVerified && row.production);
 
   const proven = [];
   for (const row of panel.gifts) {
     const other = scene.gifts.find(candidate => candidate.slot === row.slot);
     const drop = row.production, peer = other?.production;
-    if (!drop || !peer || peer.count !== drop.count || peer.nextAt !== drop.nextAt || peer.bound !== drop.bound
+    if (!drop || !peer || row.source !== other.source || peer.count !== drop.count || peer.nextAt !== drop.nextAt || peer.bound !== drop.bound
       || (row.instance && other.instance && row.instance !== other.instance)) continue;
     const instance = row.instance || other.instance;
     if (row.giftVerified && other.giftVerified) {
@@ -866,7 +884,8 @@ function giftSlots(raw, level, now) {
     const drop = row.production;
     if (!drop.count || (drop.nextAt && drop.nextAt <= now + 2500)) continue;
     slots.push({ slot: row.slot, count: drop.count, nextAt: drop.nextAt, identity: giftIdentity(row),
-      ...(row.summaryPanel && { summaryPanel: true }), ...(row.matchedSummary && row.instance && { instance: row.instance }) });
+      ...(row.summaryPanel && { summaryPanel: true }), ...(row.source && { source: row.source }),
+      ...((row.matchedSummary || row.source) && row.instance && { instance: row.instance }) });
   }
   // Free full slots first. A running timer takes precedence over a later one.
   return slots.sort((a, b) => (a.nextAt || 0) - (b.nextAt || 0) || a.slot - b.slot);
@@ -879,12 +898,12 @@ function verifyGift(plan, reply, after, now, sameItems, unknown) {
     const row = rows?.find(entry => entry.slot === target.slot);
     const matched = giftIdentity(row) === target.identity
       || (target.summaryPanel && row?.giftSummary && target.identity.startsWith(giftPlacement(row) + ':'));
-    if (matched && row.production?.count === 0 && row.production.nextAt > now
+    if (matched && row.source === target.source && row.production?.count === 0 && row.production.nextAt > now
       && (!target.instance || !row.instance || target.instance === row.instance)) return row;
   };
-  // A summary is usable for settlement only when the current scene already
-  // proved its complete identity during confirmation and the dispatch check.
-  const fresh = after.exhibit && (target.summaryPanel && !after.sceneExhibit
+  // The current scene already corroborated the panel before dispatch. Both
+  // the receipt and the fresh panel must independently confirm the same target.
+  const fresh = after.exhibit && ((target.summaryPanel || target.source) && !after.sceneExhibit
     ? exhibit(after.exhibit, now)?.gifts : currentGiftRows(after, now));
   const change = reply.changes?.length === 1 && emptied(exhibit({ exhibits: reply.changes }, now)?.gifts);
   const readback = emptied(fresh);

@@ -219,16 +219,33 @@ function snapshot(data, now, guard) {
   return state;
 }
 
-function loadout(input, state) {
+function traveler(input, state) {
   if (state.stage !== 'home') throw new Error('请先等待宠物归家并完成结算');
   if (!state.guardKnown) throw new Error('暂时无法核对守卫犬，请稍后刷新');
   const dog = state.dogs.find(row => row.id === input.dogId && row.state === 'idle');
   if (!dog) throw new Error('这只宠物正在守卫、游历或休息，请选择空闲宠物');
+  return dog.id;
+}
+
+// A rotation made for a solo departure needs the same supplies as the
+// departure itself. An invitation never calls this helper to select luggage.
+function personalSupplies(policy, panel) {
+  const count = policy.smart ? policy.smartCount ?? 1 : policy.count;
+  const choice = policy.smart ? policy.smartToyId ?? 'auto' : policy.toyId;
+  const requested = choice && choice !== 'auto' ? panel.toys?.find(toy => toy.id === choice) : undefined;
+  const missingToy = !!choice && choice !== 'auto' && !requested?.count;
+  const options = panel.foods.filter(food => food.unlocked && food.count >= count
+    && (policy.smart || !policy.foodId || food.id === policy.foodId));
+  return { count, options, choice, requested, missingToy };
+}
+
+function loadout(input, state) {
+  const dog = traveler(input, state);
   const food = state.foods.find(row => row.id === input.foodId);
   if (!food?.unlocked || !isInt(input.count, 1, 9) || food.count < input.count) throw new Error('请选择行囊中已有的食物，每次可带 1 至 9 份');
   const toy = state.toys.find(row => row.id === input.toyId && row.count > 0);
   if (input.toyId !== 0 && !toy) throw new Error('玩具数量不足，请重新选择');
-  return { dog: dog.id, food: { id: food.id, count: input.count }, ...(toy && { toy: { id: toy.id, count: 1 } }) };
+  return { dog, food: { id: food.id, count: input.count }, ...(toy && { toy: { id: toy.id, count: 1 } }) };
 }
 
-module.exports = { items, diaries, guardId, snapshot, loadout, foods, toys, cities };
+module.exports = { items, diaries, guardId, snapshot, traveler, personalSupplies, loadout, foods, toys, cities };

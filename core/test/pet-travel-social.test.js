@@ -179,7 +179,7 @@ test('a declined trip cannot cause a new top-up when stock falls below the origi
   f.onWrite = null;
   await f.make().tick(() => true);
   assert.deepEqual(f.writes.map(w => [w.method, w.input.host, w.input.food?.count]), [
-    ['PlaceItem', friend, 3], ['PlaceItem', undefined, 1],
+    ['PlaceItem', friend, undefined], ['PlaceItem', undefined, 1],
   ]);
   assert.equal(f.record().spent, 0);
 });
@@ -245,10 +245,17 @@ test('a matching live partner is required for join success and no invitation cre
   const result = await f.tick();
   assert.match(result.message, /已接受邀请/);
   assert.equal(f.writes[0].method, 'PlaceItem');
-  const { host, companionTrip, invite: submitted, dog, food } = f.writes[0].input;
-  assert.deepEqual([host, companionTrip, submitted, dog, food.count], [friend, invite.trip, token, 90003, 1]);
+  const guest = { dog: 90003, host: friend, companionTrip: invite.trip, invite: token };
+  assert.deepEqual(f.writes[0].input, guest);
+  assert.throws(() => { f.writes[0].input.food = { id: pack.foodId, count: 1 }; }, TypeError);
+  await rpc('PlaceItem', f.writes[0].input, async (service, method, bytes) => {
+    const schema = type('Luggage');
+    assert.deepEqual(schema.toObject(schema.decode(bytes), { longs: String }), { ...guest, dog: '90003' });
+    return { body: Buffer.alloc(0) };
+  });
   assert.doesNotMatch(JSON.stringify([before, result, f.record(), f.writes[0].record]), privateData);
-  assert.ok(f.calls.lastIndexOf('GetDogInfo') > f.calls.lastIndexOf('ListReceivedInvites'));
+  const guard = f.calls.lastIndexOf('GetDogInfo');
+  assert.ok(guard > f.calls.indexOf('ListReceivedInvites') && guard < f.calls.lastIndexOf('ListReceivedInvites'));
   await f.tick();
   assert.equal(f.writes.length, 1);
 });
@@ -256,73 +263,64 @@ test('a matching live partner is required for join success and no invitation cre
 test('auto join alone never orders supplies or travels solo, matches duration and prefers the expiring offer', async t => {
   const f = setup(t);
   await f.configure({ autoJoin: true });
-  f.data.inventory[0].count = 0;
+  f.data.inventory = [];
+  f.ListReceivedInvites.invites = [];
   await f.tick();
   assert.ok(!f.writes.length);
   f.now += 301;
-  f.data.inventory[0].count = 3;
+  f.ListReceivedInvites.invites.push({ ...invite });
   f.ListReceivedInvites.invites.push({ ...invite, gid: company, minutes: 480, elapsed: 3250 });
   await f.tick();
   assert.equal(f.writes[0].input.host, company);
-  assert.equal(f.writes[0].input.food.count, 2);
+  assert.equal(f.writes[0].input.food, undefined);
   assert.equal(f.writes.length, 1);
 });
 
-test('join-only replenishment requires a fresh budget confirmation, including later increases', async t => {
+test('legacy guest replenishment consent cannot be re-enabled, increases to the smart budget still need confirmation', async t => {
   const f = setup(t);
   await f.configure({ autoJoin: true, dailyGold: 30000 });
   const { policy, revision } = await f.api.panel();
-  await assert.rejects(f.api.configure({ revision, policy: { ...policy, buyJoinFood: true }, acceptSocial: true }), /金币补给上限/);
-  await f.configure({ buyJoinFood: true });
+  await f.api.configure({ revision, policy: { ...policy, buyJoinFood: true }, acceptSocial: true });
+  assert.equal((await f.api.panel()).policy.buyJoinFood, false);
+  await f.configure({ smart: true });
   const current = await f.api.panel();
   await assert.rejects(f.api.configure({ revision: current.revision, policy: { ...current.policy, dailyGold: 31000 } }), /金币补给上限/);
   assert.equal((await f.api.panel()).policy.dailyGold, 30000);
   assert.equal(f.writes.length, 0);
 });
 
-test('join-only prefers an invitation covered by stock even if a longer trip expires sooner', async t => {
+test('only the guest invitation expiry determines priority, independent of stock', async t => {
   const f = setup(t);
   f.data.inventory[0].count = 1;
   f.data.supplies = [{ food: 8010011, price: 5000, unlocked: true, goods: 30001 }];
   f.ListReceivedInvites.invites.push({ ...invite, gid: company, minutes: 720, elapsed: 3000 });
   await f.configure({ autoJoin: true, buyJoinFood: true });
   await f.tick();
-  assert.deepEqual(f.writes.map(w => [w.method, w.input.host]), [['PlaceItem', friend]]);
+  assert.deepEqual(f.writes.map(w => [w.method, w.input.host]), [['PlaceItem', company]]);
   assert.equal(f.record().spent, 0);
 });
 
-test('join-only buys only the missing portions of one unlocked food, verifies delivery and never launches solo', async t => {
-  for (const stock of [0, 2]) {
+test('guest departures ignore the personal loadout and legacy consent even with a full inventory', async t => {
+  for (const stock of [0, 2, 9]) {
     const f = setup(t);
-    f.data.inventory = [{ id: 8010021, count: stock }, { id: 8010031, count: 8 }];
-    f.data.supplies = [
-      { food: 8010011, price: stock ? 5000 : 9000, unlocked: true, goods: 30001 },
-      { food: 8010021, price: 6000, unlocked: true, goods: 30005, limit: 3 },
-      { food: 8010031, price: 1000, unlocked: false, goods: 30009 },
-    ];
+    f.data.inventory = stock ? [{ id: 8010011, count: stock }, { id: 70110001, count: 1 }] : [];
+    f.data.supplies = [{ food: 8010011, price: 5000, unlocked: true, goods: 30001 }];
     f.ListReceivedInvites.invites[0].minutes = 720;
-    await f.configure({ autoJoin: true, buyJoinFood: true, dailyGold: 20000 });
-    f.onWrite = (method, input) => {
-      assert.equal(method, 'BuyGoods');
-      assert.deepEqual(input, { goods: 30005, quantity: 3 - stock });
-      f.data.inventory[0].count += input.quantity;
-      return { received: [{ id: 8010021, count: input.quantity }], paid: [{ id: 1001, count: 6000 * input.quantity }] };
-    };
-    await f.tick();
-    assert.equal(f.calls.filter(m => m === 'ListReceivedInvites').length, 2);
-    assert.equal(f.record().spent, (3 - stock) * 6000);
-    f.onWrite = null;
-    if (!stock) f.ListReceivedInvites.invites = [];
-    f.now += 5;
+    await f.configure({ autoJoin: true, autoDepart: true, dailyGold: 20000,
+      dogId: 90003, foodId: 8010011, toyId: 70110001, count: 1 });
+    const old = f.record();
+    old.policy.buyJoinFood = true;
+    fs.writeFileSync(f.file(), JSON.stringify(old));
     await f.make().tick(() => true);
-    if (stock) {
-      assert.equal(f.writes[1].input.host, friend);
-      assert.deepEqual(f.writes[1].input.food, { id: 8010021, count: 3 });
-    } else assert.equal(f.writes.length, 1, 'withdrawn after delivery');
+    assert.deepEqual(f.writes.map(w => [w.method, w.input]), [
+      ['PlaceItem', { dog: 90003, host: friend, companionTrip: invite.trip, invite: token }],
+    ]);
+    assert.equal(f.record().spent, 0);
+    assert.equal(f.record().replenishment, undefined);
   }
 });
 
-test('join-only stays home on a vanished invitation, changed permissions, insufficient cap or unconfirmed purchase', async t => {
+test('guest departures recheck invitations and cannot overspend or repeat on timeout', async t => {
   for (const mode of ['none', 'withdrawn', 'changed', 'blocked', 'budget', 'zero', 'limit', 'unconfirmed']) {
     const f = setup(t);
     f.data.inventory = [];
@@ -342,12 +340,10 @@ test('join-only stays home on a vanished invitation, changed permissions, insuff
     if (mode === 'unconfirmed') {
       f.data.inventory = [{ id: 8010011, count: 1 }];
       for (const delta of [40, 90, 180]) { f.now += delta; await f.make().tick(() => true); }
-      assert.deepEqual(f.writes.map(row => row.method), ['BuyGoods']);
-      assert.equal(f.record().spent, 12000);
-    } else {
-      assert.equal(f.writes.length, 0, mode);
-      assert.equal(f.record().spent, 0, mode);
     }
+    const sent = ['unconfirmed', 'budget', 'zero', 'limit'].includes(mode);
+    assert.deepEqual(f.writes.map(row => row.method), sent ? ['PlaceItem'] : [], mode);
+    assert.equal(f.record().spent, 0, mode);
   }
 });
 
@@ -389,6 +385,91 @@ test('malformed and duplicate invitations, stale friends and unsupported duratio
     else f.ListReceivedInvites.invites.push(invite);
     await f.tick();
     assert.equal(f.writes.length, 0);
+  }
+});
+
+test('受邀后的同行状态可以沿用邀请方启程时间，旧行程、错误宠物或时间不符不能算成功', async t => {
+  for (const mode of ['matched', 'stale', 'wrong-dog', 'wrong-time', 'expired']) {
+    const f = setup(t);
+    f.ListReceivedInvites.invites[0].elapsed = 600;
+    f.data.inventory = [];
+    if (mode === 'stale') {
+      f.data.serial = '23';
+      f.data.trip.start = f.now - 600;
+      f.data.settlement = { marker: [1] };
+    }
+    await f.configure({ autoJoin: true });
+    f.onWrite = () => {
+      f.travel(friend, mode === 'wrong-time' ? -1200 : -600);
+      if (mode === 'wrong-dog') f.data.trip.roster[0].dog = 90001;
+      if (mode === 'expired') f.data.trip.end = f.now - 1;
+      return structuredClone(f.GetTravelInfo);
+    };
+    const out = await f.tick();
+    assert.equal(/已接受邀请/.test(out.message), mode === 'matched', mode);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.record().spent, 0);
+  }
+});
+
+test('受邀请求被拒绝或回执丢失后，不能改成购买个人补给或因库存变化重复加入', async t => {
+  for (const mode of ['manual', 'auto', 'unknown', 'legacy']) {
+    const f = setup(t);
+    f.data.inventory = [];
+    f.data.supplies = [{ food: pack.foodId, price: 5000, unlocked: true, goods: 30001 }];
+    await f.configure({ smart: true, autoJoin: true, dailyGold: 30000, smartCount: 3 });
+    f.onWrite = ['manual', 'auto'].includes(mode) ? declineDeparture : () => { throw Error('timeout'); };
+    if (mode === 'manual') {
+      const [{ ref }] = (await f.api.friends()).incoming;
+      await f.action({ action: 'start', dogId: 90003, partner: ref });
+    } else await f.tick();
+    if (mode === 'legacy') {
+      const record = f.record();
+      Object.assign(record.holds.start, { food: pack.foodId, before: 1 });
+      fs.writeFileSync(f.file(), JSON.stringify(record));
+    }
+    for (const delta of [30, 90, 180]) {
+      f.now += delta;
+      await f.make().tick(() => true);
+    }
+    if (mode === 'unknown' || mode === 'legacy') {
+      assert.equal(f.record().stoppedStart.guest, true);
+      f.data.inventory.push({ id: pack.foodId, count: 1 });
+      f.now += 60;
+      await f.make().tick(() => true);
+    }
+    assert.deepEqual(f.writes.map(x => x.method), ['PlaceItem'], mode);
+    assert.equal(f.record().spent, 0);
+  }
+});
+
+test('同游回执未知时保留防重，重新授权后无需库存也能按两次独立核对恢复', async t => {
+  for (const smart of [false, true]) {
+    const f = setup(t);
+    f.data.inventory = [];
+    await f.configure({ autoJoin: true, smart });
+    f.onWrite = () => { throw Error('timeout'); };
+    await f.tick();
+    for (const delta of [30, 90, 120]) {
+      f.now += delta;
+      await f.make().tick(() => true);
+    }
+    assert.equal(f.record().stoppedStart.guest, true);
+    if (!smart) {
+      assert.equal(f.record().policy.autoJoin, false);
+      await f.configure({ autoJoin: true });
+    }
+    f.now += 21600;
+    f.onWrite = null;
+    Object.assign(f.ListReceivedInvites.invites[0], { token: randomUUID(), trip: '130002' });
+    await f.make().tick(() => true);
+    f.now += 60;
+    await f.make().tick(() => true);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.record().stoppedStart, undefined);
+    f.now += 5;
+    await f.make().tick(() => true);
+    assert.deepEqual(f.writes.map(w => w.input.companionTrip), [invite.trip, '130002']);
   }
 });
 
@@ -485,6 +566,8 @@ test('a fresh food purchase does not trigger solo travel while a matching invita
   const f = setup(t);
   f.data.inventory = [];
   f.data.supplies = [{ food: 8010011, price: 10000, unlocked: true, goods: 30001 }];
+  const offers = f.ListReceivedInvites.invites;
+  f.ListReceivedInvites.invites = [];
   await f.configure({ autoJoin: true, smart: true });
   f.onWrite = () => {
     f.data.inventory.push({ id: 8010011, count: 1 });
@@ -492,11 +575,13 @@ test('a fresh food purchase does not trigger solo travel while a matching invita
   };
   await f.tick();
   assert.equal(f.writes[0].method, 'BuyGoods');
+  f.ListReceivedInvites.invites = offers;
   f.onWrite = null;
-  f.now += 5;
+  f.now += 305;
   await f.tick();
   assert.equal(f.writes[1].input.host, friend);
-  assert.equal(f.calls.filter(m => m === 'ListReceivedInvites').length, 1);
+  assert.equal(f.writes[1].input.food, undefined);
+  assert.equal(f.calls.filter(m => m === 'ListReceivedInvites').length, 3);
 });
 
 test('with a fixed unavailable dog an invitation cannot starve the cards task', async t => {
@@ -586,32 +671,21 @@ test('explicit invite targets can be reused on a new trip after a busy friend be
   assert.deepEqual(f.writes.map(write => write.input.gids), [[Number(friend)], [Number(friend)]]);
 });
 
-test('smart join buys the same food only up to the invitation shortfall and verifies stock before departing', async t => {
+test('智能托管零等待时先查受邀资格，空库存和有预算均不为同游付费', async t => {
   const f = setup(t);
   f.data.inventory = [];
   f.data.supplies = [{ food: 8010011, price: 10000, unlocked: true, goods: 30001, limit: 3 }];
   f.ListReceivedInvites.invites[0].minutes = 720;
-  await f.configure({ smart: true, autoJoin: true, dailyGold: 30000 });
-  f.onWrite = (method, input) => {
-    assert.equal(method, 'BuyGoods');
-    const { quantity } = input;
-    f.data.supplies[0].bought = (f.data.supplies[0].bought || 0) + quantity;
-    f.data.inventory = [{ id: 8010011, count: f.data.supplies[0].bought }];
-    return { received: [{ id: 8010011, count: quantity }], paid: [{ id: 1001, count: 10000 * quantity }] };
-  };
+  await f.configure({ smart: true, autoJoin: true, joinWaitMinutes: 0, dailyGold: 30000, buyJoinFood: true });
+  const incoming = (await f.api.friends()).incoming[0];
+  assert.equal(incoming.minutes, 720);
+  assert.equal(incoming.available, true);
+  assert.equal(incoming.topUp, undefined);
   await f.tick();
-  assert.equal(f.calls.includes('ListReceivedInvites'), false);
-  f.now += 5;
-  await f.tick();
-  assert.deepEqual(f.writes.map(write => [write.method, write.input.quantity]), [['BuyGoods', 1], ['BuyGoods', 2]]);
-  assert.equal(f.record().spent, 30000);
-  const reads = f.calls.filter(method => method === 'ListReceivedInvites').length;
-  f.onWrite = null;
-  f.now += 5;
-  await f.tick();
-  assert.ok(f.calls.filter(method => method === 'ListReceivedInvites').length > reads);
-  assert.equal(f.writes[2].input.host, friend);
-  assert.deepEqual(f.writes[2].input.food, { id: 8010011, count: 3 });
+  assert.deepEqual(f.writes.map(w => [w.method, w.input]), [
+    ['PlaceItem', { dog: 90003, host: friend, companionTrip: invite.trip, invite: token }],
+  ]);
+  assert.equal(f.record().spent, 0);
 });
 
 test('fixed invite lists never read an empty selection or resend an uncertain invitation on the same trip', async t => {
@@ -633,13 +707,13 @@ test('fixed invite lists never read an empty selection or resend an uncertain in
   assert.equal(f.writes.length, 1);
 });
 
-test('automatic same-food top-up rechecks the invitation and never spends through changed constraints', async t => {
+test('guest checks never trigger a purchase or substitute solo travel under changing constraints', async t => {
   for (const change of [
     f => { f.ListReceivedInvites.invites = []; },
     f => { f.data.supplies[0].bought = 2; },
     f => { f.data.supplies[0].price = 10000; },
     f => { f.now = Date.parse('2026-12-12T15:59:50Z') / 1000; },
-    f => { f.blocked.add(friend); },
+    f => { f.ListReceivedInvites.invites[0].minutes = 240; },
     f => { f.data.trip.owned[1].until = f.now + 1000; },
   ]) {
     const f = setup(t);
@@ -653,7 +727,7 @@ test('automatic same-food top-up rechecks the invitation and never spends throug
     };
     await f.tick();
     assert.equal(inboxReads, 2);
-    assert.ok(f.writes.every(write => write.method === 'PlaceItem' && !write.input.host));
+    assert.ok(f.writes.every(write => write.method === 'PlaceItem' && write.input.host === friend && !write.input.food && !write.input.toy));
     assert.equal(f.record().spent, 0);
   }
 });
@@ -663,11 +737,12 @@ test('a partial inventory increase after an uncertain shortfall purchase never g
   f.data.inventory[0].count = 1;
   f.data.supplies = [{ food: 8010011, price: 10000, unlocked: true, goods: 30001 }];
   f.ListReceivedInvites.invites[0].minutes = 720;
-  await f.configure({ smart: true, autoJoin: true });
+  await f.configure({ smart: true, autoJoin: false, smartCount: 3 });
   f.onWrite = () => { throw new Error('reply lost'); };
   await f.tick();
   assert.deepEqual(f.writes[0].input, { goods: 30001, quantity: 2 });
   assert.equal(f.record().spent, 20000);
+  await f.configure({ autoJoin: true });
   f.data.inventory[0].count = 2;
   f.onWrite = null;
   for (const seconds of [35, 130, 165]) {
@@ -784,7 +859,7 @@ test('优先同游按剩余等待时间复查，刷新和重启不延长，超�
   }
 });
 
-test('等待中只接指定好友，接受后用已有优先食物，空名单和零分钟不空等', async t => {
+test('等待中只接指定好友，空名单和零分钟不空等，独行才使用优先食物', async t => {
   for (const mode of ['arrival', 'empty', 'now']) {
     const f = setup(t);
     const key = require('../src/services/pet-travel-access').contactKey({ owner: f.owner }, company);
@@ -800,12 +875,12 @@ test('等待中只接指定好友，接受后用已有优先食物，空名单�
     }
     assert.equal(f.writes.length, 1);
     assert.equal(f.writes[0].input.host, mode === 'arrival' ? company : undefined);
-    assert.equal(f.writes[0].input.food.id, 8010014);
+    assert.equal(f.writes[0].input.food?.id, mode === 'arrival' ? undefined : 8010014);
     assert.equal(f.record().spent, 0);
   }
 });
 
-test('智能同游空行囊先找邀请，只按邀请份数补购，确认后再核对邀请才出发', async t => {
+test('智能同游空行囊先找邀请，只有等待超时后的个人出游按授权补购', async t => {
   for (const mode of ['received', 'wait', 'forbidden']) {
     const f = setup(t);
     f.data.inventory = [];
@@ -814,29 +889,28 @@ test('智能同游空行囊先找邀请，只按邀请份数补购，确认后�
     if (mode === 'wait') f.ListReceivedInvites.invites = [];
     await f.configure({ smart: true, autoJoin: true, joinWaitMinutes: 3,
       dailyGold: 18000, buyFoodIds: mode === 'forbidden' ? [] : [8010011] });
-    f.onWrite = (method, input) => {
+    if (mode === 'wait') f.onWrite = (method, input) => {
       assert.equal(method, 'BuyGoods');
       f.data.inventory.push({ id: 8010011, count: input.quantity });
       return { received: [{ id: 8010011, count: input.quantity }], paid: [{ id: 1001, count: 6000 * input.quantity }] };
     };
     await f.tick();
-    if (mode === 'forbidden') {
-      assert.equal(f.writes.length, 0);
+    if (mode !== 'wait') {
+      assert.deepEqual(f.writes.map(w => [w.method, w.input.host, w.input.food]), [['PlaceItem', friend, undefined]]);
+      assert.equal(f.record().spent, 0);
       continue;
     }
-    if (mode === 'wait') {
-      assert.equal(f.writes.length, 0);
-      f.now += 180;
-      await f.tick();
-    }
-    const count = mode === 'wait' ? 1 : 3;
+    assert.equal(f.writes.length, 0);
+    f.now += 180;
+    await f.tick();
+    const count = 1;
     assert.deepEqual(f.writes.map(w => w.input), [{ goods: 30001, quantity: count }]);
     assert.equal(f.record().spent, count * 6000);
     f.onWrite = null;
     f.now += 5;
     await f.make().tick(() => true);
     assert.equal(f.writes.length, 2);
-    assert.equal(f.writes[1].input.host, mode === 'wait' ? undefined : friend);
+    assert.equal(f.writes[1].input.host, undefined);
     assert.equal(f.writes[1].input.food.count, count);
   }
 });
@@ -921,14 +995,14 @@ test('同游时限只接受 0 至 30 分钟的整数，静默授权不得由文�
   assert.equal(f.writes.length, 0);
 });
 
-test('只接邀请沿用库存食物优先级，好友发出多份邀请不重复下单', async t => {
+test('只接邀请不带库存食物，好友发出多份邀请仅派出一次', async t => {
   const f = setup(t);
   f.data.inventory.push({ id: 8010014, count: 2 });
   f.ListReceivedInvites.invites.push({ ...invite, gid: company, name: '小松', minutes: 720 });
   await f.configure({ autoJoin: true, foodPriority: [8010011, 8010014], buyJoinFood: true, dailyGold: 20000 });
   await f.tick();
   assert.equal(f.writes.length, 1);
-  assert.equal(f.writes[0].input.food.id, 8010011);
+  assert.equal(f.writes[0].input.food, undefined);
   assert.equal(f.writes[0].input.host, friend);
   assert.equal(f.record().spent, 0);
 });
