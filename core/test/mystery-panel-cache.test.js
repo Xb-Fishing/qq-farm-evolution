@@ -265,6 +265,7 @@ function buildAdminChain({ service, connected = true } = {}) {
 
   const provider = {
     getStatus: () => ({ connection: { connected } }),
+    getGamePanelReadScope: () => 'acct-1:worker-1',
     getMysteryShop: accountId => manager.callWorkerApi(accountId, 'getMysteryShop'),
     buyMysteryShopGoods: (accountId, npcId) =>
       manager.callWorkerApi(accountId, 'buyMysteryShopGoods', npcId),
@@ -744,4 +745,88 @@ test('Worker 接线仅限 getMysteryShop case 改接面板函数', () => {
 
   // 自动购买链保持原始新鲜读取（调度侧仍直调 checkAndAutoBuyMysteryShop）
   assert.ok(workerSrc.includes("require('../services/mystery-shop')"));
+});
+
+
+for (const [route, method, args] of [
+  ['', 'getMysteryShop', ['acct-1']],
+  ['/buy', 'buyMysteryShopGoods', ['acct-1', NPC_ID]],
+  ['/abandon', 'abandonMysteryShop', ['acct-1']],
+]) {
+  for (const [change, expected] of [['connection', 409], ['revoked', 403], ['binding', 403]]) {
+    for (const failed of [false, true]) {
+      test(`神秘商人 ${method} 丢弃 ${change} 后的旧${failed ? '失败' : '成功'}`, async () => {
+        let handler; let finish; let dispatches = 0;
+        let scope = 'worker-1'; let permitted = true; let account = 'acct-1';
+        const register = (url, callback) => { if (url === '/api/shop/mystery' + route) handler = callback; };
+        registerAdminMysteryShopRoutes({
+          app: { get: register, post: register },
+          provider: {
+            getStatus: () => ({ connection: { connected: true } }),
+            getGamePanelReadScope: () => scope,
+            [method]: (...input) => {
+              assert.deepEqual(input, args);
+              dispatches++;
+              if (dispatches > 1) return { current: true };
+              return new Promise((resolve, reject) => {
+                finish = () => failed ? reject(new Error('old error')) : resolve({ old: true });
+              });
+            },
+          },
+          getAccountIdFromRequest: () => account,
+          canAccessAccount: () => permitted,
+          sendProviderError: (res, err) => res.status(502).json({ error: err.message }),
+        });
+        const invoke = async () => {
+          let status = 200; let payload;
+          const res = { status(code) { status = code; return res; }, json(body) { payload = body; } };
+          await handler({ body: { npcId: NPC_ID } }, res);
+          return { status, payload };
+        };
+        const pending = invoke();
+        if (change === 'connection') scope = 'worker-2';
+        if (change === 'revoked') permitted = false;
+        if (change === 'binding') account = 'acct-2';
+        assert.equal(typeof finish, 'function');
+        finish();
+        const stale = await pending;
+        assert.equal(stale.status, expected);
+        assert.equal(stale.payload.ok, false);
+        assert.doesNotMatch(JSON.stringify(stale.payload), /old/);
+        if (change === 'revoked') {
+          assert.equal((await invoke()).status, 403);
+          assert.equal(dispatches, 1);
+        }
+        permitted = true;
+        account = 'acct-1';
+        assert.deepEqual(await invoke(), { status: 200, payload: { ok: true, data: { current: true } } });
+        assert.equal(dispatches, 2);
+      });
+    }
+  }
+}
+
+
+test('神秘商人在派发前发现连接代次变化或撤权时不访问 Worker', async () => {
+  for (const [change, code] of [['connection', 409], ['permission', 403]]) {
+    let handler; let reads = 0; let allowed = true; let status;
+    registerAdminMysteryShopRoutes({
+      app: { get() {}, post: (url, callback) => { if (url.endsWith('/buy')) handler = callback; } },
+      provider: {
+        getStatus: () => ({ connection: { connected: true } }),
+        getGamePanelReadScope: () => {
+          reads++;
+          if (change === 'permission') allowed = false;
+          return change === 'connection' ? String(reads) : 'worker-1';
+        },
+        buyMysteryShopGoods: () => assert.fail('过期请求不能派发'),
+      },
+      getAccountIdFromRequest: () => 'acct-1',
+      canAccessAccount: () => allowed,
+      sendProviderError: (_res, failure) => { throw failure; },
+    });
+    const res = { status(value) { status = value; return res; }, json() {} };
+    await handler({ body: { npcId: NPC_ID } }, res);
+    assert.equal(status, code);
+  }
 });

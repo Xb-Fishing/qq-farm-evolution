@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const os = require('node:os');
 
 const {
   classifyIpv4,
@@ -62,10 +63,18 @@ test('resolveAdvertiseAddresses host follows lan first when no tailscale', () =>
   assert.equal(result.host, '10.0.0.5');
 });
 
-test('resolveAdvertiseAddresses with auto includes detected addresses', () => {
-  const result = resolveAdvertiseAddresses({ advertiseIps: ['auto'] });
-  assert.ok(result.addresses.length > 0);
-  assert.ok(result.host);
+test('resolveAdvertiseAddresses with auto uses non-loopback IPv4 addresses', t => {
+  const loopback = { family: 'IPv4', address: [127, 0, 0, 1].join('.'), internal: true };
+  const address = [192, 0, 2, 7].join('.');
+  const interfaces = t.mock.method(os, 'networkInterfaces', () => ({
+    lo: [loopback],
+    lan: [{ family: 'IPv4', address, internal: false }],
+  }));
+  assert.deepEqual(resolveAdvertiseAddresses({ advertiseIps: ['auto'] }),
+    { host: address, addresses: [{ address, kind: 'other' }] });
+  interfaces.mock.mockImplementation(() => ({ lo: [loopback] }));
+  assert.deepEqual(resolveAdvertiseAddresses({ advertiseIps: ['auto'] }),
+    { host: '', addresses: [] });
 });
 
 test('resolveAdvertiseAddresses handles mixed auto and explicit', () => {

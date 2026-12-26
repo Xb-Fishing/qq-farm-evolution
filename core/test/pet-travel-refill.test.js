@@ -267,3 +267,84 @@ test('scheduled refill survives a failed read after payment and resumes on fresh
   assert.deepEqual(f.buyEvents, ['travel_buy']);
   assert.equal(f.record().replenishment, undefined);
 });
+
+
+test('personal smart count defaults independently, validates 1–9 and survives legacy saves', async t => {
+  const f = setupRefill(t);
+  await f.configure({ smart: true, count: 9, dailyGold: 0 });
+  const legacy = f.record();
+  delete legacy.policy.smartCount;
+  fs.writeFileSync(f.file(), JSON.stringify(legacy));
+  f.reload();
+  assert.equal((await f.api.panel()).travel.plan.count, 1);
+  assert.equal((await f.api.panel()).policy.smartCount ?? 1, 1);
+  for (const smartCount of [0, 10, 1.5, '3', null])
+    await assert.rejects(f.configure({ smartCount }), /请检查自动游历/);
+  assert.equal((await f.configure({ smartCount: 9 })).policy.smartCount, 9);
+  await f.configure({ smartCount: 3 });
+  const { revision, policy } = await f.api.panel();
+  delete policy.smartCount;
+  await f.api.configure({ revision, policy });
+  f.reload();
+  assert.equal((await f.api.panel()).policy.smartCount, 3);
+  assert.equal((await f.api.panel()).travel.plan.count, 3);
+  await f.tick();
+  assert.equal(f.writes[0].method, 'PlaceItem');
+  assert.equal(f.writes[0].input.food.count, 3);
+});
+
+test('personal smart refill buys the exact shortage and fences an unknown order across account and restart', async t => {
+  const f = setupRefill(t);
+  f.stock(1);
+  await f.configure({ smart: true, smartCount: 4, dailyGold: 30000 });
+  const { travel: { plan } } = await f.api.panel();
+  assert.deepEqual([plan.action, plan.count, plan.cost], ['buy', 3, 30000]);
+  f.onWrite = timeout;
+  await f.tick();
+  assert.deepEqual(f.record().replenishment, { automatic: true, food, before: 1, count: 3, at: f.now });
+  f.owner = 'two';
+  f.socket = {};
+  await f.tick();
+  f.owner = 'one';
+  f.socket = {};
+  f.reload();
+  f.now += 150;
+  f.stock(3);
+  await f.tick();
+  assert.equal(buys(f).length, 1);
+  f.stock(4);
+  f.onWrite = null;
+  assert.equal((await f.tick()).travel.plan.count, 4);
+  assert.equal(f.record().replenishment, undefined);
+  await f.tick();
+  assert.deepEqual(f.writes.map(row => row.method), ['BuyGoods', 'PlaceItem']);
+  assert.equal(f.writes[1].input.food.count, 4);
+});
+
+
+test('personal smart refill checks stock and account again before spending', async t => {
+  for (const change of ['inventory', 'account']) {
+    const f = setupRefill(t);
+    f.stock(1);
+    await f.configure({ smart: true, smartCount: 4, dailyGold: 30000 });
+    let reads = 0;
+    f.onRead = method => {
+      if (method !== 'GetTravelInfo' || ++reads !== 2) return;
+      if (change === 'inventory') f.stock(2);
+      else { f.owner = 'two'; f.socket = {}; }
+    };
+    if (change === 'account') await assert.rejects(f.tick(), { code: 'COMMERCE_OWNER' });
+    else await f.tick();
+    assert.equal(reads, 2);
+    assert.deepEqual(f.writes, []);
+    if (change === 'account') {
+      f.owner = 'one';
+      f.socket = {};
+    }
+    f.onRead = null;
+    const count = change === 'inventory' ? 2 : 3;
+    f.onWrite = timeout;
+    await f.tick();
+    assert.equal(buys(f)[0].input.quantity, count);
+  }
+});

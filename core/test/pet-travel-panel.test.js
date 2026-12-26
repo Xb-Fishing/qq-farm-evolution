@@ -330,6 +330,10 @@ test('mounted travel settings edit inventory order and gold choices locally, con
   const toggle = findAll(root, node => node.tag === 'label' && textOf(node).includes('智能托管游历'))[0];
   findAll(toggle, node => node.tag === 'input')[0].props['onUpdate:modelValue'](true);
   await flush();
+  const portions = byLabel('智能托管个人出游份数');
+  assert.ok(portions);
+  portions.props['onUpdate:modelValue'](4);
+  await flush();
   await addFood(8010021);
   await addFood(8010014);
   await pressLabel('上移麻婆豆腐');
@@ -342,6 +346,7 @@ test('mounted travel settings edit inventory order and gold choices locally, con
   byLabel('补购红薯干').props.onChange();
   await flush();
   await press('保存游历设置');
+  assert.match(textOf(root), /个人出游每次使用 4 份食物/);
   assert.match(textOf(root), /麻婆豆腐 → 红薯干.*12,000.*允许补购：红薯干/);
   await press('取消');
   assert.deepEqual(api.calls.post, []);
@@ -353,12 +358,14 @@ test('mounted travel settings edit inventory order and gold choices locally, con
   assert.equal(api.calls.post.length, 1);
   assert.equal(api.calls.post[0].accountId, 'one');
   assert.equal(api.calls.post[0].body.revision, 'first');
+  assert.equal(api.calls.post[0].body.policy.smartCount, 4);
   assert.equal(api.calls.post[0].body.acceptGold, true);
   assert.deepEqual(api.calls.post[0].body.policy.foodPriority, [8010014, 8010021]);
   assert.deepEqual(api.calls.post[0].body.policy.buyFoodIds, [8010021]);
   await press('行程与行囊');
   await press('托管设置');
   assert.equal(byLabel('补购红薯干').props.checked, true);
+  assert.match(textOf(root), /个人出游 · 4 份/);
   assert.match(textOf(root), /1\. 麻婆豆腐/);
   await press('刷新行程');
   await press('仅用库存');

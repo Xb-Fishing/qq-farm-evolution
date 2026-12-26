@@ -1,6 +1,6 @@
 'use strict';
 const { createRanchOperationStore } = require('./ranch-operation-store');
-const { planIdentity, sumItems, verifyReply } = require('./ranch-operation-receipt');
+const { planIdentity, sumItems, verifyReply, claimTaskEvidence } = require('./ranch-operation-receipt');
 const { createAutomationStatus, automaticLabel, automationLog, automationTarget, logAutomationResult, readFailure, readMessage } = require('./ranch-automation-log');
 const crypto = require('node:crypto');
 const codec = require('./ranch-codec');
@@ -546,9 +546,16 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             : (value.automatic || quote?.autoRevision !== undefined) && stealAudit.unsettled(outcome) && !value.reconciliation
               ? '程序将自动复查本次操作的目标与回执' : value.message || (outcome === 'unknown' ? '上一笔操作结果尚未确认，请刷新核对后再操作' : ''), at: value.at };
   }
+  function hasTaskClaimHold(data) {
+    const op = data.lastOperation;
+    const hold = data.autoOperationHolds?.[op?.id];
+    return op?.action === 'claimTasks' && op.outcome === 'unknown' && !inFlight.has(op.id)
+      && hold?.action === op.action && hold.keys?.length > 0;
+  }
   function unresolved(data) {
     const op = data.lastOperation;
     // The durable target hold fences only this interaction, including after restart.
+    if (hasTaskClaimHold(data)) return false;
     if (op?.action === 'exchange' && op.automatic && !inFlight.has(op.id)
       && Object.values(data.marketOrders || {}).some(row => row.id === op.id)) return false;
     if (op?.action === 'placeMosquito' && op.automatic && !inFlight.has(op.id)) return false;
@@ -651,8 +658,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     });
     return stage(routeName, 'decode', () => codec.decode(route.reply, response.body));
   }
-  async function loadRanchBag() {
-    const bag = await rpc('bag', { global_scene_id: 2 });
+  async function loadRanchBag(beforeDispatch) {
+    const bag = await rpc('bag', { global_scene_id: 2 }, beforeDispatch);
     if (bag.global_scene_id !== 2) throw error('RANCH_RESPONSE_MISMATCH', '牧场背包场景不匹配');
     return bag;
   }
@@ -1149,10 +1156,11 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         ? stealAudit.ownerOf(quote) === playerOrigin.split(':')[0] : ownsCleanQuote(quote, playerOrigin) || storedCleanReceipt(data, operation.id, playerOrigin))
         : !(quote?.autoRevision !== undefined || operation?.automatic) || stealAudit.ownerOf(quote) === String(network.getUserState().gid);
       const latest = visible ? visibleOperation(operation, quote) : null;
-      // The upgrade settings show the targeted hold. The panel's common
-      // operation review blocks unrelated actions whenever it receives an unknown receipt.
-      const targetedReview = latest?.automatic && (policyTools.upgradeActions.has(latest.action) || latest.action === 'exchange')
-        && ['pending', 'unknown', 'partial'].includes(latest.outcome);
+      // The common operation review blocks unrelated work. Scope the pending
+      // result to its own targets once the ledger holds them separately.
+      const targetedReview = hasTaskClaimHold(data)
+        || (latest?.automatic && (policyTools.upgradeActions.has(latest.action) || latest.action === 'exchange')
+          && ['pending', 'unknown', 'partial'].includes(latest.outcome));
       if ((reconciled || giftReconciled || replanned) && quote?.autoRevision !== undefined) markAutomaticChange();
       return { ...snapshot, view, automaticRevision, upgradePending: upgradePending(data),
         dailyEarnings: dailyEarnings.summary(data, network.getUserState().gid, snapshot.serverTime),
@@ -1259,6 +1267,12 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     }
     let operationAttempted = false;
     const result = await inActionScene(quote.action, quote.input, async ({ initial, assertCurrent, friend }) => {
+      const taskDay = quote.action === 'claimTasks' ? model.ranchDay(now()) : null;
+      function assertTaskContext() {
+        assertCurrent();
+        if (quote.origin !== origin() || model.ranchDay(now()) !== taskDay)
+          throw error('RANCH_SESSION_CHANGED', '任务领取期间连接或结算日发生变化');
+      }
       const { raw: before, plan } = await loadAction(initial, quote.action, quote.input, assertCurrent, true, quote.autoSlot, quote.autoRevision,
         friend, activeScene, quote.quiet);
       data = read(); quote = data.quotes.find(row => row.id === id);
@@ -1364,7 +1378,10 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
               throw Object.assign(error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试'), { isLocalRequestRejection: true });
             if (activeScene?.taskAdmission && !activeScene.taskAdmission())
               throw Object.assign(error('RANCH_AUTOMATION_PAUSED', '任务资格或好友巡查设置已变化'), { isLocalRequestRejection: true });
-            assertCurrent();
+            if (taskDay) {
+              try { assertTaskContext(); }
+              catch (failure) { failure.isLocalRequestRejection = true; throw failure; }
+            } else assertCurrent();
             operationAttempted = true;
           });
           if ((plan.action === 'stealFriend' || plan.canTarget || orderKey) && quote.origin !== origin()) {
@@ -1384,7 +1401,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
           result = { ...pending, outcome: local ? 'not_sent' : rejected ? 'rejected' : 'unknown', completed: 0,
             message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作' : refusal ? require('./ranch-shine').refusal(failure, refusal) : '服务端已拒绝本次升级') : '请求结果尚未确认，不会自动重试；请刷新核对' };
         }
-        let receiptProof;
+        let receiptProof; let taskReadback;
         if (reply || (baseline && operationAttempted && result?.outcome === 'unknown')) {
           let afterFriend;
           if (plan.action === 'placeMosquito') {
@@ -1399,7 +1416,20 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             try {
               // Inspect decorations before spending. Only the bag and quota affect
               // this receipt. Preserve both scene restore calls even without embedded cells.
-              if (plan.action === 'claimShineGift') {
+              if (plan.action === 'claimTasks') {
+                assertTaskContext();
+                const evidence = claimTaskEvidence(plan, reply);
+                if (evidence) {
+                  after = await loadRaw(null, view);
+                  after.tasks = evidence;
+                } else {
+                  taskReadback = await rpc('tasks', { global_scene_id: 2 }, assertTaskContext);
+                  assertTaskContext();
+                  // Batch task claims leave the current scene cells intact.
+                  after = { cells: before.cells, bag: await loadRanchBag(assertTaskContext), tasks: taskReadback };
+                }
+                assertTaskContext();
+              } else if (plan.action === 'claimShineGift') {
                 after = { cells: before.cells, shineView: true, bag: await loadRanchBag(), exhibit: await rpc('exhibit', { kind: 1 }) };
               } else if (plan.action === 'claimAlbum') {
                 // This free claim changes the album and inventory only. Reuse the same
@@ -1420,7 +1450,9 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             result = feedResult(quote, comparison, pending);
           } else {
             try {
-              result = { ...pending, ...verifyReply(plan, reply, before, after, afterFriend, now()) };
+              if (taskDay) assertTaskContext();
+              result = { ...pending, ...verifyReply(plan, reply, before,
+                taskReadback ? { tasks: taskReadback } : after, afterFriend, now()) };
               if (plan.taskSale && !taskSaleProgressReached(plan, after)) {
                 result.outcome = 'unknown';
                 result.taskSaleReceipt = true;
@@ -1440,7 +1472,6 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         }
         result ||= { ...pending, outcome: 'unknown', completed: 0, message: '操作结果尚未确认' };
         if (after) {
-          if (plan.action === 'claimTasks') after.tasks = reply;
           if (plan.action === 'buy' && before.shop) {
             try { after.shop = await rpc('shop', { shop_id: before.shopId }); after.shopId = before.shopId; } catch { /* Keep the confirmed purchase and refreshable inventory. */ }
           }
@@ -1525,6 +1556,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         if (quote) {
           quote.status = result.outcome; quote.result = result;
           if (receiptProof) quote.feedReceipt = receiptProof;
+          if (plan.action === 'claimTasks' && result.outcome === 'unknown')
+            (data.autoOperationHolds ||= {})[id] = ownAudit.create(quote, result);
         }
         if ((!plan.upgradeTarget && !plan.canTarget && plan.action !== 'stealFriend') || data.lastOperation?.id === id) data.lastOperation = result;
         if (plan.mallGiftDay && data.mallGiftAttempt?.id === id) {
@@ -1789,7 +1822,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     const quote = data.quotes.find(row => row.id === data.lastOperation?.id);
     if (!quote || inFlight.has(quote.id)) return { skipped: true };
     if (quote.autoRevision === undefined && !friends.actions.has(quote.action) && dispatchConnectionReplaced(quote)) {
-      const view = quote.plan?.albumLevels ? 'album' : quote.plan?.mallGiftDay ? 'mallGift' : quote.plan?.taskSale ? 'tasks' : 'animals';
+      const view = quote.plan?.albumLevels ? 'album' : quote.plan?.mallGiftDay ? 'mallGift'
+        : quote.plan?.taskSale || quote.action === 'claimTasks' ? 'tasks' : 'animals';
       await getState(view);
       return { skipped: true };
     }
@@ -2361,7 +2395,14 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         && !SLOTS[i].feed && !SLOTS[i].friend && !SLOTS[i].upgrade && !SLOTS[i].cans)];
       if (feedFirst) slots.unshift(feedSlot);
       for (const slot of slots) {
-        const { selected, reason } = policyTools.inspectAction(state.policy, snapshot, slot, fresh.usage);
+        const action = SLOTS[slot].action;
+        const holds = action === 'claimTasks' && read().autoOperationHolds;
+        const owner = holds && String(network.getUserState().gid);
+        const candidate = holds && snapshot.tasks ? { ...snapshot, tasks: snapshot.tasks.filter(task => !task.canClaim
+          || !ownAudit.blocks(holds, owner, { action, payload: { ids: [task.id] }, costItems: [] })) } : snapshot;
+        const { selected, reason } = policyTools.inspectAction(state.policy, candidate, slot, fresh.usage);
+        if (selected?.action === 'claimTasks')
+          selected.input = { taskIds: candidate.tasks.filter(task => task.canClaim).slice(0, 50).map(task => task.id) };
         husbandry.attempted(slot, now());
         if (slot === cursor) noteAutoStatus(viewedSlot, reason, state.revision);
         if (!selected) continue;

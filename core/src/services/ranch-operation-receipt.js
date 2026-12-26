@@ -45,9 +45,39 @@ function sumItems(items = [], { bySource = false } = {}) {
 const sameItems = (a, b) => JSON.stringify(sumItems(a).map(({ id, count }) => ({ id, count })))
   === JSON.stringify(sumItems(b).map(({ id, count }) => ({ id, count })));
 
+const unknown = message => { throw Object.assign(new Error(message), { code: 'RANCH_RESULT_UNKNOWN' }); };
+
+function claimTaskEvidence(plan, reply, readback) {
+  if (!sameItems(reply.items, plan.expectedRewards))
+    unknown('任务奖励回执未完全匹配，请核对领取状态');
+
+  function complete(source) {
+    if (!source?.task_info) return false;
+    const rows = new Map(model.taskList(source).map(row => [row.id, row]));
+    const info = source.task_info;
+    for (const row of [...(info.growth_tasks || []), ...(info.daily_tasks || []), ...(info.tasks || [])]) {
+      if (plan.payload.ids.includes(String(row.id)) && ![4, 5].includes(row.task_type))
+        unknown('任务回执类别不一致，请核对领取状态');
+    }
+    const selected = plan.marker.map(task => {
+      const row = rows.get(task.id);
+      if (!row) return false;
+      if (!row.claimed || row.category !== task.category)
+        unknown('任务仍显示未领取或类别不一致，请核对结果');
+      if (row.rewards.length && !sameItems(row.rewards, task.rewards))
+        unknown('任务奖励明细不一致，请核对领取状态');
+      return true;
+    });
+    return selected.every(Boolean);
+  }
+
+  if (complete(reply)) return reply;
+  if (complete(readback)) return readback;
+  return null;
+}
+
 function verifyReply(plan, reply, before, after, afterFriend, now) {
   if (Object.hasOwn(cans.ROUTES, plan.action)) return cans.verifyStep(plan, before, reply, after);
-  const unknown = message => { throw Object.assign(new Error(message), { code: 'RANCH_RESULT_UNKNOWN' }); };
   let rewards = []; let costs = plan.costItems; let completed = plan.count; let stealReceipt;
   if (plan.shineTerms) {
     rewards = require('./ranch-shine').verify(plan, reply, after, now, sameItems, unknown);
@@ -77,10 +107,8 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
   } else if (plan.action === 'claimAlbum') {
     rewards = require('./ranch-album-reward').verify(plan, reply, after, sameItems, unknown);
   } else if (plan.action === 'claimTasks') {
+    if (!claimTaskEvidence(plan, reply, after?.tasks)) unknown('任务领取状态未完整确认，请刷新核对');
     rewards = reply.items || [];
-    if (!sameItems(rewards, plan.expectedRewards)) unknown('任务奖励回执未完全匹配，请核对领取状态');
-    const remaining = model.normalizeState({ ...before, tasks: reply }, now).tasks;
-    if (remaining.some(row => plan.payload.ids.includes(row.id) && !row.claimed)) unknown('任务仍显示未领取，请核对结果');
   } else if (plan.upgradeTarget) {
     const target = plan.upgradeTarget;
     const matchesTarget = row => String(row?.instance_id) === target.instanceId && row.facility_id === target.toId && row.level === target.toLevel;
@@ -180,4 +208,4 @@ function verifyReply(plan, reply, before, after, afterFriend, now) {
     rewards: sumItems(rewards), costs, message: partial ? `已确认 ${completed} 项，其余状态发生变化，请刷新核对` : success[plan.action] || '操作已确认' };
 }
 
-module.exports = { planIdentity, sumItems, verifyReply };
+module.exports = { planIdentity, sumItems, verifyReply, claimTaskEvidence };

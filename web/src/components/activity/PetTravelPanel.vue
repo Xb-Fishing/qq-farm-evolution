@@ -95,6 +95,7 @@ interface Policy extends ExtraPolicy {
   foodPriority?: number[]
   buyFoodIds?: number[]
   smart: boolean
+  smartCount: number
   dailyGold: number
   autoClaim: boolean
   autoRewards: boolean
@@ -147,7 +148,7 @@ function unseen(key: Tab) {
     return false
   return state.value?.unread?.[key] && !viewed.value[key]
 }
-const policy = ref<Policy>({ ...extras, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
+const policy = ref<Policy>({ ...extras, smart: false, smartCount: 1, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false, dogId: 0, foodId: 0, toyId: 0, count: 1 })
 const goldPresets = [0, 60000, 200000, 500000, 1000000]
 const goldRemaining = computed(() => data.value?.policy.smart ? Math.max(0, data.value.policy.dailyGold - data.value.spent) : 0)
 const pendingGold = computed(() => {
@@ -520,7 +521,7 @@ const awaitingRead = computed(() => {
   return !trip.dailyQuiet && (guardChanging.value || trip.guardDispatch || (data.value?.policy.rotateGuard && trip.plan?.action === 'guard'))
 })
 function resetDraft(value: Policy) {
-  policy.value = { ...extras, ...value, autoRewards: value.autoRewards === true }
+  policy.value = { ...extras, ...value, smartCount: value.smartCount ?? 1, autoRewards: value.autoRewards === true }
   savedDraft.value = JSON.stringify(policy.value)
 }
 function apply(value: Panel, resetPolicy = false) {
@@ -644,6 +645,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
   if (!data.value || busy.value || requestReview.value)
     return
   const selected = enabled ? { ...extras, ...(draft || data.value.policy) } : { ...data.value.policy, ...extras }
+  selected.smartCount ??= 1
   if (!enabled) delete selected.travelFirst
   if (!checkBudget(selected))
     return
@@ -664,7 +666,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
       return
     openReview({
       title: '开启智能托管',
-      text: `将自动出发、收信、结算并领取免费奖励。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
+      text: `将自动出发、收信、结算并领取免费奖励。个人出游每次使用 ${selected.smartCount} 份食物。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
       path: '/policy',
       body,
     })
@@ -971,6 +973,7 @@ defineExpose({ refresh, busy })
             </template>
           </p>
           <p class="travel-hint mt-1">
+            <template v-if="data.policy.smart">个人出游 · {{ data.policy.smartCount ?? 1 }} 份 · </template>
             <span v-if="data.goldLocked">今日只用库存</span>
             <template v-else>
               {{ data.policy.smart ? `本日已占用 ${amount(data.spent)} / ${amount(data.policy.dailyGold)} 金币` : '自动选路、收信、结算和领奖' }}
@@ -1286,8 +1289,14 @@ defineExpose({ refresh, busy })
                   优先探索新城市，补齐明信片
                 </p>
                 <p class="travel-hint">
-                  结合宠物特长、休息时间和库存安排下一趟。行囊空时先补一份，同游按有效邀请补足缺量。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
+                  结合宠物特长、休息时间和库存安排下一趟。个人食物不足时按设置补足缺量，同游按有效邀请份数。{{ guardPlan(policy) }}自动领取初始行囊、来信、归家、图册和已解锁的纪行奖励。
                 </p>
+                <label class="auto-fields">
+                  智能托管个人出游份数
+                  <select v-model="policy.smartCount" aria-label="智能托管个人出游份数">
+                    <option v-for="n in 9" :key="n" :value="n">{{ n }} 份</option>
+                  </select>
+                </label>
                 <div class="auto-row auto-note" :class="{ 'is-cost': policy.dailyGold > 0 && policy.buyFoodIds?.length !== 0 }">
                   <span>自动补给 · {{ supplySummary }}</span>
                   <button type="button" class="auto-button" @click="policyGroup = 'supplies'">

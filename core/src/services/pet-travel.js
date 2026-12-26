@@ -20,7 +20,7 @@ const { quantity } = require('./pet-travel-season');
 const goldLedger = require('./pet-travel-gold');
 
 const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false,
-  rotateGuard: false, quietTravel: false, joinWaitMinutes: 0, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1 };
+  rotateGuard: false, quietTravel: false, joinWaitMinutes: 0, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1, smartCount: 1 };
 const foodCatalog = model.foods.map(([id, name, , goods]) => ({ id, name, goldSupply: !!goods }));
 const foodLists = ['foodPriority', 'buyFoodIds'];
 const validFoodList = (list, goldOnly) => list === undefined || (Array.isArray(list)
@@ -30,6 +30,7 @@ const dayOf = access.day;
 const validPriority = ids => ids === undefined || (Array.isArray(ids) && ids.length <= 32
   && ids.every(id => isInt(id, 1)) && new Set(ids).size === ids.length);
 const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 1000000) && access.valid(p)
+  && (p.smartCount === undefined || isInt(p.smartCount, 1, 9))
   && (p.quietTravel === undefined || typeof p.quietTravel === 'boolean')
   && (p.joinWaitMinutes === undefined || isInt(p.joinWaitMinutes, 0, 30))
   && validPriority(p.dogPriority) && validPriority(p.guardPriority) && (p.rotateGuard === undefined || typeof p.rotateGuard === 'boolean')
@@ -144,7 +145,8 @@ function view(ctx, state, gold) {
   result.dailyQuiet = ctx.quietTrip || ctx.permission().quiet === true;
   const roster = guards.forTravel(record, result);
   const next = smartPlan(preferred, { ...roster, canInitial: result.canInitial && ready('initial'),
-    canClaim: result.canClaim && ready('letter'), canSettle: result.canSettle && ready('settle') }, gold);
+    canClaim: result.canClaim && ready('letter'), canSettle: result.canSettle && ready('settle') }, gold,
+    record.policy.smart ? record.policy.smartCount ?? defaultPolicy.smartCount : defaultPolicy.smartCount);
   const immediate = ['initial', 'letter', 'settle'].includes(next.action);
   result.plan = immediate || state.starter || ctx.quietTrip ? next : progress.propose(record, state.now) || next;
   const waiting = timing.waiting(record, result);
@@ -241,6 +243,7 @@ function configure(ctx, request) {
   if ((enableSmart || enableJoin) && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
+  policy.smartCount = input.smartCount ?? record.policy.smartCount ?? defaultPolicy.smartCount;
   policy.dogPriority = [...(input.dogPriority ?? record.policy.dogPriority ?? [])];
   const guardPriority = input.guardPriority ?? record.policy.guardPriority;
   if (guardPriority?.length) policy.guardPriority = [...guardPriority];
@@ -600,7 +603,8 @@ function createPetTravel(deps = {}) {
       if (manualTopUp && (!social.live(ctx, partner) || plan.hold.before + input.count !== partner.count))
         throw new Error('同游邀请已失效或缺量已变化，本次未购买');
       if (auto && ((record.policy.buyFoodIds && !record.policy.buyFoodIds.includes(input.foodId))
-        || (!joinPurchase && (!record.policy.smart || input.count !== 1))
+        || (!joinPurchase && (!record.policy.smart
+          || plan.hold.before + input.count !== (record.policy.smartCount ?? defaultPolicy.smartCount)))
         || (joinPurchase && !access.canFundJoin(record.policy))
         || (joinPurchase && (!social.live(ctx, partner) || !social.matchesAutoJoin(ctx, partner)
           || plan.hold.before + input.count !== partner.count))

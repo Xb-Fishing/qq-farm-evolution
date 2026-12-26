@@ -21,8 +21,13 @@ test('createCaptureCore exposes ready and getCaCertDer', async () => {
   await core.stop();
 });
 
-test('handleApiRequest implements the full session lifecycle in-process', async () => {
-  const core = createCaptureCore({ dataDir: makeDataDir(), log: noop });
+test('handleApiRequest implements the full session lifecycle in-process', async t => {
+  const dataDir = makeDataDir();
+  const core = createCaptureCore({ dataDir, log: noop });
+  t.after(async () => {
+    try { await core.stop(); }
+    finally { fs.rmSync(dataDir, { recursive: true, force: true }); }
+  });
   await core.ready;
 
   // 健康检查
@@ -39,13 +44,14 @@ test('handleApiRequest implements the full session lifecycle in-process', async 
   const started = await core.handleApiRequest(
     'POST',
     '/api/capture/start',
-    { bypassHosts: ['localhost'] },
+    { bypassHosts: ['localhost'], advertiseHost: 'localhost' },
     { sessionId: 'core-test-1' },
   );
   assert.equal(started.body.ok, true);
   const snapshot = started.body.data;
   assert.ok(snapshot.publicInfo.mitmPort > 0);
-  assert.ok(snapshot.publicInfo.addresses.length > 0);
+  assert.equal(snapshot.publicInfo.host, 'localhost');
+  assert.ok(snapshot.publicInfo.addresses.some(({ address }) => address === 'localhost'));
   assert.equal(snapshot.proxy.running, true);
 
   // 状态查询
@@ -61,8 +67,6 @@ test('handleApiRequest implements the full session lifecycle in-process', async 
   // 删除会话（停止代理）
   const deleted = await core.handleApiRequest('DELETE', '/api/sessions/core-test-1', {});
   assert.equal(deleted.body.ok, true);
-
-  await core.stop();
 });
 
 test('handleApiRequest returns errors for unknown routes and missing sessions', async () => {

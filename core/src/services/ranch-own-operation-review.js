@@ -25,11 +25,16 @@ function capture(plan, raw) {
 }
 
 function create(quote, operation) {
-  if (!quote || (quote.autoRevision === undefined && !quote.autoCheckedAt) || !['harvest', 'produce', 'clean', 'claimTasks', 'claimAlbum', 'claimShineGift', 'buy', 'sell', 'place'].includes(quote.action)
+  if (!quote || (quote.action !== 'claimTasks' && quote.autoRevision === undefined && !quote.autoCheckedAt)
+    || !['harvest', 'produce', 'clean', 'claimTasks', 'claimAlbum', 'claimShineGift', 'buy', 'sell', 'place'].includes(quote.action)
     || quote.feedBefore || quote.plan.taskSale && operation.taskSaleReceipt) return;
   const { plan } = quote;
   const keys = operation.verifiedKeys?.length ? operation.verifiedKeys : targets(plan);
   return { owner: String(quote.origin).split(':')[0], action: plan.action, keys, limits: quote.reviewLimits,
+    ...(plan.action === 'claimTasks' && Number.isFinite(operation.at) && Array.isArray(plan.marker) && {
+      day: model.ranchDay(operation.at),
+      dailyKeys: plan.marker.filter(task => task.category === 'daily').map(task => task.id),
+    }),
     ...(plan.action === 'buy' && { currencies: plan.costItems.map(item => item.id), at: operation.at || quote.at || 0 }),
     ...(plan.action === 'place' && { occupiedGoal: plan.marker.occupied + plan.count }) };
 }
@@ -88,7 +93,9 @@ function outstanding(guard, snapshot, raw) {
   }
   if (action === 'claimTasks') {
     if (snapshot.tasksState !== 'known') return;
-    return keys.filter(id => !snapshot.tasks.some(task => task.id === id && task.claimed));
+    const dayRolled = guard.day && guard.day < model.ranchDay(snapshot.serverTime);
+    return keys.filter(id => !(dayRolled && guard.dailyKeys?.includes(id))
+      && !snapshot.tasks.some(task => task.id === id && task.claimed));
   }
   const rooms = new Map(snapshot.facilities.map(facility => [facility.id, facility.ranch]));
   if (action === 'place') return keys.filter(id => rooms.has(id) && !(rooms.get(id)?.count >= guard.occupiedGoal));
