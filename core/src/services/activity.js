@@ -92,6 +92,7 @@ const { toNum } = require('../utils/utils');
 const { getItemImageById, getItemById, registerRuntimeItem } = require('../config/gameConfig');
 const { createModuleLogger } = require('./logger');
 const { getBag, getBagItems } = require('./bag-reader');
+const { SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID } = require('./snowy-wish-summary');
 
 const activityLogger = createModuleLogger('activity');
 // 退役奶茶的旧声明与材料预留由兼容模块保留；通用发现不再加载其专属玩法。
@@ -325,11 +326,16 @@ function normalizeDiscoveryActivity(node) {
     };
   }
   if (exchangeShop) {
+    const isSnowyWish = toNum(raw.id) === SNOWY_WISH_EXCHANGE_ID && toNum(raw.parent_id) === SNOWY_WISH_GROUP_ID;
+    const offers = Array.isArray(exchangeShop.items) ? exchangeShop.items : [];
+    const items = (isSnowyWish ? offers.filter(hasExactExchangeQuantities) : offers)
+      .map(toNum(raw.id) === INVITE_GIFTS_SHOP_ACTIVITY_ID ? normalizeInviteOffer : normalizeExchangeShopItem)
+      .filter(Boolean)
+      .slice(0, 80);
     details.exchangeShop = {
-      items: (Array.isArray(exchangeShop.items) ? exchangeShop.items : [])
-        .map(toNum(raw.id) === INVITE_GIFTS_SHOP_ACTIVITY_ID ? normalizeInviteOffer : normalizeExchangeShopItem)
-        .filter(Boolean)
-        .slice(0, 80),
+      items,
+      // A persisted snapshot without this marker may contain defaulted amounts.
+      ...(isSnowyWish && { amountsVerified: Array.isArray(exchangeShop.items) && items.length === offers.length }),
     };
   }
   if (node?.star_record) {
@@ -1849,12 +1855,16 @@ function normalizeRandomShopInfo(raw) {
 /**
  * 标准化兑换商店单品
  */
-function normalizeInviteOffer(raw) {
+function hasExactExchangeQuantities(raw) {
   // 通用道具展示会把缺失的数量补为 1。比较报价必须有原始数量与原始价格。
-  for (const value of [raw?.item, raw?.cost]) {
+  return [raw?.item, raw?.cost].every(value => {
     const count = getField(decodeItemHex(value) || value, 'count', 'field_2', 2);
-    if (!/^[1-9]\d*$/.test(String(count)) || !Number.isSafeInteger(Number(count))) return null;
-  }
+    return /^[1-9]\d*$/.test(String(count)) && Number.isSafeInteger(Number(count));
+  });
+}
+
+function normalizeInviteOffer(raw) {
+  if (!hasExactExchangeQuantities(raw)) return null;
   const row = normalizeExchangeShopItem(raw);
   if (!row) return null;
   // 本期商品状态只用于记录报价，无法推断限额或个人兑换权限。

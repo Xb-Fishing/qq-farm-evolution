@@ -144,7 +144,7 @@ function makeTransport(port) {
 }
 
 // 真实路由服务：真实 check/install 处理器与固定失败白名单；updater 方法按场景替换。
-async function startPanel({ check, begin, defaultState } = {}) {
+async function startPanel({ check, begin, defaultState, resolveUpdatePane = () => '%0' } = {}) {
     const express = require('express');
     const app = express();
     if (check) updater.check = check;
@@ -159,7 +159,7 @@ async function startPanel({ check, begin, defaultState } = {}) {
         req.currentUser = { role: roleFromHeader };
         next();
     };
-    routes.registerAdminSuperAdminRoutes({ app, requireAdminToken: auth, requireSuperAdminRole: (_req, res) => res.status(403).json({ ok: false }), logger: undefined });
+    routes.registerAdminSuperAdminRoutes({ app, requireAdminToken: auth, resolveUpdatePane, requireSuperAdminRole: (_req, res) => res.status(403).json({ ok: false }), logger: undefined });
     const server = http.createServer(app);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
@@ -385,4 +385,41 @@ test('忙状态仅轮询不自动检查；timer 到点刷新，卸载即清理',
     await waitFor(() => clock.size() === 1);
     render(null, root);
     assert.equal(clock.size(), 0, '卸载必须清理轮询 timer');
+});
+
+test('窗格不可确认时保留版本和检查，安装拒绝后需要一次成功的手动读取才能恢复', async t => {
+    let paneAvailable = false;
+    let installAttempts = 0;
+    let checks = 0;
+    const current = { phase: 'available', latestVersion: '9.9.9' };
+    const resolveUpdatePane = () => {
+        if (!paneAvailable) throw new Error('update_requires_existing_tmux');
+        return '%0';
+    };
+    const scene = await panelCase(t, {
+        defaultState: current, resolveUpdatePane,
+        check: async () => { checks++; if (checks === 2) throw new Error('remote_unreadable'); return current; },
+        begin: ({ resolvePane }) => { installAttempts++; resolvePane?.(); return { phase: 'queued' }; },
+    });
+    const root = scene.mount();
+    await waitFor(() => /v9\.9\.9/.test(textOf(root)) && !!buttonBy(root, /检查新版本/));
+    assert.match(textOf(root), /无法确认程序所在的原 tmux 窗格/);
+    assert.equal(buttonBy(root, /更新到/), undefined);
+
+    paneAvailable = true;
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => !!buttonBy(root, /更新到/));
+    paneAvailable = false;
+    click(buttonBy(root, /更新到/));
+    await waitFor(() => alertOf(root).length > 0);
+    assert.equal(buttonBy(root, /更新到/), undefined);
+    assert.equal(installAttempts, 1);
+
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => /暂时无法读取上游/.test(textOf(root)));
+    assert.equal(buttonBy(root, /更新到/), undefined);
+    paneAvailable = true;
+    click(buttonBy(root, /刷新状态/));
+    await waitFor(() => !!buttonBy(root, /更新到/));
+    assert.equal(installAttempts, 1);
 });

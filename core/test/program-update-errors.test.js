@@ -152,7 +152,7 @@ test('install 拒绝 update_requires_existing_tmux：解释不能确认原窗格
     assert.equal(response.body.reason, 'update_requires_existing_tmux');
     assert.match(response.body.error, /tmux/);
     assert.match(response.body.error, /原部署/);
-    assert.match(response.body.error, /不要另开新实例/);
+    assert.match(response.body.error, /当前实例停止后回到原窗格的交互终端前台运行 bash start\.sh/);
     assert.notEqual(response.body.error, OLD_GENERIC);
 });
 test('install 拒绝 untrusted_update_source：说明来源未受信任、不自动更新', async t => {
@@ -416,4 +416,112 @@ test('真实 begin：tmux 可查询但没有归属窗格时拒绝且清理自身
     assert.equal(probe.count(), 0);
     assert.equal(updater.lockHeld(data), false);
     assert.equal(updater.read(path.join(data, 'program-update.json')).phase, 'available');
+});
+
+test('两条更新路由保留可用版本，安装重验并在没有原窗格时释放锁', async t => {
+    const dir = fixture();
+    const repo = fixtureRepo(dir);
+    const data = availableData(dir, repo);
+    fs.mkdirSync(path.join(repo, 'core'));
+    fs.writeFileSync(path.join(repo, 'core/package.json'), JSON.stringify({ version: '2.10.0' }));
+    const probe = spawnProbe();
+    const original = updater.publicState;
+    const execute = cp.execFileSync;
+    const queries = [];
+    t.mock.method(cp, 'execFileSync', (command, args, options) => {
+        if (command === 'tmux') {
+            queries.push({ args, timeout: options.timeout });
+            return '%8 1\n';
+        }
+        return execute(command, args, options);
+    });
+    t.mock.method(updater, 'publicState', ({ state } = {}) => original({ root: repo, dataDir: data, state }));
+    const server = await startRouteServer({
+        check: async () => updater.read(path.join(data, 'program-update.json')),
+        begin: options => REAL_UPDATER.begin({ ...options, root: repo, dataDir: data, spawn: probe.spawn }),
+    });
+    t.after(() => server.close());
+    for (const prefix of PREFIXES) {
+        for (const response of [await server.request(prefix, 'admin', 'GET'), await server.request(`${prefix}/check`, 'admin')]) {
+            assert.equal(response.status, 200);
+            const { update } = response.body;
+            assert.equal(update.currentVersion, '2.10.0');
+            assert.equal(update.latestVersion, '9.9.9');
+            assert.equal(update.updateAvailable, true);
+            assert.equal(update.installAllowed, false);
+            assert.equal(update.installBlockedReason, 'update_requires_existing_tmux');
+            assert.match(update.installBlockedMessage, /原 tmux 窗格/);
+        }
+        const install = await server.request(`${prefix}/install`, 'admin');
+        assert.equal(install.status, 409);
+        assert.equal(install.body.reason, 'update_requires_existing_tmux');
+        assert.equal(updater.lockHeld(data), false);
+    }
+    assert.equal(probe.count(), 0);
+    assert.equal(updater.read(path.join(data, 'program-update.json')).phase, 'available');
+    assert.equal(queries.length, 6);
+    for (const { args, timeout } of queries) {
+        assert.equal(args[0], 'list-panes');
+        assert.ok(timeout > 0 && timeout <= 1000);
+    }
+});
+
+test('隔离 tmux 的交互前台允许入队，直接窗格和同组包装器拒绝', { timeout: 8000 }, async t => {
+    if (process.platform !== 'linux' || cp.spawnSync('tmux', ['-V']).status !== 0) {
+        return t.skip('requires Linux /proc and tmux');
+    }
+    const dir = fixture();
+    const repo = fixtureRepo(dir);
+    const helper = inside(dir, 'inspect.js');
+    // Unix sockets have a shorter path limit than the countercheck workspace.
+    const socketDir = fs.mkdtempSync(path.join('/tmp', 'program-update-tmux-'));
+    const socket = inside(socketDir, 'pane.sock');
+    const runTmux = (...args) => cp.execFileSync('tmux', ['-S', socket, '-f', '/dev/null', ...args], {
+        timeout: 1000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    t.after(() => {
+        try { runTmux('kill-server'); } catch { /* Isolated server already exited. */ }
+        finally { fs.rmSync(socketDir, { recursive: true, force: true }); }
+    });
+    fs.writeFileSync(helper, `
+        const fs = require('node:fs');
+        const { EventEmitter } = require('node:events');
+        const updater = require(${JSON.stringify(require.resolve('../src/services/program-update'))});
+        const { resolveProgramUpdatePane } = require(${JSON.stringify(require.resolve('../src/services/program-update-pane'))});
+        const [dataDir, resultFile] = process.argv.slice(2);
+        process.env.TMUX_PANE = '%123456';
+        let reason = '', phase = '', spawns = 0;
+        try {
+            phase = updater.begin({
+                root: ${JSON.stringify(repo)}, dataDir, resolvePane: resolveProgramUpdatePane,
+                spawn() { spawns++; return Object.assign(new EventEmitter(), { unref() {} }); },
+            }).phase;
+        } catch (error) { reason = error.message; }
+        fs.writeFileSync(resultFile + '.tmp', JSON.stringify({ reason, phase, spawns, locked: updater.lockHeld(dataDir) }));
+        fs.renameSync(resultFile + '.tmp', resultFile);
+    `);
+    for (const mode of ['foreground', 'direct', 'wrapper']) {
+        const caseDir = fixture();
+        const data = availableData(caseDir, repo);
+        const resultFile = inside(caseDir, 'result.json');
+        const command = [process.execPath, helper, data, resultFile];
+        if (mode === 'foreground') {
+            runTmux('new-session', '-d', '-s', mode, '/bin/bash', '--noprofile', '--norc');
+            runTmux('send-keys', '-t', mode, '-l', command.map(arg => "'" + arg.replace(/'/g, "'\\''") + "'").join(' '));
+            runTmux('send-keys', '-t', mode, 'Enter');
+        } else if (mode === 'direct') {
+            runTmux('new-session', '-d', '-s', mode, ...command);
+        } else {
+            runTmux('new-session', '-d', '-s', mode, '/bin/bash', '-c', '"$@"; :', 'fixture', ...command);
+        }
+        for (let attempt = 0; attempt < 60 && !fs.existsSync(resultFile); attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        assert.ok(fs.existsSync(resultFile), `isolated ${mode} pane did not return a result`);
+        const result = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
+        const expected = mode === 'foreground'
+            ? { reason: '', phase: 'queued', spawns: 1, locked: true }
+            : { reason: 'update_requires_existing_tmux', phase: '', spawns: 0, locked: false };
+        assert.deepEqual(result, expected, mode);
+    }
 });

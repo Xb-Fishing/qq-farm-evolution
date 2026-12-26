@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useActivityStore } from '@/stores/activity'
@@ -14,6 +14,46 @@ const star = ref(1)
 const selectedId = ref<number | null>(null)
 const number = (value: unknown) => value == null || !Number.isFinite(Number(value)) ? '未知' : Number(value).toLocaleString()
 const time = (value: unknown) => value == null || !(Number(value) > 0) ? '未读取' : new Date(Number(value)).toLocaleString()
+interface WishItem { itemId: number, name: string, count: number }
+interface WishQuote extends WishItem { id: number, price: number, currency: string, starDustQuote: boolean, mainPeriodOnly: boolean }
+interface WishSummary {
+  readAt: number
+  startsAt: number
+  mainEndsAt: number
+  exchangeEndsAt: number
+  exchangeQuotes: WishQuote[] | null
+  shareMilestones: { threshold: number, rewards: WishItem[] }[] | null
+}
+const wishSummary = computed<WishSummary | undefined>(() => store.updateReads.evidence.data?.snowyWish)
+const wishClock = ref(Date.now())
+const snowyWish = computed(() => {
+  const wish = wishSummary.value
+  return wish && wishClock.value >= wish.startsAt && wishClock.value < wish.exchangeEndsAt ? wish : undefined
+})
+const wishMain = computed(() => !!snowyWish.value && wishClock.value < snowyWish.value.mainEndsAt)
+const wishQuotes = computed(() => snowyWish.value?.exchangeQuotes?.filter(row => wishMain.value || !row.mainPeriodOnly))
+const starDustQuotes = computed(() => wishQuotes.value?.filter(row => row.starDustQuote) || [])
+const otherWishQuotes = computed(() => wishQuotes.value?.filter(row => !row.starDustQuote) || [])
+const wishTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+})
+let wishTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleWishBoundary() {
+  clearTimeout(wishTimer)
+  wishClock.value = Date.now()
+  const wish = wishSummary.value
+  if (!expanded.value || !wish)
+    return
+  const next = [wish.startsAt, wish.mainEndsAt, wish.exchangeEndsAt].find(at => Number.isSafeInteger(at) && at > wishClock.value)
+  if (next !== undefined)
+    wishTimer = setTimeout(scheduleWishBoundary, Math.min(next - wishClock.value, 2_147_483_647))
+}
+watch([expanded, wishSummary], scheduleWishBoundary)
+function refreshWishOnReturn() {
+  if (globalThis.document?.visibilityState === 'visible')
+    scheduleWishBoundary()
+}
+onMounted(() => globalThis.document?.addEventListener?.('visibilitychange', refreshWishOnReturn))
 const catalog = computed(() => store.updateReads.catalog.data)
 const dog = computed(() => store.updateReads.dog.data)
 const dogSection = ref<HTMLElement | null>(null)
@@ -76,7 +116,11 @@ async function open() {
   if (expanded.value)
     await Promise.allSettled((['evidence', 'emails', 'catalog'] as const).filter(key => !store.updateReads[key].data).map(key => store.loadUpdate(key, props.accountId)))
 }
-onBeforeUnmount(() => store.cancelUpdateReads())
+onBeforeUnmount(() => {
+  clearTimeout(wishTimer)
+  globalThis.document?.removeEventListener?.('visibilitychange', refreshWishOnReturn)
+  store.cancelUpdateReads()
+})
 </script>
 
 <template>
@@ -107,6 +151,45 @@ onBeforeUnmount(() => store.cancelUpdateReads())
             {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 已核 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && !source.outdated ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
           </li>
         </ul>
+        <div v-if="snowyWish" aria-label="雪乡围炉">
+          <h4>雪乡围炉</h4>
+          <p v-if="wishMain">
+            活动主期截止至北京时间 1 月 11 日 00:00。4 品及以上作物有机会变成三种冰雕之一，产量变为 4 倍。
+            收获一株雪乡变异作物可得 1 张祈愿券，每日最多 10 张。单抽消耗 10 张，十连消耗 100 张。
+          </p>
+          <p v-else>
+            活动主期已结束，当前为兑换延长期。
+          </p>
+          <p>星尘兑换截止至北京时间 1 月 14 日 00:00。活动结束后，已达标但尚未领取的福气值奖励由游戏邮件补发。</p>
+          <p>以上为活动公告。以下为 {{ wishTime.format(snowyWish.readAt) }}（北京时间）读取的活动配置，个人进度及领取、兑换资格请以游戏内为准。</p>
+          <div v-if="wishMain">
+            <h5>分享福气值奖励</h5>
+            <p v-if="snowyWish.shareMilestones == null">尚未读取到分享档位配置。</p>
+            <p v-else-if="snowyWish.shareMilestones.length === 0">本次配置返回 0 个分享档位。</p>
+            <ul v-else>
+              <li v-for="tier in snowyWish.shareMilestones" :key="tier.threshold">
+                福气值 {{ tier.threshold }}：{{ tier.rewards.map(item => `${item.name} × ${item.count}`).join('、') }}
+              </li>
+            </ul>
+          </div>
+          <h5>兑换报价</h5>
+          <p v-if="snowyWish.exchangeQuotes == null">尚未读取到兑换报价。</p>
+          <p v-else-if="snowyWish.exchangeQuotes.length === 0">本次配置返回 0 条报价。</p>
+          <p v-else-if="!wishQuotes?.length">本阶段未显示兑换报价。</p>
+          <ul v-if="starDustQuotes.length">
+            <li v-for="row in starDustQuotes" :key="row.id">
+              {{ row.name }} × {{ row.count }} · {{ row.price }} {{ row.currency }}
+            </li>
+          </ul>
+          <template v-if="otherWishQuotes.length">
+            <p>其他条目的兑换规则待确认，请在游戏内核对。</p>
+            <ul>
+              <li v-for="row in otherWishQuotes" :key="row.id">
+                {{ row.name }} × {{ row.count }} · {{ row.price }} {{ row.currency }}
+              </li>
+            </ul>
+          </template>
+        </div>
         <p class="update-muted">
           设置和官方全部红点界面尚未取得当前证据；下方可手动读取当前账号的守卫犬与珍藏室状态。
         </p>

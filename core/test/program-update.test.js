@@ -42,8 +42,10 @@ test('version operations require an administrator; no request URL or shell body 
     updater.begin = (...provided) => { args = provided; return { phase: 'queued' }; };
     try {
         let result;
-        updates.find(r => r.url.endsWith('/install')).handlers[2]({ body: { wxRestart: 'untrusted', url: 'untrusted', command: 'danger', path: '/elsewhere' } }, { json: value => { result = value; } });
-        assert.deepEqual(args, [{ wxRestart: provider }]); assert.equal(result.ok, true);
+        updates.find(r => r.url.endsWith('/install')).handlers[2]({ body: { wxRestart: 'untrusted', resolvePane: 'untrusted', url: 'untrusted', command: 'danger', path: '/elsewhere' } }, { json: value => { result = value; } });
+        const { resolveProgramUpdatePane } = require('../src/services/program-update-pane');
+        assert.deepEqual(args, [{ wxRestart: provider, resolvePane: resolveProgramUpdatePane }]);
+        assert.equal(result.ok, true);
     } finally { updater.begin = original; }
 });
 

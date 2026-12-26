@@ -2,6 +2,8 @@ const { capturePanelAccess, getAuthorizedAccountId, requireConnectedAccount } = 
 const { getUpdateCatalog: readLocalUpdateCatalog } = require('../services/update-catalog');
 const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
+const { getActivityUpdateState } = require('../services/activity-update-monitor');
+const { getSnowyWishSummary } = require('../services/snowy-wish-summary');
 
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
@@ -162,6 +164,10 @@ function registerAdminGameUpdateRoutes(context) {
         dispatchedWrite = Boolean(writing);
         const result = await provider[method](accountId, writing ? req.body : {});
         if (rejectChanged()) return;
+        if (field === 'evidence' && result) {
+          const snowyWish = getSnowyWishSummary(getActivityUpdateState().report);
+          if (snowyWish) return res.json({ ok: true, evidence: { ...result, snowyWish } });
+        }
         return res.json({ ok: true, [field]: result });
       } catch (error) {
         if (rejectChanged(error === panelChanged)) return;

@@ -139,3 +139,218 @@ test('黑布林面板领取后直接显示回执快照，清空账号会卸载�
     assert.equal(api.calls.get.filter(row => row.url === '/api/activity/qingmei').length, 1);
   } finally { render(null, ended.root); }
 });
+
+const wishStart = Date.parse('2026-12-24T10:00:00+08:00');
+const wishMainEnd = Date.parse('2027-01-11T00:00:00+08:00');
+const wishEnd = Date.parse('2027-01-14T00:00:00+08:00');
+function wishReport() {
+  const root = { id: 2026122200, parentId: 0, type: 1, title: '雪乡围炉', visible: true,
+    startTime: wishStart / 1000, endTime: wishEnd / 1000 - 1 };
+  const exchange = {
+    ...root, id: 2026122202, parentId: root.id, type: 3,
+    details: { exchangeShop: { amountsVerified: true, items: [
+      { id: 411, itemId: 200000, itemCount: 1, price: 388, currencyId: 1055, status: 9999, owned: true, itemName: 'SECRET' },
+      { id: 417, itemId: 101628, itemCount: 1, price: 1, currencyId: 1055, status: 1 },
+      { id: 410, itemId: 1056, itemCount: 1, price: 3, currencyId: 1004, status: 9999 },
+      { id: 999, itemId: 987654, itemCount: 1, price: 5, currencyId: 9999, status: 1, image: 'SECRET' },
+    ] } },
+  };
+  const share = { ...root, id: 2026122204, parentId: root.id, type: 24, endTime: wishMainEnd / 1000 - 1,
+    details: { shareReward: { currentScore: 0, milestones: [
+      { threshold: 5, state: 1, rewards: [{ itemId: 101628, itemCount: 3, image: 'SECRET' }] },
+      { threshold: 20, state: 1, rewards: [{ itemId: 80002, itemCount: 3 }] },
+      { threshold: 50, state: 1, rewards: [{ itemId: 101627, itemCount: 3 }] },
+      { threshold: 80, state: 1, rewards: [{ itemId: 5013, itemCount: 1 }] },
+    ] } } };
+  return { online: { available: true, scannedAt: wishStart + 15 * 60_000,
+    accountName: 'SECRET', activities: [root], groups: [{ ...root, children: [exchange, share], raw: 'SECRET' }] } };
+}
+
+test('受保护的今日动态路由只投影当期活动配置，缺项独立，兑换延期后清除整期', async t => {
+  const app = require('express')();
+  const reportPath = path.join(h.privateDir, 'activity-update-report.json');
+  h.assertWriteInsidePrivateDir(reportPath);
+  let now = wishStart + 20 * 60_000;
+  t.mock.method(Date, 'now', () => now);
+  const { registerAdminGameUpdateRoutes } = require('../src/controllers/admin-game-update-routes');
+  const evidence = { sources: {}, collectedAt: now };
+  let reads = 0;
+  registerAdminGameUpdateRoutes({
+    app,
+    provider: {
+      getStatus: () => ({ connection: { connected: true } }),
+      getGamePanelReadScope: () => 'acc-1:connected',
+      getGameUpdateEvidence: async () => { reads++; return evidence; },
+    },
+    getAccountIdFromRequest: req => req.get('x-account-id'),
+    canAccessAccount: (_req, id) => id === 'acc-1',
+    sendProviderError: (_res, error) => { throw error; },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await require('node:events').once(server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(reportPath, { force: true });
+  });
+  const endpoint = require('node:url').format({
+    protocol: 'http:', hostname: '127.0.0.1', port: server.address().port, pathname: '/api/activity/game-update-evidence',
+  });
+  const get = accountId => fetch(endpoint, {
+    headers: { 'x-account-id': accountId },
+  });
+  const save = report => fs.writeFileSync(reportPath, JSON.stringify(report));
+  const read = async () => {
+    const response = await get('acc-1');
+    assert.equal(response.status, 200);
+    return (await response.json()).evidence.snowyWish;
+  };
+  assert.equal((await get('another-account')).status, 403);
+  assert.equal(reads, 0);
+  assert.equal(await read(), undefined);
+  const report = wishReport();
+  save(report);
+  const summary = await read();
+  assert.ok(summary, '当期活动配置应随今日动态返回');
+  assert.equal(summary.readAt, report.online.scannedAt);
+  assert.deepEqual(summary.exchangeQuotes.map(row => [row.price, row.currency, row.starDustQuote]), [
+    [388, '星尘', true], [1, '星尘', false], [3, '钻石', false], [5, '未确认币种', false],
+  ]);
+  assert.deepEqual(summary.shareMilestones.map(tier => tier.threshold), [5, 20, 50, 80]);
+  assert.equal(summary.shareMilestones[2].rewards[0].name, '物品 #101627');
+  assert.doesNotMatch(JSON.stringify(summary), /SECRET|currentScore|owned|accountName|"raw"|"state"|"status"/);
+
+  const children = report.online.groups[0].children;
+  delete children[0].details.exchangeShop.amountsVerified;
+  save(report);
+  assert.equal((await read()).exchangeQuotes, null, '旧扫描的默认数量无法充当原始数量');
+  children[0].details.exchangeShop.amountsVerified = true;
+  children[1].endTime = wishEnd / 1000 - 1;
+  save(report);
+  assert.deepEqual((await read()).shareMilestones.map(tier => tier.threshold), [5, 20, 50, 80]);
+  children[0].details.exchangeShop.items[0].itemCount = undefined;
+  children[1].parentId = 2026122100;
+  save(report);
+  assert.equal((await read()).exchangeQuotes, null);
+  assert.equal((await read()).shareMilestones, null);
+
+  const fresh = wishReport();
+  fresh.online.groups = [];
+  save(fresh);
+  assert.equal((await read()).exchangeQuotes, null);
+  assert.equal((await read()).shareMilestones, null);
+  fresh.online.available = false;
+  save(fresh);
+  assert.equal(await read(), undefined);
+  fresh.online.available = true;
+  fresh.online.scannedAt = wishStart - 1;
+  save(fresh);
+  assert.equal(await read(), undefined);
+
+  save(wishReport());
+  now = wishStart + 1;
+  assert.equal(await read(), undefined, 'reject reports from the future');
+  now = wishMainEnd;
+  assert.equal((await read()).shareMilestones, null);
+  const extensionQuotes = (await read()).exchangeQuotes;
+  assert.equal(extensionQuotes[0].price, 388);
+  assert.equal(extensionQuotes.some(quote => quote.itemId === 1056), false);
+  now = wishEnd;
+  assert.equal(await read(), undefined);
+});
+
+test('真实活动归一化只在雪乡商品和费用都给出有效数量时提供报价证据', () => {
+  const { normalizeDiscoveryActivity } = require('../src/services/activity');
+  const { getSnowyWishSummary } = require('../src/services/snowy-wish-summary');
+  const offer = { id: 411, item: { id: 200000, count: 1 }, cost: { id: 1055, count: 388 } };
+  const raw = { id: 2026122202, parent_id: 2026122200, type: 3, title: '雪乡围炉',
+    start_time: wishStart / 1000, end_time: wishEnd / 1000 - 1, visible: true };
+  const normalize = items => normalizeDiscoveryActivity({ activity: raw, exchange_shop: { items } });
+  const report = wishReport();
+  const children = report.online.groups[0].children;
+  const project = () => getSnowyWishSummary(report, wishStart + 20 * 60_000);
+  children[0] = normalize([offer]);
+  assert.equal(children[0].details.exchangeShop.amountsVerified, true);
+  assert.equal(project().exchangeQuotes[0].price, 388);
+
+  for (const key of ['item', 'cost']) {
+    for (const count of [undefined, 0, -1, '9007199254740992']) {
+      children[0] = normalize([{ ...offer, [key]: { ...offer[key], count } }]);
+      assert.deepEqual(children[0].details.exchangeShop.items, []);
+      assert.equal(children[0].details.exchangeShop.amountsVerified, false);
+      assert.equal(project().exchangeQuotes, null);
+      assert.equal(project().shareMilestones.length, 4);
+    }
+  }
+  children[0] = normalize([]);
+  assert.deepEqual(project().exchangeQuotes, [], '真实空报价与缺数量区分');
+});
+
+test('真实今日动态沿用刷新，跨主期和兑换截止只更新显示', async t => {
+  const { getSnowyWishSummary } = require('../src/services/snowy-wish-summary');
+  let now = wishMainEnd - 100;
+  t.mock.method(Date, 'now', () => now);
+  const nativeTimeout = global.setTimeout;
+  const nativeClear = global.clearTimeout;
+  const timers = new Map();
+  t.mock.method(global, 'setTimeout', (fn, delay, ...args) => {
+    if (delay !== 100 && delay !== wishEnd - wishMainEnd) return nativeTimeout(fn, delay, ...args);
+    const id = Symbol();
+    timers.set(id, fn);
+    return id;
+  });
+  t.mock.method(global, 'clearTimeout', id => {
+    if (typeof id === 'symbol') timers.delete(id);
+    else nativeClear(id);
+  });
+  const wake = async when => {
+    now = when;
+    assert.equal(timers.size, 1);
+    const [id, fn] = timers.entries().next().value;
+    timers.delete(id);
+    fn();
+    await flush();
+  };
+  const gate = deferred();
+  const { api, page } = fixture();
+  const summary = getSnowyWishSummary(wishReport(), now);
+  const evidence = { collectedAt: now, sources: {}, snowyWish: summary };
+  api.setGet(async url => {
+    if (url === '/api/activity/game-update-evidence') return { data: { ok: true, evidence } };
+    if (url === '/api/activity/emails') return { data: { ok: true, snapshot: { boxes: {} } } };
+    if (url === '/api/activity/game-update-catalog') return { data: { ok: true, catalog } };
+    return { data: { ok: true, activity: h.snapshot() } };
+  });
+  const readCount = () => api.calls.get.filter(call => call.url.endsWith('game-update-evidence')).length;
+  try {
+    await flush();
+    click(button(page.root, '查看更新与邮箱'));
+    await flush();
+    assert.match(textOf(page.root), /雪乡围炉.*福气值 50.*物品 #101627/s);
+    assert.match(textOf(page.root), /4 品及以上作物.*三种冰雕之一.*产量变为 4 倍/s);
+    assert.match(textOf(page.root), /已达标但尚未领取的福气值奖励由游戏邮件补发/);
+    assert.match(textOf(page.root), /388 星尘/);
+    assert.match(textOf(page.root), /其他条目的兑换规则待确认.*3 钻石/s);
+    assert.equal(readCount(), 1);
+    await wake(wishMainEnd);
+    assert.match(textOf(page.root), /兑换延长期/);
+    assert.doesNotMatch(textOf(page.root), /福气值 50|十连消耗|3 钻石/);
+    assert.match(textOf(page.root), /388 星尘/);
+    assert.equal(readCount(), 1);
+    await wake(wishEnd);
+    assert.doesNotMatch(textOf(page.root), /雪乡围炉|388 星尘/);
+    assert.equal(readCount(), 1);
+
+    api.setGet(async () => { await gate.promise; return { data: { ok: true, evidence } }; });
+    click(button(page.root, '刷新今日动态'));
+    page.accountRef.value = 'acc-2';
+    now = wishStart + 30 * 60_000;
+    gate.resolve();
+    await flush();
+    assert.doesNotMatch(textOf(page.root), /雪乡围炉/);
+    assert.equal(readCount(), 2);
+    assert.equal(api.calls.post.length, 0);
+  } finally {
+    render(null, page.root);
+    assert.equal(timers.size, 0);
+  }
+});

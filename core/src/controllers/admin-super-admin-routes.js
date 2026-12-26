@@ -1,3 +1,5 @@
+const { PANE_REQUIRED, resolveProgramUpdatePane } = require('../services/program-update-pane');
+
 function registerAdminSuperAdminRoutes({
   app,
   provider,
@@ -8,6 +10,7 @@ function registerAdminSuperAdminRoutes({
   requireSuperAdminRole,
   requireDangerConfirmation,
   checkAccountLimit,
+  resolveUpdatePane = resolveProgramUpdatePane,
 }) {
   const updater = require('../services/program-update');
   const requireStatusViewer = (req, res, next) => {
@@ -22,12 +25,23 @@ function registerAdminSuperAdminRoutes({
     ['check_update_first', '请先点击“检查新版本”确认有可用更新，再安装。'],
     ['evolution_busy', '有自动化任务尚未结束，请等任务结束后再手动安装更新。'],
     ['update_busy', '已有一次更新正在进行，请等待本次更新完成。'],
-    ['update_requires_existing_tmux', '无法确认程序所在的原 tmux 窗格，已停止自动更新；请保持当前服务运行，按原部署方式更新，不要另开新实例。'],
+    [PANE_REQUIRED, '无法确认程序所在的原 tmux 窗格。请按原部署方式更新。使用 tmux 时，请在当前实例停止后回到原窗格的交互终端前台运行 bash start.sh，再刷新状态。'],
     ['untrusted_update_source', '程序来源不在受信任名单内，已停止自动更新；请核对当前部署的来源仓库。'],
     ['no_git_update_source', '当前部署没有可读取的 Git 来源，请按原安装方式更新。'],
     ['remote_unreadable', '暂时无法读取上游版本信息，请检查当前部署的 Git 访问后，再手动检查新版本。'],
     ['unknown', '无法确认本次操作结果，请保留当前服务，先刷新状态并查看本机日志，不要重复安装。'],
   ]);
+  const readUpdate = options => {
+    const update = updater.publicState(options);
+    if (!update.updateAvailable) return update;
+    try {
+      resolveUpdatePane();
+      return { ...update, installAllowed: true };
+    } catch {
+      return { ...update, installAllowed: false, installBlockedReason: PANE_REQUIRED,
+        installBlockedMessage: UPDATE_FAILURES.get(PANE_REQUIRED) };
+    }
+  };
   const rejectUpdateAction = (res, action, error) => {
     let reason = 'unknown';
     try {
@@ -41,15 +55,15 @@ function registerAdminSuperAdminRoutes({
   };
   for (const prefix of ['/api/admin/program-update', '/api/super-admin/program-update']) {
     app.get(prefix, requireAdminToken, requireStatusViewer, (_req, res) => {
-      try { res.json({ ok: true, update: updater.publicState(), access: { canUpdate: true } }); }
+      try { res.json({ ok: true, update: readUpdate(), access: { canUpdate: true } }); }
       catch { res.status(500).json({ ok: false, error: '无法读取版本更新状态' }); }
     });
     app.post(`${prefix}/check`, requireAdminToken, requireStatusViewer, async (_req, res) => {
-      try { res.json({ ok: true, update: updater.publicState({ state: await updater.check() }) }); }
+      try { res.json({ ok: true, update: readUpdate({ state: await updater.check() }) }); }
       catch (error) { rejectUpdateAction(res, 'check', error); }
     });
     app.post(`${prefix}/install`, requireAdminToken, requireStatusViewer, (_req, res) => {
-      try { res.json({ ok: true, update: updater.publicState({ state: updater.begin({ wxRestart: provider }) }) }); }
+      try { res.json({ ok: true, update: updater.publicState({ state: updater.begin({ wxRestart: provider, resolvePane: resolveUpdatePane }) }) }); }
       catch (error) { rejectUpdateAction(res, 'install', error); }
     });
   }

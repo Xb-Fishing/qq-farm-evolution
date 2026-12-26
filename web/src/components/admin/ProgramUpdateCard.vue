@@ -3,7 +3,16 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import api from '@/api'
 import BaseButton from '@/components/ui/BaseButton.vue'
 
-interface UpdateState { releasePage?: string, phase: string, currentVersion: string | null, latestVersion: string | null, updateAvailable: boolean, message: string }
+interface UpdateState {
+  releasePage?: string
+  phase: string
+  currentVersion: string | null
+  latestVersion: string | null
+  updateAvailable: boolean
+  message: string
+  installAllowed?: boolean
+  installBlockedMessage?: string
+}
 const props = withDefaults(defineProps<{ canUpdate?: boolean }>(), { canUpdate: false })
 const allowed = ref(false)
 const canUpdate = computed(() => props.canUpdate && allowed.value)
@@ -11,6 +20,9 @@ const refreshing = ref(false)
 const update = ref<UpdateState | null>(null)
 const pending = ref(false)
 const error = ref('')
+const paneRejection = ref(false)
+const canInstall = computed(() => canUpdate.value && update.value?.updateAvailable
+  && update.value.installAllowed !== false && !paneRejection.value)
 let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let revision = 0
@@ -31,6 +43,7 @@ async function refresh() {
     const { data } = await api.get('/api/admin/program-update')
     if (!disposed && ticket === revision && !pending.value) {
       update.value = data.update
+      paneRejection.value = false
       allowed.value = data.access?.canUpdate === true
       error.value = ''
     }
@@ -48,20 +61,25 @@ async function refresh() {
   }
 }
 async function run(action: 'check' | 'install') {
-  if (!canUpdate.value || pending.value || busy.value || (action === 'install' && !update.value?.updateAvailable))
+  if (!canUpdate.value || pending.value || busy.value || (action === 'install' && !canInstall.value))
     return
   pending.value = true
   const ticket = ++revision
   error.value = ''
   try {
     const { data } = await api.post(`/api/admin/program-update/${action}`, {}, { timeout: 120000 })
-    if (!disposed && ticket === revision)
+    if (!disposed && ticket === revision) {
       update.value = data.update
+      if (action === 'check')
+        paneRejection.value = false
+    }
   }
   catch (e: any) {
     if (!disposed && ticket === revision) {
       if (e.response?.status === 403)
         allowed.value = false
+      if (action === 'install' && e.response?.status === 409 && e.response?.data?.reason === 'update_requires_existing_tmux')
+        paneRejection.value = true
       error.value = e.response?.data?.error || '操作失败，请稍后重试'
     }
   }
@@ -106,6 +124,9 @@ onUnmounted(() => {
     <p v-if="!props.canUpdate || (update && !allowed)" class="text-sm opacity-80">
       需要管理员权限才能更新程序。
     </p>
+    <p v-if="update?.installAllowed === false && update.installBlockedMessage" class="text-sm" role="status">
+      {{ update.installBlockedMessage }}
+    </p>
     <p v-if="error" class="text-sm text-red-600" role="alert">
       {{ error }}
     </p>
@@ -117,7 +138,7 @@ onUnmounted(() => {
         检查新版本
       </BaseButton>
       <a v-if="update?.releasePage" class="self-center underline" :href="update.releasePage" target="_blank" rel="noopener noreferrer">官方发布页</a>
-      <BaseButton v-if="canUpdate && update?.updateAvailable" :disabled="pending || busy" @click="run('install')">
+      <BaseButton v-if="canInstall && update" :disabled="pending || busy" @click="run('install')">
         更新到 {{ update.latestVersion ? `v${update.latestVersion}` : '最新版本' }}
       </BaseButton>
     </div>
