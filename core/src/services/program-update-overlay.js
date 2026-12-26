@@ -8,9 +8,14 @@ const cp = require('node:child_process');
 const { offlineEnv, linkDependencies } = require('./program-build');
 const { logicSnapshot, runEvolutionValidation } = require('./evolution-validation');
 const { sha, read, within, walk, verifyPackage } = require('./program-package');
+const registeredDirectory = owner => path.join(owner, 'tmp/local-bark-reminder');
+function hasRegisteredOverlay(owner) {
+    return !!fs.lstatSync(registeredDirectory(owner), { throwIfNoEntry: false })
+        || !!process.env.FARM_LOCAL_BARK_WEB_DIST || /local-bark-reminder/.test(process.env.NODE_OPTIONS || '');
+}
 function validationEnv({ owner, taskRoot, artifactsRoot }) {
     const env = { ...offlineEnv(), CAPTURE_PROXY_BIND: '127.0.0.1', FARM_SESSION_LOG_DIR: path.join(artifactsRoot, 'session-host-logs') };
-    const registered = path.join(owner, 'tmp/local-bark-reminder');
+    const registered = registeredDirectory(owner);
     if (fs.existsSync(registered)) {
         const root = fs.realpathSync(registered);
         verifyPackage(root);
@@ -33,7 +38,7 @@ function verifySourceSnapshots(old) {
     if (publicHead !== old.baselineHead || cp.execFileSync('git', ['status', '--porcelain', '--untracked-files=normal'], { cwd: old.publicBaseSourceRoot, encoding: 'utf8' }).trim()) throw new Error('overlay_public_source_drift');
 }
 async function prepareOverlay({ owner, taskRoot, artifactsRoot, executeFactory, installOnly = false, runId = '', dataDir = '' }) {
-    const link = path.join(owner, 'tmp/local-bark-reminder');
+    const link = registeredDirectory(owner);
     if (!fs.existsSync(link)) {
         // An active private preload without the registered contract cannot be dropped.
         if (process.env.FARM_LOCAL_BARK_WEB_DIST || /local-bark-reminder/.test(process.env.NODE_OPTIONS || '')) throw new Error('overlay_registration_missing');
@@ -140,4 +145,4 @@ function commitOverlay(record) {
     const temporary = `${record.link}.${crypto.randomUUID()}.next`;
     fs.symlinkSync(record.root, temporary, 'dir'); fs.renameSync(temporary, record.link);
 }
-module.exports = { validationEnv, verifySourceSnapshots, prepareOverlay, verifyOverlay, verifyPackage, pinEnvironment, commitOverlay, restoreOverlay };
+module.exports = { hasRegisteredOverlay, validationEnv, verifySourceSnapshots, prepareOverlay, verifyOverlay, verifyPackage, pinEnvironment, commitOverlay, restoreOverlay };

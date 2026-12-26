@@ -89,6 +89,10 @@ function getDataFile(filename) {
 /** 获取分享文件路径 */
 function getShareFilePath() {
     if (process.env.FARM_DATA_DIR) {
+        // Threads inherit env but have no process.connected. A managed default
+        // data folder has exactly one legacy share file next to it.
+        const legacy = path.join(path.dirname(getDataDir()), 'share.txt');
+        if (path.basename(getDataDir()) === 'data' && process.env.FARM_PANEL_SHARE_FILE === legacy) return legacy;
         return path.join(getDataDir(), 'share.txt');
     }
     return path.join(getAppRootForWritable(), 'share.txt');

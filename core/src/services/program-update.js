@@ -33,11 +33,12 @@ function identityLive(pid, expected) {
         && aliveNonZombie(pid, expected);
 }
 function lockHeld(dataDir) { return fs.existsSync(path.join(dataDir, LOCK)); }
-function acquire(dataDir, runId) {
+function acquire(dataDir, runId, managed) {
     const lock = path.join(dataDir, LOCK);
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     try { fs.mkdirSync(lock, { mode: 0o700 }); } catch { throw new Error('update_busy'); }
-    put(path.join(lock, 'owner.json'), { runId, pid: process.pid, starttime: starttime(process.pid), host: os.hostname() });
+    const identity = managed ? { manager: process.ppid } : { starttime: starttime(process.pid) };
+    put(path.join(lock, 'owner.json'), { runId, pid: process.pid, ...identity, host: os.hostname() });
 }
 function release(dataDir, runId) {
     const lock = path.join(dataDir, LOCK);
@@ -48,6 +49,9 @@ function assertTrustedOrigin(root) {
     let origin;
     try { origin = cp.execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
     catch { throw new Error('no_git_update_source'); }
+    assertOfficialUrl(origin);
+}
+function assertOfficialUrl(origin) {
     // Compare the effective fetch URL after Git's insteadOf rules. Only the
     // official host/repository may supply an install, including SSH URL syntax.
     const match = /^(?:https:\/\/github\.com(?::443)?\/|ssh:\/\/git@github\.com(?::22)?\/|git@github\.com:)([a-z0-9-]+\/[a-z0-9-]+)(?:\.git)?\/?$/i.exec(origin);
@@ -112,7 +116,7 @@ function safeState(dataDir = getDataDir(), root = ROOT) {
     // status shown to a user always describes this actual running source root.
     const staleCheck = ['idle', 'current', 'available', 'applied'].includes(s.phase) && s.currentCommit && s.currentCommit !== running;
     return { phase: staleCheck ? 'idle' : s.phase, runId: s.runId || '', currentCommit: running, targetCommit: staleCheck ? '' : s.targetCommit || '',
-        updatedAt: staleCheck ? 0 : s.updatedAt || 0, latestVersion: staleCheck ? null : s.latestVersion || null, reason: staleCheck ? '程序版本已变化，请重新检查上游新版本。' : s.reason || '', connectionPreserved: !staleCheck && s.phase === 'applied' && s.connectionPreserved === true, source: 'origin/main' };
+        updatedAt: staleCheck ? 0 : s.updatedAt || 0, failure: s.failure, latestVersion: staleCheck ? null : s.latestVersion || null, reason: staleCheck ? '程序版本已变化，请重新检查上游新版本。' : s.reason || '', connectionPreserved: !staleCheck && s.phase === 'applied' && s.connectionPreserved === true, source: 'origin/main' };
 }
 function currentCommit(root = ROOT) { return cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
 function remoteHeadAsync(root) {
@@ -153,7 +157,16 @@ async function check({ root = ROOT, dataDir = getDataDir(), readRemoteHead = rem
         const latestVersion = await readTargetVersion(root, targetCommit);
         versions.parseVersion(JSON.stringify({ version: latestVersion }));
         if (changed()) return safeState(dataDir, root);
-        const s = { phase: targetCommit === currentCommit(root) ? 'current' : 'available', currentCommit: currentCommit(root), targetCommit, latestVersion, updatedAt: Date.now() };
+        const running = currentCommit(root);
+        let available = targetCommit !== running;
+        let displayVersion = latestVersion;
+        if (available && require('../runtime/portable-update-client').managed()) {
+            available = await require('./portable-release').checkRelease(root, targetCommit, latestVersion);
+            if (!available) displayVersion = versions.installedVersion(root);
+            if (changed() || currentCommit(root) !== running) return safeState(dataDir, root);
+        }
+        const s = { phase: available ? 'available' : 'current', currentCommit: running, targetCommit,
+            latestVersion: displayVersion, updatedAt: Date.now() };
         put(path.join(dataDir, STATE), s);
         return safeState(dataDir, root);
     } finally { if (checks.get(key) === token) checks.delete(key); }
@@ -165,6 +178,17 @@ function publicState({ dataDir = getDataDir(), root = ROOT, state } = {}) {
     try { latestVersion = versions.parseVersion(JSON.stringify({ version: status.latestVersion })); } catch {}
     const messages = { manual: currentVersion === latestVersion ? '本机版本与官方发布版一致。' : '本部署可查看官方发布版本，请按原安装方式更新。', current: '已是最新版本', applied: '更新完成', failed: '更新未完成，请查看运行日志后重试。',
         interrupted: '更新已中断，请重新检查。', unavailable: '当前部署方式不支持后台更新，请按原部署方式更新。' };
+    if (status.phase === 'failed' && status.failure) {
+        const details = new Map([
+            ['worktree_dirty', '检测到源码有本地修改。请保留改动并核对后再更新。'],
+            ['frontend_build_failed', '新版面板构建失败。请检查 Node.js 版本和磁盘空间，再重新检查版本。'],
+            ['dependency_install_failed', '新版依赖安装失败。请检查网络和磁盘空间后再试。'],
+            ['pnpm_unavailable', '未找到可用的 pnpm，请按源码部署说明安装项目指定版本。'],
+            ['child_rejected', '当前账号或进程状态无法安全交接。请检查账号连接，再重新检查版本。'],
+            ['upstream_changed_check_again', '上游版本或发布标签已变化，请重新检查版本。'],
+        ]);
+        messages.failed = details.get(status.failure) || messages.failed;
+    }
     return { phase: currentVersion ? status.phase : 'unavailable', currentVersion,
         latestVersion,
         ...(status.phase === 'manual' && { releasePage: formatUrl({protocol: 'https:', hostname: 'github.com', pathname: `/${OFFICIAL_PROJECT}/releases/latest`}) }),
@@ -237,10 +261,24 @@ function begin({ wxRestart, root = ROOT, dataDir = getDataDir(), spawn = cp.spaw
     let versionReady = false;
     try { versionReady = !!versions.parseVersion(JSON.stringify({ version: previous.latestVersion })); } catch {}
     if (!versionReady || previous.phase !== 'available' || previous.currentCommit !== currentCommit(root)) throw new Error('check_update_first');
-    const runId = `program-${Date.now()}-${crypto.randomUUID()}`;
-    acquire(dataDir, runId);
+    const panel = require('../runtime/portable-update-client');
+    if (panel.managed() && !panel.available()) throw new Error('manager_starting');
+    const managed = panel.available() && ownerPid === process.pid && root === ROOT && !sourceCommit && !publishedTarget;
+    const runId = managed ? crypto.randomUUID() : `program-${Date.now()}-${crypto.randomUUID()}`;
+    acquire(dataDir, runId, managed);
     try {
         if (busyEvolution(dataDir, sourceCommit === previous.targetCommit ? sourceCommit : '')) throw new Error('evolution_busy');
+        if (managed) {
+            const request = { phase: 'queued', portable: true, runId, updatedAt: Date.now(),
+                currentCommit: previous.currentCommit, targetCommit: previous.targetCommit, latestVersion: previous.latestVersion };
+            put(path.join(dataDir, STATE), request);
+            try { panel.install(request); }
+            catch (err) {
+                put(path.join(dataDir, STATE), { ...request, phase: 'interrupted' });
+                throw err;
+            }
+            return request;
+        }
         const tmuxTarget = resolvePane(ownerPid);
         const artifactsRoot = path.join(resolveKnowledgeDir({ dataDir }), 'program-updates', runId);
         fs.mkdirSync(artifactsRoot, { recursive: true, mode: 0o700 });
@@ -427,4 +465,4 @@ function restoreSharedProof(dataDir, state) {
         else put(path.join(dataDir, name), JSON.parse(previous[name]));
     }
 }
-module.exports = { upgradeOwnerDispatcher, prepareDependencies, publicState, validationEnv, offlineEnv, restoreSharedProof, check, begin, safeState, runWorker, lockHeld, assertTrustedOrigin, assertCandidate, starttime, put, read, makeExecutor, linkDependencies };
+module.exports = { upgradeOwnerDispatcher, prepareDependencies, publicState, validationEnv, offlineEnv, restoreSharedProof, check, begin, safeState, runWorker, lockHeld, assertTrustedOrigin, assertOfficialUrl, assertCandidate, starttime, put, read, makeExecutor, linkDependencies };

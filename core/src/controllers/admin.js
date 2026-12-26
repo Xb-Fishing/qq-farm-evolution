@@ -667,6 +667,7 @@ function startAdminServer(dataProvider) {
 
   const adminPort = CONFIG.adminPort || 3007;
   server = app.listen(adminPort, "0.0.0.0", () => {
+    require('../runtime/portable-update-client').listening(server);
     adminLogger.info("admin panel started", {
       url: `http://localhost:${  adminPort}`,
       port: adminPort,

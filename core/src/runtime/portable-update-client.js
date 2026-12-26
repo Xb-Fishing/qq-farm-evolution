@@ -1,0 +1,152 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { setTimeout: sleep } = require('node:timers/promises');
+const root = path.resolve(__dirname, '../../..');
+let connected = false;
+let reported = false;
+let stopping = false;
+let boot;
+let server;
+let stop;
+let session;
+let prepared;
+let pending;
+
+function launch(dataDir) {
+    if (!dataDir || process.pkg || process.env.FARM_WORKER === '1' || process.env.FARM_CAPTURE_SERVER === '1'
+        || process.argv.includes('--capture')) return false;
+    if (process.env.FARM_PANEL_CHILD === '1' && process.connected) {
+        delete process.env.FARM_PANEL_CHILD;
+        boot = new Promise(resolve => {
+            process.on('message', msg => {
+                if (!msg || typeof msg.instance !== 'string') return;
+                if (msg.kind === 'boot' && !session) {
+                    session = msg;
+                    resolve();
+                } else if (session && msg.instance === session.instance) {
+                    if (msg.kind === 'stop') void shutdown(msg.switchOver);
+                    else if (msg.kind === 'accepted' && reported) connected = true;
+                    else if (msg.kind === 'prepare' && connected) void prepare(msg.expected);
+                }
+            });
+            process.once('disconnect', shutdown);
+        });
+        return false;
+    }
+    // Existing sealed deployments and one-shot credential handoffs retain their
+    // original manager. A private installation can never opt into upstream code.
+    const installed = fs.existsSync(path.join(dataDir, 'portable-active.json'));
+    if (process.env.FARM_WX_RESTART_HANDOFF_FILE || process.env.FARM_RUNTIME_MODE === 'persistent'
+        || fs.existsSync(path.join(dataDir, 'evolution-approved-runtime.json'))
+        || fs.existsSync(path.join(dataDir, 'evolution-apply-target.json'))) {
+        if (installed) throw new Error('ambiguous_panel_owner');
+        return false;
+    }
+    try { require('../services/program-update').assertTrustedOrigin(root); }
+    catch {
+        if (fs.existsSync(path.join(dataDir, 'portable-active.json'))) throw new Error('panel_source_changed');
+        return false;
+    }
+    if (require('../services/program-update-overlay').hasRegisteredOverlay(root)) {
+        if (installed) throw new Error('panel_overlay_changed');
+        return false;
+    }
+    const { supervise } = require('./portable-update-host');
+    const { prepareRelease, verifyRelease } = require('../services/portable-release');
+    const running = supervise({ owner: root, dataDir, port: Number(process.env.ADMIN_PORT) || 3007,
+        prepareRelease, verifyRelease, args: process.argv.slice(2), onExit: code => process.exit(code ?? 1) });
+    const finish = async () => {
+        try { await (await running).close(); process.exit(0); }
+        catch { process.exit(1); }
+    };
+    process.once('SIGINT', finish);
+    process.once('SIGTERM', finish);
+    running.catch(() => {
+        process.stderr.write('[panel-update] panel startup failed\n');
+        process.exit(1);
+    });
+    return true;
+}
+async function shutdown(switchOver = false) {
+    if (switchOver === true) {
+        try {
+            if (!pending || !await require('./portable-accounts').validate(pending)) throw new Error('stale');
+        } catch {
+            pending = null;
+            reply('rejected');
+            return;
+        }
+    }
+    if (stopping) return;
+    stopping = true;
+    connected = reported = false;
+    if (stop) await stop();
+    else process.exit(1);
+}
+function reply(kind, values = {}) {
+    if (!process.connected || !session) throw new Error('update_manager_disconnected');
+    process.send({ ...values, instance: session.instance, kind });
+}
+async function prepare(expected) {
+    if (prepared) return;
+    prepared = true;
+    try {
+        const handles = require('./portable-accounts');
+        if (expected.oldPid !== process.pid || expected.oldStartTicks !== session.instance) throw new Error('identity');
+        const handoff = await handles.prepare(expected);
+        if (!await handles.validate(handoff)) throw new Error('changed');
+        pending = handoff;
+        reply('prepared', { handoff });
+    } catch {
+        reply('rejected');
+    } finally { prepared = false; }
+}
+async function beforeStart(detach) {
+    if (!boot) return;
+    stop = detach;
+    await boot;
+    if (session.rollback) require('./portable-accounts').markRollback();
+    if (session.handoff) require('./portable-accounts').seed(session.handoff, session.expected);
+}
+function startFailed() {
+    if (!boot) return false;
+    // A partially started service may already own workers or the HTTP port.
+    // Notify the supervisor immediately and still detach if IPC has gone away.
+    try { reply('startup-failed'); } catch { /* parent disconnected */ }
+    void shutdown().catch(() => process.exit(1));
+    return true;
+}
+async function ready() {
+    if (!boot) return;
+    const expires = Date.now() + 75000;
+    while (!server?.listening && Date.now() < expires) await sleep(100);
+    if (!server?.listening) throw new Error('panel_not_listening');
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, windowsHide: true,
+        timeout: 5000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    while (session.handoff) {
+        try {
+            await require('./portable-accounts').verify(session.handoff);
+            session.handoff = null;
+        } catch (err) {
+            if (err.message !== 'portable_accounts_pending' || Date.now() >= expires) throw new Error('handoff_failed');
+            await sleep(300);
+        }
+    }
+    // Do not enqueue installs until the supervisor has probed this service.
+    if (stopping) return;
+    reported = true;
+    reply('ready', { port: server.address().port, commit });
+}
+module.exports = {
+    launch, beforeStart, ready, startFailed,
+    listening(value) { if (boot) server = value; },
+    managed: () => Boolean(boot),
+    available: () => connected && process.connected === true,
+    install(state) {
+        if (!connected) throw new Error('update_manager_unavailable');
+        reply('install', { runId: state.runId, head: state.targetCommit, version: state.latestVersion });
+    },
+};

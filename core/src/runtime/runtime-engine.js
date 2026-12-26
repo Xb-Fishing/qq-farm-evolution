@@ -187,7 +187,8 @@ function createRuntimeEngine(options = {}) {
         callWorkerApi, tryAdoptAccountSession, detachAll: detachWorkers, canCleanStoppedAccount
     } = createWorkerManager({
         fork,
-        WorkerThread: Worker,
+        WorkerThread: runtimeMode === 'thread' && processRef.connected === true
+            ? require('./portable-accounts').trackThread(Worker) : Worker,
         runtimeMode,
         processRef,
         mainEntryPath,
@@ -375,7 +376,7 @@ function createRuntimeEngine(options = {}) {
             checkpoint = getSharedWxLoginReminder().getScanCheckpoint(String(accountId));
         } catch { checkpoint = null; }
         // 无待收口检查点且旧 Code 仍在：保留既有受控回退（临时网络失败）。
-        if (!checkpoint && String(latest.code || '')) return { fallback: latest };
+        if (!portable?.rollback && !checkpoint && String(latest.code || '')) return { fallback: latest };
         // 检查点在（授权已保存、换码/启动未收口）或当前无有效 Code：
         // 不得回退旧码/空码，交给自动恢复排程收口。
         return { recover: latest };
@@ -455,8 +456,12 @@ function createRuntimeEngine(options = {}) {
             log('系统', `发现 ${  accounts.length  } 个账号，正在启动...`);
             for (const acc of accounts) {
                 if (!isStarting(acc.id) || preparedIds.has(String(acc.id)) || preservedIds.has(String(acc.id))) continue;
+                // A replacement could already have used the stored one-time Code.
+                // Rollback must neither enable recovery nor bypass a pending rescan.
+                if (portable?.rollback && acc.platform === 'wx'
+                    && (!acc.loginBuffer || !acc.wxid || autoCodeRefresh.isCredentialBlocked(acc.id))) continue;
                 // 为移植前已扫码保存凭证的微信账号执行一次默认策略迁移。
-                if (store.isAccountAutoLogin(acc) && acc.platform === 'wx' && acc.loginBuffer && acc.wxDefaultsApplied !== true) {
+                if (!portable?.rollback && store.isAccountAutoLogin(acc) && acc.platform === 'wx' && acc.loginBuffer && acc.wxDefaultsApplied !== true) {
                     const currentRefresh = store.getAutoCodeRefresh(acc.id);
                     store.setAutoCodeRefresh(acc.id, {
                         enabled: true,
@@ -507,6 +512,7 @@ function createRuntimeEngine(options = {}) {
         }
     }
 
+    let portable;
     /** 引擎启动入口 */
     async function start(startOpts = {}) {
         startClientRuntimeVersionSync?.(() => broadcastConfigToWorkers());
@@ -522,11 +528,20 @@ function createRuntimeEngine(options = {}) {
                  }, platform=${  sysConfig.platform}`);
         }
 
+        portable = require('./portable-accounts').attach({
+            store, workers, runtimeMode, wxRestart, autoCodeRefresh, dataProvider, startWorker,
+            get reminder() { return getSharedWxLoginReminder(); },
+            withAccountCredentialLock, autoStart: shouldAutoStart,
+            fileHandoff: processRef.env.FARM_WX_RESTART_HANDOFF_FILE,
+        });
+        // Claim the IPC packet before serving requests. A rejected handoff must
+        // never fall through to a normal startup with a previously used Code.
+        const restored = portable.seeded && await portable.resume();
         if (shouldStartAdmin && startAdminServer) {
             startAdminServer(dataProvider);
         }
 
-        if (shouldAutoStart) {
+        if (shouldAutoStart && !restored) {
             await startAllAccounts();
         }
         autoCodeRefresh.rescheduleAll();
@@ -536,9 +551,11 @@ function createRuntimeEngine(options = {}) {
         } catch (error) {
             log('错误', `微信扫码维护计划巡检启动失败: ${(error && error.message) || error}`);
         }
+        portable.started();
     }
 
     async function detachAll() {
+        portable?.detached();
         stopClientRuntimeVersionSync?.();
         try { getSharedWxLoginReminder().stopMaintenanceSweep(); } catch {}
         for (const account of store.getAccounts().accounts || []) autoCodeRefresh.stopAccount(account.id);

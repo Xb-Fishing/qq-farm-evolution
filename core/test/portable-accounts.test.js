@@ -1,0 +1,329 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createWxRestartCoordinator } = require('../src/runtime/wx-restart-handoff');
+const { createPortableAccounts, trackThread } = require('../src/runtime/portable-accounts');
+
+const source = { targetCommit: 'a'.repeat(40), nonce: 'one-time-replacement',
+    oldPid: 30, oldStartTicks: 'instance-identifier-30' };
+const wx = (id, extra) => ({ id, username: 'owner', platform: 'wx', wxid: `wx-${  id}`,
+    credentialGeneration: `cred-${  id}`, sessionGeneration: `session-${  id}`,
+    autoLogin: true, code: `old-${  id}`, loginBuffer: `buffer-${  id}`, ...extra });
+const FakeThread = trackThread(class { postMessage() {} });
+function worker(a) {
+    const thread = new FakeThread();
+    thread.postMessage({ type: 'start', config: { code: a.code, platform: a.platform } });
+    return { status: { connection: { connected: true }, status: { platform: a.platform, gid: a.gid } },
+        process: thread, stopping: false, credentialGeneration: a.credentialGeneration, sessionGeneration: a.sessionGeneration };
+}
+const mixed = () => [wx('1'), wx('2', { rescan: true }), wx('3', { autoLogin: false, platform: 'qq' })];
+
+function fixture(accounts = mixed()) {
+    const clock = { time: 100000, commit: source.targetCommit };
+    const calls = { codes: [], starts: [], saved: [] };
+    const now = () => clock.time;
+    const byId = id => accounts.find(a => a.id === id);
+    function context() {
+        const workers = {};
+        const store = {
+            getAccounts: () => ({ accounts: structuredClone(accounts) }),
+            isAccountAutoLogin: a => a.autoLogin !== false,
+            getAutoCodeRefresh: id => ({ enabled: !!byId(id).enabled }),
+            addOrUpdateAccount(patch) { calls.saved.push(patch.id); Object.assign(byId(patch.id), patch); },
+        };
+        const reminder = { needsRescan: id => !!byId(id).rescan, getScanCheckpoint: id => byId(id).checkpoint };
+        const autoCodeRefresh = {
+            getRecovery: id => byId(id).recovering,
+            isCredentialBlocked: reminder.needsRescan,
+            prepareRestartCode: async id => {
+                calls.codes.push(id);
+                return { code: `fresh-${  id}`, generation: 4 };
+            },
+            isRestartGenerationCurrent: (id, generation) => generation === 4 && !byId(id).changed,
+        };
+        return {
+            runtimeMode: 'thread', workers, store, autoCodeRefresh, reminder, autoStart: true,
+            dataProvider: { canCleanStoppedAccount: id => !workers[id] && !byId(id).pending,
+                hasCodeRefresh: id => !!byId(id).pending },
+            wxRestart: createWxRestartCoordinator({ runtimeMode: 'thread', workers, getAccounts: store.getAccounts,
+                isAutoLogin: store.isAccountAutoLogin, autoCodeRefresh, now }),
+            withAccountCredentialLock: (_owner, _id, fn) => fn(),
+            startWorker(a, options) {
+                calls.starts.push([a.id, a.code]);
+                workers[a.id] = worker(a);
+                workers[a.id].status = null;
+                options.onWorkerRegistered(workers[a.id]);
+                return true;
+            },
+        };
+    }
+    const old = context();
+    for (const a of accounts) if (a.autoLogin && !a.rescan) old.workers[a.id] = worker(a);
+    const next = context();
+    const make = pid => createPortableAccounts({ pid, head: () => clock.commit, now });
+    const current = make(source.oldPid);
+    const engine = current.attach(old);
+    engine.started();
+    const target = make(31);
+    return { accounts, old, next, calls, current, sourceEngine: engine, target, clock, make };
+}
+
+test('portable update exchanges only connected WX accounts and waits for the exact target worker', async () => {
+    const { current, target, next, calls, accounts } = fixture();
+    const packet = JSON.parse(JSON.stringify(await current.prepare(source)));
+    assert.equal(await current.validate(packet), true);
+    assert.deepEqual(calls.codes, ['1']);
+    assert.deepEqual(calls.saved, []);
+    target.seed(packet, source);
+    assert.throws(() => target.seed(packet, source));
+    const engine = target.attach(next);
+    assert.equal(await engine.resume(), true);
+    assert.deepEqual(calls.starts, [['1', 'fresh-1']]);
+    assert.deepEqual(calls.saved, ['1']);
+    assert.deepEqual(accounts.slice(1), mixed().slice(1));
+    await assert.rejects(engine.resume());
+    await assert.rejects(target.verify(packet), /portable_accounts_pending/);
+    engine.started();
+    await assert.rejects(target.verify(packet), /portable_accounts_pending/);
+    next.workers['1'].status = { connection: { connected: true } };
+    assert.equal(await target.verify(packet), true);
+    next.workers['1'] = worker(accounts[0]);
+    await assert.rejects(target.verify(packet));
+});
+
+test('an empty roster, paused accounts and waiting for a rescan all cross without a login', async () => {
+    for (const accounts of [[], mixed().slice(1)]) {
+        const { current, target, next, calls } = fixture(accounts);
+        const packet = await current.prepare(source);
+        target.seed(packet, source);
+        const engine = target.attach(next);
+        await engine.resume();
+        engine.started();
+        assert.equal(await target.verify(packet), true);
+        assert.deepEqual(calls, { codes: [], starts: [], saved: [] });
+        if (accounts.length) {
+            accounts[0].rescan = false;
+            await assert.rejects(target.verify(packet));
+        }
+    }
+});
+
+test('unknown connections, unsupported accounts, pending recovery and paused live accounts block before exchange', async () => {
+    for (const mutate of [
+        f => { f.old.runtimeMode = 'persistent'; },
+        f => { f.accounts[0].platform = 'qq'; },
+        f => { f.old.workers['1'].status = null; },
+        f => { delete f.old.workers['1']; },
+        f => { f.accounts[0].recovering = true; },
+        f => { f.accounts[0].checkpoint = {}; },
+        f => { f.accounts[0].pending = true; },
+        f => { f.old.workers['2'] = worker(f.accounts[1]); },
+        f => { f.old.workers['3'] = worker(f.accounts[2]); },
+        f => { f.old.workers['1'].sessionGeneration = 'different'; },
+        f => { f.old.workers['1'].wsError = {}; },
+    ]) {
+        const f = fixture();
+        mutate(f);
+        await assert.rejects(f.current.prepare(source));
+        assert.deepEqual(f.calls.codes, []);
+    }
+});
+
+test('target requires a live envelope, an independently supplied source identity, exact Git HEAD and unchanged packet', async () => {
+    const { current, target, clock, make } = fixture();
+    const packet = await current.prepare(source);
+    for (const change of [{ nonce: 'another-valid-nonce' }, { oldPid: 29 },
+        { oldStartTicks: 'other-instance-identifier' }, { targetCommit: 'f'.repeat(40) }])
+        assert.throws(() => target.seed(packet, { ...source, ...change }));
+    assert.throws(() => make(30).seed(packet, source));
+    const corrupt = structuredClone(packet);
+    corrupt.accounts[0].code = 'forged';
+    await assert.rejects(current.validate(corrupt));
+    assert.throws(() => target.seed(corrupt, source));
+    clock.commit = 'b'.repeat(40);
+    assert.throws(() => target.seed(packet, source));
+    clock.commit = source.targetCommit;
+    clock.time = packet.expiresAt;
+    assert.throws(() => target.seed(packet, source));
+    await assert.rejects(current.validate(packet));
+});
+
+test('a changed owner, authorization, recovery setting or roster invalidates the whole handoff before any login', async () => {
+    for (const mutate of [
+        a => { a[0].username = 'other'; }, a => { a[0].credentialGeneration = 'new'; },
+        a => { a[0].sessionGeneration = 'new'; }, a => { a[1].rescan = false; },
+        a => { a[2].enabled = true; }, a => { a.pop(); }, a => { a.push(wx('4')); },
+    ]) {
+        const f = fixture();
+        const packet = await f.current.prepare(source);
+        f.target.seed(packet, source);
+        mutate(f.accounts);
+        await assert.rejects(f.current.validate(packet));
+        await assert.rejects(f.target.attach(f.next).resume(), /restore_failed/);
+        assert.deepEqual(f.calls.saved, []);
+        assert.deepEqual(f.calls.starts, []);
+    }
+});
+
+test('waiting for a credential lock cannot authorize expired or superseded Codes or fall back to old ones', async () => {
+    for (const mutate of [
+        (f, p) => { f.clock.time = p.expiresAt; },
+        f => { f.accounts[0].credentialGeneration = 'changed'; },
+        f => { f.accounts[0].autoLogin = false; },
+        f => { f.accounts[0].rescan = true; },
+    ]) {
+        const f = fixture();
+        const packet = await f.current.prepare(source);
+        f.target.seed(packet, source);
+        f.next.withAccountCredentialLock = async (_who, _id, run) => { mutate(f, packet); return run(); };
+        const engine = f.target.attach(f.next);
+        await assert.rejects(engine.resume(), /restore_failed/);
+        assert.deepEqual(f.calls.saved, []);
+        assert.deepEqual(f.calls.starts, []);
+        await assert.rejects(f.target.verify(packet));
+    }
+});
+
+test('only a connected QQ worker with the exact dispatched Code and farm identity can migrate', async () => {
+    const qq = () => wx('4', { platform: 'qq', gid: '400', wxid: '', loginBuffer: '', code: 'same-qq-code' });
+    for (const change of [
+        f => { f.accounts[0].code = 'new'; },
+        f => { f.accounts[0].gid = '401'; },
+        f => { f.old.workers['4'].status.status.platform = 'wx'; },
+        f => { f.old.workers['4'].status.status.gid = ''; },
+        f => { f.old.workers['4'].process = {}; },
+        f => { f.old.workers['4'].status.connection.connected = false; },
+    ]) {
+        const f = fixture([qq()]);
+        change(f);
+        await assert.rejects(f.current.prepare(source));
+        assert.deepEqual(f.calls.starts, []);
+    }
+    const f = fixture([qq()]);
+    const packet = await f.current.prepare(source);
+    assert.equal(JSON.stringify(packet).includes('same-qq-code'), false);
+    assert.equal(packet.accounts.length, 0);
+    f.target.seed(packet, source);
+    const engine = f.target.attach(f.next);
+    await engine.resume();
+    engine.started();
+    assert.deepEqual(f.calls, { codes: [], starts: [['4', 'same-qq-code']], saved: [] });
+    await assert.rejects(f.target.verify(packet), /pending/);
+    const live = f.next.workers['4'];
+    live.status = worker(qq()).status;
+    assert.equal(await f.target.verify(packet), true);
+    live.status.status.gid = 'wrong';
+    await assert.rejects(f.target.verify(packet));
+    f.accounts[0].autoLogin = false;
+    await assert.rejects(f.current.validate(packet));
+});
+
+test('rollback and one-time handoff are mutually exclusive', async () => {
+    const f = fixture([]);
+    const packet = await f.current.prepare(source);
+    f.target.markRollback();
+    assert.throws(() => f.target.seed(packet, source));
+    const runtime = f.target.attach(f.next);
+    assert.equal(runtime.rollback, true);
+    assert.equal(runtime.seeded, false);
+    assert.throws(() => f.target.markRollback());
+    const other = f.make(33);
+    other.seed(packet, source);
+    assert.throws(() => other.markRollback());
+});
+
+test('real thread startup uses the correct QQ and WX credentials, with no second exchange or handoff file', async t => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { EventEmitter } = require('node:events');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'portable-start-'));
+    process.env.FARM_DATA_DIR = dir;
+    process.env.FARM_PRIVATE_CONFIG_FILE = path.join(dir, 'private.json');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const store = require('../src/models/store');
+    const adapter = require('../src/services/wx-login-adapter');
+    const requests = [];
+    let refuse = false;
+    const starts = [];
+    t.mock.method(adapter, 'getFarmCode', async wxid => {
+        requests.push(wxid);
+        if (refuse) throw new Error('temporary failure');
+        return { Success: true, Data: { code: 'new-code' } };
+    });
+    for (const id of ['1', '2', '3']) store.addOrUpdateAccount({
+        platform: 'wx', username: 'owner', wxid: `wx-${  id}`, loginBuffer: `mock-${  id}`,
+        wxDefaultsApplied: true, code: `old-${  id}`,
+    });
+    store.addOrUpdateAccount({ id: '3', autoLogin: false });
+    store.addOrUpdateAccount({ platform: 'qq', gid: '400', code: 'stored-qq', username: 'owner' });
+    class Thread extends EventEmitter {
+        postMessage(msg) { if (msg.type === 'start') starts.push(msg.config.code); }
+    }
+    const reminder = {
+        needsRescan: id => id === '2', getScanCheckpoint: () => null,
+        startMaintenanceSweep() {}, stopMaintenanceSweep() {},
+    };
+    const file = require.resolve('../src/runtime/runtime-engine');
+    const local = require('node:module').createRequire(file);
+    function engine(portable) {
+        const mod = {};
+        const load = require('node:vm').compileFunction(fs.readFileSync(file, 'utf8'),
+            ['module', 'require', '__dirname'], { filename: file });
+        load(mod, name => {
+            if (name === 'node:worker_threads') return { Worker: Thread };
+            if (name === './portable-accounts') return portable;
+            if (name === '../services/wx-login-reminder') return { getSharedWxLoginReminder: () => reminder };
+            return local(name);
+        }, path.dirname(file));
+        return mod.exports.createRuntimeEngine({ runtimeMode: 'thread', processRef: { connected: true, env: {} } });
+    }
+    const current = createPortableAccounts({ pid: source.oldPid });
+    const target = createPortableAccounts({ pid: 31, head: () => source.targetCommit });
+    const old = engine(current);
+    t.after(() => old.detachAll());
+    await old.start({ startAdminServer: false, autoStartAccounts: false });
+    assert.equal(old.startWorker(store.getAccounts().accounts[0]), true);
+    old.workers['1'].status = { connection: { connected: true } };
+    assert.equal(old.startWorker(store.getAccounts().accounts[3]), true);
+    const profile = { connection: { connected: true }, status: { platform: 'qq', gid: '400' } };
+    old.workers['4'].status = profile;
+    const handoff = await current.prepare(source);
+    await old.detachAll();
+    target.seed(handoff, source);
+    const updated = engine(target);
+    t.after(() => updated.detachAll());
+    await updated.start({ startAdminServer: false });
+    assert.deepEqual(requests, ['wx-1']);
+    assert.deepEqual(starts, ['old-1', 'stored-qq', 'new-code', 'stored-qq']);
+    assert.deepEqual(Object.keys(updated.workers), ['1', '4']);
+    assert.equal(fs.existsSync(path.join(dir, 'wx-restart-handoffs')), false);
+    await assert.rejects(target.verify(handoff), /portable_accounts_pending/);
+    updated.workers['1'].status = { connection: { connected: true } };
+    await assert.rejects(target.verify(handoff), /portable_accounts_pending/);
+    updated.workers['4'].status = profile;
+    assert.equal(await target.verify(handoff), true);
+    await updated.detachAll();
+
+    // The replacement may have already consumed the WX Code. The prior
+    // runtime can request a fresh one, but must never fall back to this one.
+    refuse = true;
+    store.addOrUpdateAccount({ id: '4', autoLogin: false });
+    store.addOrUpdateAccount({ id: '1', wxDefaultsApplied: false });
+    for (const enabled of [false, true]) {
+        store.setAutoCodeRefresh('1', { enabled, intervalMinutes: 10 });
+        const fallback = createPortableAccounts();
+        fallback.markRollback();
+        const previous = engine(fallback);
+        try {
+            await previous.start({ startAdminServer: false });
+            assert.deepEqual(Object.keys(previous.workers), []);
+            assert.equal(store.getAutoCodeRefresh('1').enabled, enabled);
+            const tasks = require('../src/services/scheduler').getSchedulerRegistrySnapshot('auto_code_refresh')
+                .schedulers.flatMap(s => s.tasks.map(task => task.name));
+            assert.equal(tasks.filter(name => name === 'relogin_1').length, enabled ? 1 : 0);
+            assert.equal(store.getAccounts().accounts[0].wxDefaultsApplied, false);
+        } finally { await previous.detachAll(); }
+    }
+    assert.deepEqual(requests, ['wx-1', 'wx-1', 'wx-1']);
+});

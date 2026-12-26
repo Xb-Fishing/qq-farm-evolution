@@ -127,4 +127,4 @@ function consumeWxRestartHandoff({ file, directory, targetCommit, actualCommit, 
   finally { if (claimed) { try { fs.unlinkSync(claimed); } catch { /* no retry of claimed material */ } } }
 }
 
-module.exports = { HANDOFF_TTL_MS, accountStamp, wxAccountsStamp, createWxRestartCoordinator, consumeWxRestartHandoff };
+module.exports = { HANDOFF_TTL_MS, validEnvelope, accountStamp, wxAccountsStamp, createWxRestartCoordinator, consumeWxRestartHandoff };

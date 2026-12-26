@@ -1,0 +1,267 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const cp = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const { checkRelease, prepareRelease, verifyRelease, packageManager } = require('../src/services/portable-release');
+
+function put(root, relative, text) {
+    const file = path.resolve(root, relative);
+    assert.ok(file.startsWith(root + path.sep));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+}
+
+function git(root, ...args) {
+    return cp.execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=fixture',
+        '-c', 'user.email=fixture@invalid', ...args], { cwd: root, encoding: 'utf8', stdio: 'pipe' }).trim();
+}
+
+function fixture(t, external = false) {
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'panel release '));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const owner = path.join(dir, 'original');
+    const upstream = path.join(dir, 'upstream');
+    const origin = require('node:url').format({ protocol: 'https:', hostname: 'github.com', pathname: '/Xb-Fishing/qq-farm-evolution.git' });
+    const dataDir = external ? path.join(dir, 'shared data') : path.join(owner, 'core/data');
+    const data = { inputs: [], calls: [], origin, owner, upstream, dataDir };
+    git(dir, 'init', '-q', '-b', 'main', upstream);
+    function publish(version, lock = 'initial', annotated = false) {
+        for (const filename of ['package.json', 'core/package.json', 'web/package.json']) {
+            const tools = data.install && filename === 'web/package.json' ? { devDependencies: { vite: '1.0.0' } } : {};
+            put(upstream, filename, JSON.stringify({ version, ...tools }));
+        }
+        put(upstream, 'pnpm-lock.yaml', lock);
+        git(upstream, 'add', '.');
+        git(upstream, 'commit', '-qm', `version ${  version}`);
+        git(upstream, 'tag', ...(annotated ? ['-a', '-m', 'release'] : []), `v${  version}`);
+        const head = git(upstream, 'rev-parse', 'HEAD');
+        return { owner, current: owner, dataDir, head, version, runId: randomUUID() };
+    }
+    put(upstream, '.gitignore', 'tmp/\nweb/dist/\nnode_modules/\ncore/data/\n');
+    put(upstream, 'core/client.js', 'module.exports = {};\n');
+    put(upstream, 'core/share.txt', '');
+    publish('1.0.0');
+    git(dir, 'clone', '-q', upstream, owner);
+    git(owner, 'remote', 'set-url', 'origin', origin);
+    put(dataDir, 'keep', 'unchanged');
+    put(owner, 'web/node_modules/preserve', 'original dependencies');
+
+    const exec = cp.execFile;
+    // Network operations are redirected to a local synthetic Git repository.
+    // Only the worktree and Git operations are real. The build records its cwd.
+    t.mock.method(cp, 'execFile', (bin, args, options, done) => {
+        assert.equal(options.shell, false);
+        if (bin === 'git') {
+            const local = args.map(value => value === 'origin' ? upstream : value);
+            if (args.includes('ls-remote') || args.includes('fetch')) {
+                assert.ok(args.includes('origin'));
+                assert.equal(options.cwd, owner);
+                if (data.offline) return done(new Error('unreachable'));
+            } else assert.ok(args.includes('worktree'));
+            return exec(bin, local, { ...options, env: { ...options.env, GIT_ALLOW_PROTOCOL: 'file' } }, done);
+        }
+        assert.ok(!/\.cmd$/i.test(bin));
+        const root = options.cwd;
+        assert.equal(path.dirname(root), path.join(owner, 'tmp', 'panel-releases'));
+        data.calls.push({ root, args });
+        if (args.includes('install')) {
+            assert.ok(args.includes('--frozen-lockfile') && args.includes('--ignore-scripts'));
+            assert.equal(fs.existsSync(path.join(root, 'web/node_modules/preserve')), false);
+            data.inputs.push(fs.readFileSync(path.join(root, 'pnpm-lock.yaml'), 'utf8'));
+            for (const folder of ['', 'core', 'web']) put(root, path.join(folder, 'node_modules', 'fixture'), 'isolated');
+            data.install?.(root);
+        } else {
+            assert.deepEqual(args.slice(-3), ['-C', 'web', 'build']);
+            if (data.fail) return done(new Error('build stopped'));
+            put(root, 'web/dist/index.html', '<script type="module" src="/assets/foo.js"></script><link rel="stylesheet" href="/assets/foo.css">');
+            put(root, 'web/dist/assets/foo.js', 'void 0;');
+            if (!data.missingAsset) put(root, 'web/dist/assets/foo.css', 'body{}');
+            data.afterBuild?.();
+        }
+        done(null, '');
+    });
+    return { data, publish };
+}
+
+test('isolated release follows a stable tag, handles a changed lock, restarts offline and detects asset drift', async t => {
+    const { data, publish } = fixture(t);
+    const first = publish('1.0.1');
+    const a = await prepareRelease(first);
+    assert.deepEqual(a, { root: path.join(data.owner, 'tmp/panel-releases', first.runId), commit: first.head, version: first.version });
+    assert.equal(verifyRelease({ ...first, ...a }), true);
+    assert.equal(verifyRelease({ ...first, ...a, current: a.root }), true);
+    const second = { ...publish('1.1.0', 'updated', true), current: a.root };
+    const b = await prepareRelease(second);
+    assert.equal(verifyRelease({ ...second, ...b, current: data.owner }), true);
+    assert.deepEqual(data.inputs, ['initial', 'updated']);
+    assert.equal(fs.readFileSync(path.join(data.owner, 'web/node_modules/preserve'), 'utf8'), 'original dependencies');
+    assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
+    assert.equal(git(data.owner, 'status', '--porcelain'), '');
+    assert.equal(git(a.root, 'rev-parse', 'HEAD'), first.head);
+    await assert.rejects(prepareRelease(second), /release_path_occupied/);
+    put(b.root, 'web/dist/assets/foo.js', 'changed');
+    assert.throws(() => verifyRelease({ ...second, ...b }), /release_identity_changed/);
+    put(a.root, 'core/client.js', 'uncommitted');
+    assert.throws(() => verifyRelease({ ...first, ...a }), /worktree_dirty/);
+});
+
+test('only an unstaged legacy share file in the original checkout remains mutable', async t => {
+    const { data, publish } = fixture(t);
+    put(data.owner, 'core/share.txt', 'local input');
+    const plan = publish('1.0.1');
+    const release = await prepareRelease(plan);
+    put(data.owner, 'core/share.txt', 'another input');
+    assert.equal(verifyRelease({ ...plan, ...release }), true);
+    assert.equal(fs.readFileSync(path.join(release.root, 'core/share.txt'), 'utf8'), '');
+    git(data.owner, 'add', 'core/share.txt');
+    assert.throws(() => verifyRelease({ ...plan, ...release }), /worktree_dirty/);
+});
+
+test('dirty source, non-official fetch URL, traversal and redirected staging are rejected before building', async t => {
+    const { data, publish } = fixture(t, true);
+    const plan = publish('1.0.1');
+    const local = path.join(data.owner, 'local.js');
+    fs.writeFileSync(local, 'uncommitted');
+    await assert.rejects(prepareRelease(plan), /worktree_dirty/);
+    assert.equal(fs.readFileSync(local, 'utf8'), 'uncommitted');
+    fs.unlinkSync(local);
+    git(data.owner, 'remote', 'set-url', 'origin', '../other');
+    await assert.rejects(prepareRelease(plan), /untrusted_update_source/);
+    git(data.owner, 'remote', 'set-url', 'origin', data.origin);
+    await assert.rejects(prepareRelease({ ...plan, runId: '../other' }), /release_path_invalid/);
+    await assert.rejects(prepareRelease({ ...plan, version: '1.0.0' }), /program_version_invalid/);
+    fs.symlinkSync(data.dataDir, path.join(data.owner, 'tmp'), process.platform === 'win32' ? 'junction' : 'dir');
+    await assert.rejects(prepareRelease(plan), /release_path_invalid|worktree_dirty/);
+    assert.deepEqual(fs.readdirSync(data.dataDir), ['keep']);
+    assert.equal(data.calls.length, 0);
+});
+
+test('upstream drift during build and a failed build never yield a verified release', async t => {
+    const { data, publish } = fixture(t, true);
+    const plan = publish('1.0.1');
+    git(data.upstream, 'tag', '-f', 'v1.0.1', 'HEAD~1');
+    await assert.rejects(prepareRelease(plan), /upstream_changed_check_again/);
+    git(data.upstream, 'tag', '-f', 'v1.0.1', 'HEAD');
+    data.fail = true;
+    await assert.rejects(prepareRelease(plan), /frontend_build_failed/);
+    const info = { ...plan, commit: plan.head, root: path.join(data.owner, 'tmp/panel-releases', plan.runId) };
+    assert.throws(() => verifyRelease(info));
+    data.fail = false;
+    data.missingAsset = true;
+    await assert.rejects(prepareRelease({ ...plan, runId: randomUUID() }), /build_incomplete|ENOENT/);
+    data.missingAsset = false;
+    data.afterBuild = () => publish('1.0.2');
+    await assert.rejects(prepareRelease({ ...plan, runId: randomUUID() }), /upstream_changed_check_again/);
+    assert.equal(git(data.owner, 'status', '--porcelain'), '');
+});
+
+test('a stable tag on an unrelated history cannot replace the installed source', async t => {
+    const { data, publish } = fixture(t, true);
+    git(data.upstream, 'checkout', '-q', '--orphan', 'disjoint');
+    const plan = publish('1.0.1');
+    git(data.upstream, 'branch', '-f', 'main', plan.head);
+    await assert.rejects(prepareRelease(plan), /release_git_failed/);
+    assert.equal(data.calls.length, 0);
+    assert.equal(git(data.owner, 'status', '--porcelain'), '');
+});
+
+test('a non-executable native bundler is repaired only in the new install, without mutating store hardlinks', async t => {
+    const { data, publish } = fixture(t, true);
+    const source = path.join(data.dataDir, 'store-binary');
+    fs.writeFileSync(source, 'synthetic binary', { mode: 0o600 });
+    const name = `@esbuild/${  process.platform  }-${  process.arch}`;
+    const version = '2.3.4';
+    let file;
+    data.install = root => {
+        const manifest = (pkg, extras) => put(root, `node_modules/${  pkg  }/package.json`,
+            JSON.stringify({ name: pkg, version, ...extras }));
+        manifest('vite', { dependencies: { esbuild: version } });
+        manifest('esbuild', { optionalDependencies: { [name]: version } });
+        manifest(name, { os: [process.platform], cpu: [process.arch] });
+        file = path.join(root, 'node_modules', name, 'bin', 'esbuild');
+        fs.mkdirSync(path.dirname(file));
+        fs.linkSync(source, file);
+    };
+    const before = fs.statSync(source);
+    await prepareRelease(publish('1.0.1'));
+    const after = fs.statSync(source);
+    assert.equal(after.mode, before.mode);
+    assert.equal(after.ino, before.ino);
+    assert.equal(fs.readFileSync(source, 'utf8'), 'synthetic binary');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'synthetic binary');
+    if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(file).mode & 0o777, 0o700);
+        assert.notEqual(fs.statSync(file).ino, after.ino);
+        fs.accessSync(file, fs.constants.X_OK);
+        data.install = root => {
+            put(data.dataDir, 'outside/package.json', JSON.stringify({ name: 'vite', version }));
+            fs.symlinkSync(path.join(data.dataDir, 'outside'), path.join(root, 'web/node_modules/vite'), 'dir');
+        };
+        await assert.rejects(prepareRelease(publish('1.0.2')), /dependency_outside_release/);
+        assert.equal(data.calls.filter(c => c.args.includes('build')).length, 1);
+    }
+});
+
+test('a Node patch upgrade preserves a release but even a hidden tracked edit invalidates it', async t => {
+    const { publish } = fixture(t);
+    const plan = publish('1.0.1');
+    const release = await prepareRelease(plan);
+    const active = { ...plan, ...release, current: release.root };
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'version');
+    try {
+        const version = process.version.replace(/\d+$/, patch => String(Number(patch) + 1));
+        assert.notEqual(version, process.version);
+        Object.defineProperty(process, 'version', { ...descriptor, value: version });
+        assert.equal(verifyRelease(active), true);
+    } finally { Object.defineProperty(process, 'version', descriptor); }
+    git(release.root, 'update-index', '--assume-unchanged', 'core/client.js');
+    put(release.root, 'core/client.js', 'changed');
+    assert.equal(git(release.root, 'status', '--porcelain'), '');
+    assert.throws(() => verifyRelease(active), /release_identity_changed/);
+});
+
+test('Windows finds npm global pnpm via its JS entry even with a limited service PATH', () => {
+    const { join } = path.win32;
+    const bin = join('C:/Program Files', 'nodejs');
+    const env = { Path: 'relative;D:/tools', APPDATA: 'C:/Test Profile/AppData/Roaming' };
+    const runtime = { platform: 'win32', execPath: join(bin, 'node.exe'), env };
+    const files = new Set([join('D:/tools', 'pnpm.cmd'), join('relative', 'pnpm.exe')]);
+    const locate = () => packageManager(runtime, file => files.has(file));
+    assert.throws(locate, /pnpm_unavailable/);
+    const corepack = join(bin, 'node_modules/corepack/dist/pnpm.js');
+    files.add(corepack);
+    assert.deepEqual(locate(), [runtime.execPath, corepack]);
+    const script = join(env.APPDATA, 'npm/node_modules/pnpm/bin/pnpm.cjs');
+    files.add(script);
+    assert.deepEqual(locate(), [runtime.execPath, script]);
+    env.NPM_CONFIG_PREFIX = 'D:/npm prefix';
+    const custom = join(env.NPM_CONFIG_PREFIX, 'node_modules/pnpm/bin/pnpm.cjs');
+    files.add(custom);
+    assert.deepEqual(locate(), [runtime.execPath, custom]);
+    const native = join('D:/tools', 'pnpm.exe');
+    files.add(native);
+    assert.deepEqual(locate(), [native]);
+});
+
+test('checking updates distinguishes newer tagged main from an unavailable remote or unpublished version', async t => {
+    const { data, publish } = fixture(t);
+    const { owner, head, version } = publish('1.1.0', 'initial', true);
+    data.offline = true;
+    for (const ignored of ['1.0.0', '0.9.0', '1.1.0-beta.1']) {
+        assert.equal(await checkRelease(owner, head, ignored), false);
+    }
+    await assert.rejects(checkRelease(owner, head, version), /remote_unreadable/);
+    data.offline = false;
+    assert.equal(await checkRelease(owner, head, version), true);
+    assert.equal(await checkRelease(owner, head, '1.1.1'), false);
+    const later = publish('1.2.0');
+    assert.equal(await checkRelease(owner, head, version), false);
+    assert.equal(await checkRelease(owner, later.head, version), false);
+    assert.equal(await checkRelease(owner, later.head, later.version), true);
+    assert.deepEqual(data.calls, []);
+});

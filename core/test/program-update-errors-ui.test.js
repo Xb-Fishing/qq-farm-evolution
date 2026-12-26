@@ -366,6 +366,28 @@ test('卸载后的迟到失败响应不污染重进实例；迟到状态读取�
     assert.equal(alertOf(second).length, 0);
 });
 
+test('切换时短暂断连保持轮询，恢复后显示实际结果，不误报权限丢失或再次安装', async t => {
+    let phase = 'applying';
+    const state = { latestVersion: '9.9.9', get phase() {
+        if (!phase) throw new Error('temporary-unavailable');
+        return phase;
+    } };
+    const scene = await panelCase(t, { defaultState: state });
+    const { transport, clock } = scene;
+    const root = scene.mount();
+    await waitFor(() => clock.size() === 1);
+    phase = '';
+    clock.fire();
+    await waitFor(() => clock.size() === 1);
+    assert.equal(hintOf(root).length, 0);
+    assert.equal(alertOf(root).length, 0);
+    phase = 'applied';
+    clock.fire();
+    await waitFor(() => /更新完成/.test(textOf(chipOf(root)[0])));
+    assert.equal(clock.size(), 0);
+    assert.equal(transport.calls.post.length, 0);
+});
+
 test('忙状态仅轮询不自动检查；timer 到点刷新，卸载即清理', async t => {
     const scene = await panelCase(t, {
         check: async () => ({ phase: 'available', latestVersion: '9.9.9' }),

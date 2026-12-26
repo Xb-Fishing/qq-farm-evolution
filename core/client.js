@@ -9,7 +9,9 @@ const { secureRuntimeDataTree } = require('./src/config/runtime-paths');
 
 // 所有后续运行文件默认只允许当前系统用户读取；并修正既有数据文件权限。
 process.umask(0o077);
-secureRuntimeDataTree();
+const dataDir = secureRuntimeDataTree();
+const panelManager = require('./src/runtime/portable-update-client');
+if (panelManager.launch(dataDir)) return;
 require('./src/runtime/optional-module-provider').start();
 
 const {
@@ -81,10 +83,12 @@ async function bootstrap() {
     };
     process.on('SIGTERM', detach); process.on('SIGINT', detach);
 
+    await panelManager.beforeStart(detach);
     runtimeEngine.start({
         startAdminServer: true,
         autoStartAccounts: true,
-    }).catch((err) => {
+    }).then(panelManager.ready).catch((err) => {
+        if (panelManager.startFailed()) return;
         mainLogger.error('runtime bootstrap failed', {
             error: err && err.message ? err.message : String(err),
         });

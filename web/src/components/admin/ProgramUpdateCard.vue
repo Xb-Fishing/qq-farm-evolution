@@ -48,9 +48,10 @@ async function refresh() {
       error.value = ''
     }
   }
-  catch {
+  catch (e: any) {
     if (!disposed && ticket === revision && !pending.value) {
-      allowed.value = false
+      if (!busy.value || [401, 403].includes(e.response?.status))
+        allowed.value = false
       if (!busy.value)
         error.value = '版本状态读取失败，请刷新重试'
     }

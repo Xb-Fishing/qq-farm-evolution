@@ -22,6 +22,7 @@ function registerAdminSuperAdminRoutes({
   // else; raw messages, paths, addresses and request data never reach the
   // response body or the log record.
   const UPDATE_FAILURES = new Map([
+    ['manager_starting', '面板正在启动，请稍后刷新状态。'],
     ['check_update_first', '请先点击“检查新版本”确认有可用更新，再安装。'],
     ['evolution_busy', '有自动化任务尚未结束，请等任务结束后再手动安装更新。'],
     ['update_busy', '已有一次更新正在进行，请等待本次更新完成。'],
@@ -35,7 +36,12 @@ function registerAdminSuperAdminRoutes({
     const update = updater.publicState(options);
     if (!update.updateAvailable) return update;
     try {
-      resolveUpdatePane();
+      const panel = require('../runtime/portable-update-client');
+      if (panel.managed() && !panel.available()) {
+        return { ...update, installAllowed: false, installBlockedReason: 'manager_starting',
+          installBlockedMessage: UPDATE_FAILURES.get('manager_starting') };
+      }
+      if (!panel.available()) resolveUpdatePane();
       return { ...update, installAllowed: true };
     } catch {
       return { ...update, installAllowed: false, installBlockedReason: PANE_REQUIRED,
