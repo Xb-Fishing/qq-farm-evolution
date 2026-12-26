@@ -551,17 +551,33 @@ async function runQuietTravel() {
 
 async function onTimer_shop_travel() {
     const ws = getWs();
-    const current = () => {
-        const auto = getAutomation();
-        return canRunRanchAutomation() && ws === getWs() && ws?.readyState === 1
-            && !farmTaskRunning && !stealTaskRunning && !isFarmSummaryReadActive()
-            && !(auto.farm && auto.harvest && ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS))
-            && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
-    };
+    const current = () => canRunActivityAction(ws);
     await require('../services/shop-travel-actions').tick(current);
     const plum = await require('../services/qingmei-activity').patrol(current);
     if (plum?.snapshot?.lastResult?.at) qingmeiReceiptAt = plum.snapshot.lastResult.at;
     await require('../services/solar-calendar').patrol(current);
+
+    // 仅统一调度可启动新任务。每个动作还需复查原连接、暂停状态及收获优先级。
+    const canRunWish = () => unifiedTickActive && unifiedSchedulerRunning && current();
+    if (!canRunWish() || snowyWishBusy || Date.now() < snowyWishRetryAt) return;
+    snowyWishBusy = true;
+    try {
+        const wish = require('../services/snowy-wish');
+        if (wish.nextAt() <= Date.now()) await wish.tick(canRunWish);
+    } catch {
+        snowyWishRetryAt = Date.now() + 60_000;
+        log('系统', '雪乡巡查未完成，稍后重新核对进度', { module: 'system', event: '雪乡巡查', result: 'error' });
+    } finally {
+        snowyWishBusy = false;
+    }
+}
+
+function canRunActivityAction(ws) {
+    const auto = getAutomation();
+    return canRunRanchAutomation() && ws === getWs() && ws?.readyState === 1
+        && !farmTaskRunning && !stealTaskRunning && !isFarmSummaryReadActive()
+        && !(auto.farm && auto.harvest && ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS))
+        && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
 }
 
 function startRanchAutomationTimer() {
@@ -1251,7 +1267,16 @@ function pauseRemainMsNow() {
 }
 
 function nextActivityRewardsAt() {
-    return Math.min(require('../services/shop-travel-actions').nextAt?.() ?? Infinity,
+    let wishAt;
+    try {
+        wishAt = require('../services/snowy-wish').nextAt?.() ?? Infinity;
+        wishAt = Number.isFinite(wishAt)
+            ? Math.max(wishAt, snowyWishRetryAt, snowyWishBusy ? Date.now() + 1000 : 0) : Infinity;
+    } catch {
+        // 单项策略暂不可读时，仍按其他任务的截止时间唤醒。
+        wishAt = Date.now() + 60_000;
+    }
+    return Math.min(wishAt, require('../services/shop-travel-actions').nextAt?.() ?? Infinity,
         require('../services/qingmei-activity').nextAt?.() ?? Infinity,
         require('../services/solar-calendar').nextAt?.() ?? Infinity);
 }
@@ -1818,6 +1843,10 @@ async function probeFriendSummaryDrift(gapMs = 15_000) {
     };
 }
 
+// 单个账号的手动操作与巡查不能交叠。主进程超时不会终止已经下发的任务。
+let snowyWishBusy = false;
+let snowyWishRetryAt = 0;
+
 async function handleApiCall(msg) {
     const { id, method, args } = msg;
     let result = null;
@@ -1827,6 +1856,7 @@ async function handleApiCall(msg) {
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
+        || ['getSnowyWishPanel', 'setSnowyWishPolicy', 'runSnowyWishAction'].includes(method)
         || ['getQingmeiActivity', 'getQingmeiProgress', 'setQingmeiPolicy', 'claimQingmeiDailySeed', 'startQingmeiBrew', 'continueQingmeiBrew', 'settleQingmeiBrew'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
@@ -1883,6 +1913,41 @@ async function handleApiCall(msg) {
                 if (unifiedSchedulerRunning && !unifiedTickActive && (method.startsWith('set') || method === 'runPetTravelAction'))
                     scheduleUnifiedNextTick();
                 break;
+            case 'getSnowyWishPanel':
+            case 'setSnowyWishPolicy':
+            case 'runSnowyWishAction': {
+                const action = method === 'runSnowyWishAction';
+                const read = method === 'getSnowyWishPanel';
+                const ws = getWs();
+                const current = () => canRunActivityAction(ws);
+                if (snowyWishBusy || (action && !current())) {
+                    error = snowyWishBusy ? '雪乡操作进行中，请稍后刷新' : '任务已暂停或正在优先处理农场任务，请稍后操作';
+                    errorMeta = { business: true, code: 'SEASON_WISH_SNOWY_BUSY' };
+                    break;
+                }
+                snowyWishBusy = true;
+                try {
+                    const wish = require('../services/snowy-wish');
+                    result = await (read ? wish.panel() : action ? wish.action(args[0], current) : wish.configure(args[0]));
+                } catch (failure) {
+                    // 仅转交服务明确生成的公开文案，禁止将分享码、请求参数或原始回包写入 IPC。
+                    const message = failure?.publicMessage;
+                    if (typeof message === 'string' && message.length > 0 && message.length <= 100) {
+                        error = message;
+                        errorMeta = { business: true, code: 'SEASON_WISH_SNOWY_REFUSED' };
+                    } else {
+                        error = read ? '暂时无法读取雪乡进度' : '雪乡操作结果未确认，请刷新核对';
+                    }
+                } finally {
+                    snowyWishBusy = false;
+                }
+                if (!read && !errorMeta) {
+                    // 中途暂停可能留下待核对记录。只重算唤醒时间，不重放手动请求。
+                    if (!error) snowyWishRetryAt = 0;
+                    if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                }
+                break;
+            }
             case 'getDogReadPanel':
                 result = await require('../services/game-panel-readonly').getDogReadPanel();
                 break;

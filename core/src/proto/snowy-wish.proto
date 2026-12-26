@@ -1,0 +1,144 @@
+syntax = "proto3";
+package farm.snow;
+
+// Snowy Wish (2026122200) projections only. Keep bodies opaque until the
+// matching node has passed identity and date checks. In particular shop 102
+// uses repeated goods/costs and numeric bought counts, not a single item/bool.
+message Empty {}
+message GroupRequest { int64 id = 1; string uid = 2; }
+message ListReply { repeated Node groups = 1; }
+message GroupReply { Node group = 1; }
+message Node {
+  Info activity = 1;
+  repeated Node children = 2;
+  bytes shop = 102;
+  bytes drop = 117;
+  bytes share = 120;
+  optional bytes wish = 133;
+}
+message Info {
+  int64 id = 1;
+  int64 parentId = 2;
+  int32 type = 3;
+  string title = 4;
+  int64 start = 6;
+  int64 end = 7;
+  bool visible = 20;
+  bytes shop = 102;
+}
+message Item { int64 id = 1; int64 count = 2; }
+message Shop { repeated Offer offers = 1; }
+message Offer {
+  int64 id = 1;
+  repeated Item items = 2;
+  repeated Item costs = 3;
+  int64 limit = 4;
+  int64 bought = 5;
+  int64 diamonds = 9;
+  int64 restriction = 11;
+  repeated bytes conditions = 13;
+  int64 bonusNeed = 14;
+  repeated Item bonus = 15;
+  bool hidden = 17;
+  bool blocked = 18;
+}
+message Drop { repeated Task tasks = 1; }
+message Task { Item reward = 3; int64 limit = 5; int64 count = 6; }
+message Wish {
+  int64 total = 1;
+  int64 progress = 2;
+  int64 daily = 6;
+}
+message Share {
+  Summary summary = 1;
+  repeated Link links = 2;
+}
+message Link {
+  int64 itemId = 1;
+  int64 uid = 2;
+  int32 claimed = 3;
+  int32 limit = 4;
+}
+message Summary {
+  optional int64 score = 2;
+  Daily daily = 3;
+  repeated Tier tiers = 5;
+  optional int64 dailyReward = 6;
+  Dots dots = 8;
+}
+message Dots { bool daily = 1; }
+message Daily {
+  int32 received = 1;
+  bool claimed = 3;
+  int32 limit = 4;
+}
+message Tier {
+  int64 id = 1;
+  int64 threshold = 2;
+  repeated Item rewards = 3;
+  int32 state = 4;
+}
+
+message OperateRequest {
+  int64 id = 1;
+  int64 cmd = 2;
+  ExchangeRequest exchange = 101;
+  ShareRequest share = 153;
+  Empty milestones = 154;
+  ResolveRequest resolve = 156;
+  Empty daily = 157;
+  DrawRequest draw = 231;
+}
+message ExchangeRequest { int64 id = 1; int64 count = 2; }
+message ShareRequest { int64 uid = 1; int64 itemId = 2; }
+message DrawRequest { int64 count = 1; }
+message ResolveRequest { string token = 1; }
+
+message OperateReply {
+  int64 id = 1;
+  int64 cmd = 2;
+  ExchangeReply exchange = 101;
+  ShareReply share = 153;
+  MilestonesReply milestones = 154;
+  ResolveReply resolve = 156;
+  DailyReply daily = 157;
+  DrawReply draw = 231;
+}
+message ExchangeReply { repeated Item rewards = 1; repeated Item costs = 2; }
+message Ark {
+  int64 host = 1;
+  string key = 2;
+  string openId = 3;
+  int32 type = 4;
+  bytes param = 5;
+}
+message Click { int64 activityId = 1; string token = 2; }
+message ShareReply { Ark ark = 1; int64 score = 2; }
+message MilestonesReply { repeated int64 claimed = 1; repeated Item rewards = 2; }
+message ResolveReply {
+  int32 result = 1;
+  int64 score = 4;
+  int64 activityId = 7;
+  repeated Item rewards = 8;
+  string token = 9;
+}
+message DailyReply { repeated Item rewards = 1; int64 score = 2; }
+message DrawReply {
+  repeated DrawResult normal = 1;
+  repeated DrawResult special = 2;
+  repeated Item drops = 3;
+  repeated Item costs = 4;
+  int64 discount = 5;
+  int64 total = 6;
+  int64 progress = 7;
+  repeated CostSource sources = 9;
+  int64 daily = 11;
+}
+message DrawResult { repeated Item items = 1; }
+message CostSource {
+  int64 itemId = 2;
+  int64 requiredCount = 3;
+  int64 shortage = 5;
+  bool satisfied = 6;
+  int64 discount = 7;
+}

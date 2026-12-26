@@ -1,11 +1,17 @@
 <script setup lang="ts">
+import type { WishPhase } from '@/utils/snowy-wish'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useActivityStore } from '@/stores/activity'
 import { newOperationId } from '@/utils/commerce-quantity'
+import { wishEnd, wishMainEnd, wishPhase, wishStart } from '@/utils/snowy-wish'
 
 const props = defineProps<{ accountId: string, openGuardDog?: boolean }>()
+const emit = defineEmits<{
+  wishPhase: [phase: WishPhase | '']
+  openSnow: []
+}>()
 const store = useActivityStore()
 const expanded = ref(false)
 const query = ref('')
@@ -31,9 +37,6 @@ interface PersonalWish extends WishSummary {
   tickets?: string | null
 }
 // Allow an explicit read before the background monitor has its first snapshot.
-const wishStart = Date.parse('2026-12-24T10:00:00+08:00')
-const wishMainEnd = Date.parse('2027-01-11T00:00:00+08:00')
-const wishEnd = Date.parse('2027-01-14T00:00:00+08:00')
 const wishClock = ref(Date.now())
 const wishWindow = computed(() => wishClock.value >= wishStart && wishClock.value < wishEnd)
 const personalWish = computed<PersonalWish | undefined>(() => {
@@ -64,6 +67,7 @@ let wishTimer: ReturnType<typeof setTimeout> | undefined
 function scheduleWishBoundary() {
   clearTimeout(wishTimer)
   wishClock.value = Date.now()
+  emit('wishPhase', wishPhase(wishClock.value))
   const next = [wishStart, wishMainEnd, wishEnd].find(at => at > wishClock.value)
   if (next !== undefined)
     wishTimer = setTimeout(scheduleWishBoundary, Math.min(next - wishClock.value, 2_147_483_647))
@@ -197,7 +201,7 @@ onBeforeUnmount(() => {
               本账号福气值 {{ personalWish.currentScore ?? '未知' }}<span v-if="personalWish.nextThreshold != null && personalWish.currentScore != null">，距 {{ personalWish.nextThreshold }} 档还差 {{ personalWish.nextThreshold - personalWish.currentScore }}</span>
             </p>
             <p>背包总数（含锁定） · 星尘 {{ exactCount(personalWish.starDust) }}<span v-if="wishMain"> · 祈愿券 {{ exactCount(personalWish.tickets) }}</span></p>
-            <p>读取于北京时间 {{ wishTime.format(personalWish.readAt) }}，一分钟内复用同次结果。可用数量及领取资格请在游戏中核对。</p>
+            <p>读取于北京时间 {{ wishTime.format(personalWish.readAt) }}，一分钟内复用同次结果。</p>
           </template>
           <p v-if="wishMain">
             活动主期截止至北京时间 1 月 11 日 00:00。4 品及以上作物有机会变成三种冰雕之一，产量变为 4 倍。
@@ -207,10 +211,10 @@ onBeforeUnmount(() => {
             活动主期已结束，当前为兑换延长期。
           </p>
           <p>星尘兑换截止至北京时间 1 月 14 日 00:00。活动结束后，已达标但尚未领取的福气值奖励由游戏邮件补发。</p>
-          <p v-if="personalWish">
-            {{ wishMain ? '分享、领奖、祈愿和兑换请在游戏内完成。' : '兑换请在游戏内完成。' }}
-          </p>
-          <p v-else>
+          <a href="#snowy-wish" class="text-primary-600 underline" @click="emit('openSnow')">
+            {{ wishMain ? '前往雪乡祈愿，查看可领奖励、分享、祈愿和兑换' : '前往雪乡查看星尘兑换' }}
+          </a>
+          <p v-if="!personalWish">
             以下为北京时间 {{ wishTime.format(snowyWish.readAt) }} 读取的公共配置。可在上方单独读取当前账号的雪乡活动。
           </p>
           <div v-if="wishMain">

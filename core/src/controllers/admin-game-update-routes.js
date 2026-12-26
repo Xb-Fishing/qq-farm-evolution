@@ -132,6 +132,9 @@ function registerAdminGameUpdateRoutes(context) {
 
   const guardedPanels = [
     { path: '/api/activity/snowy-wish', kind: 'snowy-wish', offline: '暂时无法读取雪乡进度' },
+    { path: '/api/activity/snowy-wish/panel', method: 'getSnowyWishPanel', field: 'data', offline: '暂时无法读取雪乡进度' },
+    { path: '/api/activity/snowy-wish/action', method: 'runSnowyWishAction', field: 'data', offline: '无法操作雪乡活动', writing: true },
+    { path: '/api/activity/snowy-wish/policy', method: 'setSnowyWishPolicy', field: 'data', offline: '无法保存雪乡设置', writing: true },
     { path: '/api/activity/dog-state', method: 'getDogReadPanel', kind: 'dog-state', offline: '暂时无法读取游戏状态' },
     { path: '/api/activity/collection-state', method: 'getCollectionReadPanel', kind: 'collection-state', offline: '暂时无法读取游戏状态' },
     { path: '/api/activity/emails', method: 'getEmailSnapshot', field: 'snapshot', offline: '暂时无法读取邮箱快照' },
@@ -142,11 +145,14 @@ function registerAdminGameUpdateRoutes(context) {
     app[writing ? 'post' : 'get'](path, async (req, res) => {
       const accountId = getAuthorizedAccountId(req, res, routeContext);
       if (!accountId) return;
-      let access, connection, read;
+      let access, connection, read, wishRevision;
+      const wish = path.startsWith('/api/activity/snowy-wish');
       let dispatchedWrite = false;
       const wishPhase = kind === 'snowy-wish' ? snowyWishPhase() : null;
       const cacheKind = wishPhase === null ? kind : `${kind}:${wishPhase}`;
-      const isCurrent = () => panelConnections.get(accountId) === connection && (!read || connection.reads.get(cacheKind) === read);
+      const isCurrent = () => panelConnections.get(accountId) === connection
+        && (!wish || wishRevision === connection?.wishRevision)
+        && (!read || connection.reads.get(cacheKind) === read);
       const rejectChanged = stale => access?.rejectChanged(res, stale || !isCurrent());
       try {
         if (!requireConnectedAccount(res, provider, accountId, `账号未连接，${offline}`)) {
@@ -155,7 +161,12 @@ function registerAdminGameUpdateRoutes(context) {
         }
         access = capturePanelAccess(context, req, accountId);
         connection = observePanelConnection(accountId, access.scope);
+        wishRevision = connection?.wishRevision;
         if (rejectChanged()) return;
+        if (wish && connection.wishWriting)
+          return res.status(409).json({ ok: false, error: '雪乡操作进行中，请稍后刷新' });
+        if (wish && writing && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)))
+          return res.status(400).json({ ok: false, error: '雪乡操作参数无效，请刷新' });
         if (kind) {
           if (wishPhase === '') return res.json({ ok: true, state: { available: false } });
           read = connection.reads.get(cacheKind);
@@ -172,8 +183,18 @@ function registerAdminGameUpdateRoutes(context) {
           return res.json({ ok: true, state: value, upstreamCached });
         }
         dispatchedWrite = Boolean(writing);
+        if (wish && writing) {
+          // 写入发出后即使超时也可能已生效。废弃旧读，写入期间不允许重建进度缓存。
+          connection.wishWriting = true;
+          connection.wishRevision = ++panelReadSequence;
+          wishRevision = connection.wishRevision;
+          for (const name of connection.reads.keys()) {
+            if (name.startsWith('snowy-wish:')) clearPanelRead(connection, name);
+          }
+        }
         const result = await provider[method](accountId, writing ? req.body : {});
         if (rejectChanged()) return;
+        if (wish && (!result || typeof result !== 'object' || Array.isArray(result))) throw new Error('缺少雪乡面板');
         if (field === 'evidence' && result) {
           const snowyWish = getSnowyWishSummary(getActivityUpdateState().report);
           if (snowyWish) return res.json({ ok: true, evidence: { ...result, snowyWish } });
@@ -181,9 +202,20 @@ function registerAdminGameUpdateRoutes(context) {
         return res.json({ ok: true, [field]: result });
       } catch (error) {
         if (rejectChanged(error === panelChanged)) return;
+        if (wish) {
+          const busy = error?.code === 'SEASON_WISH_SNOWY_BUSY';
+          if (error?.business === true && (busy || error.code === 'SEASON_WISH_SNOWY_REFUSED')
+            && typeof error.message === 'string' && error.message.length > 0 && error.message.length <= 100)
+            return res.status(busy ? 409 : 400).json({ ok: false, error: error.message });
+          return res.status(502).json({ ok: false, error: writing
+            ? '雪乡操作结果未确认，请刷新核对后再决定是否重试' : '暂时无法读取雪乡进度' });
+        }
         return sendProviderError(res, error);
       } finally {
-        if (dispatchedWrite && panelConnections.get(accountId) === connection) clearPanelRead(connection, 'dog-state');
+        if (dispatchedWrite && panelConnections.get(accountId) === connection) {
+          if (wish) connection.wishWriting = false;
+          else clearPanelRead(connection, 'dog-state');
+        }
       }
     });
   }

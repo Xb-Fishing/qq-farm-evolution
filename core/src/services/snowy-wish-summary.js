@@ -11,7 +11,7 @@ const exchangeEndsAt = Date.parse('2027-01-14T00:00:00+08:00');
 const names = new Map([
     [200000, '雪乡围炉'], [610314, '雪落琉璃'], [204014, '雪乡盆栽'],
     [2170, '雪乡头像框'], [401014, '雪乡铭牌'], [501001, '雪乡信纸'],
-    [101628, '雪乡种子礼包'], [1056, '祈愿券'], [80002, '化肥(4小时)'], [5013, '珍品催化剂'],
+    [101628, '雪乡种子礼包'], [1055, '星尘'], [1056, '祈愿券'], [80002, '化肥(4小时)'], [5013, '珍品催化剂'],
 ]);
 const starDustOffers = new Map([
     [411, 200000], [412, 610314], [413, 204014], [414, 2170], [415, 401014], [416, 501001],
@@ -143,7 +143,12 @@ async function readSnowyWish(provider, accountId, phase, checkAccess) {
     return state;
 }
 
+function snowyItemName(id) {
+    return names.get(id) || require('../config/gameConfig').getItemById(id)?.name || `物品 #${id}`;
+}
+
 module.exports = {
+    snowyItemName, mainEndsAt, exchangeEndsAt, startsAt,
     getSnowyWishSummary, snowyWishPhase, readSnowyWish,
     SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID,
 };
