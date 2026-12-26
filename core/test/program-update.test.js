@@ -5,9 +5,19 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
+const { format: formatUrl } = require('node:url');
 const temp = fs.realpathSync(os.tmpdir());
 const prefix = path.resolve(temp, 'program-update-'); assert.equal(path.dirname(prefix), temp);
 const root = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = root;
+// Keep Git operations in the temporary fixtures even when invoked by a Git hook.
+for (const key of Object.keys(process.env)) {
+    if (/^GIT_/i.test(key)) delete process.env[key];
+}
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+process.env.GIT_CONFIG_GLOBAL = os.devNull;
+process.env.GIT_TERMINAL_PROMPT = '0';
+process.env.GIT_CEILING_DIRECTORIES = temp;
+delete process.env.FARM_PRIVATE_CONFIG_FILE;
 const updater = require('../src/services/program-update');
 const overlay = require('../src/services/program-update-overlay');
 const recovery = require('../src/services/program-update-recovery');
@@ -18,6 +28,12 @@ function fixture() {
     fs.mkdirSync(dir); return dir;
 }
 function put(dir, file, data) { const target = path.resolve(dir, file); assert.ok(target.startsWith(dir + path.sep)); updater.put(target, data); return target; }
+function fixtureHead(dir) {
+    const git = (...args) => cp.execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    git('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit', '--allow-empty', '-qm', 'fixture');
+    return git('rev-parse', 'HEAD');
+}
 test('update source accepts only the fixed owner repository; arbitrary branches, shell URLs and other repositories fail', () => {
     const dir = fixture(); cp.execFileSync('git', ['init', '-q', dir]);
     cp.execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:Xb-Fishing/qq-farm-evolution.git'], { cwd: dir });
@@ -51,12 +67,12 @@ test('version operations require an administrator; no request URL or shell body 
 
 test('interrupted work is recovered only by exact same-host dead process identity, never by elapsed time', () => {
     const dir = fixture();
-    put(dir, 'program-update.json', { phase: 'validating', currentCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), runId: 'one', workerPid: process.pid, workerStarttime: updater.starttime(process.pid), workerHost: os.hostname() });
+    put(dir, 'program-update.json', { phase: 'validating', currentCommit: fixtureHead(dir), targetCommit: 'b'.repeat(40), runId: 'one', workerPid: process.pid, workerStarttime: updater.starttime(process.pid), workerHost: os.hostname() });
     put(dir, 'program-update-lock/owner.json', { runId: 'one' });
-    assert.equal(updater.safeState(dir).phase, 'validating'); assert.equal(updater.lockHeld(dir), true);
+    assert.equal(updater.safeState(dir, dir).phase, 'validating'); assert.equal(updater.lockHeld(dir), true);
     const state = updater.read(path.join(dir, 'program-update.json'));
     put(dir, 'program-update.json', { ...state, workerStarttime: 'not-the-current-process' });
-    assert.equal(updater.safeState(dir).phase, 'interrupted'); assert.equal(updater.lockHeld(dir), false);
+    assert.equal(updater.safeState(dir, dir).phase, 'interrupted'); assert.equal(updater.lockHeld(dir), false);
 });
 test('candidate proof binds every shared record, run, commit and old process before applying', () => {
     const dir = fixture(); const proof = path.join(dir, 'proof');
@@ -125,7 +141,7 @@ test('a worker that exits before its first stage releases only its own queued lo
     updater.begin({ root: repo, dataDir: data, resolvePane: () => '%fixture', spawn: () => child });
     assert.equal(updater.lockHeld(data), true);
     child.emit('exit', 1);
-    assert.equal(updater.safeState(data).phase, 'failed'); assert.equal(updater.lockHeld(data), false);
+    assert.equal(updater.safeState(data, repo).phase, 'failed'); assert.equal(updater.lockHeld(data), false);
 });
 test('offline validation does not inherit live account, private config or preload environment', () => {
   const env = updater.offlineEnv({ PATH: '/synthetic/bin', FARM_PRIVATE_CONFIG_FILE: '/private/live.json', FARM_SESSION_BUSINESS: '1', QQ_PASSWORD: 'secret', BARK_URL: 'private', NODE_OPTIONS: '--require /live/preload.cjs' });
@@ -133,18 +149,18 @@ test('offline validation does not inherit live account, private config or preloa
 });
 test('a live proven helper keeps the update mutex even after its preparation worker exits', () => {
     const dir = fixture();
-    put(dir, 'program-update.json', { phase: 'applying', currentCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), runId: 'one',
+    put(dir, 'program-update.json', { phase: 'applying', currentCommit: fixtureHead(dir), targetCommit: 'b'.repeat(40), runId: 'one',
         workerPid: process.pid, workerStarttime: 'exited-worker', workerHost: os.hostname(), helperPid: process.pid, helperStarttime: updater.starttime(process.pid) });
     put(dir, 'program-update-lock/owner.json', { runId: 'one' });
-    assert.equal(updater.safeState(dir).phase, 'applying'); assert.equal(updater.lockHeld(dir), true);
+    assert.equal(updater.safeState(dir, dir).phase, 'applying'); assert.equal(updater.lockHeld(dir), true);
 });
 
 test('an absent helper with an empty start time never proves liveness', () => {
     const dir = fixture();
-    put(dir, 'program-update.json', { phase: 'applying', currentCommit: 'a'.repeat(40), targetCommit: 'b'.repeat(40), runId: 'empty-start',
+    put(dir, 'program-update.json', { phase: 'applying', currentCommit: fixtureHead(dir), targetCommit: 'b'.repeat(40), runId: 'empty-start',
         workerPid: process.pid, workerStarttime: 'exited-worker', workerHost: os.hostname(), helperPid: 2147483647, helperStarttime: '' });
     put(dir, 'program-update-lock/owner.json', { runId: 'empty-start' });
-    assert.equal(updater.safeState(dir).phase, 'interrupted'); assert.equal(updater.lockHeld(dir), false);
+    assert.equal(updater.safeState(dir, dir).phase, 'interrupted'); assert.equal(updater.lockHeld(dir), false);
 });
 test('rollback revalidates the old package even when its link was never switched, and restores only its own new link', () => {
     const dir = fixture(); const old = path.join(dir, 'old'); const next = path.join(dir, 'new');
@@ -303,4 +319,106 @@ test('equivalent official Git URLs install, while mirrors and archives only read
     assert.throws(() => updater.begin({ root, dataDir }), /untrusted_update_source/);
     assert.equal(fs.existsSync(dataDir), false);
     fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('official Git check reads the checked object and expires notes independently of install eligibility', async () => {
+    const dir = fixture();
+    const dataDir = path.join(dir, 'data');
+    const git = (...args) => cp.execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    git('remote', 'add', 'origin', formatUrl({ protocol: 'https:', hostname: 'github.com', pathname: '/Xb-Fishing/qq-farm-evolution.git' }));
+    fs.mkdirSync(path.join(dir, 'core'));
+    const commit = (version, markdown) => {
+        fs.mkdirSync(path.join(dir, 'docs'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'core/package.json'), JSON.stringify({ version }));
+        fs.writeFileSync(path.join(dir, 'docs/CHANGELOG.md'), markdown);
+        git('add', 'core/package.json', 'docs/CHANGELOG.md');
+        return git('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit-tree', git('write-tree'), '-m', version);
+    };
+    const current = commit('1.9.0', '## v1.9.0\ncurrent');
+    const wanted = commit('1.11.0', [
+        '## v1.12.0\nfuture', '## v1.11.0 · Target\nlatest\n### Compatibility\nexisting settings',
+        '## Other entries\nunversioned', '~~~md\n## v1.10.5\nfenced\n~~~',
+        '## v1.10.0\nintermediate', '## v1.10.0\nduplicate',
+        '## v1.10.1-rc.1\nprerelease', '## v01.10.1\nmalformed', '## v1.9.0\ncurrent',
+    ].join('\n\n'));
+    const missing = commit('1.12.0', '~~~md\n## v1.12.0\n~~~\n## v1.11.0\nwrong');
+    const tooLarge = commit('1.13.0', `## v1.13.0\n${'x'.repeat(256 * 1024)}`);
+    const newerWithoutFile = (() => {
+        fs.writeFileSync(path.join(dir, 'core/package.json'), '{"version":"1.14.0"}');
+        git('add', 'core/package.json');
+        git('rm', '-f', 'docs/CHANGELOG.md');
+        return git('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit-tree', git('write-tree'), '-m', 'missing changelog');
+    })();
+    const downgrade = commit('1.8.0', '## v1.8.0\nolder');
+    const same = commit('1.9.0', '## v1.9.0\nsame version, different commit');
+    git('checkout', '--detach', '-f', current);
+    fs.writeFileSync(path.join(dir, 'docs/CHANGELOG.md'), '## v1.11.0\nworking tree decoy');
+    const check = target => updater.check({ root: dir, dataDir, readRemoteHead: async () => target });
+    const status = () => updater.publicState({ root: dir, dataDir });
+    assert.equal((await check(wanted)).phase, 'available');
+    assert.equal(status().releaseNotes?.markdown, '## v1.11.0 · Target\nlatest\n### Compatibility\nexisting settings\n\n## v1.10.0\nintermediate');
+    const stored = updater.safeState(dataDir, dir);
+    for (const change of [{ phase: 'failed' }, { targetCommit: missing }, { latestVersion: '1.12.0' },
+        { releaseNotes: { ...stored.releaseNotes, expiresAt: Date.now() - 1 } }]) {
+        assert.equal(updater.publicState({ root: dir, state: { ...stored, ...change } }).releaseNotes, undefined);
+    }
+    for (const target of [missing, tooLarge, newerWithoutFile, downgrade, same]) {
+        await check(target);
+        assert.equal(status().releaseNotes, undefined);
+        assert.equal(status().updateAvailable, true);
+    }
+    await check(wanted);
+    assert.equal(status().releaseNotes?.markdown, stored.releaseNotes.markdown);
+    await assert.rejects(updater.check({ root: dir, dataDir, readRemoteHead: async () => { throw new Error('remote_unreadable'); } }), /remote_unreadable/);
+    assert.equal(status().releaseNotes, undefined);
+    assert.equal(status().updateAvailable, true);
+    await check(wanted);
+    git('checkout', '--detach', '-f', wanted);
+    assert.equal(status().releaseNotes, undefined);
+    assert.equal(updater.publicState({ root: dir, state: stored }).releaseNotes, undefined);
+});
+
+test('manual release notes only read the official stable tag and stop at the stream limit', async t => {
+    const dir = fixture();
+    fs.mkdirSync(path.join(dir, 'core'));
+    const manifest = path.join(dir, 'core/package.json');
+    fs.writeFileSync(manifest, '{"version":"1.0.0"}');
+    const check = async () => updater.publicState({ root: dir, state: await updater.check({ root: dir }) });
+    let tag = 'v1.2.0';
+    let text = '## v1.2.0\nrelease\n## v1.1.0\nintermediate';
+    let cancelled = false;
+    let error = false;
+    const fetch = t.mock.method(globalThis, 'fetch', async (url) => {
+        if (new URL(url).hostname === 'api.github.com') return Response.json({ tag_name: tag });
+        if (error) throw new Error('redirect or network failure');
+        if (!text) return new Response(new ReadableStream({
+            pull(controller) { controller.enqueue(new Uint8Array(200 * 1024)); },
+            cancel() { cancelled = true; },
+        }));
+        return new Response(text);
+    });
+    const result = await check();
+    assert.equal(result.phase, 'manual');
+    assert.equal(result.updateAvailable, false);
+    assert.equal(result.releaseNotes?.markdown, text.replace('\n## v1.1.0', '\n\n## v1.1.0'));
+    const calls = () => fetch.mock.calls.map(call => call.arguments);
+    assert.deepEqual(calls().map(([url]) => {
+        const { protocol, hostname, pathname } = new URL(url);
+        return [protocol, hostname, pathname];
+    }), [
+        ['https:', 'api.github.com', '/repos/Xb-Fishing/qq-farm-evolution/releases/latest'],
+        ['https:', 'raw.githubusercontent.com', '/Xb-Fishing/qq-farm-evolution/refs/tags/v1.2.0/docs/CHANGELOG.md'],
+    ]);
+    assert.equal(calls()[1][1].redirect, 'error');
+    assert.ok(calls()[1][1].signal instanceof AbortSignal);
+    text = '';
+    assert.equal((await check()).releaseNotes, undefined);
+    assert.equal(cancelled, true);
+    error = true;
+    assert.equal((await check()).releaseNotes, undefined);
+    tag = 'v1.3.0-beta.1';
+    const count = calls().length;
+    assert.equal((await check()).releaseNotes, undefined);
+    assert.equal(calls().length, count + 1);
 });

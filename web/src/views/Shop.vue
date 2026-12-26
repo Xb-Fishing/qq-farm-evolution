@@ -48,8 +48,13 @@ const bean = computed(() => status.value?.status?.goldBean ?? shop.userGoldBean)
 const diamond = computed(() => status.value?.status?.diamond ?? shop.userDiamond)
 const loading = computed(() => tab.value === 'rare' ? !!rarePanel.value?.busy : shop.loading || shop.petLoading || shop.decorationLoading || shop.mallLoading || shop.mysteryLoading || shop.extraLoading)
 const rows = computed<any[]>(() => tab.value === 'seed' ? [...seeds.value].sort((a, b) => ascending.value ? a.seedLevel - b.seedLevel : b.seedLevel - a.seedLevel) : tab.value === 'pet' ? pets.value : decorations.value)
-const liveMall = computed(() => mallGoods.value.filter(item => !item.endTime || nowSeconds.value < item.endTime))
-const plumLink = computed(() => route.query.tab === 'mall' && route.query.zone === 'black-plum')
+function plumSeedOpenAt(seconds: number) {
+  return seconds >= 1797573600 && seconds < 1798128000
+}
+const plumSeedWindowOpen = computed(() => plumSeedOpenAt(nowSeconds.value))
+const liveMall = computed(() => mallGoods.value.filter(item => (!item.endTime || nowSeconds.value < item.endTime)
+  && (item.activity !== 'blackPlum' || plumSeedWindowOpen.value)))
+const plumLink = computed(() => plumSeedWindowOpen.value && route.query.tab === 'mall' && route.query.zone === 'black-plum')
 const inZone = computed(() => liveMall.value.filter(item => zone.value === 'black-plum'
   ? item.zone === 'featured' && item.activity === 'blackPlum'
   : (item.zone || 'unknown') === zone.value))
@@ -170,6 +175,10 @@ async function confirmQuantity(count: string) {
   const saved = selection.value
   if (!saved || busy.value || !mounted || saved.generation !== generation || saved.account !== String(currentAccountId.value))
     return
+  if (saved.item.activity === 'blackPlum' && !plumSeedOpenAt(Math.floor(Date.now() / 1000))) {
+    selection.value = null
+    return
+  }
   busy.value = true
   try {
     const item = saved.item
@@ -261,7 +270,8 @@ watch(() => route.query.tab, (value) => {
 onMounted(() => {
   expiryTimer = setInterval(() => {
     nowSeconds.value = Math.floor(Date.now() / 1000)
-    if (selection.value?.item.endTime && nowSeconds.value >= selection.value.item.endTime)
+    if ((selection.value?.item.endTime && nowSeconds.value >= selection.value.item.endTime)
+      || (selection.value?.item.activity === 'blackPlum' && !plumSeedWindowOpen.value))
       invalidate()
   }, 1000)
   if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(route.query.tab)))

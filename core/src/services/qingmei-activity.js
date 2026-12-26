@@ -815,7 +815,7 @@ module.exports = {
   getHarvestAt,
   chooseNext,
   patrol,
-  nextAt: () => nextCheck,
+  nextAt: () => clock.getServerTimeSec() > QINGMEI_ACTIVITY_END_SEC ? Infinity : nextCheck,
   claimQingmeiDailySeed,
   startQingmeiBrew,
   continueQingmeiBrew,

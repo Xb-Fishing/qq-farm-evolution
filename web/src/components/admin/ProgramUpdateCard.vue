@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import api from '@/api'
+import UpdateLogModal from '@/components/login/UpdateLogModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 
 interface UpdateState {
@@ -12,6 +13,7 @@ interface UpdateState {
   message: string
   installAllowed?: boolean
   installBlockedMessage?: string
+  releaseNotes?: { markdown: string, expiresAt: number }
 }
 const props = withDefaults(defineProps<{ canUpdate?: boolean }>(), { canUpdate: false })
 const allowed = ref(false)
@@ -21,13 +23,58 @@ const update = ref<UpdateState | null>(null)
 const pending = ref(false)
 const error = ref('')
 const paneRejection = ref(false)
+const logMode = ref<'history' | 'upgrade' | null>(null)
+let logTrigger: HTMLElement | null = null
 const canInstall = computed(() => canUpdate.value && update.value?.updateAvailable
   && update.value.installAllowed !== false && !paneRejection.value)
 let timer: ReturnType<typeof setTimeout> | undefined
+let notesTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let revision = 0
 const labels: Record<string, string> = { idle: '尚未检查', manual: '已查询官方发布版本', current: '已是最新版本', available: '发现新版本', queued: '准备更新', fetching: '下载更新', dependencies: '准备更新', validating: '检查更新', overlay: '准备更新', preparing: '准备更新', applying: '正在应用，页面可能短暂重连', applied: '更新完成', failed: '更新未完成', interrupted: '准备已中断', unavailable: '当前部署方式不可更新' }
 const busy = computed(() => !!update.value && ['queued', 'fetching', 'dependencies', 'validating', 'overlay', 'preparing', 'applying'].includes(update.value.phase))
+const canPreview = computed(() => {
+  const state = update.value
+  return canUpdate.value && !pending.value && !refreshing.value && state?.latestVersion
+    && state.currentVersion && state.latestVersion !== state.currentVersion
+    && (state.phase === 'available' || state.phase === 'manual')
+})
+const preview = computed(() => canPreview.value ? update.value?.releaseNotes : undefined)
+function clearNotes() {
+  clearTimeout(notesTimer)
+  if (logMode.value === 'upgrade')
+    logMode.value = null
+  if (update.value?.releaseNotes)
+    update.value = { ...update.value, releaseNotes: undefined }
+}
+function setUpdate(state: UpdateState) {
+  update.value = state
+  if (!state.releaseNotes)
+    return
+  const remaining = state.releaseNotes.expiresAt - Date.now()
+  if (remaining > 0 && canUpdate.value)
+    notesTimer = setTimeout(clearNotes, remaining)
+  else
+    clearNotes()
+}
+function openLog(mode: 'history' | 'upgrade', event: MouseEvent) {
+  if (mode === 'upgrade' && (!preview.value || preview.value.expiresAt <= Date.now())) {
+    clearNotes()
+    return
+  }
+  logTrigger = event.currentTarget as HTMLElement | null
+  logMode.value = mode
+}
+watch(logMode, (mode) => {
+  if (!mode) {
+    logTrigger?.focus?.()
+    logTrigger = null
+  }
+}, { flush: 'post' })
+watch(canUpdate, (permitted) => {
+  if (!permitted)
+    clearNotes()
+}, { flush: 'sync' })
 function scheduleRefresh() {
   clearTimeout(timer)
   if (!disposed && busy.value)
@@ -37,14 +84,15 @@ async function refresh() {
   if (disposed || refreshing.value)
     return
   clearTimeout(timer)
+  clearNotes()
   refreshing.value = true
   const ticket = revision
   try {
     const { data } = await api.get('/api/admin/program-update')
     if (!disposed && ticket === revision && !pending.value) {
-      update.value = data.update
       paneRejection.value = false
       allowed.value = data.access?.canUpdate === true
+      setUpdate(data.update)
       error.value = ''
     }
   }
@@ -64,20 +112,21 @@ async function refresh() {
 async function run(action: 'check' | 'install') {
   if (!canUpdate.value || pending.value || busy.value || (action === 'install' && !canInstall.value))
     return
+  clearNotes()
   pending.value = true
   const ticket = ++revision
   error.value = ''
   try {
     const { data } = await api.post(`/api/admin/program-update/${action}`, {}, { timeout: 120000 })
     if (!disposed && ticket === revision) {
-      update.value = data.update
+      setUpdate(data.update)
       if (action === 'check')
         paneRejection.value = false
     }
   }
   catch (e: any) {
     if (!disposed && ticket === revision) {
-      if (e.response?.status === 403)
+      if ([401, 403].includes(e.response?.status))
         allowed.value = false
       if (action === 'install' && e.response?.status === 409 && e.response?.data?.reason === 'update_requires_existing_tmux')
         paneRejection.value = true
@@ -99,6 +148,7 @@ onUnmounted(() => {
   disposed = true
   revision++
   clearTimeout(timer)
+  clearNotes()
 })
 </script>
 
@@ -138,6 +188,13 @@ onUnmounted(() => {
       <BaseButton v-if="canUpdate" variant="secondary" :loading="pending" :disabled="busy" @click="run('check')">
         检查新版本
       </BaseButton>
+      <BaseButton variant="secondary" @click="openLog('history', $event)">
+        查看更新历史
+      </BaseButton>
+      <BaseButton v-if="preview" variant="secondary" @click="openLog('upgrade', $event)">
+        查看升级说明
+      </BaseButton>
+      <span v-else-if="canPreview" class="self-center text-sm opacity-75">升级说明暂不可用</span>
       <a v-if="update?.releasePage" class="self-center underline" :href="update.releasePage" target="_blank" rel="noopener noreferrer">官方发布页</a>
       <BaseButton v-if="canInstall && update" :disabled="pending || busy" @click="run('install')">
         更新到 {{ update.latestVersion ? `v${update.latestVersion}` : '最新版本' }}
@@ -146,5 +203,12 @@ onUnmounted(() => {
     <p class="text-xs opacity-65">
       更新期间页面可能短暂重连，请等待完成。
     </p>
+    <UpdateLogModal
+      v-if="logMode === 'history' || (logMode === 'upgrade' && preview)"
+      :show="true"
+      :title="logMode === 'upgrade' ? `升级说明 · v${update?.latestVersion}` : undefined"
+      :markdown="logMode === 'upgrade' ? preview?.markdown : undefined"
+      @close="logMode = null"
+    />
   </section>
 </template>

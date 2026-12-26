@@ -49,7 +49,7 @@ function evaluate(source, deps, globals = {}) {
     }, mod, mod.exports, ...Object.values(globals));
     return mod.exports;
 }
-function compileSfc(absPath, deps, globals = {}) {
+function compileSfc(absPath, deps, globals = {}, templateVue = vue) {
     const source = fs.readFileSync(absPath, 'utf8');
     const { descriptor, errors } = compiler.parse(source, { filename: absPath });
     assert.deepEqual(errors.map(String), [], `SFC 解析失败: ${absPath}`);
@@ -62,11 +62,26 @@ function compileSfc(absPath, deps, globals = {}) {
         compilerOptions: { mode: 'function', bindingMetadata: compiled.bindings, hoistStatic: false },
     });
     assert.deepEqual(template.errors.map(String), [], `模板编译失败: ${absPath}`);
-    component.render = vm.compileFunction(template.code, ['Vue'])(vue);
+    component.render = vm.compileFunction(template.code, ['Vue'])(templateVue);
     return component;
 }
 const BaseButton = compileSfc(path.join(WEB, 'src', 'components', 'ui', 'BaseButton.vue'), { vue, 'vue-router': vueRouter });
 const baseButtonModule = { __esModule: true, default: BaseButton };
+const bundledHistory = fs.readFileSync(path.join(WEB, '../docs/CHANGELOG.md'), 'utf8');
+const inlineTeleport = { inheritAttrs: false, setup: (_props, { slots }) => () => slots.default?.() };
+const logUtility = evaluate(fs.readFileSync(path.join(WEB, 'src/utils/update-log.ts'), 'utf8'), {
+    marked: require(path.join(WEB, 'node_modules', 'marked')),
+});
+const logKeys = new Set();
+const UpdateLogModal = compileSfc(path.join(WEB, 'src/components/login/UpdateLogModal.vue'), {
+    vue, '@/stores/app': { useAppStore: () => ({ loginPageConfig: {} }) },
+    '@/utils/update-log': logUtility, '../../../../docs/CHANGELOG.md?raw': { __esModule: true, default: bundledHistory },
+}, { window: { addEventListener: (_name, fn) => logKeys.add(fn), removeEventListener: (_name, fn) => logKeys.delete(fn) } }, {
+    ...vue, Teleport: inlineTeleport,
+    createBlock(type, props, children, ...rest) {
+        return vue.createBlock(type, props, type === inlineTeleport ? { default: () => children } : children, ...rest);
+    },
+});
 
 // 可注入假时钟：确定性验证忙状态轮询 timer 的调度与卸载清理。
 function makeClock() {
@@ -151,7 +166,8 @@ async function startPanel({ check, begin, defaultState, resolveUpdatePane = () =
     if (begin) updater.begin = begin;
     const messages = { current: '已是最新版本', applied: '更新完成', failed: '更新未完成，请查看运行日志后重试。' };
     const publicOf = state => ({ phase: state.phase, currentVersion: '1.0.0', latestVersion: state.latestVersion || null,
-        updateAvailable: state.phase === 'available', updatedAt: state.updatedAt || 0, message: messages[state.phase] || '' });
+        updateAvailable: state.phase === 'available', updatedAt: state.updatedAt || 0, message: messages[state.phase] || '',
+        releaseNotes: state.releaseNotes });
     updater.publicState = ({ state } = {}) => publicOf(state || defaultState);
     const auth = (req, res, next) => {
         const roleFromHeader = req.headers['x-fixture-role'];
@@ -182,8 +198,9 @@ function mountCard(transport, clock) {
     if (!Card) {
         Card = compileSfc(path.join(WEB, 'src', 'components', 'admin', 'ProgramUpdateCard.vue'), {
             vue, '@/api': transport.module, '@/components/ui/BaseButton.vue': baseButtonModule,
+            '@/components/login/UpdateLogModal.vue': { __esModule: true, default: UpdateLogModal },
         }, { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
-        Card.components = { BaseButton };
+        Card.components = { BaseButton, UpdateLogModal };
         byClock.set(clock, Card);
     }
     const root = makeNode('root');
@@ -210,6 +227,101 @@ const chipOf = root => findAll(root, node => node.tag === 'span' && node.props.r
 const hintOf = root => findAll(root, node => node.tag === 'p' && /需要管理员权限才能更新程序/.test(textOf(node)));
 const buttonBy = (root, pattern) => buttonsOf(root).find(button => pattern.test(textOf(button)));
 const countOf = (calls, suffix) => calls.post.filter(url => url.endsWith(suffix)).length;
+const dialogueOf = root => findAll(root, node => node.props.role === 'dialog')[0];
+const logHtml = root => findAll(root, node => typeof node.props.innerHTML === 'string').map(node => node.props.innerHTML).join('');
+const notes = markdown => ({ markdown, expiresAt: Date.now() + 60_000 });
+
+test('系统更新卡打开打包历史与目标说明，乱序回包、失败、过期和卸载清理旧说明', async t => {
+    const initial = { phase: 'available', latestVersion: '1.1.0', releaseNotes: notes('## v1.1.0\n初始说明') };
+    let next = { phase: 'available', latestVersion: '1.2.0', releaseNotes: notes('## v1.2.0\n新版说明\n\n<script>unsafe()</script>') };
+    const { mount, transport, clock } = await panelCase(t, {
+        defaultState: initial,
+        check: async () => {
+            if (next instanceof Error) throw next;
+            return next;
+        },
+    });
+    const root = mount();
+    await waitFor(() => buttonBy(root, /检查新版本/));
+    const history = buttonBy(root, /查看更新历史/);
+    assert.ok(history, '真实系统卡在加载后必须提供打包历史入口');
+    let focusReturns = 0;
+    const trigger = { focus() { focusReturns++; } };
+    history.props.onClick({ currentTarget: trigger });
+    await waitFor(() => dialogueOf(root));
+    assert.match(logHtml(root), /雪乡围炉支持分享/);
+    assert.equal(logKeys.size, 1);
+    for (const listener of logKeys) listener({ key: 'Escape' });
+    await waitFor(() => !dialogueOf(root));
+    assert.equal(logKeys.size, 0);
+    assert.equal(focusReturns, 1);
+
+    click(buttonBy(root, /查看升级说明/));
+    await waitFor(() => dialogueOf(root));
+    assert.match(textOf(dialogueOf(root)), /升级说明 · v1\.1\.0/);
+    assert.match(logHtml(root), /初始说明/);
+    const delayedGet = transport.parkNext('GET');
+    click(buttonBy(root, /刷新状态/));
+    await waitFor(() => transport.completed.get === 2 && !dialogueOf(root));
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => transport.settled.check === 1);
+    delayedGet.resolve();
+    await waitFor(() => transport.settled.get === 2 && buttonBy(root, /查看升级说明/));
+    click(buttonBy(root, /查看升级说明/));
+    await waitFor(() => dialogueOf(root));
+    assert.match(logHtml(root), /新版说明/);
+    assert.doesNotMatch(logHtml(root), /初始说明|<script|雪乡围炉支持分享/);
+
+    clock.fire();
+    await waitFor(() => /升级说明暂不可用/.test(textOf(root)));
+    assert.equal(dialogueOf(root), undefined);
+    next = new Error('remote_unreadable');
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => alertOf(root).length);
+    assert.equal(buttonBy(root, /查看升级说明/), undefined);
+    assert.ok(buttonBy(root, /更新到 v1\.2\.0/));
+    next = { phase: 'available', latestVersion: '1.3.0' };
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => buttonBy(root, /更新到 v1\.3\.0/));
+    assert.match(textOf(root), /升级说明暂不可用/);
+    assert.equal(buttonBy(root, /查看升级说明/), undefined);
+
+    next = { phase: 'manual', latestVersion: '1.4.0', releaseNotes: notes('## v1.4.0\n手动部署说明') };
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => buttonBy(root, /查看升级说明/));
+    assert.equal(buttonBy(root, /更新到/), undefined);
+    click(buttonBy(root, /查看升级说明/));
+    await waitFor(() => dialogueOf(root));
+    assert.match(logHtml(root), /手动部署说明/);
+    transport.setRole('user');
+    click(buttonBy(root, /刷新状态/));
+    await waitFor(() => alertOf(root).length && hintOf(root).length);
+    assert.equal(dialogueOf(root), undefined);
+    assert.equal(buttonBy(root, /查看升级说明/), undefined);
+    transport.setRole('admin');
+    click(buttonBy(root, /刷新状态/));
+    await waitFor(() => buttonBy(root, /检查新版本/));
+
+    next = { phase: 'manual', latestVersion: '1.4.0', releaseNotes: notes('## v1.4.0\n迟到说明') };
+    const delayedCheck = transport.parkNext();
+    click(buttonBy(root, /检查新版本/));
+    await waitFor(() => transport.completed.check === 5);
+    render(null, root);
+    initial.phase = 'unavailable';
+    initial.latestVersion = null;
+    delete initial.releaseNotes;
+    const local = mount();
+    await waitFor(() => /当前部署方式不可更新/.test(textOf(local)));
+    delayedCheck.resolve();
+    await waitFor(() => transport.settled.check === 5);
+    assert.equal(buttonBy(local, /查看升级说明/), undefined);
+    click(buttonBy(local, /查看更新历史/));
+    await waitFor(() => dialogueOf(local));
+    assert.match(logHtml(local), /雪乡围炉支持分享/);
+    render(null, local);
+    assert.equal(logKeys.size, 0);
+    assert.equal(clock.size(), 0);
+});
 
 test.after(() => {
     try {

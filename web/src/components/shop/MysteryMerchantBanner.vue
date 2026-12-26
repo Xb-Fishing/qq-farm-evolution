@@ -1,19 +1,22 @@
 <script setup lang="ts">
 import { useIntervalFn, useStorage } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useShopStore } from '@/stores/shop'
+import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
 
 const accountStore = useAccountStore()
 const shopStore = useShopStore()
+const statusStore = useStatusStore()
 const toast = useToastStore()
 const router = useRouter()
 
-const { currentAccountId } = storeToRefs(accountStore)
-const { mysteryOffer, mysteryOfferAccountId, mysteryLoading } = storeToRefs(shopStore)
+const { currentAccountId, currentAccount } = storeToRefs(accountStore)
+const { status, currentStatusReady } = storeToRefs(statusStore)
+const { mysteryOffer, mysteryOfferAccountId, mysteryLoading, mysteryError } = storeToRefs(shopStore)
 
 const MYSTERY_OFFER_REFRESH_INTERVAL = 3 * 60 * 60 * 1000
 const now = ref(Date.now())
@@ -26,16 +29,20 @@ function getTimestampMs(timestamp?: number) {
   return value > 10_000_000_000 ? value : value * 1000
 }
 
-const isCurrentAccountOffer = computed(() => {
-  return !!currentAccountId.value && mysteryOfferAccountId.value === String(currentAccountId.value)
-})
+const readyAccountId = computed(() => (
+  currentAccount.value?.running && currentStatusReady.value && status.value?.connection?.connected
+    ? String(currentAccountId.value || '')
+    : ''
+))
 
 const offerEndMs = computed(() => getTimestampMs(mysteryOffer.value?.endTime))
 
 const hasActiveMysteryOffer = computed(() => {
   const offer = mysteryOffer.value
-  if (!isCurrentAccountOffer.value || !offer?.active || offer.purchased)
+  if (!readyAccountId.value || mysteryOfferAccountId.value !== readyAccountId.value || mysteryLoading.value
+    || mysteryError.value || !offer?.active || offer.purchased) {
     return false
+  }
   return !offerEndMs.value || offerEndMs.value > now.value
 })
 
@@ -66,12 +73,6 @@ const offerKey = computed(() => {
   ].join(':')
 })
 
-async function refreshMysteryOffer() {
-  if (!currentAccountId.value || mysteryLoading.value)
-    return
-  await shopStore.fetchMysteryShop(String(currentAccountId.value))
-}
-
 function openMysteryShop() {
   router.push({ path: '/shop', query: { tab: 'mystery' } })
 }
@@ -80,17 +81,24 @@ useIntervalFn(() => {
   now.value = Date.now()
 }, 1000)
 
-useIntervalFn(() => {
-  refreshMysteryOffer()
+const offerRefresh = useIntervalFn(() => {
+  const accountId = readyAccountId.value
+  if (accountId && !mysteryLoading.value)
+    void shopStore.fetchMysteryShop(accountId)
 }, MYSTERY_OFFER_REFRESH_INTERVAL, { immediate: false })
 
 watch(
-  currentAccountId,
-  () => {
-    refreshMysteryOffer()
+  readyAccountId,
+  (accountId) => {
+    offerRefresh.pause()
+    if (accountId) {
+      offerRefresh.resume()
+      void shopStore.fetchMysteryShop(accountId)
+    }
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
+onBeforeUnmount(offerRefresh.pause)
 
 watch(
   [hasActiveMysteryOffer, offerKey],

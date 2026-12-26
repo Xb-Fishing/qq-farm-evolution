@@ -449,7 +449,53 @@ test('北京时间首秒、末日停止发种、末秒仍可酿造、结束后�
   assert.equal((await qingmei.getQingmeiActivity()).actions.start.enabled, true);
   f.now++;
   assert.equal(await qingmei.getQingmeiActivity(), null);
+  assert.equal(qingmei.nextAt(), Infinity, '排程无需再唤醒已结束的活动');
   assert.deepEqual(f.writes, []);
+});
+
+test('琼酿专属路由到期后停止派发，已提交的结算仍返回回执', async t => {
+  const { registerAdminGameUpdateRoutes } = require('../src/controllers/admin-game-update-routes');
+  let now = qingmei.QINGMEI_ACTIVITY_END_SEC * 1000;
+  t.mock.method(Date, 'now', () => now);
+  const routes = new Map();
+  const app = { get: (url, handler) => routes.set(`GET ${url}`, handler), post: (url, handler) => routes.set(`POST ${url}`, handler) };
+  const read = deferred();
+  const settle = deferred();
+  const calls = [];
+  registerAdminGameUpdateRoutes({
+    app,
+    getAccountIdFromRequest: () => 'synthetic-farm',
+    canAccessAccount: req => req.allowed,
+    provider: {
+      getStatus: () => ({ connection: { connected: true } }), getGamePanelReadScope: () => 'fixture-session',
+      getQingmeiActivity: () => { calls.push('read'); return read.promise; },
+      settleQingmeiBrew: () => { calls.push('settle'); return settle.promise; },
+      setQingmeiPolicy: () => { calls.push('policy'); return {}; },
+      getFriendItems: () => { calls.push('friendItems'); return []; },
+    },
+  });
+  async function call(route, allowed = true) {
+    const result = { status: 200 };
+    await routes.get(route)({ allowed, body: { confirm: true } }, {
+      status(code) { result.status = code; return this; },
+      json(body) { result.body = body; },
+    });
+    return result;
+  }
+  const oldRead = call('GET /api/activity/qingmei');
+  const oldSettlement = call('POST /api/activity/qingmei/brew/settle');
+  assert.deepEqual(calls, ['read', 'settle']);
+  now += 1000;
+  read.resolve({ active: true });
+  settle.resolve({ confirmed: true });
+  assert.equal((await oldRead).status, 410);
+  assert.equal((await oldSettlement).body.data.confirmed, true);
+  const ended = [...routes.keys()].filter(key => key.includes('/api/activity/qingmei'));
+  assert.equal(ended.length, 7);
+  for (const route of ended) assert.equal((await call(route)).status, 410, route);
+  assert.equal((await call('GET /api/activity/qingmei', false)).status, 403);
+  assert.equal((await call('GET /api/friend-items')).status, 200);
+  assert.deepEqual(calls, ['read', 'settle', 'friendItems']);
 });
 
 test('缺少日奖励、错期、未知背包、数量异常、账号与库存变化均不发送', async t => {

@@ -6,6 +6,8 @@ import changeLog from '../../../../docs/CHANGELOG.md?raw'
 
 const props = defineProps<{
   show: boolean
+  title?: string
+  markdown?: string
 }>()
 
 const emit = defineEmits<{
@@ -14,7 +16,8 @@ const emit = defineEmits<{
 
 const appStore = useAppStore()
 
-const renderedContent = computed(() => renderUpdateLog(changeLog))
+const dialogTitle = computed(() => props.title || '更新日志')
+const renderedContent = computed(() => renderUpdateLog(props.markdown ?? changeLog))
 
 const closeButton = ref<HTMLButtonElement>()
 const footerButton = ref<HTMLButtonElement>()
@@ -59,15 +62,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
           <header class="update-log-header">
             <div>
               <h2 id="update-log-title">
-                更新日志
+                {{ dialogTitle }}
               </h2>
-              <p>{{ appStore.loginPageConfig.title || 'QQ农场智能助手' }}版本记录</p>
+              <p v-if="markdown === undefined">
+                {{ appStore.loginPageConfig.title || 'QQ农场智能助手' }}版本记录
+              </p>
             </div>
             <button
               ref="closeButton"
               type="button"
               class="update-log-close"
-              aria-label="关闭更新日志"
+              :aria-label="`关闭${dialogTitle}`"
               title="关闭"
               @click="emit('close')"
             >
@@ -75,7 +80,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown))
             </button>
           </header>
 
-          <div class="update-log-body" tabindex="0" role="region" aria-label="版本记录">
+          <div class="update-log-body" tabindex="0" role="region" :aria-label="dialogTitle">
             <article class="markdown-content" v-html="renderedContent" />
           </div>
 

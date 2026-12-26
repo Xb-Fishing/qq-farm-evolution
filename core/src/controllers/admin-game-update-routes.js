@@ -4,6 +4,8 @@ const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 const { getActivityUpdateState } = require('../services/activity-update-monitor');
 const { getSnowyWishSummary, snowyWishPhase, readSnowyWish } = require('../services/snowy-wish-summary');
+const { QINGMEI_ACTIVITY_END_SEC } = require('../services/black-plum-season');
+const { getServerTimeSec } = require('../utils/utils');
 
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
@@ -43,9 +45,12 @@ function registerAdminGameUpdateRoutes(context) {
     ['post', '/api/activity/qingmei/brew/settle', 'settleQingmeiBrew'],
   ];
   for (const [verb, url, method] of actions) {
+    const ended = () => url.startsWith('/api/activity/qingmei') && getServerTimeSec() > QINGMEI_ACTIVITY_END_SEC;
+    const retire = res => res.status(410).json({ ok: false, error: '琼酿活动已结束，未结算奖励请查看游戏邮箱' });
     app[verb](url, async (req, res) => {
       const id = getAuthorizedAccountId(req, res, routeContext);
       if (!id) return;
+      if (ended()) return retire(res);
       if (!requireConnectedAccount(res, provider, id, '账号未连接，请先登录')) return;
       const access = capturePanelAccess(context, req, id);
       if (access.rejectChanged(res)) return;
@@ -73,9 +78,11 @@ function registerAdminGameUpdateRoutes(context) {
           })).value;
         } else result = await provider[method](id, ...args);
         if (access.rejectChanged(res, stale())) return;
+        if (verb === 'get' && ended()) return retire(res);
         return res.json({ ok: true, data: result });
       } catch (error) {
         if (access.rejectChanged(res, stale())) return;
+        if (verb === 'get' && ended()) return retire(res);
         const detail = travelPanelError(error?.travelCode);
         if (detail) return res.status(detail.status).json({ ok: false, code: detail.code || error.travelCode, error: detail.message });
         return sendProviderError(res, error);
