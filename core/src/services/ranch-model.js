@@ -441,14 +441,14 @@ function salePrices(item, origin = saleOrigin(item)) {
 
 const AUTO_SALE_BATCH_SIZE = 50;
 
-function automaticSaleItems(state, deferEggs) {
+function automaticSaleItems(state, deferEggs, heldUids) {
     if (!Array.isArray(state.tasks)) return [];
     const eggTask = eggSaleTask(state.tasks);
     const pending = eggTask?.unlocked && !eggTask.claimed && BigInt(eggTask.total) > BigInt(eggTask.progress);
     let reservedEggs = pending ? BigInt(eggTask.total) - BigInt(eggTask.progress) : 0n;
     const selected = [];
     for (const item of state.inventory) {
-        if (!item.canSell) continue;
+        if (!item.canSell || heldUids?.has(item.uid)) continue;
         let count = BigInt(item.count);
         if (item.id === EGG_ITEM && pending) {
             if (deferEggs) continue;
@@ -469,7 +469,7 @@ function selectedFacility(rows, instanceId) {
     return targets[0];
 }
 
-function planAction(action, input = {}, raw, nowMs = Date.now()) {
+function planAction(action, input = {}, raw, nowMs = Date.now(), heldSaleUids) {
     const state = normalizeState(raw, nowMs);
     const labels = { activateLab: '启用动物培育所', research: '培育闪耀幼崽', displayShine: '放置闪耀装扮', exchange: '兑换牧场集市商品', buy: '购买牧场商品', place: '放养幼崽', addGrass: '补充牧草', produce: '牧场生产', harvest: '牧场收获', clean: '清理牧场',
         claimTasks: '领取牧场任务', claimShineGift: '领取闪耀礼包', claimAlbum: '领取五色图鉴等级奖励', claimMallGift: '领取牧场每日礼包', sell: '出售牧场产物', upgrade: '开始升级', completeUpgrade: '完成升级' };
@@ -572,7 +572,7 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
             selected = [];
             for (const item of physical) {
                 if (!missing) break;
-                if (String(item.id) !== EGG_ITEM) continue;
+                if (String(item.id) !== EGG_ITEM || heldSaleUids?.has(String(item.uid))) continue;
                 const prices = salePrices(item);
                 if (!prices.length) continue;
                 const count = BigInt(item.count) < missing ? BigInt(item.count) : missing;
@@ -583,7 +583,7 @@ function planAction(action, input = {}, raw, nowMs = Date.now()) {
                 expected: (BigInt(task.total) - missing).toString() };
             plan.label = '出售鸡蛋任务';
         } else if (input.autoProducts === true) {
-            const amounts = new Map(automaticSaleItems(state, input.deferEggs === true).map(row => [row.uid, row.count]));
+            const amounts = new Map(automaticSaleItems(state, input.deferEggs === true, heldSaleUids).map(row => [row.uid, row.count]));
             selected = physical.filter(item => amounts.has(String(item.uid)))
                 .map(item => ({ item, prices: salePrices(item), count: amounts.get(String(item.uid)) }));
             plan.productSale = true;

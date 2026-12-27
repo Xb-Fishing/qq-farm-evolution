@@ -22,7 +22,7 @@ process.env.FARM_PRIVATE_CONFIG_FILE = fixturePath('private-config.json');
 process.env.FARM_LOG_DIR = fixturePath('logs');
 process.env.FARM_SESSION_LOG_DIR = fixturePath('session-logs');
 const codec = require('../src/services/ranch-codec');
-const { encode, decode } = require('../src/runtime/session-codec');
+const { pack, unpack, encode, decode } = require('../src/runtime/session-codec');
 const { createRanchService } = require('../src/services/ranch-service');
 const { metadata: { facilities: facilityConfigs } } = require('../src/services/ranch-model');
 const { createGameSceneCoordinator } = require('../src/runtime/game-scene-coordinator');
@@ -164,6 +164,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
           if (!f.skipMarketCredit) f.cubs.set(good.item_id, (f.cubs.get(good.item_id) || 0) + reward);
           reply = { card: good, awards: [{ id: good.item_id, count: String(reward) }] };
         } else if (method === 'BuyGoods') {
+          if (f.onBuy) await f.onBuy(request);
           const good = f.goods().find(row => row.id === request.goods_id);
           const count = Number(request.num);
           const cost = Number(request.price) * count;
@@ -1155,6 +1156,89 @@ test('automatic sale uses each giant product stack and its current pinecone pric
   f.advance(300001);
   assert.equal((await f.service.automate()).data.skipped, true);
   assert.equal(f.writes, 1);
+});
+
+test('自动出售重开后跳过原待核批次，用剩余库存保留鸡蛋任务缺口', async () => {
+  const f = fixture();
+  f.realScene = true;
+  const held = saleStack('101', '1060001', 3);
+  f.products.push(held);
+  await setOnlyAutomation(f, { sellProducts: true });
+  f.timeout();
+  const lost = (await f.service.automate()).data;
+  assert.equal(lost.outcome, 'unknown');
+  f.timeout(false);
+  f.advance(121000);
+  await f.service.getState('tasks');
+  assert.equal((await f.service.getOperation(lost.id)).data.outcome, 'replanned');
+  f.service = f.make();
+  f.advance(301000);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.writes, 1);
+
+  const other = fixture();
+  other.reconnect(43);
+  other.products.push({ ...held });
+  await setOnlyAutomation(other, { sellProducts: true });
+  assert.equal((await other.service.automate()).data.outcome, 'confirmed');
+
+  f.tasks.push({ id: '300006', desc: '出售鸡蛋', progress: '1', total_progress: '3', task_type: 4, is_unlocked: true });
+  const fresh = saleStack('102', '1060001', 5, { show: { sells: [{ id: '1008', count: '7' }] } });
+  const locked = saleStack('103', '1060002', 6, { is_locked: true });
+  f.products.push(fresh, locked);
+  assert.equal((await f.service.prepare('sell', { all: true })).code, 'RANCH_TARGET_HELD');
+  f.advance(301000);
+  const resumed = await f.service.automate();
+  assert.equal(resumed.data?.outcome, 'confirmed', JSON.stringify(resumed));
+  assert.deepEqual(f.products.map(row => row.count), ['3', '2', '6']);
+  assert.equal(resumed.data.dailyEarnings.amounts['1008'], '21');
+  assert.equal((await f.make().execute(lost.id)).data.outcome, 'replanned');
+  assert.equal(f.calls.filter(method => method === 'Sell').length, 2);
+
+  // The egg task can also use the independent stack for its remaining two eggs.
+  await setOnlyAutomation(f, { sellProducts: false, eggSale: true });
+  f.service = f.make();
+  f.beforeWrite(() => { f.tasks[0].progress = '3'; });
+  const taskSale = await f.service.automate();
+  assert.equal(taskSale.data?.outcome, 'confirmed', JSON.stringify(taskSale));
+  assert.deepEqual(f.products.map(row => row.count), ['3', '0', '6']);
+  assert.equal(f.calls.filter(method => method === 'Sell').length, 3);
+});
+
+test('自动出售重新核对报价，编码期间新增的防重也会阻止发送', async t => {
+  const f = fixture();
+  f.realScene = true;
+  const stack = saleStack('101', '1060002', 3);
+  f.products.push(stack);
+  await setOnlyAutomation(f, { sellProducts: true });
+  const quote = async () => {
+    const { SLOTS } = require('../src/services/ranch-policy');
+    const { data: { revision } } = await f.service.getAutomation();
+    const preview = await f.service.prepare('sell', { autoProducts: true }, revision, SLOTS.findIndex(slot => slot.key === 'sellProducts'));
+    assert.ok(preview.ok, preview.error);
+    return preview.data.id;
+  };
+  const stale = await quote();
+  stack.show.sells[0].count = '9';
+  assert.equal((await f.service.execute(stale)).code, 'RANCH_STATE_CHANGED');
+  const fresh = await quote();
+  const store = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  (store.autoOperationHolds ||= {}).other = { owner: '43', action: 'sell', keys: ['101'], limits: { 101: '0' } };
+  fs.writeFileSync(f.file, JSON.stringify(store));
+  const encode = codec.encode;
+  t.mock.method(codec, 'encode', (name, payload) => {
+    const bytes = encode(name, payload);
+    if (name === codec.ROUTES.sell.request) {
+      const ledger = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+      ledger.autoOperationHolds.own = { owner: '42', action: 'sell', keys: ['101'], limits: { 101: '0' } };
+      fs.writeFileSync(f.file, JSON.stringify(ledger));
+    }
+    return bytes;
+  });
+  assert.equal((await f.service.execute(fresh)).data.outcome, 'not_sent');
+  assert.equal(f.calls.includes('Sell'), false);
+  assert.equal(stack.count, '3');
+  assert.equal((await f.make().getAutomation()).data.usage['sell:1060002'], '0');
 });
 
 test('manual confirmation owns sales and a confirmed harvest schedules an earlier product sale', async () => {
@@ -2175,6 +2259,88 @@ test('a bridged queue rejection refunds the write reservation, while a bridged t
   assert.equal((await replacement.execute(second.data.id)).data.outcome, 'unknown');
   assert.equal((await replacement.getAutomation()).data.usage['buy:1007'], '10');
   assert.equal(f.writes, 1);
+});
+
+test('商城明确拒绝退回本单额度，重开可继续出售并按新报价购入', async () => {
+  const f = fixture();
+  f.realScene = true;
+  f.facilities[0] = stockRoom('11', 1, 4);
+  await setOnlyAutomation(f, { buyEnabled: true, goodsId: '10002', currencyDailyLimit: 22, sellProducts: true });
+  const prepare = async () => {
+    const { data: { revision } } = await f.service.getAutomation();
+    const quote = await f.service.prepare('buy', { shopId: '5', goodsId: '10002', count: 1 }, revision);
+    assert.ok(quote.ok, quote.error);
+    return quote.data.id;
+  };
+  assert.equal((await f.service.execute(await prepare())).data.outcome, 'confirmed');
+  const id = await prepare();
+  f.onBuy = () => { throw decode(encode(Object.assign(new Error('synthetic decline'), {
+    isServerBusinessError: true, serverErrorCode: 104,
+  }))); };
+  const rejected = await f.service.execute(id);
+  assert.equal(rejected.data?.outcome, 'rejected', JSON.stringify(rejected));
+  assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '10');
+  assert.equal(f.cubs.get('60001'), 1);
+  delete f.onBuy;
+  f.service = f.make();
+  assert.equal((await f.service.getOperation(id)).data.outcome, 'rejected');
+  assert.equal((await f.service.execute(id)).data.replayed, true);
+  f.products.push(saleStack('101', '1060002', 3));
+  f.price(12);
+  const settled = [];
+  for (let i = 0; i < 8 && settled.length < 2; i++) {
+    f.advance(31000);
+    const result = (await f.service.automate()).data;
+    if (result?.outcome === 'confirmed') settled.push(result.action);
+  }
+  assert.deepEqual(settled.sort(), ['buy', 'sell']);
+  assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '22');
+  assert.equal(f.cubs.get('60001'), 2);
+  assert.equal(f.calls.filter(method => method === 'BuyGoods').length, 3);
+});
+
+test('商城超时、连接变化、旧会话和冲突标记的拒绝保留预占及未知单防重', async () => {
+  const refused = { isServerBusinessError: true, serverErrorCode: 104 };
+  const failureCases = [
+    { status: 504 },
+    { code: 'LOCAL_REQUEST_TIMEOUT' },
+    { code: 'SESSION_CONNECTION_CHANGED' },
+    { isServerBusinessError: true },
+    { ...refused, unknown: true },
+    { ...refused, status: 504 },
+    { ...refused, outcome: 'not_sent' },
+    { ...refused, isGovernedRejection: true, governedReason: 'budget_method' },
+    { ...refused, code: 'LOCAL_REQUEST_TIMEOUT' },
+    { isGovernedRejection: true, governedReason: 'budget_method', statusCode: 504 },
+    { isLocalRequestRejection: true, status: 504 },
+  ];
+  const variants = failureCases.flatMap(flags => [[flags, error => error], [flags, error => decode(encode(error))]]);
+  variants.push([refused, error => {
+    const packet = pack(error);
+    const node = packet.nodes[packet.root.ref];
+    node.entries = node.entries.filter(([key]) => key !== 'unknown');
+    return unpack(packet);
+  }]);
+  for (const [flags, transport] of variants) {
+    const f = fixture();
+    f.realScene = true;
+    f.facilities[0] = stockRoom('11', 1, 4);
+    await setOnlyAutomation(f, { buyEnabled: true, goodsId: '10002', currencyDailyLimit: 10, sellProducts: true });
+    f.onBuy = () => { throw transport(Object.assign(new Error('synthetic failure'), flags)); };
+    const { data: { revision } } = await f.service.getAutomation();
+    const quote = await f.service.prepare('buy', { shopId: '5', goodsId: '10002', count: 1 }, revision);
+    assert.ok(quote.ok, quote.error);
+    const result = await f.service.execute(quote.data.id);
+    assert.equal(result.data?.outcome, 'unknown', JSON.stringify({ flags, result }));
+    const id = result.data.id;
+    f.service = f.make();
+    assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '10');
+    assert.equal((await f.service.execute(id)).data.replayed, true);
+    f.products.push(saleStack('101', '1060002', 3));
+    await f.service.automate();
+    assert.equal(f.writes, 1);
+    assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '10');
+  }
 });
 test('place subtracts exact inventory reserve before imposing batch and capacity limits', () => {
   const { DEFAULT_POLICY, chooseAction } = require('../src/services/ranch-policy');

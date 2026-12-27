@@ -266,10 +266,12 @@ function verifyRelease({ owner, current, dataDir, root, commit, version }) {
     check(samePath(root, workspace(owner, dataDir, path.basename(root), false)), 'release_path_invalid');
     check(inspect(root, common) === commit && versionOf(root) === version, 'release_identity_changed');
     const proof = JSON.parse(regular(`${root  }.json`));
-    check(proof.base === base && proof.commit === commit && proof.version === version && samePath(proof.dataDir, dataDir)
+    // The original checkout may have been fast-forwarded to the active release.
+    const synced = base === commit && typeof proof.base === 'string' && SHA.test(proof.base);
+    check((proof.base === base || synced) && proof.commit === commit && proof.version === version && samePath(proof.dataDir, dataDir)
         && samePath(proof.root, root) && (running === proof.previous || running === commit || samePath(current, owner))
         && proof.source === sourceDigest(root) && proof.build === buildDigest(root), 'release_identity_changed');
-    git(root, 'merge-base', '--is-ancestor', base, commit);
+    git(root, 'merge-base', '--is-ancestor', proof.base, commit);
     git(root, 'merge-base', '--is-ancestor', running, commit);
     return true;
 }

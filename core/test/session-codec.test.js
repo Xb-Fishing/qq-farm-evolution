@@ -15,7 +15,7 @@ process.env.FARM_LOG_DIR = fixturePath('logs');
 process.env.FARM_SESSION_LOG_DIR = fixturePath('session-logs');
 test.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
 const Long = require('long'); const protobuf = require('protobufjs');
-const { encode, decode } = require('../src/runtime/session-codec');
+const { pack, unpack, encode, decode, writeOutcomeUncertain } = require('../src/runtime/session-codec');
 
 test('bridge preserves bytes, Long, protobuf own fields, aliases and cycles', () => {
   const root = protobuf.parse('syntax="proto3"; message Facts { int64 gold=1; int32 level=2; bytes body=3; }').root;
@@ -63,4 +63,22 @@ test('errors retain an explicit local rejection marker only when provided', () =
       assert.equal(Object.hasOwn(copy, field), false);
   }
   assert.equal(Object.hasOwn(decode(encode(new Error('ordinary error'))), 'isLocalRequestRejection'), false);
+});
+
+test('session errors carry an outcome check without exposing transport status or arbitrary outcome data', () => {
+  const refused = Object.assign(new Error('synthetic refusal'), { isServerBusinessError: true, serverErrorCode: 104 });
+  assert.equal(decode(encode(refused)).unknown, false);
+  for (const extra of [{ unknown: true }, { status: 504 }, { statusCode: 504 }, { outcome: 'not_sent' }, { outcome: 'unknown' }]) {
+    const original = Object.assign(new Error('synthetic conflicting result'), refused, extra);
+    const decoded = decode(encode(original));
+    assert.equal(decoded.unknown, true, JSON.stringify(extra));
+    assert.equal(decoded.serverErrorCode, 104);
+    for (const field of ['status', 'statusCode', 'outcome']) assert.equal(Object.hasOwn(decoded, field), false);
+  }
+  const legacy = pack(refused);
+  const node = legacy.nodes[legacy.root.ref];
+  node.entries = node.entries.filter(([key]) => key !== 'unknown');
+  const restored = unpack(legacy);
+  assert.equal(writeOutcomeUncertain(restored), true);
+  assert.equal(decode(encode(restored)).unknown, true);
 });

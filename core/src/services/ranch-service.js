@@ -17,6 +17,7 @@ const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
 const { classifyWriteFailure } = require('./operation-error-meta');
+const { writeOutcomeUncertain } = require('../runtime/session-codec');
 const policyTools = require('./ranch-policy');
 const { createHusbandryQueue } = require('./ranch-husbandry');
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
@@ -1001,7 +1002,9 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         assertCurrent();
         if (!raw.facilityDetail) throw error('RANCH_UPGRADE_UNAVAILABLE', '设施详情未确认');
       }
-      return { raw, plan: model.planAction(action, input, raw, now()) };
+      const heldSaleUids = action === 'sell' && autoRevision !== undefined
+        ? ownAudit.heldSaleUids(read().autoOperationHolds, String(network.getUserState().gid)) : undefined;
+      return { raw, plan: model.planAction(action, input, raw, now(), heldSaleUids) };
     } catch (failure) {
       if (rechecking && action === 'sell' && failure.code === 'RANCH_NO_ELIGIBLE_TARGET')
         throw error('RANCH_STATE_CHANGED', '可售产物或报价已变化，请重新核对');
@@ -1348,6 +1351,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             if (quote.autoRevision !== undefined) {
               const latest = read();
               const state = autoState(latest);
+              if (plan.action === 'sell' && ownAudit.blocks(latest.autoOperationHolds, owner, plan))
+                throw Object.assign(error('RANCH_TARGET_HELD', '原目标仍在自动防重期间'), { isLocalRequestRejection: true });
               if (plan.canTarget || orderKey) {
                 const cost = plan.costItems[0];
                 const key = `${plan.action}:${cost.id}`;
@@ -1391,15 +1396,29 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         }
         catch (failure) {
           const canFailure = plan.canTarget && classifyWriteFailure(failure);
-          const local = canFailure ? !operationAttempted || canFailure.unsent
+          const buying = plan.action === 'buy';
+          const buyFailure = buying && !writeOutcomeUncertain(failure) ? classifyWriteFailure(failure) : null;
+          // Older budget gates report only the governed marker.
+          const legacyBuyBudgetRefusal = buyFailure && failure?.isGovernedRejection === true && failure.governedReason == null
+            && failure.outcome === undefined
+            && (failure.business === undefined || failure.business === false)
+            && (failure.isServerBusinessError === undefined || failure.isServerBusinessError === false)
+            && failure.serverErrorCode == null && failure.code == null;
+          const buyRefused = buyFailure?.rejected && failure.ranchFailureKind === 'request'
+            && failure.code == null
+            && failure.isSessionAuthorityRejection !== true
+            && network.isConnected() && network.getWs() && quote.origin === origin();
+          const local = canFailure || buying ? !operationAttempted || canFailure?.unsent || buyFailure?.unsent || legacyBuyBudgetRefusal
             : expiredBeforeDispatch || failure.isLocalRequestRejection === true || failure.isGovernedRejection === true
               || (plan.upgradeTarget || shineAction || orderKey ? !operationAttempted
                 : /^SESSION_(?:CONFIG_CHANGED|EPOCH_RETIRED|CONNECTION_CHANGED|BINDING_REVOKED)$/.test(failure.code || ''));
           const refusal = shineAction && classifyWriteFailure(failure).rejected;
           const rejected = operationAttempted && (canFailure ? canFailure.rejected : shineAction ? !!refusal
-            : plan.upgradeTarget && failure.isServerBusinessError === true);
+            : buyRefused || plan.upgradeTarget && failure.isServerBusinessError === true);
           result = { ...pending, outcome: local ? 'not_sent' : rejected ? 'rejected' : 'unknown', completed: 0,
-            message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作' : refusal ? require('./ranch-shine').refusal(failure, refusal) : '服务端已拒绝本次升级') : '请求结果尚未确认，不会自动重试；请刷新核对' };
+            message: local ? '本次请求未发出，请刷新后重试' : rejected ? (plan.canTarget ? '服务端已拒绝本次罐头操作'
+              : buyRefused ? '服务端已拒绝本次牧场购买' : refusal ? require('./ranch-shine').refusal(failure, refusal) : '服务端已拒绝本次升级')
+              : '请求结果尚未确认，不会自动重试；请刷新核对' };
         }
         let receiptProof; let taskReadback;
         if (reply || (baseline && operationAttempted && result?.outcome === 'unknown')) {
@@ -1537,8 +1556,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
           data.automation.nextCanRanchId = plan.action === 'fillCan' && result.outcome === 'confirmed'
             ? target : rooms[1].ranchId;
         }
-        const refusedBreeding = shineAction && result.outcome === 'rejected';
-        if ((result.outcome === 'not_sent' || settleCan || refusedBreeding) && reservedQuote?.autoReservation && data.automation?.day === reservedQuote.autoReservation.day) {
+        const refundedRefusal = (shineAction || plan.action === 'buy') && result.outcome === 'rejected';
+        if ((result.outcome === 'not_sent' || settleCan || refundedRefusal) && reservedQuote?.autoReservation && data.automation?.day === reservedQuote.autoReservation.day) {
           for (const cost of reservedQuote.autoReservation.costs) {
             const key = `${policyTools.SLOTS[reservedQuote.autoSlot]?.feed ? 'smartFeed:' : ''}${reservedQuote.action}:${cost.id}`;
             const charged = settleCan && result.outcome === 'confirmed' ? BigInt(result.costs[0].count) : 0n;
@@ -2396,10 +2415,14 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       if (feedFirst) slots.unshift(feedSlot);
       for (const slot of slots) {
         const action = SLOTS[slot].action;
-        const holds = action === 'claimTasks' && read().autoOperationHolds;
+        const holds = (action === 'claimTasks' || action === 'sell') && read().autoOperationHolds;
         const owner = holds && String(network.getUserState().gid);
-        const candidate = holds && snapshot.tasks ? { ...snapshot, tasks: snapshot.tasks.filter(task => !task.canClaim
+        let candidate = action === 'claimTasks' && holds && snapshot.tasks ? { ...snapshot, tasks: snapshot.tasks.filter(task => !task.canClaim
           || !ownAudit.blocks(holds, owner, { action, payload: { ids: [task.id] }, costItems: [] })) } : snapshot;
+        if (action === 'sell' && holds) {
+          const heldUids = ownAudit.heldSaleUids(holds, owner);
+          candidate = { ...snapshot, inventory: snapshot.inventory.filter(item => !heldUids.has(item.uid)) };
+        }
         const { selected, reason } = policyTools.inspectAction(state.policy, candidate, slot, fresh.usage);
         if (selected?.action === 'claimTasks')
           selected.input = { taskIds: candidate.tasks.filter(task => task.canClaim).slice(0, 50).map(task => task.id) };

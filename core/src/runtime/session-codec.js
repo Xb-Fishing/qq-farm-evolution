@@ -4,6 +4,15 @@ const Long = require('long');
 const ERROR_FIELDS = ['name', 'message', 'code', 'isServerBusinessError', 'serverErrorCode',
   'pauseRemainMs', 'isGovernedRejection', 'governedReason', 'governedRetryAt', 'business', 'reasonCode', 'isSessionAuthorityRejection',
   'isLocalRequestRejection'];
+const legacyErrors = new WeakSet();
+const hasWriteOutcomeSignal = error => error.isServerBusinessError === true || error.isGovernedRejection === true
+  || error.isLocalRequestRejection === true;
+
+function writeOutcomeUncertain(error) {
+  return legacyErrors.has(error) || (error?.unknown !== undefined && error.unknown !== false)
+    || error?.status != null || error?.statusCode != null
+    || (error?.outcome !== undefined && (error.outcome !== 'not_sent' || error.isServerBusinessError === true));
+}
 
 // Preserve message field presence, Longs, bytes, Map/Set and shared references.
 // Functions, promises and timer handles are deliberately not transferable state.
@@ -28,7 +37,15 @@ function pack(value, options = {}) {
     else if (item instanceof Set) node = { kind: 'set', entries: [...item].map(visit) };
     else if (Array.isArray(item)) node = { kind: 'array', length: item.length,
       entries: Object.keys(item).map(key => [key, visit(item[key])]) };
-    else if (item instanceof Error) node = { kind: 'error', entries: ERROR_FIELDS.filter(k => item[k] !== undefined).map(k => [k, visit(item[k])]) };
+    else if (item instanceof Error) {
+      const entries = ERROR_FIELDS.filter(k => item[k] !== undefined).map(k => [k, visit(item[k])]);
+      // Carry only the outcome check across IPC. Raw transport metadata can
+      // contain unrelated details and is never needed to authorize a refund.
+      const unknown = writeOutcomeUncertain(item);
+      if (unknown || hasWriteOutcomeSignal(item))
+        entries.push(['unknown', { value: unknown }]);
+      node = { kind: 'error', entries };
+    }
     else {
       const type = item.$type || item.constructor?.$type;
       const proto = Object.getPrototypeOf(item);
@@ -87,6 +104,9 @@ function unpack(graph, options = {}) {
         value[key] = visit(edge);
       }
     }
+    // A surviving older host may have dropped the very fields needed to
+    // tell a definite rejection from conflicting information.
+    if (node.kind === 'error' && hasWriteOutcomeSignal(value) && typeof value.unknown !== 'boolean') legacyErrors.add(value);
     constructing.delete(index);
     return value;
   }
@@ -95,4 +115,4 @@ function unpack(graph, options = {}) {
 
 const encode = (value, options) => v8.serialize(pack(value, options));
 const decode = (bytes, options) => unpack(v8.deserialize(Buffer.from(bytes)), options);
-module.exports = { pack, unpack, encode, decode, ERROR_FIELDS };
+module.exports = { pack, unpack, encode, decode, ERROR_FIELDS, writeOutcomeUncertain };

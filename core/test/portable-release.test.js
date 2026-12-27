@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { checkRelease, prepareRelease, verifyRelease, packageManager } = require('../src/services/portable-release');
+const { supervise } = require('../src/runtime/portable-update-host');
 
 function put(root, relative, text) {
     const file = path.resolve(root, relative);
@@ -21,7 +22,7 @@ function git(root, ...args) {
         '-c', 'user.email=fixture@invalid', ...args], { cwd: root, encoding: 'utf8', stdio: 'pipe' }).trim();
 }
 
-function fixture(t, external = false) {
+function fixture(t, external = false, { initialVersion = '1.0.0', client = 'module.exports = {};\n' } = {}) {
     const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'panel release '));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const owner = path.join(dir, 'original');
@@ -43,9 +44,9 @@ function fixture(t, external = false) {
         return { owner, current: owner, dataDir, head, version, runId: randomUUID() };
     }
     put(upstream, '.gitignore', 'tmp/\nweb/dist/\nnode_modules/\ncore/data/\n');
-    put(upstream, 'core/client.js', 'module.exports = {};\n');
+    put(upstream, 'core/client.js', client);
     put(upstream, 'core/share.txt', '');
-    publish('1.0.0');
+    publish(initialVersion);
     git(dir, 'clone', '-q', upstream, owner);
     git(owner, 'remote', 'set-url', 'origin', origin);
     put(dataDir, 'keep', 'unchanged');
@@ -108,6 +109,69 @@ test('isolated release follows a stable tag, handles a changed lock, restarts of
     assert.throws(() => verifyRelease({ ...second, ...b }), /release_identity_changed/);
     put(a.root, 'core/client.js', 'uncommitted');
     assert.throws(() => verifyRelease({ ...first, ...a }), /worktree_dirty/);
+});
+
+test('the supervisor cold starts an active release after the original checkout fast-forwards to its exact commit', async t => {
+    const client = `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const { execFileSync } = require('node:child_process');
+        process.on('message', ({ kind, instance }) => {
+            if (kind === 'stop') process.exit(0);
+            if (kind !== 'boot') return;
+            if (fs.readFileSync(path.join(process.env.FARM_DATA_DIR, 'keep'), 'utf8') !== 'unchanged') process.exit(1);
+            const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+            process.send({ kind: 'ready', instance, port: 3007, commit });
+        });
+    `;
+    const { data, publish } = fixture(t, true, { initialVersion: '2.14.0', client });
+    const initial = git(data.owner, 'rev-parse', 'HEAD');
+    const plan = publish('2.14.1');
+    const release = await prepareRelease(plan);
+    const verify = { ...plan, ...release };
+    const proofFile = `${release.root}.json`;
+    const proof = fs.readFileSync(proofFile, 'utf8');
+    assert.equal(JSON.parse(proof).base, initial);
+    assert.equal(verifyRelease(verify), true);
+    put(data.dataDir, 'portable-active.json', JSON.stringify(release));
+    git(data.owner, 'merge', '--ff-only', release.commit);
+    async function coldStart() {
+        const host = await supervise({ owner: data.owner, dataDir: data.dataDir, port: 3007, prepareRelease, verifyRelease,
+            probe: async port => port === 3007, timeoutMs: 5000 });
+        try { assert.equal(host.root, release.root); }
+        finally { await host.close(); }
+    }
+    data.offline = true;
+    const started = await coldStart().then(() => true, error => {
+        if (error.message === 'release_identity_changed') return false;
+        throw error;
+    });
+    assert.equal(started, true, 'the verified release must start after the original checkout fast-forwards');
+    assert.equal(fs.readFileSync(proofFile, 'utf8'), proof);
+    assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data.dataDir, 'portable-active.json'), 'utf8')), release);
+
+    put(data.owner, 'core/client.js', 'dirty');
+    await assert.rejects(coldStart(), /worktree_dirty/);
+    git(data.owner, 'restore', 'core/client.js');
+    put(release.root, 'web/dist/assets/foo.js', 'changed');
+    await assert.rejects(coldStart(), /release_identity_changed/);
+    put(release.root, 'web/dist/assets/foo.js', 'void 0;');
+    const wrongData = path.join(data.owner, 'core/data');
+    put(wrongData, 'keep', 'other');
+    assert.throws(() => verifyRelease({ ...verify, dataDir: wrongData }), /release_identity_changed/);
+
+    const second = publish('2.14.2');
+    data.offline = false;
+    const next = await prepareRelease({ ...second, current: release.root });
+    assert.equal(verifyRelease({ ...second, ...next, current: release.root }), true);
+    for (const [base, expected] of [[initial.slice(0, 12), /release_identity_changed/], [next.commit, /release_git_failed/]]) {
+        fs.writeFileSync(proofFile, JSON.stringify({ ...JSON.parse(proof), base }));
+        await assert.rejects(coldStart(), expected);
+    }
+    fs.writeFileSync(proofFile, proof);
+    git(data.owner, 'commit', '--allow-empty', '-qm', 'different original checkout');
+    await assert.rejects(coldStart(), /release_identity_changed/);
 });
 
 test('only an unstaged legacy share file in the original checkout remains mutable', async t => {

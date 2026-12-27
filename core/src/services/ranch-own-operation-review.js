@@ -119,4 +119,9 @@ function blocks(holds, owner, plan) {
         || plan.action === 'claimShineGift' && guard.keys.some(held => held.split(':')[0] === key.split(':')[0]))));
 }
 
-module.exports = { capture, create, stalled, outstanding, blocks };
+function heldSaleUids(holds, owner) {
+  return new Set(Object.values(holds || {})
+    .filter(guard => guard.owner === owner && guard.action === 'sell').flatMap(guard => guard.keys));
+}
+
+module.exports = { capture, create, stalled, outstanding, blocks, heldSaleUids };
