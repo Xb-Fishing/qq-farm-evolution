@@ -42,12 +42,20 @@ function registerAdminAuthRoutes({
 
     const validationResult = userStore.validateUser(username, password, ip);
     if (validationResult && validationResult.error) {
+      const accessError = [
+        "pending_approval",
+        "registration_rejected",
+        "account_expired",
+        "account_disabled",
+      ].includes(validationResult.error);
       const status =
         validationResult.error === "rate_limit"
           ? 429
           : validationResult.error === "locked"
             ? 423
-            : 401;
+            : accessError
+              ? 403
+              : 401;
       logger.warn("登录失败", {
         username,
         error: validationResult.error,
@@ -85,9 +93,6 @@ function registerAdminAuthRoutes({
       return res.status(401).json({ ok: false, error: "用户名或密码错误" });
     }
 
-    if (!["admin", "super_admin"].includes(validationResult.role)) {
-      return res.status(401).json({ ok: false, error: "用户名或密码错误" });
-    }
     const token = createAdminSession(validationResult, {
       temporarySession: req.body.temporarySession === true,
     });
@@ -99,12 +104,39 @@ function registerAdminAuthRoutes({
         token,
         role: validationResult.role,
         card: validationResult.card,
+        status: validationResult.status || "active",
+        expiresAt: validationResult.expiresAt || null,
         accountLimit:
           validationResult.accountLimit || userStore.DEFAULT_ACCOUNT_LIMIT || 2,
         user: { username: validationResult.username },
         mustChangePassword: validationResult.mustChangePassword || false,
       },
     });
+  });
+
+  app.post("/api/register", (req, res) => {
+    if (process.env.FARM_REGISTRATION_ENABLED === "0") {
+      return res.status(403).json({ ok: false, error: "用户注册已关闭" });
+    }
+    const { username, password, inviteCode } = req.body || {};
+    const ip = getClientIp(req);
+    const userAgent = req.headers["user-agent"] || "";
+    const rateLimit = userStore.checkRateLimit(ip);
+    if (!rateLimit.allowed) {
+      return res.status(429).json({
+        ok: false,
+        error: rateLimit.message,
+        errorType: "rate_limit",
+        remainingMs: rateLimit.remainingMs,
+      });
+    }
+    if (!username || !password) {
+      return res.status(400).json({ ok: false, error: "请输入用户名和密码" });
+    }
+    const result = userStore.registerUser(username, password, inviteCode);
+    if (!result.ok) return res.status(400).json(result);
+    userStore.addLoginLog("register", username, null, ip, userAgent);
+    return res.json({ ok: true, data: result.user, message: result.message });
   });
 
   app.post("/api/user/change-password", requireAdminToken, (req, res) => {

@@ -8,6 +8,7 @@ import AdminPanelHeader from '@/components/admin/AdminPanelHeader.vue'
 import AdminPanelTabs from '@/components/admin/AdminPanelTabs.vue'
 import AdminSystemConfigConfirmModals from '@/components/admin/AdminSystemConfigConfirmModals.vue'
 import AdminSystemPanel from '@/components/admin/AdminSystemPanel.vue'
+import AdminUserPanel from '@/components/admin/AdminUserPanel.vue'
 import { useAdminLoginLogs } from '@/composables/useAdminLoginLogs'
 import { useAdminSystemConfig } from '@/composables/useAdminSystemConfig'
 import { useToastStore } from '@/stores/toast'
@@ -15,7 +16,7 @@ import { useToastStore } from '@/stores/toast'
 const toast = useToastStore()
 
 const savedAdminTab = localStorage.getItem('admin-active-tab')
-const activeTab = ref<AdminTabKey>(['log', 'system'].includes(savedAdminTab || '')
+const activeTab = ref<AdminTabKey>(['log', 'user', 'system'].includes(savedAdminTab || '')
   ? savedAdminTab as AdminTabKey
   : 'system')
 
@@ -25,6 +26,7 @@ watch(activeTab, (newTab) => {
 
 const tabs = [
   { key: 'log', label: '日志', icon: 'i-carbon-document' },
+  { key: 'user', label: '用户', icon: 'i-carbon-user' },
   { key: 'system', label: '系统', icon: 'i-carbon-settings' },
 ] as const
 
@@ -140,6 +142,8 @@ onMounted(() => {
         @clear="openClearLogsConfirm"
       />
 
+      <AdminUserPanel v-else-if="activeTab === 'user'" />
+
       <AdminSystemPanel
         v-else-if="activeTab === 'system'"
         v-model:local-system-config="localSystemConfig"
@@ -165,7 +169,6 @@ onMounted(() => {
         @save-login-links="handleSaveLoginLinks"
         @upload-login-logo="handleUploadLoginLogo"
       />
-
     </AdminPanelTabs>
 
     <AdminLoginLogConfirmModal

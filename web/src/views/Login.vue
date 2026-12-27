@@ -5,6 +5,7 @@ import api from '@/api'
 import UpdateLogModal from '@/components/login/UpdateLogModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
+import { getPasswordStrength } from '@/composables/usePasswordStrength'
 import { useAppStore } from '@/stores/app'
 import { useUserStore } from '@/stores/user'
 import { resolveSafeRedirect } from '@/utils/safe-redirect'
@@ -27,12 +28,16 @@ const logoLoadFailed = ref(false)
 
 const username = ref('')
 const password = ref('')
+const confirmPassword = ref('')
+const inviteCode = ref('')
+const isLogin = ref(true)
 const error = ref('')
 const success = ref('')
 const loading = ref(false)
 const lockoutRemaining = ref(0)
 const rateLimitRemaining = ref(0)
 const routeUsername = computed(() => String(route.query.username || '').trim())
+const passwordStrength = computed(() => getPasswordStrength(password.value))
 
 const usernameValid = computed(() => {
   const name = username.value
@@ -73,6 +78,21 @@ function validateForm(): boolean {
     return false
   }
 
+  if (!isLogin.value) {
+    if (password.value.length < 6) {
+      error.value = '密码长度至少6位'
+      return false
+    }
+    if (!passwordStrength.value.valid) {
+      error.value = '密码强度不足：需包含大写字母、小写字母、数字、特殊符号中的至少两种'
+      return false
+    }
+    if (password.value !== confirmPassword.value) {
+      error.value = '两次输入的密码不一致'
+      return false
+    }
+  }
+
   return true
 }
 
@@ -85,31 +105,46 @@ async function handleSubmit() {
   success.value = ''
 
   try {
-    const result = await userStore.login(username.value, password.value)
-    if (result.ok) {
-      if (result.data?.mustChangePassword) {
-        success.value = '登录成功！请修改默认密码以确保账户安全'
-      }
-      setTimeout(() => {
-        // 提醒通知里的自助链接会在登录后回到原页面；只接受站内相对路径。
-        window.location.href = resolveSafeRedirect(route.query.redirect) || '/'
-      }, 500)
-    }
-    else {
-      if (result.errorType === 'rate_limit') {
-        error.value = result.error || '请求过于频繁，请稍后重试'
-        if (result.remainingMs) {
-          rateLimitRemaining.value = Math.ceil(result.remainingMs / 1000)
+    if (isLogin.value) {
+      const result = await userStore.login(username.value, password.value)
+      if (result.ok) {
+        if (result.data?.mustChangePassword) {
+          success.value = '登录成功！请修改默认密码以确保账户安全'
         }
-      }
-      else if (result.errorType === 'locked') {
-        error.value = result.error || '账户已被锁定'
-        if (result.remainingMs) {
-          lockoutRemaining.value = Math.ceil(result.remainingMs / 1000 / 60)
-        }
+        setTimeout(() => {
+          // 提醒通知里的自助链接会在登录后回到原页面；只接受站内相对路径。
+          window.location.href = resolveSafeRedirect(route.query.redirect) || '/'
+        }, 500)
       }
       else {
-        error.value = result.error || '登录失败'
+        if (result.errorType === 'rate_limit') {
+          error.value = result.error || '请求过于频繁，请稍后重试'
+          if (result.remainingMs) {
+            rateLimitRemaining.value = Math.ceil(result.remainingMs / 1000)
+          }
+        }
+        else if (result.errorType === 'locked') {
+          error.value = result.error || '账户已被锁定'
+          if (result.remainingMs) {
+            lockoutRemaining.value = Math.ceil(result.remainingMs / 1000 / 60)
+          }
+        }
+        else {
+          error.value = result.error || '登录失败'
+        }
+      }
+    }
+    else {
+      const result = await userStore.register(username.value, password.value, inviteCode.value.trim())
+      if (result.ok) {
+        success.value = result.message || '注册成功，请登录'
+        password.value = ''
+        confirmPassword.value = ''
+        inviteCode.value = ''
+        isLogin.value = true
+      }
+      else {
+        error.value = result.error || '注册失败'
       }
     }
   }
@@ -134,6 +169,16 @@ async function handleSubmit() {
   finally {
     loading.value = false
   }
+}
+
+function toggleMode() {
+  isLogin.value = !isLogin.value
+  error.value = ''
+  success.value = ''
+  lockoutRemaining.value = 0
+  rateLimitRemaining.value = 0
+  confirmPassword.value = ''
+  inviteCode.value = ''
 }
 
 onMounted(() => {
@@ -209,7 +254,7 @@ async function fetchGameVersion() {
 
       <section class="access" aria-labelledby="login-heading">
         <h2 id="login-heading">
-          登录面板
+          {{ isLogin ? '登录面板' : '注册账号' }}
         </h2>
         <form class="form-area" novalidate @submit.prevent="handleSubmit">
           <div class="form-group">
@@ -233,10 +278,34 @@ async function fetchGameVersion() {
               id="password"
               v-model="password"
               type="password"
-              autocomplete="current-password"
+              :autocomplete="isLogin ? 'current-password' : 'new-password'"
               placeholder="请输入密码"
               required
             />
+          </div>
+          <div v-if="!isLogin" class="form-group">
+            <label class="form-label" for="confirm-password">确认密码</label>
+            <BaseInput
+              id="confirm-password"
+              v-model="confirmPassword"
+              type="password"
+              autocomplete="new-password"
+              placeholder="请再次输入密码"
+              required
+            />
+          </div>
+          <div v-if="!isLogin" class="form-group">
+            <label class="form-label" for="invite-code">邀请码（选填）</label>
+            <BaseInput
+              id="invite-code"
+              v-model="inviteCode"
+              type="text"
+              autocomplete="off"
+              placeholder="有邀请码可免审核；没有则等待管理员审核"
+            />
+            <p class="form-hint form-hint-muted">
+              新用户注册默认 7 天有效期，管理员可调整到期时间。
+            </p>
           </div>
           <div v-if="error" class="message error-message" role="alert">
             <span class="i-carbon-warning" aria-hidden="true" />
@@ -261,9 +330,15 @@ async function fetchGameVersion() {
             :loading="loading"
             class="submit-btn"
           >
-            {{ loading ? '登录中' : '登录' }}
+            {{ loading ? (isLogin ? '登录中' : '注册中') : (isLogin ? '登录' : '注册') }}
           </BaseButton>
         </form>
+        <p class="mode-switch">
+          {{ isLogin ? '还没有账号？' : '已有账号？' }}
+          <button type="button" class="mode-link" @click="toggleMode">
+            {{ isLogin ? '注册账号' : '返回登录' }}
+          </button>
+        </p>
         <footer class="card-footer">
           <a
             v-if="loginLinks.qqGroupUrl"
@@ -485,6 +560,28 @@ async function fetchGameVersion() {
   margin: 0;
   font-size: 0.83rem;
   color: #b91c1c;
+}
+
+.form-hint-muted {
+  color: var(--muted-text);
+}
+
+.mode-switch {
+  margin: 1rem 0 0;
+  font-size: 0.9rem;
+  color: var(--muted-text);
+}
+
+.mode-link {
+  padding: 0;
+  border: 0;
+  margin-left: 0.25rem;
+  background: transparent;
+  color: var(--theme-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 .message {

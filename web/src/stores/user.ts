@@ -19,6 +19,8 @@ export interface User {
   username: string
   role: 'admin' | 'super_admin' | 'user'
   card: UserCard | null
+  status?: 'active' | 'pending' | 'rejected' | 'disabled'
+  expiresAt?: number | null
   accountLimit: number
   avatar?: string
   mustChangePassword?: boolean
@@ -33,6 +35,8 @@ export interface LoginResult {
     token: string
     role: User['role']
     card: UserCard | null
+    status?: User['status']
+    expiresAt?: number | null
     accountLimit: number
     user: { username: string }
     mustChangePassword?: boolean
@@ -67,9 +71,10 @@ export const useUserStore = defineStore('user', () => {
 
   // 检查用户是否过期
   const isExpired = computed(() => {
-    if (!userInfo.value?.card?.expiresAt)
+    const expiresAt = userInfo.value?.expiresAt ?? userInfo.value?.card?.expiresAt
+    if (!expiresAt)
       return false
-    return Date.now() > userInfo.value.card.expiresAt
+    return Date.now() > expiresAt
   })
 
   let sessionChange = 0
@@ -86,6 +91,8 @@ export const useUserStore = defineStore('user', () => {
           username: res.data.data.user.username,
           role: res.data.data.role,
           card: res.data.data.card,
+          status: res.data.data.status,
+          expiresAt: res.data.data.expiresAt ?? null,
           accountLimit: res.data.data.accountLimit ?? 2,
           mustChangePassword: res.data.data.mustChangePassword,
         }
@@ -142,6 +149,17 @@ export const useUserStore = defineStore('user', () => {
     return res.data
   }
 
+  async function register(username: string, password: string, inviteCode?: string) {
+    try {
+      const res = await api.post('/api/register', { username, password, inviteCode })
+      return res.data
+    }
+    catch (error: any) {
+      const data = error.response?.data
+      return data || { ok: false, error: error.message || '网络错误' }
+    }
+  }
+
   async function getLoginLogs(limit = 100, offset = 0) {
     const res = await api.get('/api/admin/login-logs', { params: { limit, offset } })
     return res.data
@@ -166,6 +184,7 @@ export const useUserStore = defineStore('user', () => {
     logout,
     fetchUserInfo,
     changePassword,
+    register,
     getLoginLogs,
     clearLoginLogs,
   }

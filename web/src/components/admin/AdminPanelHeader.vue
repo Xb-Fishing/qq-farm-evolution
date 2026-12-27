@@ -13,7 +13,7 @@ defineProps<{
           后台管理
         </h1>
         <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">
-          管理系统配置与登录日志。
+          管理系统配置、用户与登录日志。
         </p>
       </div>
 

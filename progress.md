@@ -120,3 +120,11 @@
   `core/docs/activity-update-runbook.md`，并新增
   `npm run inspect:activity-har -- <HAR>` 脱敏检查命令，后续活动按“完整抓包、协议表、
   官方资源、种子/植物/果实映射、分层接入、离线与在线验收”流程更新。
+
+## 2026-12-28 用户注册与到期管理
+
+- 登录页新增「注册账号」模式：用户名 + 密码；可选邀请码（有效邀请码自动通过，无需等待审核）。
+- 新增公开 `POST /api/register` 与管理员 `GET /api/admin/users`、`/api/admin/users/:username/approve|reject|expiry`、`/api/admin/invite-codes` 路由。
+- 新用户审核通过后默认到期 7 天；管理员可设置为 30 天、60 天、90 天、半年、一年、永久。到期或待审核用户不能登录，活跃会话每次请求都会核对状态。
+- 账号存储新增 `users.json` 的 `status`、`expiresAt`、`inviteCode` 字段和 `invite-codes.json`；`admin-session-manager` 不再只允许单一 owner 会话。
+- 新增 `docs/NAS_DEPLOY.md`（Docker Compose 详细步骤 + 源码部署），README 与 CHANGELOG 已加入口；新增路由测试和注册逻辑测试。

@@ -13,7 +13,7 @@
 <br><br>
 <img src="web/public/activity/star-festival/star-farm.png" width="340" alt="农场主题插画：绿植环绕的小屋与庭院">
 
-[🌾 看看功能](#功能) · [🤖 AI 帮我安装](#ai安装) · [🚜 源码部署](#源码部署) · [🐳 Docker 部署](#docker-部署) · [🔑 账号登录](#账号登录) · [📖 使用文档](#文档)
+[🌾 看看功能](#功能) · [🤖 AI 帮我安装](#ai安装) · [🚜 源码部署](#源码部署) · [🐳 Docker 部署](#docker-部署) · [📦 NAS 部署](#nas-部署) · [🔑 账号登录](#账号登录) · [📖 使用文档](#文档)
 
 </div>
 
@@ -184,6 +184,14 @@ docker compose logs -f
 从旧版升级后，执行 `docker compose up -d --build --force-recreate` 让新端口配置生效。用 `docker compose ps` 检查管理面板的端口映射。只重启旧容器会保留旧的端口映射。
 
 默认配置只发布管理面板端口。QQ、微信扫码和填码登录都不需要额外映射。已使用独立代理的部署请保留自己的本机配置。
+
+<a name="-nas-部署"></a>
+
+<a name="nas-部署"></a>
+
+## 📦 NAS 部署
+
+群晖 DSM、飞牛 fnOS、威联通 QTS 等支持 Docker Compose 的 NAS，请按 [NAS 部署指南](docs/NAS_DEPLOY.md) 操作。文档包含：目录规划、`.env` 生成、端口与数据挂载、`docker compose up -d --build` 启动、健康检查、用户注册与管理员到期设置、备份恢复和常见问题，以及不用 Docker 时的 Node.js 源码部署和 systemd 示例。
 
 <a name="-登录方式"></a>
 

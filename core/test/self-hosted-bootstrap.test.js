@@ -155,59 +155,72 @@ test('已有管理员不被不同环境覆盖：重载后原管理员仍可登�
     assert.equal(reloaded.validateUser('secondadmin', 'OtherPass!04', '127.0.0.15').error, 'invalid_credentials');
 });
 
-test('legacy users and commercial operations cannot be used in a single-owner installation', () => {
-    const dir = freshDir('legacy-users');
+test('普通用户注册后可由管理员审核并登录，邀请码可直接开通', () => {
+    const dir = freshDir('registration');
     const ownerUsername = 'firstadmin';
     const ownerPassword = 'Str0ngPass!03';
-    loadStore(dir, { FARM_ADMIN_USERNAME: ownerUsername, FARM_ADMIN_PASSWORD: ownerPassword });
-    const userFile = path.resolve(dir, 'users.json');
-    const cardFile = path.resolve(dir, 'cards.json');
-    assert.equal(path.dirname(userFile), dir);
-    assert.equal(path.dirname(cardFile), dir);
-    const { users } = readJson(dir, 'users.json');
-    const legacy = { ...users[0], username: 'legacyguest', role: 'user' };
-    const anotherAdmin = { ...users[0], username: 'anotheradmin' };
-    const cardBytes = '{"cards":[{"code":"legacy-example","enabled":true}]}';
-    fs.writeFileSync(userFile, JSON.stringify({ users: [...users, legacy, anotherAdmin] }));
-    fs.writeFileSync(cardFile, cardBytes);
-    const store = loadStore(dir, { FARM_ADMIN_USERNAME: ownerUsername });
-    assert.equal(store.validateUser(legacy.username, ownerPassword, '127.0.0.17').error, 'invalid_credentials');
-    assert.equal(store.validateUser(anotherAdmin.username, ownerPassword, '127.0.0.18').error, 'invalid_credentials');
-    assert.equal(store.isPanelOwner(legacy), false);
-    assert.equal(store.isPanelOwner(anotherAdmin), false);
-    assert.equal(store.isPanelOwner(users[0]), true);
-    assert.equal(store.validateUser(ownerUsername, ownerPassword, '127.0.0.19').role, 'admin');
-    for (const name of ['registerUser', 'renewUser', 'createCard', 'createCardsBatch', 'claimCardByUA', 'resetPasswordByCard']) {
-        assert.equal(store[name], undefined);
-    }
-    assert.equal(fs.readFileSync(cardFile, 'utf8'), cardBytes);
+    const store = loadStore(dir, { FARM_ADMIN_USERNAME: ownerUsername, FARM_ADMIN_PASSWORD: ownerPassword });
+
+    const pending = store.registerUser('freshuser', 'UserPass!01');
+    assert.equal(pending.ok, true);
+    assert.equal(pending.user.status, 'pending');
+    assert.equal(store.validateUser('freshuser', 'UserPass!01', '127.0.0.20').error, 'pending_approval');
+    assert.equal(store.approveUser('freshuser', ownerUsername).user.status, 'active');
+    assert.deepEqual(
+        Math.round((store.getAllUsers().find(user => user.username === 'freshuser').expiresAt - Date.now()) / 86400000),
+        7,
+        '审核通过的新用户默认 7 天到期'
+    );
+    assert.equal(store.validateUser('freshuser', 'UserPass!01', '127.0.0.21').role, 'user');
+
+    const invite = store.createInviteCode({ maxUses: 1 }, ownerUsername);
+    assert.equal(invite.ok, true);
+    assert.equal(store.registerUser('inviteduser', 'UserPass!02', invite.invite.code).user.status, 'active');
+    assert.equal(store.registerUser('anotheruser', 'UserPass!03', invite.invite.code).error, '邀请码已被用完');
 });
 
-test('owner sessions still authenticate while old user sessions and commercial routes are unavailable', () => {
-    const dir = freshDir('owner-session');
+test('管理员可设置 30天/60天/90天/半年/一年/永久 到期时间，过期用户不能登录', () => {
+    const dir = freshDir('expiry');
+    const store = loadStore(dir, { FARM_ADMIN_USERNAME: 'firstadmin', FARM_ADMIN_PASSWORD: 'Str0ngPass!03' });
+    store.registerUser('expiryuser', 'UserPass!01');
+    store.approveUser('expiryuser', 'firstadmin');
+    const expected = { '30d': 30, '60d': 60, '90d': 90, 'half-year': 180, '1y': 365 };
+    for (const [option, days] of Object.entries(expected)) {
+        const result = store.setUserExpiry('expiryuser', option);
+        assert.equal(result.ok, true);
+        const left = Math.round((result.user.expiresAt - Date.now()) / 86400000);
+        assert.equal(left, days);
+    }
+    const permanent = store.setUserExpiry('expiryuser', 'permanent');
+    assert.equal(permanent.user.expiresAt, null);
+    store.setUserExpiry('expiryuser', '30d');
+    const data = readJson(dir, 'users.json');
+    data.users.find(user => user.username === 'expiryuser').expiresAt = Date.now() - 1000;
+    fs.writeFileSync(path.join(dir, 'users.json'), JSON.stringify(data));
+    assert.equal(store.validateUser('expiryuser', 'UserPass!01', '127.0.0.22').error, 'account_expired');
+});
+
+test('普通用户的活跃会话可以认证，过期或待审核用户不能创建会话', () => {
+    const dir = freshDir('user-session');
     const owner = { username: 'ownerfixture', role: 'admin' };
-    const other = { username: 'legacyguest', role: 'user' };
+    const other = { username: 'memberfixture', role: 'user' };
     const store = loadStore(dir, { FARM_ADMIN_USERNAME: owner.username, FARM_ADMIN_PASSWORD: 'FixturePass!01' });
+    store.registerUser(other.username, 'UserPass!01');
+    store.approveUser(other.username, owner.username);
     const sessionFile = path.resolve(dir, 'admin-sessions.json');
-    assert.equal(path.dirname(sessionFile), dir);
-    fs.writeFileSync(sessionFile, JSON.stringify([
-        { token: 'old-owner', user: owner },
-        { token: 'old-user', user: other },
-    ]));
     const logger = { warn() {}, info() {} };
     const manager = require(SESSION_MANAGER_PATH).createAdminSessionManager({ logger });
-    assert.equal(manager.hasToken('old-owner'), true);
-    assert.equal(manager.getSession('old-user'), null);
-    assert.equal(manager.createAdminSession(other), null);
+    assert.ok(manager.createAdminSession(other), '审核通过的普通用户应能创建会话');
+    fs.writeFileSync(sessionFile, JSON.stringify([{ token: 'old-user', user: other }]));
+    const restored = require(SESSION_MANAGER_PATH).createAdminSessionManager({ logger });
+    assert.equal(restored.hasToken('old-user'), true);
     const handlers = new Map();
     require('../src/controllers/admin-auth-routes').registerAdminAuthRoutes({
         app: { post: (route, ...handlersForRoute) => handlers.set(route, handlersForRoute) },
         logger, userStore: store, requireAdminToken: manager.requireAdminToken,
         createAdminSession: manager.createAdminSession,
     });
-    assert.deepEqual([...handlers.keys()], ['/api/login', '/api/user/change-password']);
-    const request = { headers: { 'x-admin-token': 'old-owner' } };
-    manager.requireAdminToken(request, {}, () => assert.deepEqual(request.currentUser, owner));
+    assert.ok(handlers.has('/api/register'), '应注册公开注册路由');
 });
 
 // ─── docker compose 转发（有 docker compose CLI 才跑，无需 daemon）───
@@ -246,7 +259,7 @@ test('compose 默认只映射面板端口，保留数据挂载和重启策略，
 });
 
 function sessionFixtureSecret() {
-    return 'Session_' + require('node:crypto').randomBytes(14).toString('hex') + '7';
+    return `Session_${  require('node:crypto').randomBytes(14).toString('hex')  }7`;
 }
 
 test('高频临时检查不挤掉浏览器，持久设备按最近使用保留，重启与主动退出一致', (t) => {
@@ -302,7 +315,7 @@ test('临时会话同样验证口令，改密成功撤销全部旧设备，失�
     });
     const invoke = (route, body, currentUser) => {
         const res = { status(code) { this.code = code; return this; }, json(data) { this.data = data; } };
-        handlers.get('/api/' + route)({ body, headers: {}, currentUser }, res);
+        handlers.get(`/api/${  route}`)({ body, headers: {}, currentUser }, res);
         return res.data;
     };
     assert.equal(invoke('login', { username, password: sessionFixtureSecret(), temporarySession: true }).ok, false);

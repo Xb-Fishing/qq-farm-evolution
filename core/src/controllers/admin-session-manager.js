@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { getDataFile } = require('../config/runtime-paths');
-const { isPanelOwner } = require('../models/user-store');
+const userStore = require('../models/user-store');
 
 const SESSIONS_FILE = getDataFile('admin-sessions.json');
 // Keep short-lived administrative checks out of the persistent device limit.
@@ -14,7 +14,7 @@ function createAdminSessionManager({ logger, getIo }) {
   const adminSessions = new Map();
 
   function persistSessions() {
-    const file = SESSIONS_FILE + '.' + crypto.randomUUID() + '.tmp';
+    const file = `${SESSIONS_FILE  }.${  crypto.randomUUID()  }.tmp`;
     try {
       const list = [...adminSessions.entries()]
         .filter(([token]) => !temporary.has(token))
@@ -30,7 +30,7 @@ function createAdminSessionManager({ logger, getIo }) {
   try {
     const raw = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
     for (const item of (Array.isArray(raw) ? raw : []).slice(-MAX_SESSIONS)) {
-      if (item?.token && isPanelOwner(item.user)) {
+      if (item?.token && userStore.getUserAccessState(item.user?.username).state === 'active') {
         adminSessions.set(item.token, item.user);
       }
     }
@@ -59,7 +59,7 @@ function createAdminSessionManager({ logger, getIo }) {
   }
 
   function createAdminSession(user, { temporarySession = false } = {}) {
-    if (!isPanelOwner(user)) return null;
+    if (userStore.getUserAccessState(user?.username).state !== 'active') return null;
     const token = generateAdminToken();
     if (temporarySession) {
       if (temporary.size >= MAX_TEMPORARY)
@@ -129,6 +129,15 @@ function createAdminSessionManager({ logger, getIo }) {
       return sendUnauthorized(res);
     req.adminToken = token;
     req.currentUser = adminSessions.get(token);
+    const access = userStore.getUserAccessState(req.currentUser?.username);
+    if (access.state !== 'active') {
+      invalidateAdminSessionAndDisconnect(token);
+      return res.status(403).json({
+        ok: false,
+        error: access.message || '账号不可用，请联系管理员',
+        errorType: access.error || access.state,
+      });
+    }
     // Persist recent-use order on the next change, not on every status poll.
     adminSessions.delete(token);
     adminSessions.set(token, req.currentUser);
@@ -137,14 +146,14 @@ function createAdminSessionManager({ logger, getIo }) {
 
   function cleanupInvalidAdminSessions() {
     for (const [token, user] of adminSessions.entries()) {
-      if (isPanelOwner(user)) continue;
+      if (userStore.getUserAccessState(user?.username).state === 'active') continue;
       invalidateAdminSessionAndDisconnect(token);
       logAdminSessionEvent('admin session force logout', 'owner_changed', user.username);
     }
   }
 
   function hasToken(token) {
-    return adminSessions.has(token) && isPanelOwner(adminSessions.get(token));
+    return adminSessions.has(token) && userStore.getUserAccessState(adminSessions.get(token)?.username).state === 'active';
   }
 
   function getSession(token) {

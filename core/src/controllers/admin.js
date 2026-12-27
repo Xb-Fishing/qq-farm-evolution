@@ -36,6 +36,7 @@ const { registerAdminAccountRoutes, registerHarvestLinkRoutes } = require("./adm
 const { registerAdminAnalyticsRoutes } = require("./admin-analytics-routes");
 const { createAdminAccountAccess } = require("./admin-account-access");
 const { registerAdminAuthRoutes } = require("./admin-auth-routes");
+const { registerAdminUserRoutes } = require("./admin-user-routes");
 const { registerMengkaNtBridge } = require("./mengka-nt-bridge");
 const { registerAdminBagRoutes } = require("./admin-bag-routes");
 const { registerAdminCareerRoutes } = require("./admin-career-routes");
@@ -91,6 +92,7 @@ const DEFAULT_ALLOWED_ORIGINS = [
 ];
 const PUBLIC_API_PATHS = new Set([
   "/login",
+  "/register",
   "/qr/create",
   "/qr/check",
   "/game-version",
@@ -537,6 +539,14 @@ function startAdminServer(dataProvider) {
     requireSuperAdminRole,
     requireDangerConfirmation,
     checkAccountLimit,
+  });
+  registerAdminUserRoutes({
+    app,
+    requireAdminToken,
+    requireAdminRole,
+    userStore,
+    adminLogger,
+    invalidateAdminSessions,
   });
   registerAdminSystemRoutes({
     app,

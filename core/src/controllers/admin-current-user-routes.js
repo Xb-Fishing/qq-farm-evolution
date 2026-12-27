@@ -18,6 +18,7 @@ function registerAdminCurrentUserRoutes({
     try {
       const currentUser = requireCurrentUser(req, res);
       if (!currentUser) return;
+      const freshUser = userStore.getAllUsers().find(user => user.username === currentUser.username);
 
       res.json({
         ok: true,
@@ -25,6 +26,8 @@ function registerAdminCurrentUserRoutes({
           username: currentUser.username,
           role: currentUser.role,
           card: currentUser.card,
+          status: freshUser?.status || currentUser.status || "active",
+          expiresAt: freshUser?.expiresAt ?? currentUser.expiresAt ?? null,
           accountLimit:
             currentUser.accountLimit || userStore.DEFAULT_ACCOUNT_LIMIT || 2,
         },
