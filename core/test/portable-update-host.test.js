@@ -155,6 +155,9 @@ async function fixture(t, onProbe = () => true) {
     });
     fs.mkdirSync(dataDir);
     const original = repo(owner, '1.0.0');
+    git(owner, 'remote', 'add', 'origin', require('node:url').format({
+        protocol: 'https:', hostname: 'github.com', pathname: '/Xb-Fishing/qq-farm-evolution.git',
+    }));
     const sentinel = path.join(dataDir, 'retained.json');
     fs.writeFileSync(sentinel, '{"setting":42}');
     async function start() {

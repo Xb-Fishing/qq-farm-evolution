@@ -7,6 +7,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { fork, execFileSync } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
+const { readActiveRelease, assertActiveReleaseUnchanged, verifyActiveRelease } = require('../services/portable-release');
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const check = (test, reason) => { if (!test) throw new Error(reason); };
@@ -14,10 +15,13 @@ const headAt = cwd => execFileSync('git', ['rev-parse', 'HEAD'], {
     cwd, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'ignore'],
 }).trim();
 const id = () => crypto.randomUUID();
-function save(file, record) {
+function save(file, record, beforeReplace) {
     const temp = `${file  }.${  id()  }.tmp`;
     fs.writeFileSync(temp, `${JSON.stringify(record)  }\n`, { flag: 'wx', mode: 0o600 });
-    try { fs.renameSync(temp, file); } finally { fs.rmSync(temp, { force: true }); }
+    try {
+        beforeReplace?.();
+        fs.renameSync(temp, file);
+    } finally { fs.rmSync(temp, { force: true }); }
 }
 function timed(promise, timeout, reason) {
     let timer;
@@ -104,20 +108,21 @@ async function supervise({ owner, dataDir, port, prepareRelease, verifyRelease,
     const lockOwner = path.join(lock, 'owner.json');
     let live; let switching = false; let closing = false;
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    const verify = (current, release) => {
+    const verify = (current, release, currentCommit) => {
         const { root, commit, version } = release;
         check(typeof root === 'string' && /^[a-f0-9]{40}$/.test(commit) && typeof version === 'string', 'release_shape');
-        verifyRelease({ owner, current, dataDir, root, commit, version });
+        verifyRelease({ owner, current, dataDir, root, commit, version, activating: currentCommit !== undefined, currentCommit });
         check(headAt(root) === commit, 'release_moved');
         return root;
     };
-    const initial = fs.existsSync(activeFile) ? verify(owner, read(activeFile)) : owner;
+    const active = readActiveRelease(dataDir);
+    const initial = active ? verify(owner, active) : owner;
     const recovering = recover(stateFile, lock);
 
-    async function start(root, handoff = null, expected = null, rollback = false) {
+    async function start(root, handoff = null, expected = null, rollback = false, targetCommit = expected?.targetCommit) {
         check(!closing && (!live || live.exited), 'service_busy');
         const commit = headAt(root);
-        check(!expected || commit === expected.targetCommit, 'unexpected_candidate');
+        check(!targetCommit || commit === targetCommit, 'unexpected_candidate');
         const child = fork(path.join(root, 'core/client.js'), args, {
             cwd: root, execArgv: [], windowsHide: true, stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
             env: { ...process.env, FARM_PANEL_CHILD: '1', FARM_DATA_DIR: dataDir,
@@ -195,33 +200,34 @@ async function supervise({ owner, dataDir, port, prepareRelease, verifyRelease,
             const release = await prepareRelease({ owner, current: old.root, dataDir, head, version, runId });
             check(!closing && live === old && !old.exited && release.commit === head && release.version === version,
                 'changed_release');
-            const root = verify(old.root, release);
+            const root = verify(old.root, release, old.commit);
             check(stillOwned() && headAt(old.root) === old.commit, 'source_changed');
             const expected = { targetCommit: head, nonce: id(), oldPid: old.child.pid, oldStartTicks: old.instance };
             const { handoff } = await exchange(old, 'prepare', 'prepared', { expected }, Math.min(timeoutMs, 60000));
             check(handoff && Object.keys(expected).every(k => handoff[k] === expected[k]), 'wrong_handoff');
             check(!closing && !old.exited, 'interrupted');
-            verify(old.root, release);
+            verify(old.root, release, old.commit);
             check(stillOwned() && headAt(old.root) === old.commit, 'source_changed');
             phase('applying');
             await stop(old, Math.min(timeoutMs, 20000), true);
             check(!closing && stillOwned(), 'interrupted');
-            verify(old.root, release);
+            verify(old.root, release, old.commit);
             await start(root, handoff, expected);
             await sleep(300);
             check(!closing && !live.exited && live.commit === head && stillOwned() && await probe(port)
                 && !live.exited && !closing, 'candidate_not_stable');
-            verify(old.root, release);
+            const previousActive = readActiveRelease(dataDir);
+            verify(old.root, release, old.commit);
             check(stillOwned() && headAt(old.root) === old.commit && !live.exited && !closing, 'changed_request');
-            save(activeFile, { root, commit: head, version });
+            save(activeFile, { root, commit: head, version }, () => assertActiveReleaseUnchanged(dataDir, previousActive));
             committed = true;
             phase('applied', { currentCommit: head });
         } catch (err) {
             if (!committed && !closing && (old.exited || old !== live)) {
                 try {
                     await stop(live, Math.min(timeoutMs, 20000));
-                    check(headAt(old.root) === old.commit, 'rollback_source_changed');
-                    await start(old.root, null, null, true);
+                    verifyActiveRelease({ owner, current: old.root, dataDir, commit: old.commit }, verifyRelease);
+                    await start(old.root, null, null, true, old.commit);
                 } catch {
                     rollbackFailed = true;
                     // Never leave a partially started replacement serving after
@@ -254,7 +260,8 @@ async function supervise({ owner, dataDir, port, prepareRelease, verifyRelease,
             }
         }
     }
-    try { await start(initial, null, null, recovering); } catch (err) {
+    assertActiveReleaseUnchanged(dataDir, active);
+    try { await start(initial, null, null, recovering, active?.commit); } catch (err) {
         closing = true;
         await stop(live, Math.min(timeoutMs, 20000));
         throw err;

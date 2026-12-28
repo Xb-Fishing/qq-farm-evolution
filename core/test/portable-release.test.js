@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const { setTimeout: sleep } = require('node:timers/promises');
 const { checkRelease, prepareRelease, verifyRelease, packageManager } = require('../src/services/portable-release');
 const { supervise } = require('../src/runtime/portable-update-host');
 
@@ -24,12 +25,15 @@ function git(root, ...args) {
 
 function fixture(t, external = false, { initialVersion = '1.0.0', client = 'module.exports = {};\n' } = {}) {
     const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'panel release '));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const owner = path.join(dir, 'original');
     const upstream = path.join(dir, 'upstream');
     const origin = require('node:url').format({ protocol: 'https:', hostname: 'github.com', pathname: '/Xb-Fishing/qq-farm-evolution.git' });
     const dataDir = external ? path.join(dir, 'shared data') : path.join(owner, 'core/data');
     const data = { inputs: [], calls: [], reads: 0, origin, owner, upstream, dataDir };
+    t.after(async () => {
+        try { await data.close?.(); }
+        finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
     git(dir, 'init', '-q', '-b', 'main', upstream);
     function publish(version, lock = 'initial', annotated = false) {
         for (const filename of ['package.json', 'core/package.json', 'web/package.json']) {
@@ -101,6 +105,7 @@ test('isolated release follows a stable tag, handles a changed lock, restarts of
     assert.deepEqual(a, { root: path.join(data.owner, 'tmp/panel-releases', first.runId), commit: first.head, version: first.version });
     assert.equal(verifyRelease({ ...first, ...a }), true);
     assert.equal(verifyRelease({ ...first, ...a, current: a.root }), true);
+    put(data.dataDir, 'portable-active.json', JSON.stringify(a));
     const second = { ...publish('1.1.0', 'updated', true), current: a.root };
     const b = await prepareRelease(second);
     assert.equal(verifyRelease({ ...second, ...b, current: data.owner }), true);
@@ -155,6 +160,23 @@ test('the supervisor cold starts an active release after the original checkout f
     assert.equal(fs.readFileSync(proofFile, 'utf8'), proof);
     assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(data.dataDir, 'portable-active.json'), 'utf8')), release);
+
+    const pointer = path.join(data.dataDir, 'portable-active.json');
+    const replacement = JSON.stringify({ ...release, version: '2.15.0' });
+    const read = fs.readFileSync;
+    const asset = path.join(release.root, 'web/dist/index.html');
+    const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+        if (file === asset) fs.writeFileSync(pointer, replacement);
+        return read(file, ...args);
+    });
+    try {
+        await assert.rejects(coldStart(), { message: 'release_identity_changed' });
+        assert.equal(read(pointer, 'utf8'), replacement);
+    } finally {
+        mock.mock.restore();
+        fs.writeFileSync(pointer, JSON.stringify(release));
+    }
+    await coldStart();
 
     put(data.owner, 'core/client.js', 'dirty');
     await assert.rejects(coldStart(), /worktree_dirty/);
@@ -448,3 +470,223 @@ test('an advanced checkout cannot authorize a rollback to an earlier main or an 
     await assert.rejects(prepareRelease({ ...between, current: active.root }), /release_git_failed|upstream_changed_check_again/);
     assert.equal(data.calls.length, 2);
 });
+
+for (const fastForward of [false, true]) {
+    test(`the next build rechecks the original active pointer and proof (manual fast-forward=${fastForward})`, async t => {
+        const { data, publish } = fixture(t, true);
+        const first = publish('1.0.1');
+        const active = await prepareRelease(first);
+        const pointer = path.join(data.dataDir, 'portable-active.json');
+        const original = JSON.stringify(active);
+        const proofFile = `${active.root}.json`;
+        const proof = fs.readFileSync(proofFile, 'utf8');
+        const asset = path.join(active.root, 'web/dist/assets/foo.js');
+        fs.writeFileSync(pointer, original);
+        const second = { ...publish('1.0.2'), current: active.root };
+        if (fastForward) {
+            git(data.owner, 'fetch', '--tags', data.upstream, 'refs/heads/main:refs/remotes/origin/main');
+            git(data.owner, 'merge', '--ff-only', second.head);
+        }
+        assert.equal(verifyRelease({ ...first, ...active }), true);
+
+        const replacement = JSON.stringify({ ...active, commit: second.head });
+        for (const value of [null, replacement, '{', JSON.stringify({ ...active, version: second.version })]) {
+            data.afterBuild = () => value === null ? fs.unlinkSync(pointer) : fs.writeFileSync(pointer, value);
+            await assert.rejects(prepareRelease({ ...second, runId: randomUUID() }), { message: 'release_identity_changed' });
+            if (value === null) assert.equal(fs.existsSync(pointer), false);
+            else assert.equal(fs.readFileSync(pointer, 'utf8'), value);
+            fs.writeFileSync(pointer, original);
+        }
+
+        data.afterBuild = () => fs.writeFileSync(asset, 'changed');
+        await assert.rejects(prepareRelease({ ...second, runId: randomUUID() }), { message: 'release_identity_changed' });
+        assert.equal(fs.readFileSync(asset, 'utf8'), 'changed');
+        fs.writeFileSync(asset, 'void 0;');
+        data.afterBuild = () => fs.unlinkSync(proofFile);
+        await assert.rejects(prepareRelease({ ...second, runId: randomUUID() }), { message: 'release_identity_changed' });
+        assert.equal(fs.existsSync(proofFile), false);
+        fs.writeFileSync(proofFile, proof);
+
+        data.afterBuild = undefined;
+        const candidate = await prepareRelease(second);
+        const activate = () => verifyRelease({ ...second, ...candidate, activating: true, currentCommit: active.commit });
+        assert.equal(activate(), true);
+        fs.writeFileSync(pointer, replacement);
+        assert.throws(activate, { message: 'release_identity_changed' });
+        fs.writeFileSync(pointer, original);
+        data.offline = true;
+        assert.equal(verifyRelease({ ...first, ...active }), true);
+        assert.equal(fs.readFileSync(pointer, 'utf8'), original);
+        assert.equal(fs.readFileSync(proofFile, 'utf8'), proof);
+        assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
+    });
+}
+
+test('a first build cannot replace an active pointer that appears during preparation', async t => {
+    const { data, publish } = fixture(t, true);
+    const first = publish('1.0.1');
+    const active = await prepareRelease(first);
+    const second = publish('1.0.2');
+    const pointer = path.join(data.dataDir, 'portable-active.json');
+    const original = JSON.stringify(active);
+    data.afterBuild = () => fs.writeFileSync(pointer, original);
+    await assert.rejects(prepareRelease(second), { message: 'release_identity_changed' });
+    assert.equal(fs.readFileSync(pointer, 'utf8'), original);
+    assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
+    fs.unlinkSync(pointer);
+    data.afterBuild = undefined;
+    assert.equal((await prepareRelease({ ...second, runId: randomUUID() })).commit, second.head);
+});
+
+test('activation checks for pointer changes while either build is being verified', async t => {
+    const { data, publish } = fixture(t, true);
+    const active = await prepareRelease(publish('1.0.1'));
+    const pointer = path.join(data.dataDir, 'portable-active.json');
+    const original = JSON.stringify(active);
+    fs.writeFileSync(pointer, original);
+    const plan = { ...publish('1.0.2'), current: active.root };
+    const candidate = await prepareRelease(plan);
+    const replaced = JSON.stringify(candidate);
+    const activate = () => verifyRelease({ ...plan, ...candidate, activating: true, currentCommit: active.commit });
+    const read = fs.readFileSync;
+
+    for (const { root } of [candidate, active]) {
+        const asset = path.join(root, 'web/dist/index.html');
+        const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+            if (file === asset) fs.writeFileSync(pointer, replaced);
+            return read(file, ...args);
+        });
+        try {
+            assert.throws(activate, { message: 'release_identity_changed' });
+            assert.equal(mock.mock.calls.some(call => call.arguments[0] === asset), true);
+            assert.equal(read(pointer, 'utf8'), replaced);
+        } finally {
+            mock.mock.restore();
+            fs.writeFileSync(pointer, original);
+        }
+    }
+
+    assert.equal(activate(), true);
+});
+
+async function activationFixture(t, probe = () => true) {
+    const client = `
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const { execFileSync } = require('node:child_process');
+        const trace = path.join(process.env.FARM_DATA_DIR, 'ipc.jsonl');
+        let instance, expected;
+        process.on('message', msg => {
+            fs.appendFileSync(trace, JSON.stringify({ kind: msg.kind, pid: process.pid }) + '\\n');
+            if (msg.kind === 'boot') {
+                instance = msg.instance;
+                const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+                process.send({ kind: 'ready', instance, port: 3007, commit });
+            } else if (msg.kind === 'request-install') {
+                process.send({ ...msg.request, kind: 'install', instance });
+            } else if (msg.kind === 'prepare') {
+                expected = msg.expected;
+            } else if (msg.kind === 'release-handoff') {
+                process.send({ kind: 'prepared', instance, handoff: expected });
+            } else if (msg.kind === 'stop') process.exit(0);
+        });
+    `;
+    const { data, publish } = fixture(t, true, { client });
+    const active = await prepareRelease(publish('1.0.1'));
+    const pointer = path.join(data.dataDir, 'portable-active.json');
+    const state = path.join(data.dataDir, 'program-update.json');
+    const lock = path.join(data.dataDir, 'program-update-lock');
+    fs.writeFileSync(pointer, JSON.stringify(active));
+    const trace = () => fs.readFileSync(path.join(data.dataDir, 'ipc.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const exits = [];
+    let probes = 0;
+    const host = await supervise({ owner: data.owner, dataDir: data.dataDir, port: 3007, timeoutMs: 5000,
+        prepareRelease, verifyRelease, probe: async () => probe(++probes, active, pointer), onExit: code => exits.push(code) });
+    data.close = () => host.close();
+    async function until(condition) {
+        const deadline = Date.now() + 10000;
+        while (!condition()) {
+            assert.ok(Date.now() < deadline, 'timed out waiting for the supervisor');
+            await sleep(20);
+        }
+    }
+    const plan = publish('1.0.2');
+    async function queue() {
+        const request = { runId: randomUUID(), head: plan.head, version: plan.version };
+        fs.mkdirSync(lock);
+        fs.writeFileSync(path.join(lock, 'owner.json'), JSON.stringify({
+            runId: request.runId, manager: process.pid, pid: host.child.pid, host: os.hostname(),
+        }));
+        fs.writeFileSync(state, JSON.stringify({ phase: 'queued', runId: request.runId, currentCommit: active.commit,
+            targetCommit: request.head, latestVersion: request.version, portable: true }));
+        const handoffs = trace().filter(row => row.kind === 'prepare').length;
+        host.child.send({ kind: 'request-install', request });
+        await until(() => trace().filter(row => row.kind === 'prepare').length > handoffs);
+    }
+    async function settled(phase) {
+        await until(() => !fs.existsSync(lock));
+        const record = JSON.parse(fs.readFileSync(state, 'utf8'));
+        assert.equal(record.phase, phase);
+        assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
+        return record;
+    }
+    return { active, pointer, plan, host, exits, trace, queue, settled };
+}
+
+test('real IPC rejects a replaced active pointer before stopping the child and permits retry', async t => {
+    const f = await activationFixture(t);
+    const old = f.host.child;
+    await f.queue();
+    const replacement = JSON.stringify({ ...f.active, commit: f.plan.head });
+    fs.writeFileSync(f.pointer, replacement);
+    old.send({ kind: 'release-handoff' });
+    assert.equal((await f.settled('failed')).failure, 'release_identity_changed');
+    assert.equal(f.host.child, old);
+    assert.equal(old.connected, true);
+    assert.deepEqual(f.trace().filter(row => ['stop', 'boot'].includes(row.kind)), [{ kind: 'boot', pid: old.pid }]);
+    assert.equal(fs.readFileSync(f.pointer, 'utf8'), replacement);
+    fs.writeFileSync(f.pointer, JSON.stringify(f.active));
+    await f.queue();
+    old.send({ kind: 'release-handoff' });
+    await f.settled('applied');
+    assert.notEqual(f.host.child, old);
+    assert.equal(JSON.parse(fs.readFileSync(f.pointer, 'utf8')).commit, f.plan.head);
+});
+
+for (const drift of ['none', 'build', 'pointer', 'pointer before rename']) {
+    test(`real IPC rechecks rollback after the candidate becomes ready (${drift})`, async t => {
+        const f = await activationFixture(t, (probe, active, pointer) => {
+            if (probe !== 3) return true;
+            if (drift === 'build') fs.writeFileSync(path.join(active.root, 'web/dist/assets/foo.js'), 'changed');
+            if (drift === 'pointer') fs.writeFileSync(pointer, '{');
+            return drift !== 'none';
+        });
+        if (drift === 'pointer before rename') {
+            const write = fs.writeFileSync;
+            t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+                write(file, ...args);
+                if (String(file).startsWith(`${f.pointer}.`) && String(file).endsWith('.tmp')) {
+                    write(f.pointer, '{');
+                }
+            });
+        }
+        await f.queue();
+        f.host.child.send({ kind: 'release-handoff' });
+        const record = await f.settled('failed');
+        assert.equal(record.rollbackRequired, true);
+        const boots = f.trace().filter(row => row.kind === 'boot');
+        if (drift === 'none') {
+            assert.equal(record.failure, 'update_failed');
+            assert.equal(f.host.root, f.active.root);
+            assert.equal(boots.length, 3);
+            assert.deepEqual(f.exits, []);
+        } else {
+            assert.equal(record.failure, 'rollback_failed');
+            assert.equal(f.host.child.connected, false);
+            assert.equal(boots.length, 2);
+            assert.deepEqual(f.exits, [1]);
+        }
+        assert.equal(fs.readFileSync(f.pointer, 'utf8'), drift.startsWith('pointer') ? '{' : JSON.stringify(f.active));
+        if (drift === 'build') assert.equal(fs.readFileSync(path.join(f.active.root, 'web/dist/assets/foo.js'), 'utf8'), 'changed');
+    });
+}

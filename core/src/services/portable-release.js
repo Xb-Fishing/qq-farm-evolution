@@ -271,8 +271,8 @@ function buildDigest(root) {
 // Only resume the recorded build. Local refs never authorize an installation.
 function canResumeAfterOwnerFastForward({ owner, dataDir, base, root, commit, version }) {
     try {
-        const active = JSON.parse(regular(path.join(dataDir, 'portable-active.json')));
-        if (active.commit !== commit || active.version !== version || !samePath(active.root, root)) return false;
+        const active = readActiveRelease(dataDir);
+        if (!active || active.commit !== commit || active.version !== version || !samePath(active.root, root)) return false;
         const pulled = versionOf(owner);
         if (!newer(pulled, version)
             || git(owner, 'rev-parse', '--verify', 'refs/tags/v' + pulled + '^{commit}') !== base) return false;
@@ -282,12 +282,45 @@ function canResumeAfterOwnerFastForward({ owner, dataDir, base, root, commit, ve
     } catch { return false; }
 }
 
-function verifyRelease({ owner, current, dataDir, root, commit, version }) {
+function readActiveRelease(dataDir) {
+    const file = path.join(dataDir, 'portable-active.json');
+    try {
+        if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null;
+        const active = JSON.parse(regular(file));
+        check(active && typeof active.root === 'string' && path.isAbsolute(active.root)
+            && typeof active.commit === 'string' && SHA.test(active.commit)
+            && typeof active.version === 'string' && VERSION.test(active.version), 'release_identity_changed');
+        return active;
+    } catch { throw new Error('release_identity_changed'); }
+}
+
+function assertActiveReleaseUnchanged(dataDir, previous) {
+    const active = readActiveRelease(dataDir);
+    check(previous ? active && samePath(active.root, previous.root) && active.commit === previous.commit
+        && active.version === previous.version : !active, 'release_identity_changed');
+}
+
+function verifyActiveRelease({ owner, current, dataDir, commit }, verify = verifyRelease) {
+    if (samePath(current, owner)) {
+        check(baseline(owner, owner, dataDir).running === commit && !readActiveRelease(dataDir), 'release_identity_changed');
+        return;
+    }
+    const active = readActiveRelease(dataDir);
+    check(active && samePath(active.root, current) && active.commit === commit, 'release_identity_changed');
+    try {
+        // Verify the recorded fallback as on a cold boot, without activating it.
+        verify({ owner, current: owner, dataDir, root: current, commit, version: active.version });
+    } catch { throw new Error('release_identity_changed'); }
+    assertActiveReleaseUnchanged(dataDir, active);
+}
+
+function verifyRelease({ owner, current, dataDir, root, commit, version, activating = false, currentCommit }) {
     check(typeof commit === 'string' && SHA.test(commit) && typeof version === 'string' && VERSION.test(version));
     const { common, base, running } = baseline(owner, current, dataDir);
     check(samePath(root, workspace(owner, dataDir, path.basename(root), false)), 'release_path_invalid');
     check(inspect(root, common) === commit && versionOf(root) === version, 'release_identity_changed');
     const proof = JSON.parse(regular(`${root  }.json`));
+    if (activating) check(base === proof.base && running === proof.previous && running === currentCommit, 'release_identity_changed');
     const advanced = proof.base !== base && base !== commit && samePath(current, owner)
         && canResumeAfterOwnerFastForward({ owner, dataDir, base, root, commit, version });
     check(typeof proof.base === 'string' && SHA.test(proof.base) && (proof.base === base || base === commit || advanced)
@@ -296,12 +329,14 @@ function verifyRelease({ owner, current, dataDir, root, commit, version }) {
         && proof.source === sourceDigest(root) && proof.build === buildDigest(root), 'release_identity_changed');
     git(root, 'merge-base', '--is-ancestor', proof.base, commit);
     if (!advanced) git(root, 'merge-base', '--is-ancestor', running, commit);
+    if (activating) verifyActiveRelease({ owner, current, dataDir, commit: currentCommit });
     return true;
 }
 
 async function prepareRelease({ owner, current, dataDir, head, version, runId }) {
     check(typeof head === 'string' && SHA.test(head) && typeof version === 'string' && VERSION.test(version), 'program_version_invalid');
     const { common, base, running } = baseline(owner, current, dataDir);
+    verifyActiveRelease({ owner, current, dataDir, commit: running });
     check(newer(version, versionOf(current)), 'program_version_invalid');
     const root = workspace(owner, dataDir, runId, true);
     check(!fs.lstatSync(root, { throwIfNoEntry: false }) && !fs.lstatSync(`${root  }.json`, { throwIfNoEntry: false }), 'release_path_occupied');
@@ -316,9 +351,7 @@ async function prepareRelease({ owner, current, dataDir, head, version, runId })
         await run(owner, 'git', [...gitOptions, 'fetch', '--no-recurse-submodules', '--no-write-fetch-head', '--no-tags', 'origin', head], 'remote_unreadable');
     }
     if (base !== running && git(owner, 'merge-base', base, running) === running) {
-        // Recheck the installed proof, then require a target at or beyond
-        // both checkouts. Never overwrite the manually pulled version.
-        verifyRelease({ owner, current: owner, dataDir, root: current, commit: running, version: versionOf(current) });
+        // Require a target at or beyond both checkouts after a manual pull.
         git(owner, 'merge-base', '--is-ancestor', base, head);
         check(head === base || newer(version, versionOf(owner)), 'upstream_changed_check_again');
     } else {
@@ -340,8 +373,9 @@ async function prepareRelease({ owner, current, dataDir, head, version, runId })
     check(git(current, 'rev-parse', 'HEAD') === running && git(owner, 'rev-parse', 'HEAD') === base, 'release_identity_changed');
     const proof = { root, dataDir, base, previous: running, commit: head, version, source, build: buildDigest(root) };
     fs.writeFileSync(`${root  }.json`, JSON.stringify(proof), { flag: 'wx', mode: 0o600 });
-    verifyRelease({ owner, current, dataDir, root, commit: head, version });
+    verifyRelease({ owner, current, dataDir, root, commit: head, version, activating: true, currentCommit: running });
     return { root, commit: head, version };
 }
 
-module.exports = { checkRelease, prepareRelease, verifyRelease, packageManager };
+module.exports = { checkRelease, prepareRelease, verifyRelease, packageManager,
+    readActiveRelease, assertActiveReleaseUnchanged, verifyActiveRelease };
