@@ -48,16 +48,9 @@ const bean = computed(() => status.value?.status?.goldBean ?? shop.userGoldBean)
 const diamond = computed(() => status.value?.status?.diamond ?? shop.userDiamond)
 const loading = computed(() => tab.value === 'rare' ? !!rarePanel.value?.busy : shop.loading || shop.petLoading || shop.decorationLoading || shop.mallLoading || shop.mysteryLoading || shop.extraLoading)
 const rows = computed<any[]>(() => tab.value === 'seed' ? [...seeds.value].sort((a, b) => ascending.value ? a.seedLevel - b.seedLevel : b.seedLevel - a.seedLevel) : tab.value === 'pet' ? pets.value : decorations.value)
-function plumSeedOpenAt(seconds: number) {
-  return seconds >= 1797573600 && seconds < 1798128000
-}
-const plumSeedWindowOpen = computed(() => plumSeedOpenAt(nowSeconds.value))
-const liveMall = computed(() => mallGoods.value.filter(item => (!item.endTime || nowSeconds.value < item.endTime)
-  && (item.activity !== 'blackPlum' || plumSeedWindowOpen.value)))
-const plumLink = computed(() => plumSeedWindowOpen.value && route.query.tab === 'mall' && route.query.zone === 'black-plum')
-const inZone = computed(() => liveMall.value.filter(item => zone.value === 'black-plum'
-  ? item.zone === 'featured' && item.activity === 'blackPlum'
-  : (item.zone || 'unknown') === zone.value))
+const liveMall = computed(() => mallGoods.value.filter(item =>
+  item.activity !== 'blackPlum' && (!item.endTime || nowSeconds.value < item.endTime)))
+const inZone = computed(() => liveMall.value.filter(item => (item.zone || 'unknown') === zone.value))
 const available = computed(() => inZone.value.filter(item => item.canBuy))
 const free = computed(() => inZone.value.filter(item => item.isFree && item.price?.free !== false))
 const filters = computed(() => [
@@ -72,8 +65,6 @@ const mallRows = computed(() => {
 })
 const error = computed(() => tab.value === 'rare' ? '' : tab.value === 'seed' ? shop.error : tab.value === 'pet' ? shop.petError : tab.value === 'decoration' ? shop.decorationError : tab.value === 'mall' ? ['monthcard', 'recharge'].includes(zone.value) ? shop.extraError : shop.mallError : shop.mysteryError)
 const zones = computed(() => [
-  ...(plumLink.value || liveMall.value.some(row => row.activity === 'blackPlum')
-    ? [{ key: 'black-plum', title: '黑布林种子' }] : []),
   ...(liveMall.value.some(row => row.zone === 'featured') ? [{ key: 'featured', title: '特惠（限时）' }] : []),
   ...(liveMall.value.some(row => row.zone === 'packages') ? [{ key: 'packages', title: '礼包' }] : []),
   ...(liveMall.value.some(row => !row.zone) ? [{ key: 'unknown', title: '其他商品' }] : []),
@@ -82,7 +73,7 @@ const zones = computed(() => [
 ])
 watch(zones, (entries) => {
   if (!entries.some(entry => entry.key === zone.value))
-    zone.value = entries.find(entry => !['black-plum', 'monthcard', 'recharge'].includes(entry.key))?.key || 'packages'
+    zone.value = entries.find(entry => !['monthcard', 'recharge'].includes(entry.key))?.key || 'packages'
 }, { immediate: true })
 function unavailable(item: any) {
   if (item.isSoldOut || (item.limitCount > 0 && item.boughtNum >= item.limitCount))
@@ -175,10 +166,6 @@ async function confirmQuantity(count: string) {
   const saved = selection.value
   if (!saved || busy.value || !mounted || saved.generation !== generation || saved.account !== String(currentAccountId.value))
     return
-  if (saved.item.activity === 'blackPlum' && !plumSeedOpenAt(Math.floor(Date.now() / 1000))) {
-    selection.value = null
-    return
-  }
   busy.value = true
   try {
     const item = saved.item
@@ -253,16 +240,10 @@ watch(() => [shop.seeds, shop.pets, shop.decorations, shop.mallGoods], () => {
 watch(currentAccountId, () => {
   invalidate()
   stockFilter.value = 'all'
-  zone.value = plumLink.value ? 'black-plum' : 'packages'
+  zone.value = 'packages'
   shop.clearShopData()
   refresh()
 })
-watch(plumLink, (active) => {
-  if (active)
-    zone.value = 'black-plum'
-  else if (zone.value === 'black-plum')
-    zone.value = 'packages'
-}, { immediate: true })
 watch(() => route.query.tab, (value) => {
   if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(value)))
     tab.value = value as typeof tab.value
@@ -270,8 +251,7 @@ watch(() => route.query.tab, (value) => {
 onMounted(() => {
   expiryTimer = setInterval(() => {
     nowSeconds.value = Math.floor(Date.now() / 1000)
-    if ((selection.value?.item.endTime && nowSeconds.value >= selection.value.item.endTime)
-      || (selection.value?.item.activity === 'blackPlum' && !plumSeedWindowOpen.value))
+    if (selection.value?.item.endTime && nowSeconds.value >= selection.value.item.endTime)
       invalidate()
   }, 1000)
   if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(route.query.tab)))
@@ -320,15 +300,6 @@ onUnmounted(() => {
               </button>
             </div>
           </div>
-          <div v-if="zone === 'black-plum'" class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-violet-50 px-4 py-3 text-sm text-violet-950 dark:bg-violet-950/40 dark:text-violet-100">
-            <div class="min-w-0 flex-1 basis-52">
-              <strong>琼酿换万金</strong>
-              <p class="mt-1">每日可免费领种。点券或钻石礼包仅手动购买。</p>
-            </div>
-            <RouterLink to="/activity#qingmei" class="inline-flex min-h-10 items-center gap-1 font-semibold underline underline-offset-4">
-              回到酿造 <span class="i-carbon-arrow-right" aria-hidden="true" />
-            </RouterLink>
-          </div>
           <template v-if="zone === 'monthcard'">
             <p class="text-sm">
               月卡购买需在游戏内打开「月卡商店」完成支付；此处只读取现有月卡信息。
@@ -364,7 +335,7 @@ onUnmounted(() => {
           </template>
           <template v-else>
             <p v-if="!loading && !error && !mallRows.length" role="status" class="py-5 text-center text-sm text-gray-600 dark:text-gray-300">
-              {{ inZone.length ? '没有符合筛选条件的商品' : zone === 'black-plum' ? '当前没有符合本期规则的种子礼包' : '当前暂无上架商品' }}
+              {{ inZone.length ? '没有符合筛选条件的商品' : '当前暂无上架商品' }}
             </p>
             <div class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,238px),1fr))] gap-3">
               <MallGoodsCard v-for="item in mallRows" :key="item.goodsId" :item="item" :disabled="busy || shop.mallLoading || !!shop.mallError" @buy="choose($event, true)" />

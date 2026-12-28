@@ -86,10 +86,17 @@ function trusted(root) {
     require('./program-update').assertOfficialUrl(git(root, 'remote', 'get-url', '--all', 'origin'));
 }
 
+// Older Git prints unknown rev-parse options verbatim. Resolve relative
+// metadata against the checkout that answered, including linked worktrees.
+function commonDirectory(root) {
+    try { return fs.realpathSync(path.resolve(root, git(root, 'rev-parse', '--git-common-dir'))); }
+    catch { throw new Error('release_git_failed'); }
+}
+
 function inspect(root, common, original = false) {
     directory(root);
     check(samePath(fs.realpathSync(git(root, 'rev-parse', '--show-toplevel')), root)
-        && samePath(fs.realpathSync(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')), common), 'release_repo_mismatch');
+        && samePath(commonDirectory(root), common), 'release_repo_mismatch');
     trusted(root);
     const changes = git(root, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none');
     // The original checkout owns this tracked, mutable input. Never apply this
@@ -102,7 +109,7 @@ function inspect(root, common, original = false) {
 function baseline(owner, current, dataDir) {
     directory(owner);
     directory(dataDir);
-    const common = fs.realpathSync(git(owner, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
+    const common = commonDirectory(owner);
     const base = inspect(owner, common, true);
     if (!samePath(current, owner)) {
         check(samePath(current, workspace(owner, dataDir, path.basename(current), false)), 'release_path_invalid');
@@ -260,19 +267,35 @@ function buildDigest(root) {
     return hash.digest('hex');
 }
 
+// A manual pull can advance the original checkout beyond the active build.
+// Only resume the recorded build. Local refs never authorize an installation.
+function canResumeAfterOwnerFastForward({ owner, dataDir, base, root, commit, version }) {
+    try {
+        const active = JSON.parse(regular(path.join(dataDir, 'portable-active.json')));
+        if (active.commit !== commit || active.version !== version || !samePath(active.root, root)) return false;
+        const pulled = versionOf(owner);
+        if (!newer(pulled, version)
+            || git(owner, 'rev-parse', '--verify', 'refs/tags/v' + pulled + '^{commit}') !== base) return false;
+        git(owner, 'merge-base', '--is-ancestor', commit, base);
+        git(owner, 'merge-base', '--is-ancestor', base, 'refs/remotes/origin/main');
+        return true;
+    } catch { return false; }
+}
+
 function verifyRelease({ owner, current, dataDir, root, commit, version }) {
     check(typeof commit === 'string' && SHA.test(commit) && typeof version === 'string' && VERSION.test(version));
     const { common, base, running } = baseline(owner, current, dataDir);
     check(samePath(root, workspace(owner, dataDir, path.basename(root), false)), 'release_path_invalid');
     check(inspect(root, common) === commit && versionOf(root) === version, 'release_identity_changed');
     const proof = JSON.parse(regular(`${root  }.json`));
-    // The original checkout may have been fast-forwarded to the active release.
-    const synced = base === commit && typeof proof.base === 'string' && SHA.test(proof.base);
-    check((proof.base === base || synced) && proof.commit === commit && proof.version === version && samePath(proof.dataDir, dataDir)
+    const advanced = proof.base !== base && base !== commit && samePath(current, owner)
+        && canResumeAfterOwnerFastForward({ owner, dataDir, base, root, commit, version });
+    check(typeof proof.base === 'string' && SHA.test(proof.base) && (proof.base === base || base === commit || advanced)
+        && proof.commit === commit && proof.version === version && samePath(proof.dataDir, dataDir)
         && samePath(proof.root, root) && (running === proof.previous || running === commit || samePath(current, owner))
         && proof.source === sourceDigest(root) && proof.build === buildDigest(root), 'release_identity_changed');
     git(root, 'merge-base', '--is-ancestor', proof.base, commit);
-    git(root, 'merge-base', '--is-ancestor', running, commit);
+    if (!advanced) git(root, 'merge-base', '--is-ancestor', running, commit);
     return true;
 }
 
@@ -284,8 +307,23 @@ async function prepareRelease({ owner, current, dataDir, head, version, runId })
     check(!fs.lstatSync(root, { throwIfNoEntry: false }) && !fs.lstatSync(`${root  }.json`, { throwIfNoEntry: false }), 'release_path_occupied');
     await upstream(owner, head, version);
     trusted(owner);
-    await run(owner, 'git', [...gitOptions, 'fetch', '--no-recurse-submodules', '--no-write-fetch-head', '--no-tags', 'origin', head], 'remote_unreadable');
-    git(owner, 'merge-base', '--is-ancestor', base, running);
+    // The version check normally fetched this exact object. Reuse it only
+    // after checking the live branch and tag, never a local ref or FETCH_HEAD.
+    let cached = false;
+    try { cached = git(owner, 'cat-file', '-t', head) === 'commit'; }
+    catch { /* The object may have been pruned since the check. */ }
+    if (!cached) {
+        await run(owner, 'git', [...gitOptions, 'fetch', '--no-recurse-submodules', '--no-write-fetch-head', '--no-tags', 'origin', head], 'remote_unreadable');
+    }
+    if (base !== running && git(owner, 'merge-base', base, running) === running) {
+        // Recheck the installed proof, then require a target at or beyond
+        // both checkouts. Never overwrite the manually pulled version.
+        verifyRelease({ owner, current: owner, dataDir, root: current, commit: running, version: versionOf(current) });
+        git(owner, 'merge-base', '--is-ancestor', base, head);
+        check(head === base || newer(version, versionOf(owner)), 'upstream_changed_check_again');
+    } else {
+        git(owner, 'merge-base', '--is-ancestor', base, running);
+    }
     git(owner, 'merge-base', '--is-ancestor', running, head);
     check(!git(owner, 'ls-tree', '-r', '-z', head).split('\0').some(line => line && !/^100(?:644|755) blob /.test(line)), 'release_path_invalid');
     workspace(owner, dataDir, runId, false);

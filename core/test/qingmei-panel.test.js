@@ -24,7 +24,7 @@ async function mount(t) {
   globalThis.window.confirm = message => { prompts.push(message); return confirm; };
   const resolve = spec => spec === 'vue' ? h.vue : spec === '@/api'
     ? { __esModule: true, default: api.instance } : undefined;
-  const Panel = h.compileSfcModule(path.join(h.WEB, 'src/components/activity/QingmeiActivityPanel.vue'), resolve);
+  const Panel = h.compileSfcModule(path.join(__dirname, 'fixtures/RetiredQingmeiActivityPanel.vue'), resolve);
   const root = h.makeNode('root');
   const bind = (accountId, receiptAt, harvestAt) => h.render(h.vue.h(Panel, { accountId, receiptAt, harvestAt }), root);
   const unmount = () => h.render(null, root);
@@ -387,7 +387,7 @@ test('展示三处不同的北京时间节点，酿造预算和复选框分别�
   assert.match(p.text(), /停止发种.*12\/25 00:00.*最晚自动播种.*12\/25 11:54.*最后酿造时间.*12\/25 23:59/);
   assert.match(p.text(), /仍在酿造.*邮件补发/);
   assert.doesNotMatch(p.text(), /托管不会购买种子/);
-  const source = require('node:fs').readFileSync(path.join(h.WEB, 'src/components/activity/QingmeiActivityPanel.vue'), 'utf8');
+  const source = require('node:fs').readFileSync(path.join(__dirname, 'fixtures/RetiredQingmeiActivityPanel.vue'), 'utf8');
   assert.doesNotMatch(source, /#qingmei input\s*\{[^}]*\bwidth:/);
   assert.match(source, /#qingmei input\[type="checkbox"\]/);
   assert.match(source, /\.plum-limits input[^}]+width: 100%/);

@@ -77,7 +77,7 @@ function fixture(t) {
     require(name) {
       if (name === '../services/snowy-wish') return service;
       if (name === '../services/shop-travel-actions') return { tick: async () => {} };
-      if (name === '../services/qingmei-activity' || name === '../services/solar-calendar') return { patrol: async () => {} };
+      if (name === '../services/solar-calendar') return { patrol: async () => {} };
       throw new Error(`意外依赖 ${  name}`);
     },
     log(...args) { logs.push(args); },

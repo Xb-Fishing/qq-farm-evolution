@@ -105,39 +105,18 @@ test('read-only panel errors retain success and an account switch drops late own
   const gate = deferred(); api.setGet(async () => { await gate.promise; return { data: { ok: true, state } }; }); click(button(page.root, '读取珍藏室状态')); await flush(); page.accountRef.value = 'synthetic-second'; await flush(); gate.resolve(); await flush(); assert.doesNotMatch(textOf(page.root), /合成持有藏品/); assert.equal(api.calls.post.length, 0); render(null, page.root);
 });
 
-test('黑布林面板领取后直接显示回执快照，清空账号会卸载，活动结束不再请求', async t => {
-  let now = Date.parse('2026-12-20T00:00:01+08:00');
-  t.mock.method(Date, 'now', () => now);
+test('活动页即使回拨到琼酿开放期间也不展示入口或发出请求', async t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-20T00:00:01+08:00'));
   const api = apiMock();
-  const state = {
-    active: true, activityId: '2026121702', dailyActivityId: '2026121701', stamp: 'current',
-    policy: { revision: 0, claim: false, plant: false, brew: false, share: false, rounds: 3 },
-    dailySeed: { closed: false, known: true, claimed: false }, actions: { claimSeed: { enabled: true } },
-  };
-  api.setGet(async url => url === '/api/activity/qingmei'
-    ? { data: { ok: true, data: state } } : { data: { ok: true, activity: h.snapshot() } });
-  api.setPost(async () => ({ data: { ok: true, data: { message: '领种已完成',
-    snapshot: { ...state, dailySeed: { ...state.dailySeed, claimed: true }, actions: { claimSeed: { enabled: false } } } } } }));
   const page = mountActivityPage(api);
   try {
     await flush();
-    click(button(page.root, '领取今日黑布林种子'));
+    click(button(page.root, '刷新'));
     await flush();
-    assert.equal(api.calls.post.length, 1);
-    assert.deepEqual(api.calls.post[0], { url: '/api/activity/qingmei/daily-seed/claim',
-      body: { confirm: true, stamp: 'current' }, accountId: 'acc-1' });
-    assert.equal(button(page.root, '今日已领取').props.disabled, true);
-    page.accountRef.value = '';
-    await flush();
-    assert.doesNotMatch(textOf(page.root), /领种已完成/);
+    assert.doesNotMatch(textOf(page.root), /琼酿换万金|领取今日黑布林种子/);
+    assert.equal(api.calls.get.some(row => row.url.startsWith('/api/activity/qingmei')), false);
+    assert.deepEqual(api.calls.post, []);
   } finally { render(null, page.root); }
-  now = Date.parse('2026-12-26T00:00:00+08:00');
-  const ended = mountActivityPage(api);
-  try {
-    await flush();
-    assert.doesNotMatch(textOf(ended.root), /琼酿换万金/);
-    assert.equal(api.calls.get.filter(row => row.url === '/api/activity/qingmei').length, 1);
-  } finally { render(null, ended.root); }
 });
 
 const wishStart = Date.parse('2026-12-24T10:00:00+08:00');

@@ -35,3 +35,15 @@ test('the public status contains version labels and progress, never repository o
   for (const field of ['currentCommit', 'targetCommit', 'runId', 'source', 'reason']) assert.equal(field in output, false);
   assert.doesNotMatch(JSON.stringify(output), /private-run|private path/);
 });
+
+test('installation read failures explain the next step without exposing Git output', () => {
+    const updater = require('../src/services/program-update');
+    const state = { phase: 'failed', latestVersion: '1.2.0', reason: 'private path' };
+    writePackage(root, { version: '1.1.0' });
+    for (const failure of ['remote_unreadable', 'release_git_failed', 'worktree_create_failed']) {
+        const result = updater.publicState({ root, state: { ...state, failure } });
+        assert.match(result.message, /Git/);
+        assert.equal(result.updateAvailable, false);
+        assert.doesNotMatch(JSON.stringify(result), /private path/);
+    }
+});

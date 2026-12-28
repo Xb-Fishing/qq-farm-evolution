@@ -304,7 +304,6 @@ let farmTaskRunning = false;
 let nextFarmRunAt = 0;
 let lastStatusHash = '';
 let lastStatusSentAt = 0;
-let qingmeiReceiptAt = 0;
 let onSellGain = null;
 let onFarmHarvested = null;
 let onOwnMaturityChanged = null;
@@ -553,8 +552,6 @@ async function onTimer_shop_travel() {
     const ws = getWs();
     const current = () => canRunActivityAction(ws);
     await require('../services/shop-travel-actions').tick(current);
-    const plum = await require('../services/qingmei-activity').patrol(current);
-    if (plum?.snapshot?.lastResult?.at) qingmeiReceiptAt = plum.snapshot.lastResult.at;
     await require('../services/solar-calendar').patrol(current);
 
     // 仅统一调度可启动新任务。每个动作还需复查原连接、暂停状态及收获优先级。
@@ -1277,7 +1274,6 @@ function nextActivityRewardsAt() {
         wishAt = Date.now() + 60_000;
     }
     return Math.min(wishAt, require('../services/shop-travel-actions').nextAt?.() ?? Infinity,
-        require('../services/qingmei-activity').nextAt?.() ?? Infinity,
         require('../services/solar-calendar').nextAt?.() ?? Infinity);
 }
 
@@ -1682,9 +1678,7 @@ function onWalletNotify(event) {
         return;
     }
     if (!event?.type?.includes('ItemNotify')) return;
-    const changes = require('../services/bag-reader').invalidateWalletNotify(event);
-    if (changes?.length && require('../services/qingmei-activity').onBagDelta(changes) === true
-        && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+    require('../services/bag-reader').invalidateWalletNotify(event);
 }
 
 function onOwnLandsPanelChanged(lands) {
@@ -1857,7 +1851,6 @@ async function handleApiCall(msg) {
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
         || ['getSnowyWishPanel', 'setSnowyWishPolicy', 'runSnowyWishAction'].includes(method)
-        || ['getQingmeiActivity', 'getQingmeiProgress', 'setQingmeiPolicy', 'claimQingmeiDailySeed', 'startQingmeiBrew', 'continueQingmeiBrew', 'settleQingmeiBrew'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -2181,43 +2174,6 @@ async function handleApiCall(msg) {
             case 'getActivityDiscoveryList': {
                 const { getActivityDiscoveryList } = require('../services/activity');
                 result = await getActivityDiscoveryList();
-                break;
-            }
-            // 琼酿换万金（黑布林）活动 2026-12-18 新一期：独立服务，不走已退役的 activity.js 写入口。
-            case 'setQingmeiPolicy':
-                result = require('../services/qingmei-activity').setQingmeiPolicy(args[0]);
-                if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
-                break;
-            case 'getQingmeiProgress':
-                result = require('../services/qingmei-activity').getQingmeiProgress();
-                break;
-            case 'getQingmeiActivity': {
-                const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.getQingmeiActivity({ forPanel: true });
-                break;
-            }
-            case 'claimQingmeiDailySeed': {
-                const qingmei = require('../services/qingmei-activity');
-                try {
-                    result = await qingmei.claimQingmeiDailySeed(args[0]);
-                } finally {
-                    if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
-                }
-                break;
-            }
-            case 'startQingmeiBrew': {
-                const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.startQingmeiBrew(args[0]);
-                break;
-            }
-            case 'continueQingmeiBrew': {
-                const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.continueQingmeiBrew(args[0]);
-                break;
-            }
-            case 'settleQingmeiBrew': {
-                const qingmei = require('../services/qingmei-activity');
-                result = await qingmei.settleQingmeiBrew(args[0]);
                 break;
             }
             case 'getOfficialAnnouncements': {
@@ -2598,9 +2554,6 @@ function syncStatus() {
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;
     stats.configRevision = appliedConfigRevision;
-    if (qingmeiReceiptAt) stats.qingmeiReceiptAt = qingmeiReceiptAt;
-    const plumHarvestAt = require('../services/qingmei-activity').getHarvestAt?.();
-    if (plumHarvestAt) stats.qingmeiHarvestAt = plumHarvestAt;
     const harvestUpdatedAt = require('../services/farm-land-analyzer').getPanelHarvestAt?.();
     if (harvestUpdatedAt) stats.harvestUpdatedAt = harvestUpdatedAt;
 
@@ -2632,8 +2585,6 @@ function bindWorkerReadyEvents() {
     // 收获后自动出售
     if (onFarmHarvested) networkEvents.off('farmHarvested', onFarmHarvested);
     onFarmHarvested = async (event = {}) => {
-        if (require('../services/qingmei-activity').onHarvested?.(event) === true
-            && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
         if (event.quietPriority || pauseRemainMsNow() > 0) { deferOwnHarvestSale(); return; }
         if (!getAutomation().sell) return;
         if (harvestSellRunning) { deferOwnHarvestSale(); return; }

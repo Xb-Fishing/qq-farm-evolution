@@ -525,3 +525,34 @@ test('隔离 tmux 的交互前台允许入队，直接窗格和同组包装器�
         assert.deepEqual(result, expected, mode);
     }
 });
+
+test('slow Git checks outlive the ordinary idle timeout and return a single structured response', async t => {
+    const express = require('express');
+    const app = express();
+    const auth = (req, res, next) => { req.currentUser = { role: 'admin' }; next(); };
+    const server = http.createServer(app);
+    let attempts = 0;
+    t.mock.method(updater, 'check', async () => {
+        attempts++;
+        await new Promise(resolve => setTimeout(resolve, 180));
+        throw new Error('version_source_unavailable');
+    });
+    routes.registerAdminSuperAdminRoutes({ app, requireAdminToken: auth, requireSuperAdminRole: auth });
+    server.setTimeout(60, socket => socket.destroy());
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    for (const prefix of PREFIXES) {
+        const url = require('node:url').format({
+            protocol: 'http:', hostname: '127.0.0.1', port: server.address().port, pathname: prefix + '/check',
+        });
+        const response = await fetch(url, {
+            method: 'POST', signal: AbortSignal.timeout(5000),
+        }).catch(() => null);
+        assert.equal(response?.status, 409);
+        const result = await response.json();
+        assert.equal(result.reason, 'version_source_unavailable');
+        assert.match(result.error, /Git/);
+    }
+    assert.equal(attempts, 2);
+    assert.equal(server.timeout, 60);
+});

@@ -4,8 +4,6 @@ const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 const { getActivityUpdateState } = require('../services/activity-update-monitor');
 const { getSnowyWishSummary, snowyWishPhase, readSnowyWish } = require('../services/snowy-wish-summary');
-const { QINGMEI_ACTIVITY_END_SEC } = require('../services/black-plum-season');
-const { getServerTimeSec } = require('../utils/utils');
 
 function registerAdminGameUpdateRoutes(context) {
   const { app, provider, getAccountIdFromRequest, canAccessAccount, sendProviderError } = context;
@@ -23,6 +21,21 @@ function registerAdminGameUpdateRoutes(context) {
     if (old) inventoryReads.clear(old.key);
     inventories.delete(slot);
   }
+  const retiredQingmeiRoutes = [
+    ['get', '/api/activity/qingmei'],
+    ['get', '/api/activity/qingmei/progress'],
+    ['post', '/api/activity/qingmei/policy'],
+    ['post', '/api/activity/qingmei/daily-seed/claim'],
+    ['post', '/api/activity/qingmei/brew/start'],
+    ['post', '/api/activity/qingmei/brew/continue'],
+    ['post', '/api/activity/qingmei/brew/settle'],
+  ];
+  for (const [verb, url] of retiredQingmeiRoutes) {
+    app[verb](url, (req, res) => {
+      if (!getAuthorizedAccountId(req, res, routeContext)) return;
+      return res.status(410).json({ ok: false, error: '琼酿活动已结束，未结算奖励请查看游戏邮箱' });
+    });
+  }
   const actions = [
     ['get', '/api/friend-items', 'getFriendItems'],
     ['post', '/api/friend-items/policy', 'setFriendItemPolicy'],
@@ -35,22 +48,11 @@ function registerAdminGameUpdateRoutes(context) {
     ['get', '/api/activity/pet-travel/cards', 'getTravelCards'],
     ['post', '/api/activity/pet-travel/policy', 'setPetTravelPolicy'],
     ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
-    // 琼酿换万金（黑布林）活动 2026-12-18 新一期
-    ['get', '/api/activity/qingmei', 'getQingmeiActivity'],
-    ['get', '/api/activity/qingmei/progress', 'getQingmeiProgress'],
-    ['post', '/api/activity/qingmei/policy', 'setQingmeiPolicy'],
-    ['post', '/api/activity/qingmei/daily-seed/claim', 'claimQingmeiDailySeed'],
-    ['post', '/api/activity/qingmei/brew/start', 'startQingmeiBrew'],
-    ['post', '/api/activity/qingmei/brew/continue', 'continueQingmeiBrew'],
-    ['post', '/api/activity/qingmei/brew/settle', 'settleQingmeiBrew'],
   ];
   for (const [verb, url, method] of actions) {
-    const ended = () => url.startsWith('/api/activity/qingmei') && getServerTimeSec() > QINGMEI_ACTIVITY_END_SEC;
-    const retire = res => res.status(410).json({ ok: false, error: '琼酿活动已结束，未结算奖励请查看游戏邮箱' });
     app[verb](url, async (req, res) => {
       const id = getAuthorizedAccountId(req, res, routeContext);
       if (!id) return;
-      if (ended()) return retire(res);
       if (!requireConnectedAccount(res, provider, id, '账号未连接，请先登录')) return;
       const access = capturePanelAccess(context, req, id);
       if (access.rejectChanged(res)) return;
@@ -78,11 +80,9 @@ function registerAdminGameUpdateRoutes(context) {
           })).value;
         } else result = await provider[method](id, ...args);
         if (access.rejectChanged(res, stale())) return;
-        if (verb === 'get' && ended()) return retire(res);
         return res.json({ ok: true, data: result });
       } catch (error) {
         if (access.rejectChanged(res, stale())) return;
-        if (verb === 'get' && ended()) return retire(res);
         const detail = travelPanelError(error?.travelCode);
         if (detail) return res.status(detail.status).json({ ok: false, code: detail.code || error.travelCode, error: detail.message });
         return sendProviderError(res, error);

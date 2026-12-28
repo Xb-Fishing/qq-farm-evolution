@@ -2,9 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const vm = require('node:vm');
 
-const qingmei = require('../src/services/qingmei-activity');
+const qingmei = require('./fixtures/retired-qingmei-activity');
 const activityService = require('../src/services/activity');
 const gameConfig = require('../src/config/gameConfig');
 
@@ -203,34 +202,9 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function workerPanel(f) {
-  const source = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
-  const start = source.indexOf('const FRIEND_PANEL_ENTRY_METHODS = new Set([');
-  const end = source.indexOf('// ==================== 每日礼包总览', start);
-  assert.ok(start >= 0 && end > start);
-  const responses = new Map();
-  const handleApiCall = vm.runInNewContext(source.slice(start, end) + '\nhandleApiCall', {
-    isRunning: true, loginReady: true, getWs: () => f.socket,
-    sendToMaster: response => responses.set(response.id, response),
-    require: name => {
-      assert.equal(name, '../services/qingmei-activity');
-      return qingmei;
-    },
-  });
-  let sequence = 0;
-  return async () => {
-    const id = ++sequence;
-    await handleApiCall({ id, method: 'getQingmeiActivity', args: [] });
-    const response = responses.get(id);
-    assert.equal(response?.type, 'api_response');
-    assert.equal(response.error, null);
-    return response.result;
-  };
-}
-
-test('Worker 琼酿面板两次并发与短窗口刷新共用一组查询，TTL 到期重新读取', async t => {
+test('历史琼酿面板两次并发与短窗口刷新共用一组查询，TTL 到期重新读取', async t => {
   const f = await fixture(t);
-  const getPanel = workerPanel(f);
+  const getPanel = panel;
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
   const [first, second] = await Promise.all([getPanel(), getPanel()]);
@@ -454,7 +428,7 @@ test('北京时间首秒、末日停止发种、末秒仍可酿造、结束后�
 });
 
 test('琼酿专属路由到期后停止派发，已提交的结算仍返回回执', async t => {
-  const { registerAdminGameUpdateRoutes } = require('../src/controllers/admin-game-update-routes');
+  const { registerHistoricalQingmeiRoutes } = require('./fixtures/retired-qingmei-activity');
   let now = qingmei.QINGMEI_ACTIVITY_END_SEC * 1000;
   t.mock.method(Date, 'now', () => now);
   const routes = new Map();
@@ -462,7 +436,7 @@ test('琼酿专属路由到期后停止派发，已提交的结算仍返回回�
   const read = deferred();
   const settle = deferred();
   const calls = [];
-  registerAdminGameUpdateRoutes({
+  const context = {
     app,
     getAccountIdFromRequest: () => 'synthetic-farm',
     canAccessAccount: req => req.allowed,
@@ -473,7 +447,9 @@ test('琼酿专属路由到期后停止派发，已提交的结算仍返回回�
       setQingmeiPolicy: () => { calls.push('policy'); return {}; },
       getFriendItems: () => { calls.push('friendItems'); return []; },
     },
-  });
+  };
+  require('../src/controllers/admin-game-update-routes').registerAdminGameUpdateRoutes(context);
+  registerHistoricalQingmeiRoutes(context);
   async function call(route, allowed = true) {
     const result = { status: 200 };
     await routes.get(route)({ allowed, body: { confirm: true } }, {
@@ -525,7 +501,7 @@ test('缺回执不报成功，重新加载服务也不重发，直到查到新�
   const f = await fixture(t);
   f.empty = true;
   await assert.rejects(qingmei.startQingmeiBrew({ ...await f.input(), ingredients: f.items }), /回执/);
-  const key = require.resolve('../src/services/qingmei-activity');
+  const key = require.resolve('./fixtures/retired-qingmei-activity');
   delete require.cache[key];
   const fresh = require(key);
   const state = await fresh.getQingmeiActivity();
@@ -616,7 +592,7 @@ test('托管分项授权，领取、投料、目标报价、分享出售按新�
 test('托管可单独领种，跨重启生效，不跨账号，未授权分享停在报价', async t => {
   const f = await fixture(t);
   await save(f, { claim: true });
-  const key = require.resolve('../src/services/qingmei-activity');
+  const key = require.resolve('./fixtures/retired-qingmei-activity');
   delete require.cache[key];
   const fresh = require(key);
   const step = steps(t, fresh);
@@ -651,33 +627,9 @@ test('托管缺回执时重读也不重发，撤销授权后无额外写入', as
 
 test('自动投料按本期上限编码，库存充足时只发 100，出售后不重置额度', async t => {
   const f = await fixture(t);
-  const worker = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
-  const timerStart = worker.indexOf('async function onTimer_shop_travel(');
-  const timerEnd = worker.indexOf('function startRanchAutomationTimer', timerStart);
-  const apiStart = worker.indexOf('async function handleApiCall(');
-  const apiEnd = worker.indexOf('// ==================== 每日礼包总览', apiStart);
-  let response, scheduled = 0;
-  const ws = { readyState: 1 };
-  const { handle, tick } = require('node:vm').runInNewContext(
-    worker.slice(timerStart, timerEnd) + worker.slice(apiStart, apiEnd) + '\n({ handle: handleApiCall, tick: onTimer_shop_travel })',
-    {
-      FRIEND_PANEL_ENTRY_METHODS: new Set(), BAG_PANEL_ENTRY_METHODS: new Set(),
-      getWs: () => ws, isRunning: true, loginReady: true, unifiedSchedulerRunning: true, unifiedTickActive: false,
-      scheduleUnifiedNextTick: () => { scheduled++; }, sendToMaster: message => { response = message; },
-      getAutomation: () => ({ friend: false }), canRunRanchAutomation: () => true,
-      farmTaskRunning: false, stealTaskRunning: false, isFarmSummaryReadActive: () => false,
-      require: spec => {
-        if (spec === '../services/qingmei-activity') return qingmei;
-        if (spec === '../services/shop-travel-actions') return { tick: async () => {} };
-        if (spec === '../services/solar-calendar') return { patrol: async () => {} };
-        throw new Error('unexpected worker dependency: ' + spec);
-      },
-    });
-  await handle({ method: 'setQingmeiPolicy', args: [{ ...await f.input(), useStock: true, share: true,
-    policy: { revision: 0, claim: false, plant: false, brew: true, share: true, rounds: 1, fruitLimit: 100, fruitReserve: 50 } }] });
-  assert.equal(response.error, null);
-  assert.equal(scheduled, 1);
-  const step = steps(t, qingmei, tick);
+  qingmei.setQingmeiPolicy({ ...await f.input(), useStock: true, share: true,
+    policy: { revision: 0, claim: false, plant: false, brew: true, share: true, rounds: 1, fruitLimit: 100, fruitReserve: 50 } });
+  const step = steps(t, qingmei);
   await step();
   assert.deepEqual(f.starts, [[['9007199254740999', 100]]]);
   await step();
@@ -717,7 +669,7 @@ test('自动投料排除锁定库存，按批次切分并留存，手动投料�
 test('旧 brew 设置只暂停新批次，原授权续酿仍可用，局部保存保留范围', async t => {
   const f = await fixture(t);
   f.writeJournal({ policy: { brew: true, plant: true, rounds: 2, revision: 1 } });
-  const key = require.resolve('../src/services/qingmei-activity');
+  const key = require.resolve('./fixtures/retired-qingmei-activity');
   delete require.cache[key];
   const fresh = require(key);
   const step = steps(t, fresh);
@@ -806,7 +758,7 @@ test('自动回执未知跨午夜重启持续防重，降额和停用重开保�
   await step();
   assert.deepEqual((await qingmei.getQingmeiActivity()).fruitUsage, { used: 0, pending: 100 });
   f.now += 86400;
-  const key = require.resolve('../src/services/qingmei-activity');
+  const key = require.resolve('./fixtures/retired-qingmei-activity');
   delete require.cache[key];
   const fresh = require(key);
   const afterRestart = steps(t, fresh);
@@ -1057,7 +1009,7 @@ test('仅独立补给设置可授权购买，关闭领种撤销补给，推荐�
 test('补给锁绑定同一账号、同一天和托管修订，实际子活动须是本期已领 24 粒', async t => {
   const f = await fixture(t);
   const policy = { revision: 1, plant: true, claim: true };
-  const supply = require('../src/services/black-plum-supply');
+  const supply = require('./fixtures/retired-qingmei-supply');
   const journal = { policy };
   supply.configure(journal, { seedSupply: { currencyId: 1004, goodsId: 10008, limit: 60, price: 60, seeds: 12 },
     policy: { revision: 1 }, authorizeSeedPurchase: true }, policy, f.now);
@@ -1231,7 +1183,7 @@ test('无回执不记成功，历史损坏或额外字段不影响实际操作�
   await assert.rejects(qingmei.claimQingmeiDailySeed({ stamp: start.stamp, confirm: true }), /缺少匹配/);
   assert.equal(qingmei.getQingmeiProgress(), null);
   assert.deepEqual((await panel()).receipts, [good]);
-  const { recent } = require('../src/services/black-plum-receipts');
+  const { recent } = require('./fixtures/retired-qingmei-receipts');
   assert.deepEqual(recent({}), []);
   assert.equal(recent(Array.from({ length: 14 }, (_, i) => ({ ...good, at: i + 1 })))[0].at, 3);
 });
@@ -1326,7 +1278,7 @@ test('重启时旧记录只剩发送日，凭当日精确领取状态补齐一�
 
 test('中断后的重启只读核对领取状态，背包变多本身不能解除暂停或给托管记功', async t => {
   const f = await fixture(t);
-  const key = require.resolve('../src/services/qingmei-activity');
+  const key = require.resolve('./fixtures/retired-qingmei-activity');
   f.items = [{ uid: '7', id: 20017, count: '22' }];
   f.fail = new Error('connection closed');
   await assert.rejects(qingmei.claimQingmeiDailySeed(await f.input()), /connection closed/);

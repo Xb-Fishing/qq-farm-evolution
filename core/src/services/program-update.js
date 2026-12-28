@@ -251,6 +251,11 @@ function publicState({ dataDir = getDataDir(), root = ROOT, state } = {}) {
         interrupted: '更新已中断，请重新检查。', unavailable: '当前部署方式不支持后台更新，请按原部署方式更新。' };
     if (status.phase === 'failed' && status.failure) {
         const details = new Map([
+            ['remote_unreadable', '无法从 Git 确认或下载发布版本。请检查网络后重新检查版本。'],
+            ['release_git_failed', 'Git 仓库校验失败。请检查本地提交历史、Git 版本和目录权限。'],
+            ['worktree_create_failed', 'Git 无法创建新版工作目录。请检查磁盘空间和目录写入权限。'],
+            ['release_path_invalid', '更新目录校验失败。请核对源码、数据目录和符号链接。'],
+            ['release_identity_changed', '源码或构建文件已变化，请核对本地修改后重新检查版本。'],
             ['worktree_dirty', '检测到源码有本地修改。请保留改动并核对后再更新。'],
             ['frontend_build_failed', '新版面板构建失败。请检查 Node.js 版本和磁盘空间，再重新检查版本。'],
             ['dependency_install_failed', '新版依赖安装失败。请检查网络和磁盘空间后再试。'],

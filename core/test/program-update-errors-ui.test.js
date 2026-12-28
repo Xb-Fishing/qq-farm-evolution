@@ -557,3 +557,66 @@ test('窗格不可确认时保留版本和检查，安装拒绝后需要一次�
     await waitFor(() => !!buttonBy(root, /更新到/));
     assert.equal(installAttempts, 1);
 });
+
+function dropResponse(transport) {
+    const post = transport.module.default.post;
+    transport.module.default.post = async (...args) => {
+        await post(...args);
+        throw new Error('disconnected');
+    };
+}
+
+test('lost check response reads the finished result without reposting the check or installing', async t => {
+    const current = { phase: 'idle', latestVersion: null };
+    const scene = await panelCase(t, {
+        defaultState: current,
+        check: async () => Object.assign(current, { phase: 'available', latestVersion: '9.9.9', updatedAt: 100 }),
+    });
+    const { transport } = scene;
+    dropResponse(transport);
+    const root = scene.mount();
+    await waitFor(() => transport.settled.check === 1);
+    await waitFor(() => alertOf(root).length || buttonBy(root, /更新到/));
+    assert.ok(buttonBy(root, /更新到 v9\.9\.9/));
+    assert.equal(alertOf(root).length, 0);
+    assert.equal(countOf(transport.calls, 'check'), 1);
+    assert.equal(countOf(transport.calls, 'install'), 0);
+});
+
+test('lost install response resumes polling the accepted job with no second install', async t => {
+    const state = { phase: 'available', latestVersion: '9.9.9', updatedAt: 1 };
+    const scene = await panelCase(t, {
+        defaultState: state,
+        begin: () => Object.assign(state, { phase: 'queued', updatedAt: 2 }),
+    });
+    const { transport, clock } = scene;
+    dropResponse(transport);
+    const root = scene.mount();
+    await waitFor(() => buttonBy(root, /更新到/));
+    click(buttonBy(root, /更新到/));
+    await waitFor(() => alertOf(root).length || clock.size());
+    assert.equal(alertOf(root).length, 0);
+    assert.equal(buttonBy(root, /更新到/), undefined);
+    state.phase = 'applied';
+    clock.fire();
+    await waitFor(() => /更新完成/.test(textOf(chipOf(root)[0])));
+    assert.equal(countOf(transport.calls, 'install'), 1);
+    assert.equal(countOf(transport.calls, 'check'), 0);
+});
+
+test('a newer check alone cannot confirm a disconnected installation', async t => {
+    const state = { phase: 'available', latestVersion: '9.9.9', updatedAt: 1 };
+    const scene = await panelCase(t, {
+        defaultState: state,
+        begin: () => Object.assign(state, { updatedAt: 2 }),
+    });
+    const { transport } = scene;
+    dropResponse(transport);
+    const root = scene.mount();
+    await waitFor(() => buttonBy(root, /更新到/));
+    click(buttonBy(root, /更新到/));
+    await waitFor(() => alertOf(root).length === 1);
+    assert.match(textOf(alertOf(root)[0]), /不要重复安装/);
+    assert.equal(buttonBy(root, /更新到/), undefined);
+    assert.equal(countOf(transport.calls, 'install'), 1);
+});

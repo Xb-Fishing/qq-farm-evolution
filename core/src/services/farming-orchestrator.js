@@ -707,7 +707,7 @@ async function runFarmOperation(opType, options = {}) {
     if (deadLands.length > 0 || emptyLands.length > 0 || shouldRefresh2x2) {
       try {
         const plantResult = await autoPlantEmptyLands(deadLands, emptyLands, lands, {
-          automatic: opType === 'all', allowEventPurchase: opType === 'all' && options.automatic === true,
+          automatic: opType === 'all',
         });
         const removedCount = Number(plantResult && plantResult.removedCount) || 0;
         const plantedCount = Number(plantResult && (plantResult.occupiedCount || plantResult.plantedCount)) || 0;

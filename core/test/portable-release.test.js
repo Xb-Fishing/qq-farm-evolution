@@ -29,7 +29,7 @@ function fixture(t, external = false, { initialVersion = '1.0.0', client = 'modu
     const upstream = path.join(dir, 'upstream');
     const origin = require('node:url').format({ protocol: 'https:', hostname: 'github.com', pathname: '/Xb-Fishing/qq-farm-evolution.git' });
     const dataDir = external ? path.join(dir, 'shared data') : path.join(owner, 'core/data');
-    const data = { inputs: [], calls: [], origin, owner, upstream, dataDir };
+    const data = { inputs: [], calls: [], reads: 0, origin, owner, upstream, dataDir };
     git(dir, 'init', '-q', '-b', 'main', upstream);
     function publish(version, lock = 'initial', annotated = false) {
         for (const filename of ['package.json', 'core/package.json', 'web/package.json']) {
@@ -62,6 +62,11 @@ function fixture(t, external = false, { initialVersion = '1.0.0', client = 'modu
             if (args.includes('ls-remote') || args.includes('fetch')) {
                 assert.ok(args.includes('origin'));
                 assert.equal(options.cwd, owner);
+                if (args.includes('ls-remote')) data.reads++;
+                if (data.dropFetch && args.includes('fetch')) {
+                    data.redundantFetchRefused = true;
+                    return done(new Error('unreachable'));
+                }
                 if (data.offline) return done(new Error('unreachable'));
             } else assert.ok(args.includes('worktree'));
             return exec(bin, local, { ...options, env: { ...options.env, GIT_ALLOW_PROTOCOL: 'file' } }, done);
@@ -328,4 +333,118 @@ test('checking updates distinguishes newer tagged main from an unavailable remot
     assert.equal(await checkRelease(owner, later.head, version), false);
     assert.equal(await checkRelease(owner, later.head, later.version), true);
     assert.deepEqual(data.calls, []);
+});
+
+test('relative Git metadata resolves against the checkout on both initial and linked starts', async t => {
+    const { data, publish } = fixture(t, true);
+    const plan = publish('1.0.1');
+    const exec = cp.execFileSync;
+    t.mock.method(cp, 'execFileSync', (bin, args, options) => {
+        if (bin === 'git' && args.includes('--git-common-dir')) {
+            // Older rev-parse prints unrecognised options literally.
+            const output = exec(bin, args.filter(arg => arg !== '--path-format=absolute'), options);
+            return args.includes('--path-format=absolute') ? '--path-format=absolute\n' + output : output;
+        }
+        return exec(bin, args, options);
+    });
+    const release = await prepareRelease(plan).catch(error => {
+        if (error.code === 'ENOENT' && error.path?.includes('--path-format=absolute')) {
+            assert.fail('the checkout must accept the relative Git metadata path');
+        }
+        throw error;
+    });
+    assert.equal(verifyRelease({ ...plan, ...release, current: release.root }), true);
+    assert.equal(git(data.owner, 'status', '--porcelain'), '');
+});
+
+test('a checked commit needs no second fetch and still requires an unchanged official main and tag', async t => {
+    const { data, publish } = fixture(t);
+    const plan = publish('1.1.0', 'new lock', true);
+    git(data.owner, 'fetch', '--no-tags', data.upstream, plan.head);
+    const before = git(data.owner, 'rev-parse', 'FETCH_HEAD');
+    data.dropFetch = true;
+    const release = await prepareRelease(plan).catch(error => {
+        if (data.redundantFetchRefused && error.message === 'remote_unreadable') {
+            assert.fail('a checked commit must not depend on a second download');
+        }
+        throw error;
+    });
+    assert.equal(release.commit, plan.head);
+    assert.equal(data.reads, 2);
+    assert.equal(git(data.owner, 'rev-parse', 'FETCH_HEAD'), before);
+    git(data.upstream, 'tag', '-f', 'v1.1.0', 'HEAD~1');
+    await assert.rejects(prepareRelease({ ...plan, runId: randomUUID() }), /upstream_changed_check_again/);
+    assert.equal(data.calls.length, 2);
+});
+
+function assertActiveReleaseStarts(verify) {
+    let valid;
+    try { valid = verify(); }
+    catch (error) {
+        if (error.message !== 'release_identity_changed') throw error;
+        valid = false;
+    }
+    assert.equal(valid, true, 'a verified active build must start after a tagged fast-forward of its owner');
+}
+
+test('a manual fast-forward past the active release keeps the verified build and permits another web upgrade', async t => {
+    const { data, publish } = fixture(t);
+    const first = publish('1.1.0');
+    const active = await prepareRelease(first);
+    const pointer = path.join(data.dataDir, 'portable-active.json');
+    put(data.dataDir, 'portable-active.json', JSON.stringify(active));
+    const proof = fs.readFileSync(active.root + '.json', 'utf8');
+    const boot = () => verifyRelease({ ...first, ...active });
+    const pulled = publish('1.1.1', 'updated', true);
+    git(data.owner, 'fetch', '--tags', data.upstream, 'refs/heads/main:refs/remotes/origin/main');
+    git(data.owner, 'merge', '--ff-only', pulled.head);
+    data.offline = true;
+    assertActiveReleaseStarts(boot);
+    assert.equal(fs.readFileSync(active.root + '.json', 'utf8'), proof);
+    assert.equal(fs.readFileSync(pointer, 'utf8'), JSON.stringify(active));
+    assert.equal(data.calls.length, 2, 'cold start never installs the pulled tree');
+
+    put(data.owner, 'core/client.js', 'dirty');
+    assert.throws(boot, /worktree_dirty/);
+    git(data.owner, 'restore', 'core/client.js');
+    put(active.root, 'web/dist/assets/foo.js', 'changed');
+    assert.throws(boot, /release_identity_changed/);
+    put(active.root, 'web/dist/assets/foo.js', 'void 0;');
+    put(data.dataDir, 'portable-active.json', JSON.stringify({ ...active, commit: pulled.head }));
+    assert.throws(boot, /release_identity_changed/);
+    put(data.dataDir, 'portable-active.json', JSON.stringify(active));
+    git(data.owner, 'tag', '-f', 'v1.1.1', first.head);
+    assert.throws(boot, /release_identity_changed/);
+    git(data.owner, 'tag', '-f', 'v1.1.1', pulled.head);
+    git(data.owner, 'update-ref', 'refs/remotes/origin/main', first.head);
+    assert.throws(boot, /release_identity_changed/);
+    git(data.owner, 'update-ref', 'refs/remotes/origin/main', pulled.head);
+    assertActiveReleaseStarts(boot);
+
+    data.offline = false;
+    const retry = { ...pulled, current: active.root };
+    const installed = await prepareRelease(retry);
+    assert.equal(installed.commit, pulled.head);
+    assert.equal(verifyRelease({ ...retry, ...installed }), true);
+    const later = { ...publish('1.1.2'), current: active.root };
+    const next = await prepareRelease(later);
+    assert.equal(verifyRelease({ ...later, ...next, current: data.owner }), true);
+    assert.equal(fs.readFileSync(pointer, 'utf8'), JSON.stringify(active));
+    assert.equal(fs.readFileSync(path.join(data.dataDir, 'keep'), 'utf8'), 'unchanged');
+});
+
+test('an advanced checkout cannot authorize a rollback to an earlier main or an intervening release', async t => {
+    const { data, publish } = fixture(t, true);
+    const first = publish('1.0.1');
+    const active = await prepareRelease(first);
+    put(data.dataDir, 'portable-active.json', JSON.stringify(active));
+    const between = publish('1.0.2');
+    const pulled = publish('1.0.3');
+    git(data.owner, 'fetch', '--tags', data.upstream, 'refs/heads/main:refs/remotes/origin/main');
+    git(data.owner, 'merge', '--ff-only', pulled.head);
+    assertActiveReleaseStarts(() => verifyRelease({ ...first, ...active }));
+    git(data.upstream, 'checkout', '-q', '--detach', pulled.head);
+    git(data.upstream, 'branch', '-f', 'main', between.head);
+    await assert.rejects(prepareRelease({ ...between, current: active.root }), /release_git_failed|upstream_changed_check_again/);
+    assert.equal(data.calls.length, 2);
 });

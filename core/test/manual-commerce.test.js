@@ -7,7 +7,8 @@ assert.equal(path.dirname(prefix), fs.realpathSync(os.tmpdir()));
 const temporary = fs.mkdtempSync(prefix); process.env.FARM_DATA_DIR = temporary;
 const proto = require('../src/utils/proto');
 const config = require('../src/config/gameConfig');
-const sources = ['manual-commerce.js', 'mall.js', 'farm-api.js', 'warehouse.js', 'commerce-ledger.js', 'bag-sale.js', 'dog-feeding.js', 'bag-reader.js', 'mall-orders.js', 'black-plum-supply.js'].map(name => path.resolve(__dirname, '../src/services', name));
+const sources = ['manual-commerce.js', 'mall.js', 'farm-api.js', 'warehouse.js', 'commerce-ledger.js', 'bag-sale.js', 'dog-feeding.js', 'bag-reader.js', 'mall-orders.js'].map(name => path.resolve(__dirname, '../src/services', name));
+sources.push(require.resolve('./fixtures/retired-qingmei-supply'));
 const before = sources.map(file => [file, fs.readFileSync(file), fs.statSync(file).mode]);
 // Keep routine commerce fixtures outside the last 30 seconds of the Beijing day.
 // Each isolated VM gets its own clock, without freezing the runner or other tests.
@@ -93,7 +94,11 @@ function fixture(now = commerceTime) {
   const mallRequest = () => ({ goodsId: state.goods.goods_id, count: '2', quoteFingerprint: mall.buildMallGoodsPanelEntry(proto.types.MallGoods.decode(proto.types.MallGoods.encode(proto.types.MallGoods.create(state.goods)).finish()), 0).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const shopRequest = () => ({ shopKind: 'seed', goodsId: '7', count: '2', quoteFingerprint: manual.shopPanelFields(state.shopGoods, 'seed', 1).quoteFingerprint, operationId: 'synthetic_operation_12345' });
   const saleRequest = () => ({ items: [{ id: 40001, uid: '9007199254740993', count: '3' }], quotes: { 40001: manual.quoteFingerprint(manual.bagItemQuote(40001, state.bag)) }, operationId: 'synthetic_operation_12345', explicitBatch: true });
-  const supply = () => evaluate(sources[9], scoped, env, bridge);
+  const supply = () => evaluate(sources[9], {
+    '../../src/services/commerce-ledger': scoped['./commerce-ledger'],
+    '../../src/services/mall': scoped['./mall'],
+    '../../src/services/bag-reader': scoped['./bag-reader'],
+  }, env, bridge);
   return { supply, reader: scoped["./bag-reader"], reload: loadCommerce, state, manual, mall, warehouse, farm, mallRequest, shopRequest, saleRequest, writes, env };
 }
 test.before(async () => { await proto.loadProto(); });
@@ -1208,14 +1213,19 @@ test('补给与手动订单共享互斥，声明落盘失败和相同拒单均�
   assert.equal(h.writes().length, 0);
 });
 
-test('账号工作进程复用背包通知解码，向酿造传递实际增量，钱包失效照常执行', async () => {
+test('账号工作进程继续处理钱包通知，无琼酿背包唤醒', async () => {
   const f = fixture();
   const worker = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
   const source = worker.slice(worker.indexOf('function onWalletNotify('), worker.indexOf('function onOwnLandsPanelChanged('));
   const seen = [];
   const push = vm.runInNewContext(source + '\nonWalletNotify', {
-    require: name => name === '../services/bag-reader' ? f.reader : name === '../services/qingmei-activity'
-      ? { onBagDelta: rows => seen.push(rows.map(row => [Number(row.item.id), Number(row.delta)])) } : null,
+    require: name => {
+      assert.equal(name, '../services/bag-reader');
+      return { invalidateWalletNotify: event => {
+        const rows = f.reader.invalidateWalletNotify(event);
+        if (rows?.length) seen.push(rows.map(row => [Number(row.item.id), Number(row.delta)]));
+      } };
+    },
   });
   f.state.bag = [{ id: '1005', count: '49' }];
   await f.reader.getBag();
@@ -1232,34 +1242,25 @@ test('账号工作进程复用背包通知解码，向酿造传递实际增量�
   assert.equal(f.writes().length, 0);
 });
 
-test('果实引起的巡查提前必须重排工作进程已有计时器，运行中的巡查自行收尾', async () => {
+test('旧活动果实的收获仍走静默出售延迟，背包与收获均不唤醒活动巡查', async () => {
   const worker = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
   const source = worker.slice(worker.indexOf('function onWalletNotify('), worker.indexOf('function onOwnLandsPanelChanged('));
   const block = worker.slice(worker.indexOf('onFarmHarvested = async (event'), worker.indexOf("networkEvents.on('farmHarvested'"));
-  let scheduled = 0, advanced = false, deferred = 0;
+  let deferred = 0, invalidated = 0;
   const sandbox = {
-    unifiedSchedulerRunning: true, unifiedTickActive: false, pauseRemainMsNow: () => 0,
-    deferOwnHarvestSale: () => { deferred++; }, scheduleUnifiedNextTick: () => { scheduled++; },
-    require: name => name === '../services/bag-reader' ? { invalidateWalletNotify: () => [{}] }
-      : { onBagDelta: () => advanced, onHarvested: () => advanced },
+    unifiedSchedulerRunning: true, unifiedTickActive: false,
+    pauseRemainMsNow: () => 0, deferOwnHarvestSale: () => { deferred++; },
+    scheduleUnifiedNextTick: () => assert.fail('unexpected activity wake-up'),
+    require: name => {
+      assert.equal(name, '../services/bag-reader');
+      return { invalidateWalletNotify: () => { invalidated++; return [{}]; } };
+    },
   };
   const [push, harvested] = vm.runInNewContext(source + '\nlet onFarmHarvested;\n' + block + '\n[onWalletNotify,onFarmHarvested]', sandbox);
-  const send = async () => {
-    push({ type: 'ItemNotify' });
-    await harvested({ quietPriority: true, cropIds: [1020017] });
-  };
-  await send();
-  assert.equal(scheduled, 0);
-  advanced = true;
-  await send();
-  assert.equal(scheduled, 2);
-  sandbox.unifiedTickActive = true;
-  await send();
-  sandbox.unifiedTickActive = false;
-  sandbox.unifiedSchedulerRunning = false;
-  await send();
-  assert.equal(scheduled, 2);
-  assert.equal(deferred, 4);
+  push({ type: 'ItemNotify' });
+  await harvested({ quietPriority: true, cropIds: [1020017] });
+  assert.equal(invalidated, 1);
+  assert.equal(deferred, 1);
 });
 
 test('one already-watched ad alone cannot complete an absent regular gift', async () => {

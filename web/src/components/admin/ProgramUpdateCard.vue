@@ -7,6 +7,7 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 interface UpdateState {
   releasePage?: string
   phase: string
+  updatedAt?: number
   currentVersion: string | null
   latestVersion: string | null
   updateAvailable: boolean
@@ -32,7 +33,8 @@ let notesTimer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 let revision = 0
 const labels: Record<string, string> = { idle: '尚未检查', manual: '已查询官方发布版本', current: '已是最新版本', available: '发现新版本', queued: '准备更新', fetching: '下载更新', dependencies: '准备更新', validating: '检查更新', overlay: '准备更新', preparing: '准备更新', applying: '正在应用，页面可能短暂重连', applied: '更新完成', failed: '更新未完成', interrupted: '准备已中断', unavailable: '当前部署方式不可更新' }
-const busy = computed(() => !!update.value && ['queued', 'fetching', 'dependencies', 'validating', 'overlay', 'preparing', 'applying'].includes(update.value.phase))
+const isBusy = (state: UpdateState) => ['queued', 'fetching', 'dependencies', 'validating', 'overlay', 'preparing', 'applying'].includes(state.phase)
+const busy = computed(() => !!update.value && isBusy(update.value))
 const canPreview = computed(() => {
   const state = update.value
   return canUpdate.value && !pending.value && !refreshing.value && state?.latestVersion
@@ -109,6 +111,35 @@ async function refresh() {
     scheduleRefresh()
   }
 }
+// A lost response can follow a completed check or an accepted install.
+// Only read back, and do not treat a previous check as proof of installation.
+async function recoverResponse(action: 'check' | 'install', ticket: number) {
+  try {
+    const { data } = await api.get('/api/admin/program-update', { errorFeedback: 'consumer' })
+    if (disposed || ticket !== revision)
+      return
+    allowed.value = data.access?.canUpdate === true
+    const next: UpdateState = data.update
+    const fresh = (next.updatedAt ?? 0) > (update.value?.updatedAt ?? 0)
+    const accepted = next.latestVersion === update.value?.latestVersion
+      && (isBusy(next) || ['applied', 'failed', 'interrupted'].includes(next.phase))
+    if (fresh && (action === 'check' || accepted)) {
+      setUpdate(next)
+      paneRejection.value = false
+      return
+    }
+  }
+  catch (e: any) {
+    if (disposed || ticket !== revision)
+      return
+    if ([401, 403].includes(e.response?.status))
+      allowed.value = false
+  }
+  paneRejection.value = true
+  error.value = action === 'install'
+    ? '安装结果暂时无法确认，请刷新状态，不要重复安装。'
+    : '检查连接中断，请刷新状态。若仍没有新结果，请检查 Git 网络后重新检查。'
+}
 async function run(action: 'check' | 'install') {
   if (!canUpdate.value || pending.value || busy.value || (action === 'install' && !canInstall.value))
     return
@@ -117,7 +148,7 @@ async function run(action: 'check' | 'install') {
   const ticket = ++revision
   error.value = ''
   try {
-    const { data } = await api.post(`/api/admin/program-update/${action}`, {}, { timeout: 120000 })
+    const { data } = await api.post(`/api/admin/program-update/${action}`, {}, { timeout: 120000, errorFeedback: 'consumer' })
     if (!disposed && ticket === revision) {
       setUpdate(data.update)
       if (action === 'check')
@@ -130,7 +161,11 @@ async function run(action: 'check' | 'install') {
         allowed.value = false
       if (action === 'install' && e.response?.status === 409 && e.response?.data?.reason === 'update_requires_existing_tmux')
         paneRejection.value = true
-      error.value = e.response?.data?.error || '操作失败，请稍后重试'
+      if (!e.response || [502, 503, 504].includes(e.response.status)) {
+        await recoverResponse(action, ticket)
+        return
+      }
+      error.value = e.response.data?.error || '请求未完成，请刷新版本状态。'
     }
   }
   finally {

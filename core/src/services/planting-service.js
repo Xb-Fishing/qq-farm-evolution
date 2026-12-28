@@ -1282,66 +1282,6 @@ async function autoPlantEmptyLands(deadLandIds, emptyLandIds, lands = [], option
     }
   }
 
-  // Keep giant reservations, restricted tiers and forage ahead of the event.
-  // Only the automatic field pass may claim otherwise unused single plots.
-  if ((options.automatic || options.ownQuietPriority) && normalEmptyLands.length) {
-    try {
-      const plum = require('./qingmei-activity').plantingDecision();
-      if (plum && !getBagSeedSkip(accountId).map(Number).includes(plum.seed)
-        && !(restricted && ordinary.priority.map(Number).includes(plum.seed))) {
-        ordinary.bagSeeds ??= await getBagSeeds();
-        const findStock = () => ordinary.bagSeeds.find(row => Number(row.seedId) === plum.seed && Number(row.plantSize) === 1);
-        let stock = findStock();
-        if (!stock && options.allowEventPurchase === true && options.automatic === true
-            && !options.bagOnly && !options.ownQuietPriority && plum.replenish) {
-          const store = require('../models/store');
-          const fieldReady = () => !!accountId && getCurrentAccountId() === accountId
-            && !ownQuietPriority.isActive() && store.getPauseRemainMs(accountId) === 0
-            && ['farm', 'harvest', 'plant'].every(key => store.isAutomationOn(key, accountId))
-            && !getBagSeedSkip(accountId).map(Number).includes(plum.seed)
-            && !(getBagSeedLandRule?.(accountId)?.enabled && getBagSeedPriority(accountId).map(Number).includes(plum.seed));
-          const emptyField = async () => {
-            const fresh = (await require('./farm-api').getAllLands())?.lands;
-            if (!Array.isArray(fresh)) return false;
-            const map = buildLandMap(fresh);
-            if (map.size !== fresh.length) return false;
-            return normalEmptyLands.every(id => {
-              const land = map.get(Number(id));
-              return land?.unlocked === true && !land.plant && !toNum(land.master_land_id)
-                && !getDisplayLandContext(land, map).occupiedByMaster;
-            });
-          };
-          if (await plum.replenish(fieldReady, emptyField)) {
-            if (!fieldReady() || !plum.ready()) return result;
-            ordinary.bagSeeds = await getBagSeeds();
-            stock = findStock();
-            if (!stock || !Number.isSafeInteger(Number(stock.count)) || Number(stock.count) < 12
-                || !fieldReady() || !plum.ready()) return result;
-          }
-        }
-        ordinary.bagSeeds = ordinary.bagSeeds.filter(row => Number(row.seedId) !== plum.seed);
-        excludedSeeds.add(plum.seed);
-        if (stock && Number.isSafeInteger(Number(stock.count)) && Number(stock.count) > 0 && plum.ready()) {
-          const requested = Math.min(normalEmptyLands.length, Number(stock.count));
-          const batch = await plantSeeds(plum.seed, normalEmptyLands, { maxPlantCount: requested,
-            expectedPlant: plum.expectedPlant, batch: true, canPlant: plum.ready, stopOnError: true });
-          result.plantedLands.push(...batch.plantedLandIds);
-          result.plantedCount += batch.planted;
-          result.occupiedCount += batch.occupiedLandIds.length;
-          normalEmptyLands = normalEmptyLands.filter(id => !batch.occupiedLandIds.includes(id));
-          if (batch.planted) {
-            log('种植', '已播种黑布林 ' + batch.planted + ' 株', { module: 'farm', event: '种植种子', result: 'ok', count: batch.planted });
-            if (!options.ownQuietPriority) await runFertilizerByConfig(batch.plantedLandIds);
-          }
-          if (batch.planted !== requested || !normalEmptyLands.length) return result;
-        }
-      }
-    } catch {
-      logWarn('种植', '本次未能核对活动种子，暂停补种以免重复消耗');
-      return result;
-    }
-  }
-
   // 背包优先策略
   if (strategy === 'bag_priority') {
     let bagResult;

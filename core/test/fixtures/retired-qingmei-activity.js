@@ -13,12 +13,12 @@
  *   - 分享上报 ShareService.ReportShare：field_1=32、field_4=216
  */
 
-const { types } = require('../utils/proto');
+const { types } = require('../../src/utils/proto');
 const QINGMEI_GROUP_ACTIVITY_ID = 2026121700;
 const QINGMEI_DAILY_ACTIVITY_ID = 2026121701;
 const QINGMEI_BREW_ACTIVITY_ID = 2026121702;
 const { QINGMEI_SEED_ITEM_ID, QINGMEI_ACTIVITY_BEGIN_SEC, QINGMEI_ACTIVITY_END_SEC,
-  QINGMEI_SEED_END_SEC } = require('./black-plum-season');
+  QINGMEI_SEED_END_SEC } = require('../../src/services/black-plum-season');
 const QINGMEI_ITEM_ID = 40017;
 const QINGMEI_REWARD_ITEM_ID = 1005;
 const QINGMEI_DAILY_GRANT_ID = 5;
@@ -35,15 +35,15 @@ const QINGMEI_DAILY_ALREADY_CLAIMED_CODE = 1034014;
 
 const fs = require('node:fs');
 const { randomUUID } = require('node:crypto');
-const network = require('../utils/network');
-const clock = require('../utils/utils');
-const bag = require('./bag-reader');
-const supply = require('./black-plum-supply');
-const receipts = require('./black-plum-receipts');
-const { getDataFile } = require('../config/runtime-paths');
-const { createActivityReadCache } = require('../controllers/activity-read-cache');
-const { writeJsonFileAtomic } = require('./json-db');
-const { classifyWriteFailure } = require('./operation-error-meta');
+const network = require('../../src/utils/network');
+const clock = require('../../src/utils/utils');
+const bag = require('../../src/services/bag-reader');
+const supply = require('./retired-qingmei-supply');
+const receipts = require('./retired-qingmei-receipts');
+const { getDataFile } = require('../../src/config/runtime-paths');
+const { createActivityReadCache } = require('../../src/controllers/activity-read-cache');
+const { writeJsonFileAtomic } = require('../../src/services/json-db');
+const { classifyWriteFailure } = require('../../src/services/operation-error-meta');
 const day = () => Math.floor((clock.getServerTimeSec() + 28800) / 86400);
 const active = () => clock.getServerTimeSec() >= QINGMEI_ACTIVITY_BEGIN_SEC
   && clock.getServerTimeSec() <= QINGMEI_ACTIVITY_END_SEC;
@@ -134,7 +134,7 @@ function plantingDecision() {
   const start = readJournal(ctx);
   const saved = policyOf(start);
   if (!saved.plant) return null;
-  const config = require('../config/gameConfig');
+  const config = require('../../src/config/gameConfig');
   const plant = config.getPlantBySeedId(QINGMEI_SEED_ITEM_ID);
   const duration = plant && config.getPlantGrowTime(plant.id);
   const ready = () => {
@@ -209,7 +209,7 @@ function fruitUsage(journal) {
   return { used: quantity(used) ? used : null, pending };
 }
 
-const { order, autoAllowance, autoIngredients, manualSelection } = require('./black-plum-batches');
+const { order, autoAllowance, autoIngredients, manualSelection } = require('../../src/services/black-plum-batches');
 
 function session() {
   const gid = String(network.getUserState()?.gid);
@@ -423,7 +423,7 @@ async function read(ctx, slot) {
     generation++;
     previews.clear();
     if (!slot) invalidatePanelRead();
-    require('./warehouse').invalidatePanelBagCache();
+    require('../../src/services/warehouse').invalidatePanelBagCache();
   }
   const claimed = (known && daily.claimed === true) || journal.claimedDay === ctx.day;
   const pending = journal.brew;
@@ -471,7 +471,7 @@ async function read(ctx, slot) {
 
 // 只读建议不进入交易凭据。施肥造成的时间变化不能使同一份酿造报价失效。
 function seasonGuide(snapshot) {
-  const config = require('../config/gameConfig');
+  const config = require('../../src/config/gameConfig');
   const crop = config.getPlantBySeedId(QINGMEI_SEED_ITEM_ID);
   if (Number(crop?.size) !== 1 || Number(crop?.fruit?.id) !== QINGMEI_ITEM_ID) return null;
   const baseSeconds = config.getPlantGrowTime(crop.id);
@@ -481,9 +481,9 @@ function seasonGuide(snapshot) {
   const standard = seedDays * QINGMEI_DAILY_SEED_COUNT * fruitPerSeed;
   if (![baseSeconds, seedDays, fruitPerSeed, standard].every(n => Number.isSafeInteger(n) && n > 0)) return null;
   const { policy } = snapshot;
-  const { isAutomationOn } = require('../models/store');
+  const { isAutomationOn } = require('../../src/models/store');
   const farm = isAutomationOn('farm');
-  const field = require('./farming-orchestrator').getCropProgress(Number(crop.id));
+  const field = require('../../src/services/farming-orchestrator').getCropProgress(Number(crop.id));
   const serverNow = clock.getServerTimeSec();
   const lastSowBefore = sowBefore(baseSeconds);
   return {
@@ -551,7 +551,7 @@ async function getQingmeiActivity({ forPanel } = {}) {
     else next = '按需手动操作';
   }
   if (auto && process.env.FARM_ACCOUNT_ID) {
-    const pauseMs = require('../models/store').getPauseRemainMs(process.env.FARM_ACCOUNT_ID);
+    const pauseMs = require('../../src/models/store').getPauseRemainMs(process.env.FARM_ACCOUNT_ID);
     if (pauseMs > 0) {
       const at = new Date(Date.now() + pauseMs + 28800000).toISOString().slice(11, 16);
       next = '免打扰至 ' + at + '（北京），恢复巡查后' + next;
@@ -703,7 +703,7 @@ async function execute(action, input, patrolPermit) {
     if (!message) throw new Error('缺少匹配的活动回执，已禁止重复提交，请刷新核对');
     check(ctx);
     // The presentation cache can still contain the pre-claim bag for a minute.
-    require('./warehouse').invalidatePanelBagCache();
+    require('../../src/services/warehouse').invalidatePanelBagCache();
     if (!already) {
       const at = Date.now();
       const latest = readJournal(ctx);
@@ -715,7 +715,7 @@ async function execute(action, input, patrolPermit) {
       receipts.record(latest, action, at, !!patrolPermit, params, reply);
       writeJsonFileAtomic(ctx.file, latest);
       const event = { claimSeed: 'plum_seed', start: 'plum_start', continue: 'plum_quote', settle: 'plum_sale' }[action];
-      try { require('./automation-observability').logActivityAction(event, 1, { id: randomUUID(), at }); }
+      try { require('../../src/services/automation-observability').logActivityAction(event, 1, { id: randomUUID(), at }); }
       catch { /* The confirmed result is already in the local journal. */ }
     }
     verifySeed = false;
@@ -820,4 +820,42 @@ module.exports = {
   startQingmeiBrew,
   continueQingmeiBrew,
   settleQingmeiBrew,
+};
+
+// Historical request boundary for in-flight settlement regression coverage.
+module.exports.registerHistoricalQingmeiRoutes = function registerHistoricalQingmeiRoutes(context) {
+  const { getAuthorizedAccountId, requireConnectedAccount, capturePanelAccess } =
+    require('../../src/controllers/admin-activity-route-helpers');
+  const { app, provider, sendProviderError } = context;
+  const entries = [
+    ['get', '', 'getQingmeiActivity'],
+    ['get', '/progress', 'getQingmeiProgress'],
+    ['post', '/policy', 'setQingmeiPolicy'],
+    ['post', '/daily-seed/claim', 'claimQingmeiDailySeed'],
+    ['post', '/brew/start', 'startQingmeiBrew'],
+    ['post', '/brew/continue', 'continueQingmeiBrew'],
+    ['post', '/brew/settle', 'settleQingmeiBrew'],
+  ];
+  for (const [verb, suffix, method] of entries) {
+    const ended = () => clock.getServerTimeSec() > QINGMEI_ACTIVITY_END_SEC;
+    const retire = res => res.status(410).json({ ok: false, error: '琼酿活动已结束，未结算奖励请查看游戏邮箱' });
+    app[verb]('/api/activity/qingmei' + suffix, async (req, res) => {
+      const id = getAuthorizedAccountId(req, res, context);
+      if (!id) return;
+      if (ended()) return retire(res);
+      if (!requireConnectedAccount(res, provider, id, '账号未连接，请先登录')) return;
+      const access = capturePanelAccess(context, req, id);
+      if (access.rejectChanged(res)) return;
+      try {
+        const data = await provider[method](id, ...(verb === 'post' ? [req.body] : []));
+        if (access.rejectChanged(res)) return;
+        if (verb === 'get' && ended()) return retire(res);
+        return res.json({ ok: true, data });
+      } catch (error) {
+        if (access.rejectChanged(res)) return;
+        if (verb === 'get' && ended()) return retire(res);
+        return sendProviderError(res, error);
+      }
+    });
+  }
 };

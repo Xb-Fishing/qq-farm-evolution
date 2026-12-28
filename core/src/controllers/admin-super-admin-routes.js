@@ -30,6 +30,8 @@ function registerAdminSuperAdminRoutes({
     ['untrusted_update_source', '程序来源不在受信任名单内，已停止自动更新；请核对当前部署的来源仓库。'],
     ['no_git_update_source', '当前部署没有可读取的 Git 来源，请按原安装方式更新。'],
     ['remote_unreadable', '暂时无法读取上游版本信息，请检查当前部署的 Git 访问后，再手动检查新版本。'],
+    ['version_source_unavailable', '无法读取目标版本文件。请检查 Git 网络和仓库写入权限，再检查新版本。'],
+    ['program_version_invalid', '目标版本文件中的版本号无效，请等待上游修复后重新检查。'],
     ['unknown', '无法确认本次操作结果，请保留当前服务，先刷新状态并查看本机日志，不要重复安装。'],
   ]);
   const readUpdate = options => {
@@ -65,8 +67,16 @@ function registerAdminSuperAdminRoutes({
       catch { res.status(500).json({ ok: false, error: '无法读取版本更新状态' }); }
     });
     app.post(`${prefix}/check`, requireAdminToken, requireStatusViewer, async (_req, res) => {
-      try { res.json({ ok: true, update: readUpdate({ state: await updater.check() }) }); }
-      catch (error) { rejectUpdateAction(res, 'check', error); }
+      // Git can make several reads during one check. Keep the panel's overall
+      // deadline even when no response bytes are sent between those reads.
+      res.setTimeout(120_000);
+      const finished = () => res.destroyed || res.writableEnded || res.headersSent;
+      try {
+        const state = await updater.check();
+        if (!finished()) res.json({ ok: true, update: readUpdate({ state }) });
+      } catch (error) {
+        if (!finished()) rejectUpdateAction(res, 'check', error);
+      }
     });
     app.post(`${prefix}/install`, requireAdminToken, requireStatusViewer, (_req, res) => {
       try { res.json({ ok: true, update: updater.publicState({ state: updater.begin({ wxRestart: provider, resolvePane: resolveUpdatePane }) }) }); }

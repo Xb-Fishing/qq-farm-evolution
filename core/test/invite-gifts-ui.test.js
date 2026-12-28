@@ -20,14 +20,6 @@ function activityApi() {
     switch (url) {
       case invite:
         return { data: { ok: true, data: { available: true, balance: '5', items: [], physical: true } } };
-      case qingmei:
-        return { data: { ok: true, data: {
-          active: true, activityId: '2026121702', dailyActivityId: '2026121701',
-          name: `琼酿换万金 · ${account}`, stamp: 'fixture', next: '待巡查',
-          policy: { revision: 2, claim: false, plant: false, brew: true, share: false, rounds: 2 },
-          dailySeed: { closed: false, known: true, claimed: false },
-          actions: { claimSeed: { enabled: true } },
-        } } };
       case festival:
         return { data: { ok: true, calendar: { events: [], seasons: [] } } };
       case evidence:
@@ -64,7 +56,9 @@ test('the real activity page keeps its existing panels through refresh, account 
       panels: h.findAll(page.root, node => node.props?.id === 'invite-gifts').length,
       accounts: accounts(invite),
     }, { links: 0, panels: 0, accounts: [] });
-    assert.doesNotMatch(h.textOf(page.root), /邀友兑好礼/);
+    assert.doesNotMatch(h.textOf(page.root), /邀友兑好礼|琼酿换万金/);
+    assert.equal(h.findAll(page.root, node => node.props?.href === '#qingmei').length, 0);
+    assert.deepEqual(accounts(qingmei), []);
   }
   async function openMail() {
     click('查看更新与邮箱');
@@ -77,8 +71,7 @@ test('the real activity page keeps its existing panels through refresh, account 
 
   await h.flush();
   assertRetired();
-  assert.match(h.textOf(page.root), /琼酿换万金 · acc-1/);
-  for (const anchor of ['#pet-travel', '#qingmei', '#festival-sign-in']) {
+  for (const anchor of ['#pet-travel', '#festival-sign-in']) {
     assert.equal(h.findAll(page.root, node => node.props?.href === anchor).length, 1);
   }
   await openMail();
@@ -87,7 +80,6 @@ test('the real activity page keeps its existing panels through refresh, account 
   click('刷新');
   await h.flush();
   assertRetired();
-  assert.deepEqual(accounts(qingmei), ['acc-1', 'acc-1']);
   assert.deepEqual(accounts(travel), ['acc-1', 'acc-1']);
   assert.deepEqual(accounts(festival), ['acc-1']);
   assert.match(h.textOf(page.root), /当前没有开放的节令签到/);
@@ -96,7 +88,6 @@ test('the real activity page keeps its existing panels through refresh, account 
   page.accountRef.value = 'second';
   await h.flush();
   assertRetired();
-  assert.match(h.textOf(page.root), /琼酿换万金 · second/);
   await openMail();
   click('查询节日签到');
   await h.flush();
@@ -108,7 +99,6 @@ test('the real activity page keeps its existing panels through refresh, account 
   now = START;
   page = h.mountActivityPage(api);
   await h.flush();
-  assert.match(h.textOf(page.root), /琼酿换万金 · acc-1/);
   click('刷新');
   await h.flush();
   await openMail();

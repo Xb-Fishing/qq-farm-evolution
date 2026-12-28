@@ -3,7 +3,7 @@
 // This season only. A recommendation, an inventory setting or a brew
 // authorization can never turn a free planting pass into a paid order.
 const { randomUUID } = require('node:crypto');
-const { QINGMEI_ACTIVITY_BEGIN_SEC: begin, QINGMEI_SEED_END_SEC: end, QINGMEI_SEED_ITEM_ID: seed } = require('./black-plum-season');
+const { QINGMEI_ACTIVITY_BEGIN_SEC: begin, QINGMEI_SEED_END_SEC: end, QINGMEI_SEED_ITEM_ID: seed } = require('../../src/services/black-plum-season');
 const price = 60;
 const seeds = 12;
 const packs = [
@@ -76,7 +76,7 @@ function record(s) {
 function reconcile(journal) {
   const s = journal.seedSupply;
   if (!valid(s) || !s.pending) return false;
-  const ledger = require('./commerce-ledger');
+  const ledger = require('../../src/services/commerce-ledger');
   try {
     const owner = ledger.ownership();
     const receipts = ledger.readJournal(owner.account).receipts;
@@ -93,14 +93,14 @@ async function replenish({ journal, now, ready, grantClaimed, emptyField, persis
   const s = journal.seedSupply;
   if (!eligible(s, now()) || !ready()) return false;
   const p = packOf(s.currencyId);
-  const ledger = require('./commerce-ledger');
+  const ledger = require('../../src/services/commerce-ledger');
   if (ledger.isCommerceBusy()) return false;
   const owner = ledger.ownership();
   const day = dayOf(now());
   const current = () => owner.valid() && day === dayOf(now()) && eligible(s, now()) && ready();
   return ledger.exclusive(async () => {
-    const mall = require('./mall');
-    const bag = require('./bag-reader');
+    const mall = require('../../src/services/mall');
+    const bag = require('../../src/services/bag-reader');
     const { targets } = ledger.readJournal(owner.account);
     if (packs.some(row => targets['mall:' + row.goodsId]?.status === 'declared')) return false;
     if (!current() || !await grantClaimed() || !current() || !await emptyField() || !current()) return false;

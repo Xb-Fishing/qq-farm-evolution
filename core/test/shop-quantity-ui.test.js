@@ -206,43 +206,23 @@ test('the live featured section exposes the gold bean collection pack and confir
   assert.equal(f.api.calls.post.length, 0);
 });
 
-test('从琼酿入口只显示当前活动礼包，关闭购买弹窗不下单，可返回活动', async t => {
-  let now = Date.parse('2026-12-24T23:59:59+08:00');
-  t.mock.method(Date, 'now', () => now);
+test('过期琼酿商城深链保持普通商城可用，旧期报价不再显示', async t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-24T23:59:59+08:00'));
   const f = setup('shop', { query: { tab: 'mall', zone: 'black-plum' } });
   f.state.featured = [
-    { ...f.state.goods, goodsId: 10007, zone: 'featured', activity: 'blackPlum', name: '黑布林点券礼包',
-      price: { currencyId: 1002, amountDec: '60' }, currencyName: '点券', currencyBalance: '130',
-      items: [{ id: 20017, name: '黑布林种子', countDec: '12' }] },
+    { ...f.state.goods, goodsId: 10007, zone: 'featured', activity: 'blackPlum', name: '黑布林点券礼包' },
     { ...f.state.goods, goodsId: 10006, zone: 'featured', name: '发疯大葱' },
   ];
-  await flush(); await f.shop.fetchMall('synthetic-a'); await flush();
-  assert.match(textOf(f.root), /黑布林点券礼包/);
-  assert.doesNotMatch(textOf(f.root), /发疯大葱/);
-  assert.equal(findAll(f.root, node => node.tag === 'a' && node.props.href === '/activity#qingmei').length, 1);
-  click(button(f.root, '选择购买数量')); await flush();
-  assert.match(textOf(f.root), /60 点券/);
-  click(button(f.root, '取消')); await flush();
+  await flush();
+  await f.shop.fetchMall('synthetic-a');
+  await flush();
+  assert.match(textOf(f.root), /示例狗粮礼包/);
+  assert.equal(button(f.root, '黑布林种子'), undefined);
+  assert.equal(findAll(f.root, node => node.props.href === '/activity#qingmei').length, 0);
+  click(button(f.root, '特惠（限时）')); await flush();
+  assert.match(textOf(f.root), /发疯大葱/);
+  assert.doesNotMatch(textOf(f.root), /黑布林点券礼包/);
   assert.equal(f.api.calls.post.length, 0);
-  f.state.featured = [];
-  await f.shop.fetchMall('synthetic-a'); await flush();
-  assert.match(textOf(f.root), /当前没有符合本期规则/);
-  assert.equal(button(f.root, '选择购买数量'), undefined);
-  const cached = { ...f.state.goods, goodsId: 10007, zone: 'featured', activity: 'blackPlum', name: '黑布林点券礼包' };
-  f.state.featured = [cached];
-  await f.shop.fetchMall('synthetic-a'); await flush();
-  click(button(f.root, '选择购买数量')); await flush();
-  now += 1000;
-  click(button(f.root, '确认购买')); await flush();
-  assert.equal(f.api.calls.post.length, 0, '跨截止的确认不能下单');
-
-  const expired = setup('shop', { query: { tab: 'mall', zone: 'black-plum' } });
-  expired.state.featured = [cached];
-  await flush(); await expired.shop.fetchMall('synthetic-a'); await flush();
-  assert.doesNotMatch(textOf(expired.root), /本期黑布林|黑布林点券礼包|当前没有符合本期规则/);
-  assert.equal(button(expired.root, '黑布林种子'), undefined);
-  assert.match(textOf(expired.root), /示例狗粮礼包/);
-  assert.equal(expired.api.calls.post.length, 0);
 });
 
 function rareShop() {
