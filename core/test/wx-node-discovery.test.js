@@ -1,0 +1,208 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const filename = path.join(__dirname, '../src/services/wx-login/native-protocol.js');
+const source = fs.readFileSync(filename, 'utf8');
+const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'];
+const empty = { dns: { domainlist: [] } };
+const ok = data => ({ ok: true, status: 200, json: async () => data });
+const networkError = code => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture-private-network'), { code }) });
+const rejected = error => () => Promise.reject(error);
+
+async function recovered(operation, interruption) {
+  try {
+    return await operation;
+  } catch (error) {
+    assert.notEqual(error, interruption, 'the injected transient error interrupted discovery');
+    throw error;
+  }
+}
+
+function fixture(...answers) {
+  const calls = [];
+  const timers = new Map();
+  const module = { exports: {} };
+  vm.runInNewContext(source + '\nexports.fixtureTargets = targets;', {
+    module, exports: module.exports, Buffer, AbortController, SyntaxError,
+    require(name) {
+      if (name === 'node:crypto') return require(name);
+      assert.equal(name, 'node:net');
+      return { isIP: require('node:net').isIP };
+    },
+    setTimeout(callback, delay) {
+      const id = Symbol();
+      timers.set(id, { callback, delay });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    async fetch(requestUrl, options) {
+      calls.push({ requestUrl, options });
+      assert.ok(answers.length, 'unexpected discovery request');
+      return answers.shift()(options.signal);
+    },
+  }, { filename });
+  return {
+    calls, timers,
+    async targets(kind) { return structuredClone(await module.exports.fixtureTargets(kind)); },
+    expire() {
+      assert.equal(timers.size, 1);
+      const { callback, delay } = timers.values().next().value;
+      assert.equal(delay, 3000);
+      callback();
+    },
+  };
+}
+
+function failure(kind, discoveryFailure, httpStatus) {
+  return error => {
+    assert.equal(error.message, 'WeChat node discovery failed');
+    assert.equal(error.wxStage, 'node_discovery');
+    assert.equal(error.discoveryKind, kind);
+    assert.equal(error.discoveryFailure, discoveryFailure);
+    assert.equal(error.httpStatus, httpStatus);
+    assert.equal(error.cause, undefined);
+    return true;
+  };
+}
+
+function domain(name, proto, ips, ports) {
+  return { name: name + 'cloud.weixin.com', iplist: ips.map(ip => ({ ip })),
+    protocollist: [{ name: proto, portlist: ports }] };
+}
+
+test('HTTPDNS selects each direction and preserves IP and preferred port order', async () => {
+  const data = { dns: { domainlist: [
+    domain('short', 'http', ['192.0.2.1'], [80, 5000, 12345]),
+    domain('long', 'mmtlsovertcp', ['192.0.2.3', '192.0.2.2'], [80, 443, 8080]),
+  ] } };
+  const f = fixture(() => ok(data), () => ok(data));
+  assert.deepEqual(await f.targets('long'), [
+    { ip: '192.0.2.3', port: 8080 }, { ip: '192.0.2.3', port: 443 }, { ip: '192.0.2.3', port: 80 },
+    { ip: '192.0.2.2', port: 8080 }, { ip: '192.0.2.2', port: 443 }, { ip: '192.0.2.2', port: 80 },
+  ]);
+  assert.deepEqual(await f.targets('short'), [{ ip: '192.0.2.1', port: 5000 }, { ip: '192.0.2.1', port: 80 }]);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.timers.size, 0);
+});
+
+for (const kind of ['long', 'short']) {
+  test(kind + ' HTTPDNS retries only one identical GET with a fresh signal on transient failure', async () => {
+    const candidate = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', ['192.0.2.1'], [8080]);
+    for (const code of transientCodes) {
+      const interruption = networkError(code);
+      const f = fixture(rejected(interruption), () => ok({ dns: { domainlist: [candidate] } }));
+      assert.deepEqual(await recovered(f.targets(kind), interruption), [{ ip: '192.0.2.1', port: 8080 }]);
+      assert.equal(f.calls.length, 2);
+      const [first, second] = f.calls;
+      assert.notEqual(first.options.signal, second.options.signal);
+      for (const { requestUrl, options } of f.calls) {
+        const { signal, ...request } = options;
+        assert.equal(requestUrl, first.requestUrl);
+        const target = new URL(requestUrl);
+        assert.equal(target.hostname, 'aedns.weixin.qq.com');
+        assert.equal(target.pathname, '/cgi-bin/default/getdns');
+        assert.deepEqual(structuredClone(request), {
+          headers: { 'User-Agent': 'MicroMessenger Client' }, redirect: 'manual',
+        });
+        assert.equal(signal.aborted, false);
+      }
+      assert.equal(f.timers.size, 0);
+    }
+    const failed = fixture(rejected(networkError('ECONNRESET')), rejected(networkError('ETIMEDOUT')));
+    await assert.rejects(failed.targets(kind), failure(kind, 'transient_network'));
+    assert.equal(failed.calls.length, 2);
+    assert.equal(failed.timers.size, 0);
+  });
+
+  test(kind + ' HTTPDNS rejects explicit HTTP errors before reading the body or using fallback', async () => {
+    for (const status of [403, 302, 503]) {
+      let reads = 0;
+      const f = fixture(() => ({ ok: false, status, json: async () => { reads++; return empty; } }));
+      await assert.rejects(f.targets(kind), failure(kind, 'http_status', status));
+      assert.equal(reads, 0);
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.calls[0].options.signal.aborted, true);
+      assert.equal(f.timers.size, 0);
+    }
+  });
+
+  test(kind + ' HTTPDNS retains original fallback for valid empty candidates', async () => {
+    const domainWithoutIps = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', [], [80]);
+    const f = fixture(() => ok(empty), () => ok({ dns: { domainlist: [domainWithoutIps] } }));
+    const fallback = await f.targets(kind);
+    assert.equal(fallback.length, 1);
+    assert.equal(require('node:net').isIP(fallback[0].ip), 4);
+    assert.equal(fallback[0].port, kind === 'long' ? 8080 : 80);
+    assert.deepEqual(await f.targets(kind), fallback);
+    assert.equal(f.calls.length, 2);
+  });
+}
+
+const waitForAbort = signal => new Promise((resolve, reject) => {
+  signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+});
+
+test('HTTPDNS timeout covers response headers and recovers with a new signal', async () => {
+  const f = fixture(waitForAbort, () => ok(empty));
+  const pending = f.targets('long');
+  const outcome = pending.catch(error => error);
+  f.expire();
+  assert.equal((await outcome)[0].port, 8080);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0].options.signal.aborted, true);
+  assert.equal(f.calls[1].options.signal.aborted, false);
+  assert.equal(f.timers.size, 0);
+});
+
+test('HTTPDNS stalls reading JSON within the same deadline and exhausts the retry budget', async () => {
+  const startedReading = [];
+  const stallBody = signal => ({ ok: true, status: 200, json() {
+    startedReading.shift()();
+    return waitForAbort(signal);
+  } });
+  const readingFirst = new Promise(resolve => startedReading.push(resolve));
+  const readingSecond = new Promise(resolve => startedReading.push(resolve));
+  const f = fixture(stallBody, stallBody);
+  const outcome = f.targets('short').catch(error => error);
+  const firstTimer = f.timers.keys().next().value;
+  await readingFirst;
+  assert.equal(f.timers.keys().next().value, firstTimer);
+  f.expire();
+  await readingSecond;
+  assert.notEqual(f.timers.keys().next().value, firstTimer);
+  f.expire();
+  failure('short', 'timeout')(await outcome);
+  assert.equal(f.calls.length, 2);
+  assert.notEqual(f.calls[0].options.signal, f.calls[1].options.signal);
+  assert.equal(f.timers.size, 0);
+});
+
+test('HTTPDNS retries an identified transient transport failure while reading JSON', async () => {
+  const interruption = networkError('ECONNRESET');
+  const f = fixture(() => ({ ok: true, json: rejected(interruption) }), () => ok(empty));
+  assert.equal((await recovered(f.targets('short'), interruption))[0].port, 80);
+  assert.equal(f.calls.length, 2);
+});
+
+test('HTTPDNS fails safely on unknown network errors, bad JSON and malformed node lists', async () => {
+  const cases = [
+    [rejected(networkError('ENOTFOUND')), 'network'],
+    [() => ({ ok: true, json: rejected(new SyntaxError('fixture-private-body')) }), 'invalid_json'],
+    ...[null, {}, { dns: { domainlist: {} } }, { dns: { domainlist: [null] } },
+      ...[
+        { name: 'longcloud.weixin.com' },
+        domain('long', 'mmtlsovertcp', ['fixture-private-host'], [8080]),
+        domain('long', 'mmtlsovertcp', ['192.0.2.1'], ['8080']),
+      ].map(entry => ({ dns: { domainlist: [entry] } })),
+    ].map(data => [() => ok(data), 'invalid_structure']),
+  ];
+  for (const [answer, reason] of cases) {
+    const f = fixture(answer);
+    await assert.rejects(f.targets('long'), failure('long', reason));
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.timers.size, 0);
+  }
+});

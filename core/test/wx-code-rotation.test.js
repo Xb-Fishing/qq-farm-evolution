@@ -3,20 +3,26 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const scanRefresh = 'scan-refresh';
+const scanAccess = 'scan-access';
 
-function fixture({ failSave = false, refreshError, refreshResult, scanCode } = {}) {
+function fixture({ failSave = false, refreshError, refreshResult, scanCode, issueCode } = {}) {
   let stored = { id: 'fixture-account', wxid: 'fixture-openid', loginBuffer: 'old-buffer',
     platform: 'wx', autoLogin: true, credentialGeneration: 'fixture-original',
     refreshtoken: 'old-refresh', accesstoken: 'aold' };
   const calls = { buffers: [], refresh: 0, saves: [], logs: [] };
   let failNewCode = true;
   class Service {
-    async createQrSession() { return { session: { loginBuffer: 'scan-buffer' }, qr: Buffer.from('fixture-image') }; }
+    async createQrSession() {
+      return { session: { loginBuffer: 'scan-buffer', refreshtoken: scanRefresh, accesstoken: scanAccess },
+        qr: Buffer.from('fixture-image') };
+    }
     async poll() { return 'authorized'; }
     async confirm() { return { openid: stored.wxid }; }
     async fetchUserInfo() { return {}; }
     async issueCode({ loginBuffer }) {
       calls.buffers.push(loginBuffer);
+      if (issueCode) return issueCode(loginBuffer);
       if (loginBuffer === 'scan-buffer') return scanCode();
       if (loginBuffer === 'old-buffer') throw new Error('ManualAuth rejected');
       if (failNewCode) throw new Error('socket read timeout');
@@ -184,4 +190,89 @@ test('新凭据落盘失败时不继续申请 Code、不返回成功或泄露存
   assert.match(result.Message, /凭据保存失败/);
   assert.deepEqual(f.calls.buffers, ['old-buffer']);
   assert.doesNotMatch(JSON.stringify([result, f.calls.logs]), /fixture-private-path|new-refresh/);
+});
+
+function discoveryError(fields = {}) {
+  const privateValue = 'fixture-private-value';
+  return Object.assign(new Error('ManualAuth rejected: fixture-private-address code=40188'), {
+    wxStage: 'node_discovery', discoveryKind: 'short', discoveryFailure: 'http_status', httpStatus: 403,
+    refreshtoken: privateValue, accesstoken: privateValue,
+    ...fields,
+  });
+}
+
+function assertDiscoveryFailure(f, result, diagnostic) {
+  assert.equal(result.Success, false);
+  assert.equal(result.definitive, false);
+  assert.equal(f.definitive(result.Message), false);
+  assert.equal(result.Message, '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试');
+  assert.equal(f.calls.logs.length, 1);
+  assert.deepEqual(structuredClone(f.calls.logs[0][1]), { stage: 'node_discovery', ...diagnostic });
+  assert.doesNotMatch(JSON.stringify([result, f.calls.logs]), /fixture-private|40188|ManualAuth/);
+}
+
+test('账号换 Code 发现被拒绝后保留凭据且不刷新，下次可继续换 Code', async () => {
+  let unavailable = true;
+  const f = fixture({ issueCode: () => {
+    if (unavailable) throw discoveryError();
+    return 'fixture-code';
+  } });
+  const before = { ...f.read() };
+  assertDiscoveryFailure(f, await f.run(), {
+    kind: 'short', failure: 'http_status', httpStatus: 403, refreshStageCompleted: false,
+  });
+  assert.deepEqual(f.read(), before);
+  assert.deepEqual(f.calls.saves, []);
+  unavailable = false;
+  assert.equal((await f.run()).Data.code, 'fixture-code');
+  assert.equal(f.calls.refresh, 0);
+  assert.deepEqual(f.calls.buffers, ['old-buffer', 'old-buffer']);
+});
+
+test('扫码换 Code 发现失败后保留已确认会话，过滤未知诊断值并可继续换 Code', async () => {
+  let unavailable = true;
+  const f = fixture({ issueCode: () => {
+    if (unavailable) throw discoveryError({ discoveryKind: 'fixture-private-direction',
+      discoveryFailure: 'fixture-private-failure', httpStatus: 40188 });
+    return 'fixture-code';
+  } });
+  const owner = 'fixture-owner';
+  const openid = f.read().wxid;
+  const sessionId = (await f.adapter.getQRCode(owner)).Data.Uuid;
+  assert.equal((await f.adapter.checkQR(sessionId, owner)).Success, true);
+  const options = { sessionId, owner };
+  const pending = () => f.adapter.peekPendingWxInfo(sessionId, openid, owner);
+  const before = pending();
+  assert.equal(before.loginBuffer, 'scan-buffer');
+  assert.equal(before.refreshtoken, scanRefresh);
+  assert.equal(before.accesstoken, scanAccess);
+  assertDiscoveryFailure(f, await f.adapter.getFarmCode(openid, options), {
+    kind: 'unknown', failure: 'unknown', httpStatus: null, refreshStageCompleted: false,
+  });
+  assert.deepEqual(pending(), before);
+  unavailable = false;
+  assert.equal((await f.adapter.getFarmCode(openid, options)).Data.code, 'fixture-code');
+  assert.equal(f.calls.refresh, 0);
+  assert.deepEqual(f.calls.saves, []);
+  assert.deepEqual(f.calls.buffers, ['scan-buffer', 'scan-buffer']);
+});
+
+test('已轮换的账号凭据在后续发现超时后仍保留，下次换 Code 不再刷新', async () => {
+  let unavailable = true;
+  const f = fixture({ issueCode: loginBuffer => {
+    if (loginBuffer === 'old-buffer') throw new Error('ManualAuth rejected');
+    if (unavailable) throw discoveryError({ discoveryKind: 'long', discoveryFailure: 'timeout' });
+    return 'fixture-code';
+  } });
+  assertDiscoveryFailure(f, await f.run(), {
+    kind: 'long', failure: 'timeout', httpStatus: null, refreshStageCompleted: true,
+  });
+  assert.equal(f.read().loginBuffer, 'new-buffer');
+  assert.equal(f.read().refreshtoken, 'new-refresh');
+  assert.equal(f.read().accesstoken, 'anew');
+  assert.equal(f.calls.saves.length, 1);
+  unavailable = false;
+  assert.equal((await f.run()).Data.code, 'fixture-code');
+  assert.equal(f.calls.refresh, 1);
+  assert.deepEqual(f.calls.buffers, ['old-buffer', 'new-buffer', 'new-buffer']);
 });
