@@ -39,40 +39,100 @@ function storeCookies(cookies, headers) {
             cookies.set(pair.slice(0, separator), pair.slice(separator + 1).trim().replace(/^"([^"]*)"$/, "$1"));
     }
 }
-async function request(url, cookies, init = {}, timeout = 35e3) {
+const transientQrErrors = new Set(["EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+const stageLabel = {
+    qr_page: "微信扫码页面", qr_image: "微信二维码图片", qr_poll: "微信扫码状态",
+    refresh_token: "微信凭据续期", login_buffer: "微信登录凭据兑换", user_info: "微信用户信息",
+};
+// A callback refusal can include a numeric diagnostic. It is optional, and a
+// slow or broken error page must never replace the status received in headers.
+async function callbackDiagnostic(response) {
+    let reader, deadline;
+    try {
+        reader = response.body?.getReader?.();
+        if (!reader) return Buffer.alloc(0);
+        const chunks = [];
+        let size = 0;
+        deadline = setTimeout(() => reader.cancel().catch(() => {}), 250);
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) return Buffer.concat(chunks);
+            size += value.length;
+            if (size > 4096) break;
+            chunks.push(value);
+        }
+    } catch { /* Use only the HTTP status. */ }
+    finally {
+        clearTimeout(deadline);
+        reader?.releaseLock();
+    }
+    return Buffer.alloc(0);
+}
+async function request(stage, url, cookies, init = {}, timeout = 35e3) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
+    let mayRetry = stage === "qr_page" || stage === "qr_image";
     try {
         let currentUrl = url;
-        let method = init.method || "GET";
-        let body = init.body;
-        for (let redirects = 0; redirects <= 5; redirects++) {
+        const method = init.method || "GET";
+        for (let redirects = 0; redirects <= 5;) {
             const headers = new Headers(init.headers);
             if (!headers.has("User-Agent"))
                 headers.set("User-Agent", USER_AGENT);
             if (cookies.size && !headers.has("Cookie"))
                 headers.set("Cookie", cookieHeader(cookies));
-            const response = await fetch(currentUrl, { ...init, method, body, headers, redirect: "manual", signal: controller.signal });
-            // A refused response must not replace credentials retained for a retry.
-            if (response.status >= 200 && response.status < 400)
-                storeCookies(cookies, response.headers);
-            const location = response.headers.get("location");
-            if (init.redirect === "manual" || response.status < 300 || response.status >= 400 || !location) {
-                return { status: response.status, body: Buffer.from(await response.arrayBuffer()), headers: response.headers };
+            let response;
+            try {
+                response = await fetch(currentUrl, { ...init, method, headers, redirect: "manual", signal: controller.signal });
+                const { status } = response;
+                if (status < 200 || status >= 400 || stage === "oauth_callback") {
+                    // Only callback headers carry the grant. Never follow its landing page.
+                    if (status >= 200 && status < 400) storeCookies(cookies, response.headers);
+                    const diagnostic = stage === "oauth_callback" && (!cookies.get("openid") || !cookies.get("accesstoken"))
+                        ? await callbackDiagnostic(response) : Buffer.alloc(0);
+                    controller.abort();
+                    return { status, body: diagnostic, headers: response.headers };
+                }
+                if (status < 300) {
+                    const bytes = Buffer.from(await response.arrayBuffer());
+                    storeCookies(cookies, response.headers);
+                    return { status, body: bytes, headers: response.headers };
+                }
+                // Never redirect a credential POST, even on the same origin.
+                if (method !== "GET" || init.redirect === "manual" || !response.headers.get("location")) {
+                    controller.abort();
+                    return { status, body: Buffer.alloc(0), headers: response.headers };
+                }
+            } catch (error) {
+                // The original deadline and registration cover both reads.
+                if (mayRetry && method === "GET" && currentUrl === url && !controller.signal.aborted
+                    && transientQrErrors.has(error?.code ?? error?.cause?.code)) {
+                    mayRetry = false;
+                    continue;
+                }
+                throw Object.assign(new Error((stageLabel[stage] || "微信授权兑换") + "网络异常，请稍后重试"), { wxStage: stage });
             }
-            const next = new URL(location, currentUrl);
-            if (next.origin !== new URL(currentUrl).origin)
-                throw new Error("微信登录请求发生跨站跳转，请重新获取二维码");
+            response.body?.cancel().catch(() => {});
+            let next;
+            try { next = new URL(response.headers.get("location"), currentUrl); }
+            catch { throw Object.assign(new Error("微信登录请求跳转地址异常"), { wxStage: stage }); }
+            if (next.origin !== new URL(currentUrl).origin || next.username || next.password)
+                throw Object.assign(new Error("微信登录请求发生跨站跳转，请重新获取二维码"), { wxStage: stage });
+            storeCookies(cookies, response.headers);
             currentUrl = next.toString();
-            if (response.status === 303 || (response.status === 301 || response.status === 302) && method === "POST") {
-                method = "GET";
-                body = void 0;
-            }
+            redirects++;
         }
-        throw new Error("Too many redirects while contacting WeChat");
+        throw Object.assign(new Error("微信登录请求跳转次数过多"), { wxStage: stage });
     }
     finally {
         clearTimeout(timer);
+    }
+}
+function responseData(response, stage) {
+    try {
+        return asRecord(JSON.parse(response.body.toString("utf8")));
+    } catch {
+        throw Object.assign(new Error(stageLabel[stage] + "响应格式异常"), { wxStage: stage });
     }
 }
 function positiveSeconds(value, fallback = DEFAULT_CREDENTIAL_EXPIRES_IN_SECONDS) {
@@ -143,13 +203,13 @@ class WxLoginService {
             fast_login: "1",
             self_redirect: "true"
         });
-        const page = await request(`${QR_CONNECT_URL}?${params}`, cookies);
+        const page = await request("qr_page", `${QR_CONNECT_URL}?${params}`, cookies);
         if (page.status < 200 || page.status >= 300)
             throw new Error(`Unable to create WeChat QR session (HTTP ${page.status})`);
         const uuid = /\/connect\/qrcode\/([^"'>\s]+)/.exec(page.body.toString("utf8"))?.[1];
         if (!uuid)
             throw new Error("Unable to parse the WeChat QR session");
-        const qr = await request(`${QR_IMAGE_BASE}${encodeURIComponent(uuid)}`, cookies);
+        const qr = await request("qr_image", `${QR_IMAGE_BASE}${encodeURIComponent(uuid)}`, cookies);
         if (qr.status < 200 || qr.status >= 300)
             throw new Error(`Unable to download WeChat QR image (HTTP ${qr.status})`);
         return { session: { cookies, uuid, guid }, qr: qr.body };
@@ -159,9 +219,11 @@ class WxLoginService {
             return "authorized";
         assertRegistration(session);
         const params = new URLSearchParams({ uuid: String(session.uuid || ""), _: String(Date.now()) });
-        const response = await request(`${QR_POLL_URL}?${params}`, session.cookies, {}, 35e3);
+        const response = await request("qr_poll", `${QR_POLL_URL}?${params}`, session.cookies, {}, 35e3);
         if (response.status < 200 || response.status >= 300)
-            throw new Error(`WeChat QR polling failed (HTTP ${response.status})`);
+            throw Object.assign(new Error(`微信扫码状态查询失败（HTTP ${response.status}）`), {
+                wxStage: "qr_poll", httpStatus: response.status,
+            });
         const body = response.body.toString("utf8");
         const errcode = /wx_errcode\s*=\s*(\d+)/.exec(body)?.[1];
         if (errcode === "408")
@@ -184,6 +246,12 @@ class WxLoginService {
     async confirm(session) {
         if (session.loginBuffer && session.openid)
             return { openid: session.openid, loginBuffer: session.loginBuffer };
+        // Cancellation and expiry clear the GUID while a request is in flight.
+        const guid = session.guid;
+        const ensureCurrent = () => {
+            if (!guid || session.guid !== guid)
+                throw new Error("二维码已失效，请重新获取");
+        };
         if (!session.oauthCallbackComplete) {
             if (session.oauthCallbackAttempted || !/^[a-f0-9]{32}$/.test(session.guid || "")) {
                 throw Object.assign(new Error("扫码授权会话已失效，请重新获取二维码"), { wxStage: "oauth_callback" });
@@ -194,19 +262,19 @@ class WxLoginService {
             // never replay an already consumed authorization callback.
             assertRegistration(session);
             session.oauthCallbackAttempted = true;
-            const guid = session.guid;
             const code = session.oauthCode;
             session.oauthCode = void 0;
             if (session.registration) {
                 await session.registration.check();
                 // Cancellation or expiry may have won the race with the pong.
                 assertRegistration(session);
+                ensureCurrent();
             }
             const params = new URLSearchParams({ login_type: "WX", code, state: guid });
             // The callback can grant credentials on a redirect. Its landing page
             // is unrelated to the exchange and must not receive these cookies.
             const cookies = new Map([["guid", guid]]);
-            const callback = await request(`${CALLBACK_URL}?${params}`, cookies, {
+            const callback = await request("oauth_callback", `${CALLBACK_URL}?${params}`, cookies, {
                 redirect: "manual",
                 headers: {
                     "User-Agent": "YYBAppClient/5.10.8200.6949",
@@ -216,6 +284,7 @@ class WxLoginService {
             }).catch(() => {
                 throw Object.assign(new Error("微信授权兑换网络异常，请重新获取二维码"), { wxStage: "oauth_callback" });
             }).finally(() => session.registration?.release());
+            ensureCurrent();
             const openid = cookies.get("openid");
             const accessToken = cookies.get("accesstoken");
             if (callback.status < 200 || callback.status >= 400 || !openid || !accessToken) {
@@ -253,14 +322,18 @@ class WxLoginService {
         const timestamp = String(Date.now());
         const nonce = String(node_crypto_1.default.randomInt(1e3, 1e4));
         const signature = node_crypto_1.default.createHash("md5").update(`${payload}${timestamp}${LOGIN_BUFFER_ACCESS_KEY}${nonce}`).digest("hex");
-        const response = await request(LOGIN_BUFFER_URL, session.cookies, {
+        ensureCurrent();
+        // A late Set-Cookie must not repopulate a destroyed session.
+        const response = await request("login_buffer", LOGIN_BUFFER_URL, new Map(session.cookies), {
             method: "POST",
             body: payload,
             headers: { "Content-Type": "application/json", "Ual-Access-Businessid": "pc_yyb_auth", "Ual-Access-Timestamp": timestamp, "Ual-Access-Nonce": nonce, "Ual-Access-Signature": signature }
         });
+        ensureCurrent();
+        if (response.status === 403) this.destroy(session);
         if (response.status < 200 || response.status >= 300)
             throw credentialHttpError("login_buffer", response.status);
-        const data = asRecord(JSON.parse(response.body.toString("utf8")));
+        const data = responseData(response, "login_buffer");
         const loginBuffer = data.code === 0 ? pickLoginBuffer(data) : "";
         if (typeof loginBuffer !== "string" || !loginBuffer) {
             throw credentialResponseError("login_buffer", data);
@@ -283,7 +356,7 @@ class WxLoginService {
         const nonce = String(node_crypto_1.default.randomInt(1e3, 1e4));
         // pcyyb_get_user_info 的签名 key 为空串：md5(ts + "" + nonce)
         const signature = node_crypto_1.default.createHash("md5").update(`${timestamp}${nonce}`).digest("hex");
-        const response = await request(USER_INFO_URL, session.cookies, {
+        const response = await request("user_info", USER_INFO_URL, session.cookies, {
             headers: {
                 "Ual-Access-Access-Token": session.accesstoken,
                 "Ual-Access-Login-Type": "2",
@@ -298,7 +371,7 @@ class WxLoginService {
         }, 4000);
         if (response.status < 200 || response.status >= 300)
             throw new Error(`Unable to fetch WeChat user info (HTTP ${response.status})`);
-        return asRecord(JSON.parse(response.body.toString("utf8")));
+        return responseData(response, "user_info");
     }
     async issueCode(session, appId) {
         if (!session.loginBuffer)
@@ -314,7 +387,7 @@ class WxLoginService {
         const timestamp = String(Date.now());
         const nonce = String(node_crypto_1.default.randomInt(1e3, 1e4));
         const signature = node_crypto_1.default.createHash("md5").update(`${payload}${timestamp}${LOGIN_BUFFER_ACCESS_KEY}${nonce}`).digest("hex");
-        const response = await request(REFRESH_TOKEN_URL, session.cookies, {
+        const response = await request("refresh_token", REFRESH_TOKEN_URL, session.cookies, {
             method: "POST",
             body: payload,
             headers: {
@@ -330,7 +403,7 @@ class WxLoginService {
         });
         if (response.status < 200 || response.status >= 300)
             throw credentialHttpError("refresh_token", response.status);
-        const data = asRecord(JSON.parse(response.body.toString("utf8")));
+        const data = responseData(response, "refresh_token");
         if (data.code !== 0)
             throw credentialResponseError("refresh_token", data);
         const info = asRecord(data.user_info || data.userInfo || asRecord(data.data).user_info || asRecord(data.data).userInfo);
@@ -361,14 +434,14 @@ class WxLoginService {
         const nonce2 = String(node_crypto_1.default.randomInt(1e3, 1e4));
         const sig2 = node_crypto_1.default.createHash("md5").update(`${lbPayload}${ts2}${LOGIN_BUFFER_ACCESS_KEY}${nonce2}`).digest("hex");
         try {
-            const lbResp = await request(LOGIN_BUFFER_URL, session.cookies, {
+            const lbResp = await request("login_buffer", LOGIN_BUFFER_URL, session.cookies, {
                 method: "POST",
                 body: lbPayload,
                 headers: { "Content-Type": "application/json", "Ual-Access-Businessid": "pc_yyb_auth", "Ual-Access-Timestamp": ts2, "Ual-Access-Nonce": nonce2, "Ual-Access-Signature": sig2, "Cookie": `openid=${session.openid}; accesstoken=${accessToken}; refreshtoken=${refreshToken}` }
             });
             if (lbResp.status < 200 || lbResp.status >= 300)
                 throw credentialHttpError("login_buffer", lbResp.status);
-            const lbData = asRecord(JSON.parse(lbResp.body.toString("utf8")));
+            const lbData = responseData(lbResp, "login_buffer");
             const loginBuffer = lbData.code === 0 ? pickLoginBuffer(lbData) : "";
             if (typeof loginBuffer !== "string" || !loginBuffer) {
                 throw credentialResponseError("login_buffer", lbData);

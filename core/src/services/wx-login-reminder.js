@@ -1505,6 +1505,16 @@ function createWxLoginReminderService(deps = {}) {
           } else if (result && result.Success === true) {
             markPendingState(accountId, watcher.sessionId, 'pending');
           } else {
+            // 本次扫码被拒不代表原账号失效。停止轮询，保留拒绝阶段，避免被下一次的“已过期”覆盖。
+            if (result?.Success === false && result.definitive === true && result.httpStatus === 403
+              && ['qr_poll', 'oauth_callback', 'login_buffer'].includes(result.wxStage)) {
+              const stage = { qr_poll: '扫码状态查询', oauth_callback: '授权兑换', login_buffer: '登录凭据兑换' }[result.wxStage];
+              markPendingState(accountId, watcher.sessionId, 'error',
+                `微信${stage}被拒绝（HTTP 403），请刷新二维码后重新扫码`);
+              revokeImageTokensFor(accountId, watcher.sessionId);
+              stopWatcher(accountId, watcher);
+              return;
+            }
             const message = String((result && result.Message) || '');
             if (/过期|已取消|用户取消/.test(message)) {
               markPendingState(accountId, watcher.sessionId, 'expired', sanitizeErrorText(message));

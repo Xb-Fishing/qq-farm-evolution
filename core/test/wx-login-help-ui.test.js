@@ -245,7 +245,7 @@ function helpHarness(initialAccountId = '301', responder = null) {
   };
   const filename = path.join(root, 'web/src/views/WxLoginHelp.vue');
   const { descriptor } = compiler.parse(
-    fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ sendQr, retryCompleteLogin, remainingLabel, canRetryLogin, canSend, status, loading, forbidden, pushInfo, retryInfo, loadError, sending, planSummary, planActivityLabel, qrImageSrc, checkpointLabel })\n</script>'),
+    fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ stateLabel, sendQr, retryCompleteLogin, remainingLabel, canRetryLogin, canSend, status, loading, forbidden, pushInfo, retryInfo, loadError, sending, planSummary, planActivityLabel, qrImageSrc, checkpointLabel })\n</script>'),
     { filename },
   );
   const source = compiler.compileScript(descriptor, { id: 'wx-help-test' }).content;
@@ -673,7 +673,7 @@ test('首次打开历史回执、其他会话完成、保存失败和新失效�
     const final = { ...row, pending: {
       ...row.pending, state: ['code_pending', 'error', 'expired'].includes(kind) ? kind : 'saved',
       sessionId: kind === 'different' ? 'new-session' : row.pending.sessionId,
-      detail: kind === 'detail' ? 'startup failed' : '',
+      detail: kind === 'detail' ? 'startup failed' : kind === 'error' ? '授权兑换被拒绝（HTTP 403）' : '',
     } };
     const h = helpHarness('301');
     try {
@@ -683,6 +683,10 @@ test('首次打开历史回执、其他会话完成、保存失败和新失效�
       if (kind !== 'initial') {
         h.getResponder.fn = () => ({ data: { ok: true, data: final } });
         await h.interval.callback();
+      }
+      if (kind === 'error') {
+        assert.equal(h.instance().stateLabel, '本次扫码未完成');
+        assert.match(h.instance().status.pending.detail, /HTTP 403/);
       }
       assert.equal(h.instance().qrImageSrc, '', kind);
       assert.deepEqual(h.navigations, [], kind);

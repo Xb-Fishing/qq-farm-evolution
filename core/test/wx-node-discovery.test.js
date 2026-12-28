@@ -22,13 +22,18 @@ async function recovered(operation, interruption) {
 }
 
 function fixture(...answers) {
+  return networkFixture({}, null, ...answers);
+}
+
+function networkFixture(env, axios, ...answers) {
   const calls = [];
   const timers = new Map();
   const module = { exports: {} };
   vm.runInNewContext(source + '\nexports.fixtureTargets = targets;', {
-    module, exports: module.exports, Buffer, AbortController, SyntaxError,
+    module, exports: module.exports, Buffer, AbortController, SyntaxError, process: { env },
     require(name) {
-      if (name === 'node:crypto') return require(name);
+      if (['node:crypto', 'node:url', 'node:stream/consumers'].includes(name)) return require(name);
+      if (name === 'axios') return axios;
       assert.equal(name, 'node:net');
       return { isIP: require('node:net').isIP };
     },
@@ -50,7 +55,7 @@ function fixture(...answers) {
     expire() {
       assert.equal(timers.size, 1);
       const { callback, delay } = timers.values().next().value;
-      assert.equal(delay, 3000);
+      assert.equal(delay, env.https_proxy || env.HTTPS_PROXY ? 5000 : 3000);
       callback();
     },
   };
@@ -102,6 +107,7 @@ for (const kind of ['long', 'short']) {
         const { signal, ...request } = options;
         assert.equal(requestUrl, first.requestUrl);
         const target = new URL(requestUrl);
+        assert.equal(target.protocol, 'https:');
         assert.equal(target.hostname, 'aedns.weixin.qq.com');
         assert.equal(target.pathname, '/cgi-bin/default/getdns');
         assert.deepEqual(structuredClone(request), {
@@ -205,4 +211,73 @@ test('HTTPDNS fails safely on unknown network errors, bad JSON and malformed nod
     assert.equal(f.calls.length, 1);
     assert.equal(f.timers.size, 0);
   }
+});
+
+test('HTTPS discovery works when the environment requires an HTTPS proxy and direct DNS fails', async () => {
+  const { Readable } = require('node:stream');
+  const requests = [];
+  const env = { HTTPS_PROXY: 'fixture-proxy' };
+  const f = networkFixture(env, {
+    async get(url, options) {
+      requests.push({ url, options });
+      return { status: 200, data: Readable.from([Buffer.from(JSON.stringify(empty))]) };
+    },
+  }, rejected(networkError('EAI_AGAIN')), rejected(networkError('EAI_AGAIN')));
+  assert.equal((await f.targets('long')).length, 1);
+  assert.equal(f.calls.length, 0);
+  assert.equal(requests.length, 1);
+  const { url, options } = requests[0];
+  const target = new URL(url);
+  assert.equal(target.protocol, 'https:');
+  assert.equal(target.hostname, 'aedns.weixin.qq.com');
+  assert.equal(target.pathname, '/cgi-bin/default/getdns');
+  assert.deepEqual(Object.fromEntries(target.searchParams), {
+    clientversion: '0', devicetype: 'Windows', uin: '0', format: 'json',
+  });
+  assert.deepEqual(Object.keys(options.headers), ['User-Agent']);
+  assert.equal(options.maxRedirects, 0);
+  assert.equal(options.responseType, 'stream');
+  assert.equal(options.signal.aborted, false);
+  assert.equal(f.timers.size, 0);
+});
+
+test('HTTPS discovery via proxy never retries a refusal, switches to plaintext or ignores TLS errors', async () => {
+  const env = { https_proxy: 'fixture-proxy' };
+  for (const status of [301, 403, 407, 503, null]) {
+    let issued = 0;
+    let closed = 0;
+    const f = networkFixture(env, {
+      async get(_url, options) {
+        issued++;
+        if (!status) throw networkError('CERT_HAS_EXPIRED');
+        assert.equal(options.validateStatus(status), true);
+        return { status, data: { destroy() { closed++; } } };
+      },
+    });
+    await assert.rejects(f.targets('short'), failure('short', status ? 'http_status' : 'network', status ?? undefined));
+    assert.equal(issued, 1);
+    assert.equal(closed, status ? 1 : 0);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('HTTPS proxy stalls are bounded and each retry uses a fresh signal', async () => {
+  const signals = [];
+  const f = networkFixture({ HTTPS_PROXY: 'fixture-proxy' }, {
+    get(_url, { signal }) {
+      signals.push(signal);
+      return waitForAbort(signal);
+    },
+  });
+  const result = f.targets('long').catch(error => error);
+  f.expire();
+  await new Promise(resolve => setImmediate(resolve));
+  f.expire();
+  failure('long', 'timeout')(await result);
+  assert.equal(signals.length, 2);
+  assert.notEqual(signals[0], signals[1]);
+  assert.ok(signals.every(signal => signal.aborted));
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.timers.size, 0);
 });

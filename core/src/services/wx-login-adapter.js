@@ -442,15 +442,16 @@ async function checkSession(sessionId, entry) {
         }
     }
     catch (error) {
+        const denied = error?.httpStatus === 403 && ['qr_poll', 'oauth_callback', 'login_buffer'].includes(error.wxStage);
         if (error?.wxStage === 'oauth_callback') {
             logCredentialFailure('微信授权兑换未完成', error);
-            retireQrSession(sessionId, entry);
         } else if (error?.wxStage === 'login_buffer') {
             logCredentialFailure('微信登录凭据兑换未完成', error);
-        } else if (error?.wxStage === 'qr_registration') {
-            retireQrSession(sessionId, entry);
         }
-        return { Success: false, definitive: ['oauth_callback', 'qr_registration'].includes(error?.wxStage),
+        const definitive = denied || ['oauth_callback', 'qr_registration'].includes(error?.wxStage);
+        if (definitive) retireQrSession(sessionId, entry);
+        return { Success: false, definitive,
+            ...(denied ? { wxStage: error.wxStage, httpStatus: 403 } : {}),
             Message: `检查登录状态失败: ${errorMessage(error)}` };
     }
 }

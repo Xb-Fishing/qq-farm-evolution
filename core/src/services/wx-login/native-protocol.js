@@ -457,11 +457,26 @@ function envelope(s, plain) {
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
-async function fetchDiscoveryResponse(fetch) {
-    const r = await fetch("http://aedns.weixin.qq.com/cgi-bin/default/getdns?clientversion=0&devicetype=Windows&uin=0&format=json", { headers: { "User-Agent": "MicroMessenger Client" } });
-    return r;
+async function fetchDiscoveryResponse(signal, useProxy) {
+    const url = require("node:url").format({
+        protocol: "https:", hostname: "aedns.weixin.qq.com", pathname: "/cgi-bin/default/getdns",
+        query: { clientversion: 0, devicetype: "Windows", uin: 0, format: "json" }
+    });
+    const headers = { "User-Agent": "MicroMessenger Client" };
+    // Built-in fetch in some container runtimes ignores HTTPS_PROXY. Limit the
+    // proxy-aware adapter to this credential-free GET. It also honors NO_PROXY.
+    if (useProxy) {
+        const { status, data } = await require("axios").get(url, {
+            headers, signal, maxRedirects: 0, responseType: "stream", validateStatus: () => true
+        });
+        const ok = status >= 200 && status < 300;
+        if (!ok) data.destroy();
+        return { status, ok, json: () => require("node:stream/consumers").json(data) };
+    }
+    return fetch(url, { headers, signal, redirect: "manual" });
 }
 const NODE_DISCOVERY_TIMEOUT_MS = 3000;
+const PROXY_DISCOVERY_TIMEOUT_MS = 5000;
 const transientDiscoveryCodes = new Set(["EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"]);
 function discoveryError(kind, failure, httpStatus) {
     return Object.assign(new Error("WeChat node discovery failed"), {
@@ -469,14 +484,14 @@ function discoveryError(kind, failure, httpStatus) {
     });
 }
 async function readDiscovery(kind) {
+    const useProxy = Boolean(process.env.https_proxy || process.env.HTTPS_PROXY);
+    const timeout = useProxy ? PROXY_DISCOVERY_TIMEOUT_MS : NODE_DISCOVERY_TIMEOUT_MS;
     for (let attempt = 0; attempt < 2; attempt++) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), NODE_DISCOVERY_TIMEOUT_MS);
+        const timer = setTimeout(() => controller.abort(), timeout);
         let response;
         try {
-            response = await fetchDiscoveryResponse((url, init) => fetch(url, {
-                ...init, redirect: "manual", signal: controller.signal
-            }));
+            response = await fetchDiscoveryResponse(controller.signal, useProxy);
             if (response.ok) return await response.json();
         } catch (error) {
             const timedOut = controller.signal.aborted;

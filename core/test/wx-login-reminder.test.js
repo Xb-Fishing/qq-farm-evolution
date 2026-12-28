@@ -362,6 +362,63 @@ test('并发点击合并为一次请求；重复点击各自成功但不风暴',
   assert.equal(h.adapterCalls.qr, 1);
 });
 
+for (const [wxStage, label] of [
+  ['qr_poll', '扫码状态查询'], ['oauth_callback', '授权兑换'], ['login_buffer', '登录凭据兑换'],
+]) {
+  test(`自助重扫遇到${label} HTTP 403 时只检查一次，保留原账号并允许换新码`, async () => {
+    const h = harness();
+    const account = h.accountList[0];
+    const original = { ...account };
+    let checks = 0;
+    h.adapter.checkQR = async () => {
+      checks++;
+      return { Success: false, definitive: true, wxStage, httpStatus: 403, Message: 'fixture-private' };
+    };
+    const first = await h.service.requestQrPush({ account });
+    // 等过一次守望间隔，确认没有用拒绝后的同一会话继续轮询。
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(checks, 1);
+    const pending = h.service.getPendingSession(account.id);
+    assert.equal(pending.state, 'error');
+    assert.ok(pending.detail.includes(label));
+    assert.match(pending.detail, /HTTP 403/);
+    assert.doesNotMatch(pending.detail, /fixture-private/);
+    assert.equal(pending.qrBase64, '');
+    assert.equal(h.service.getQrImage(first.imageToken), null);
+    assert.deepEqual(account, original);
+    assert.equal(h.completions.length, 0);
+    assert.equal(h.service.needsRescan(account.id), false);
+
+    h.adapter.checkQR = async () => ({ Success: true, Data: { acctSectResp: { userName: account.wxid } } });
+    const next = await h.service.requestQrPush({ account });
+    assert.notEqual(next.session.sessionId, first.session.sessionId);
+    assert.ok(await waitFor(() => h.service.getPendingSession(account.id)?.state === 'saved'));
+    assert.deepEqual(h.completions.map(call => call.sessionId), [next.session.sessionId]);
+  });
+}
+
+test('自助重扫旧会话迟到的拒绝不打断新会话，临时 HTTP 503 后继续完成', async () => {
+  const h = harness();
+  const account = h.accountList[0];
+  const old = deferred();
+  let checks = 0;
+  h.adapter.checkQR = async () => {
+    checks++;
+    if (checks === 1) {
+      await old.promise;
+      return { Success: false, definitive: true, wxStage: 'login_buffer', httpStatus: 403 };
+    }
+    if (checks === 2) return { Success: false, definitive: false, wxStage: 'login_buffer', httpStatus: 503 };
+    return { Success: true, Data: { acctSectResp: { userName: account.wxid } } };
+  };
+  await h.service.requestQrPush({ account });
+  const next = await h.service.requestQrPush({ account });
+  old.resolve();
+  assert.ok(await waitFor(() => h.service.getPendingSession(account.id)?.state === 'saved'));
+  assert.equal(checks, 3);
+  assert.deepEqual(h.completions.map(call => call.sessionId), [next.session.sessionId]);
+});
+
 test('守望：扫码→确认→守卫化保存→saved；浏览器关闭不中断', async () => {
   const h = harness();
   await enableBark(h);

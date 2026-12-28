@@ -82,7 +82,7 @@ const STATE_LABELS: Record<string, string> = {
   code_pending: '新授权已保存，换取农场登录码暂时失败',
   saved: '重新扫码完成，账号已更新',
   expired: '二维码已过期，可点击「刷新二维码」',
-  error: '保存失败',
+  error: '本次扫码未完成',
 }
 
 const stateLabel = computed(() => {
