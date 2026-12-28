@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const filename = path.join(__dirname, '../src/services/wx-login/native-protocol.js');
 const source = fs.readFileSync(filename, 'utf8');
-const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'];
+const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'];
 const empty = { dns: { domainlist: [] } };
 const ok = data => ({ ok: true, status: 200, json: async () => data });
 const networkError = code => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture-private-network'), { code }) });
@@ -99,8 +99,10 @@ for (const kind of ['long', 'short']) {
     for (const code of transientCodes) {
       const interruption = networkError(code);
       const f = fixture(rejected(interruption), () => ok({ dns: { domainlist: [candidate] } }));
-      assert.deepEqual(await recovered(f.targets(kind), interruption), [{ ip: '192.0.2.1', port: 8080 }]);
-      assert.equal(f.calls.length, 2);
+      const [discovery] = await Promise.allSettled([f.targets(kind)]);
+      assert.equal(f.calls.length, 2, 'a transient transport failure must trigger one retry');
+      if (discovery.status === 'rejected') throw discovery.reason;
+      assert.deepEqual(discovery.value, [{ ip: '192.0.2.1', port: 8080 }]);
       const [first, second] = f.calls;
       assert.notEqual(first.options.signal, second.options.signal);
       for (const { requestUrl, options } of f.calls) {
@@ -133,6 +135,32 @@ for (const kind of ['long', 'short']) {
       assert.equal(f.calls[0].options.signal.aborted, true);
       assert.equal(f.timers.size, 0);
     }
+  });
+
+  test(kind + ' HTTPDNS recovers when the first HTTP 200 JSON body is interrupted by UND_ERR_SOCKET', async () => {
+    const port = kind === 'long' ? 8080 : 5000;
+    const candidate = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', ['192.0.2.1'], [port]);
+    const f = fixture(
+      () => ({ ok: true, status: 200, json: rejected(networkError('UND_ERR_SOCKET')) }),
+      () => ok({ dns: { domainlist: [candidate] } }),
+    );
+    let candidates;
+    await assert.doesNotReject(async () => { candidates = await f.targets(kind); });
+    assert.deepEqual(candidates, [{ ip: '192.0.2.1', port }]);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].requestUrl, f.calls[0].requestUrl);
+    assert.notEqual(f.calls[1].options.signal, f.calls[0].options.signal);
+    assert.equal(f.timers.size, 0);
+  });
+
+  test(kind + ' HTTPDNS classifies two interrupted HTTP 200 JSON bodies as a transient network failure', async () => {
+    const interruptedBody = () => ({ ok: true, status: 200, json: rejected(networkError('UND_ERR_SOCKET')) });
+    const f = fixture(interruptedBody, interruptedBody);
+    await assert.rejects(f.targets(kind), failure(kind, 'transient_network'));
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].requestUrl, f.calls[0].requestUrl);
+    assert.notEqual(f.calls[1].options.signal, f.calls[0].options.signal);
+    assert.equal(f.timers.size, 0);
   });
 
   test(kind + ' HTTPDNS retains original fallback for valid empty candidates', async () => {

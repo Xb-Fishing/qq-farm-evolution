@@ -477,7 +477,7 @@ async function fetchDiscoveryResponse(signal, useProxy) {
 }
 const NODE_DISCOVERY_TIMEOUT_MS = 3000;
 const PROXY_DISCOVERY_TIMEOUT_MS = 5000;
-const transientDiscoveryCodes = new Set(["EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"]);
+const transientDiscoveryCodes = new Set(["EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
 function discoveryError(kind, failure, httpStatus) {
     return Object.assign(new Error("WeChat node discovery failed"), {
         wxStage: "node_discovery", discoveryKind: kind, discoveryFailure: failure, httpStatus
