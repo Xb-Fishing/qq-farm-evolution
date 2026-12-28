@@ -501,7 +501,15 @@ test('an inbound blackhole after a healthy heartbeat reproduces50/75/100s withou
 }));
 
 test('client 1.15+ logs in with PlayerLogin and enters the farm scene before business', () => fixture(async h => {
-  h.config.clientVersion = require('../src/runtime/client-runtime-version').platformVersion('wx');
+  const { configuredClientVersion } = require('../src/runtime/client-runtime-version');
+  h.config.clientVersion = configuredClientVersion('wx', { platform: 'wx', clientVersion: '1.18.2.25_20261218' });
+  h.config.tsdkAceEnabled = true;
+  const build = require('../src/gameConfig/GameClientReference.json').wechatVersion;
+  h.network.connect('SYNTHETIC_ONLY', () => {});
+  const socket = h.getSockets().at(-1);
+  const url = new URL(socket.url);
+  assert.equal(url.searchParams.get('platform'), 'wx');
+  assert.equal(url.searchParams.get('ver'), build);
   h.setReplies(frame => {
     if (frame.meta.method_name === 'PlayerLogin') {
       return h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 }, time_now_millis: baseNow });
@@ -511,7 +519,7 @@ test('client 1.15+ logs in with PlayerLogin and enters the farm scene before bus
     }
     return h.respond(frame);
   });
-  await h.run('sendLogin(() => {})');
+  socket.emit('open');
   // sendMsg 的登录回包在回调里继续推进，等场景登录完成后才能结束 fixture。
   await settle(() => h.logs.some(row => /农场场景登录完成|农场场景登录失败/.test(row.message)));
   assert.deepEqual(h.transmissions.slice(0, 2).map(row => row.method), ['PlayerLogin', 'PlayerSceneLogin']);
@@ -520,11 +528,21 @@ test('client 1.15+ logs in with PlayerLogin and enters the farm scene before bus
   // 微信独立 Code 不携带入口场景，渠道标记保持微信小游戏。
   assert.equal(login.scene_id, undefined);
   assert.equal(login.report_data.minigame_channel, 'other');
-  assert.equal(login.device_info.client_version, '1.18.2.25_20261218');
+  assert.equal(login.device_info.client_version, build);
+  await h.at(25000);
+  assert.equal(h.protoCalls.find(call => call.name === 'HeartbeatRequest').value.client_version, build);
   const scene = h.protoCalls.find(call => call.name === 'PlayerSceneLoginRequest').value;
   assert.equal(scene.global_scene_id, 1);
   assert.ok(h.logs.some(row => /农场场景登录完成/.test(row.message)), 'scene login is confirmed before business');
   assert.ok(h.logs.some(row => /登录成功: fixture/.test(row.message)));
+}));
+
+test('a late version recommendation cannot downgrade a newer connection', () => fixture(async h => {
+  const baseline = require('../src/runtime/client-runtime-version').platformVersion('wx');
+  h.config.clientVersion = baseline;
+  assert.equal(h.network.applyServerVersionInfo({ version_recommend: '9.0.0.1_20300101' }), true);
+  assert.equal(h.network.applyServerVersionInfo({ version_recommend: baseline }), false);
+  assert.equal(h.config.clientVersion, '9.0.0.1_20300101');
 }));
 
 test('client below 1.15 keeps the legacy Login layout and never sends a scene login', () => fixture(async h => {
@@ -559,7 +577,7 @@ test('QQ reuses the upgraded build in the socket URL, PlayerLogin and heartbeat 
   h.config.platform = 'qq';
   h.config.tsdkAceEnabled = true;
   h.config.clientVersion = configuredClientVersion('qq', { platform: 'qq', clientVersion: '1.17.0.4_20261117' });
-  const build = '1.18.2.24_20261218';
+  const build = require('../src/gameConfig/GameClientReference.json').version;
   h.setDeviceProtocol({ enabled: true, deviceBrand: 'fixture', deviceModel: 'fixture' });
   h.network.connect('SYNTHETIC_ONLY', () => {});
   const socket = h.getSockets().at(-1);

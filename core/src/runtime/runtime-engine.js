@@ -4,6 +4,7 @@ const process = require('node:process');
 const { Worker } = require('node:worker_threads');
 const store = require('../models/store');
 const { updateRuntimeConfig } = require('../config/config');
+const { isClientVersionUpgrade } = require('./client-runtime-version');
 const { sendPushooMessage, sendSmtpEmail } = require('../services/push');
 const { MiniProgramLoginSession } = require('../services/qrlogin');
 const { createAutoCodeRefreshService } = require('./auto-code-refresh');
@@ -222,7 +223,8 @@ function createRuntimeEngine(options = {}) {
         updateSystemClientVersion: (clientVersion, platform) => {
             const value = String(clientVersion || '').trim();
             const current = store.getSystemConfig() || store.DEFAULT_SYSTEM_CONFIG || {};
-            if (!value || current.clientVersion === value || (platform && platform !== (current.platform || 'qq'))) return false;
+            const selected = current.platform || 'qq';
+            if ((platform && platform !== selected) || !isClientVersionUpgrade(selected, current.clientVersion, value)) return false;
             const saved = store.setSystemConfig({ ...current, clientVersion: value });
             if (saved) updateRuntimeConfig(saved);
             return !!saved;

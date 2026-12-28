@@ -91,7 +91,7 @@ function stripProtectedWxCredentials(source) {
   return result;
 }
 
-const { CLIENT_VERSION_RE, configuredClientVersion } = require('../runtime/client-runtime-version');
+const { CLIENT_VERSION_RE, isClientVersionUpgrade } = require('../runtime/client-runtime-version');
 
 function parseOfficialGatewayUrl(value) {
   const raw = String(value || "").trim();
@@ -114,8 +114,8 @@ function parseOfficialGatewayUrl(value) {
 function syncGatewayClientVersion(gateway, store, updateRuntimeConfig) {
   if (!gateway || !store || typeof store.getSystemConfig !== "function") return false;
   const currentSystemConfig = store.getSystemConfig() || {};
-  if (configuredClientVersion(currentSystemConfig.platform || "qq", gateway) !== gateway.clientVersion
-      || currentSystemConfig.clientVersion === gateway.clientVersion) return false;
+  if (!isClientVersionUpgrade(currentSystemConfig.platform || "qq",
+    currentSystemConfig.clientVersion, gateway.clientVersion)) return false;
   const savedSystemConfig = store.setSystemConfig({
     ...currentSystemConfig,
     clientVersion: gateway.clientVersion,

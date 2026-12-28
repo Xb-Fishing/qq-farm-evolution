@@ -15,6 +15,12 @@ function configuredClientVersion(platform, settings) {
   if (value === WECHAT_UI_VERSION || compareClientVersions(value, baseline) < 0) return baseline;
   return value;
 }
+// A recommendation, pasted link or late worker response can predate a saved override.
+function isClientVersionUpgrade(platform, current, candidate) {
+  return validClientVersion(candidate)
+    && compareClientVersions(candidate, platformVersion(platform)) >= 0
+    && (!validClientVersion(current) || compareClientVersions(candidate, current) > 0);
+}
 function isVersionKickout(code, reason) {
   return Number(code) === 10 || /客户端版本过低/.test(String(reason || ''));
 }
@@ -47,4 +53,4 @@ function prepareClientRuntime(envelope, { accountId, platform, currentVersion, s
   return { apply: !same && !older, clientVersion: envelope.clientVersion,
     nextState: { issuer: envelope.issuer, revision: state.issuer === envelope.issuer ? Math.max(state.revision || 0, envelope.revision) : envelope.revision } };
 }
-module.exports = { platformVersion, configuredClientVersion, isVersionKickout, CLIENT_VERSION_RE, VERIFIED_CLIENT_VERSION, validClientVersion, compareClientVersions, prepareClientRuntime };
+module.exports = { isClientVersionUpgrade, platformVersion, configuredClientVersion, isVersionKickout, CLIENT_VERSION_RE, VERIFIED_CLIENT_VERSION, validClientVersion, compareClientVersions, prepareClientRuntime };

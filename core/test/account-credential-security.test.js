@@ -388,7 +388,7 @@ for (const role of ['user', 'admin', 'super_admin']) {
     assertAccountView(read.body.data, initialIds, 3);
 
     const gateway = new URL(getDefaultSystemConfig().serverUrl);
-    const gatewayVersion = '1.19.0.1_20300101';
+    const gatewayVersion = '9.0.0.1_20300101';
     gateway.searchParams.set('code', 'fixture-new');
     gateway.searchParams.set('ver', gatewayVersion);
     const create = await f.invoke('POST /api/accounts', user, {

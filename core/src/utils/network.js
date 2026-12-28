@@ -20,7 +20,7 @@ const { createGatewayToken } = require('./gateway-token');
 const { TsdkRuntime } = require('./tsdk-runtime');
 const requestGovernor = require('../services/request-governor');
 
-const { CLIENT_VERSION_RE, configuredClientVersion } = require('../runtime/client-runtime-version');
+const { CLIENT_VERSION_RE, isClientVersionUpgrade } = require('../runtime/client-runtime-version');
 const PASSIVE_NOTIFICATIONS = new Set([
     'gamepb.achievepb.AchieveRedDotNotify',
     'gamepb.illustratedpb.IllustratedRewardRedDotNotifyV2',
@@ -41,8 +41,7 @@ function extractServerClientVersion(versionInfo) {
 
 function applyServerVersionInfo(versionInfo) {
     const clientVersion = extractServerClientVersion(versionInfo);
-    if (!clientVersion || clientVersion === CONFIG.clientVersion
-        || configuredClientVersion(CONFIG.platform, { clientVersion }) !== clientVersion) return false;
+    if (!isClientVersionUpgrade(CONFIG.platform, CONFIG.clientVersion, clientVersion)) return false;
     const previous = CONFIG.clientVersion;
     CONFIG.clientVersion = clientVersion;
     log('系统', `服务端版本信息已自动更新客户端版本: ${previous} -> ${clientVersion}`);
