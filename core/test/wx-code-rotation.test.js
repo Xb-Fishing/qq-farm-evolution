@@ -205,7 +205,17 @@ function assertDiscoveryFailure(f, result, diagnostic) {
   assert.equal(result.Success, false);
   assert.equal(result.definitive, false);
   assert.equal(f.definitive(result.Message), false);
-  assert.equal(result.Message, '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试');
+  if (diagnostic.httpStatus === null) {
+    assert.equal(result.Message, '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试');
+    assert.equal(Object.hasOwn(result, 'wxStage'), false);
+    assert.equal(Object.hasOwn(result, 'httpStatus'), false);
+  } else {
+    assert.equal(result.Message, diagnostic.httpStatus === 403
+      ? '微信登录节点查询被拒绝（HTTP 403）'
+      : `微信登录节点查询失败（HTTP ${diagnostic.httpStatus}）`);
+    assert.equal(result.wxStage, 'node_discovery');
+    assert.equal(result.httpStatus, diagnostic.httpStatus);
+  }
   assert.equal(f.calls.logs.length, 1);
   assert.deepEqual(structuredClone(f.calls.logs[0][1]), { stage: 'node_discovery', ...diagnostic });
   assert.doesNotMatch(JSON.stringify([result, f.calls.logs]), /fixture-private|40188|ManualAuth/);
@@ -229,33 +239,43 @@ test('账号换 Code 发现被拒绝后保留凭据且不刷新，下次可继�
   assert.deepEqual(f.calls.buffers, ['old-buffer', 'old-buffer']);
 });
 
-test('扫码换 Code 发现失败后保留已确认会话，过滤未知诊断值并可继续换 Code', async () => {
-  let unavailable = true;
-  const f = fixture({ issueCode: () => {
-    if (unavailable) throw discoveryError({ discoveryKind: 'fixture-private-direction',
-      discoveryFailure: 'fixture-private-failure', httpStatus: 40188 });
-    return 'fixture-code';
-  } });
-  const owner = 'fixture-owner';
-  const openid = f.read().wxid;
-  const sessionId = (await f.adapter.getQRCode(owner)).Data.Uuid;
-  assert.equal((await f.adapter.checkQR(sessionId, owner)).Success, true);
-  const options = { sessionId, owner };
-  const pending = () => f.adapter.peekPendingWxInfo(sessionId, openid, owner);
-  const before = pending();
-  assert.equal(before.loginBuffer, 'scan-buffer');
-  assert.equal(before.refreshtoken, scanRefresh);
-  assert.equal(before.accesstoken, scanAccess);
-  assertDiscoveryFailure(f, await f.adapter.getFarmCode(openid, options), {
-    kind: 'unknown', failure: 'unknown', httpStatus: null, refreshStageCompleted: false,
+for (const [name, fields, diagnostic] of [
+  ['HTTP 403', {}, { kind: 'short', failure: 'http_status', httpStatus: 403 }],
+  ['HTTP 503', { httpStatus: 503 }, { kind: 'short', failure: 'http_status', httpStatus: 503 }],
+  ['网络中断', { discoveryFailure: 'transient_network', httpStatus: undefined },
+    { kind: 'short', failure: 'transient_network', httpStatus: null }],
+  ['非法状态', { discoveryKind: 'fixture-private-direction', httpStatus: 40188 },
+    { kind: 'unknown', failure: 'http_status', httpStatus: null }],
+  ['未知诊断', { discoveryKind: 'fixture-private-direction', discoveryFailure: 'fixture-private-failure', httpStatus: 403 },
+    { kind: 'unknown', failure: 'unknown', httpStatus: null }],
+]) {
+  test(`扫码换 Code 遇到${name}后保留已确认会话并可继续换 Code`, async () => {
+    let unavailable = true;
+    const f = fixture({ issueCode: () => {
+      if (unavailable) throw discoveryError(fields);
+      return 'fixture-code';
+    } });
+    const owner = 'fixture-owner';
+    const openid = f.read().wxid;
+    const sessionId = (await f.adapter.getQRCode(owner)).Data.Uuid;
+    assert.equal((await f.adapter.checkQR(sessionId, owner)).Success, true);
+    const options = { sessionId, owner };
+    const pending = () => f.adapter.peekPendingWxInfo(sessionId, openid, owner);
+    const before = pending();
+    assert.equal(before.loginBuffer, 'scan-buffer');
+    assert.equal(before.refreshtoken, scanRefresh);
+    assert.equal(before.accesstoken, scanAccess);
+    assertDiscoveryFailure(f, await f.adapter.getFarmCode(openid, options), {
+      ...diagnostic, refreshStageCompleted: false,
+    });
+    assert.deepEqual(pending(), before);
+    unavailable = false;
+    assert.equal((await f.adapter.getFarmCode(openid, options)).Data.code, 'fixture-code');
+    assert.equal(f.calls.refresh, 0);
+    assert.deepEqual(f.calls.saves, []);
+    assert.deepEqual(f.calls.buffers, ['scan-buffer', 'scan-buffer']);
   });
-  assert.deepEqual(pending(), before);
-  unavailable = false;
-  assert.equal((await f.adapter.getFarmCode(openid, options)).Data.code, 'fixture-code');
-  assert.equal(f.calls.refresh, 0);
-  assert.deepEqual(f.calls.saves, []);
-  assert.deepEqual(f.calls.buffers, ['scan-buffer', 'scan-buffer']);
-});
+}
 
 test('已轮换的账号凭据在后续发现超时后仍保留，下次换 Code 不再刷新', async () => {
   let unavailable = true;

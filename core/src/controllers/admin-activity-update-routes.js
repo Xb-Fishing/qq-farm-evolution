@@ -2,6 +2,7 @@ const { activityEnded, activitySeconds, branchEnded, indexActivityWindows } = re
 const { validClientVersion } = require('../runtime/client-runtime-version');
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const activity = require('../services/activity');
+const { SNOWY_WISH_ACTIVITY_IDS } = require('../services/snowy-wish-summary');
 const {
   getActivityUpdateState,
   MANUAL_SCAN_UPSTREAM_CACHE_MS,
@@ -104,7 +105,8 @@ function anonymizeGameUpdateEvidence(evidence) {
 function registerAdminActivityUpdateRoutes({ app, provider, requireAdminToken }) {
   const knownActivityIds = Object.entries(activity)
     .filter(([key, value]) => key.endsWith('_ACTIVITY_ID') && Number.isFinite(Number(value)))
-    .map(([, value]) => Number(value));
+    .map(([, value]) => Number(value))
+    .concat(SNOWY_WISH_ACTIVITY_IDS);
   const scanOnlineActivities = async (knownIds) => {
     const accounts = provider.getAccounts()?.accounts || [];
     const account = accounts.find((item) => {

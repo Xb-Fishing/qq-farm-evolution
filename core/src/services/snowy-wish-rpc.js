@@ -5,11 +5,11 @@ const { getResourcePath } = require('../config/runtime-paths');
 const {
     snowyWishPhase, startsAt, mainEndsAt, exchangeEndsAt,
     SNOWY_WISH_GROUP_ID: groupId, SNOWY_WISH_EXCHANGE_ID: shopId, SNOWY_WISH_SHARE_ID: shareId,
+    SNOWY_WISH_DRAW_ID: wishId, SNOWY_WISH_DROP_ID: dropId,
 } = require('./snowy-wish-summary');
 
 const root = new protobuf.Root().loadSync(getResourcePath('proto', 'snowy-wish.proto'), { keepCase: true });
 const service = 'gamepb.activitypb.ActivityService';
-const wishId = 2026122201;
 const mainEnd = mainEndsAt / 1000 - 1;
 const exchangeEnd = exchangeEndsAt / 1000 - 1;
 const commands = {
@@ -183,7 +183,7 @@ async function snapshot(send, getBag, now, assertCurrent) {
     readChild(out, group.children, shopId, 3, [exchangeEnd], 'shop', 'Shop', shopView);
     if (phase === 'main') {
         out.tickets = balance(bag, 1056, at);
-        readChild(out, group.children, 2026122205, 6, [mainEnd], 'drop', 'Drop', dropView);
+        readChild(out, group.children, dropId, 6, [mainEnd], 'drop', 'Drop', dropView);
         readChild(out, group.children, wishId, 36, [exchangeEnd], 'wish', 'Wish', wishView);
         readChild(out, group.children, shareId, 24, [mainEnd, exchangeEnd], 'share', 'Share', shareView);
     }

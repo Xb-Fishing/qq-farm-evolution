@@ -42,7 +42,8 @@ function setup(t, { localSource = false } = {}) {
   });
 
   const calls = [];
-  const state = { connected: true, evidence: () => undefined, list: () => [], groupTitle: 'Synthetic catalog' };
+  const state = { connected: true, evidence: () => undefined, list: () => [], groupTitle: 'Synthetic catalog',
+    group: id => ({ id, title: state.groupTitle }) };
   const provider = {
     getAccounts: () => ({ accounts: [
       { id: accountId, name: privateFixture, running: true },
@@ -60,7 +61,7 @@ function setup(t, { localSource = false } = {}) {
     },
     async getActivityGroupSnapshot(id, groupId, cursor) {
       calls.push(['group', id, groupId, cursor]);
-      return { id: groupId, title: state.groupTitle };
+      return state.group(groupId);
     },
     async getBag(id) {
       calls.push(['bag', id]);
@@ -298,6 +299,86 @@ test('ordinary List failure records independent facts, preserves pending catalog
   assert.deepEqual(empty.online.festivalCalendar, { available: true, events: [], seasons: [] });
   assert.deepEqual(h.calls, [...failedScanCalls, ['bag', accountId], ['solar', accountId]]);
   assert.equal(h.monitor.getActivityUpdateState().nextEndTimeReviewAt, 0);
+});
+
+test('雪乡围炉五项已登记，跨主期与兑换期仍只读可用活动根', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-29T12:00:00+08:00') });
+  const h = setup(t);
+  const root = 2026122200;
+  const newChild = 2099010101;
+  const otherRoot = 2099010100;
+  const startTime = Date.parse('2026-12-24T10:00:00+08:00') / 1000;
+  const mainEnd = Date.parse('2027-01-10T23:59:59+08:00') / 1000;
+  const exchangeEnd = Date.parse('2027-01-13T23:59:59+08:00') / 1000;
+  const child = (id, endTime) => ({ id, parentId: root, startTime, endTime });
+  const snowy = [
+    { id: root, startTime, endTime: exchangeEnd },
+    child(2026122201, exchangeEnd), child(2026122202, exchangeEnd),
+    child(2026122204, mainEnd), child(2026122205, mainEnd),
+  ];
+  let activities = snowy;
+  h.state.list = () => activities;
+  const getGroup = id => ({ id, children: activities.filter(item => item.parentId === id) });
+  h.state.group = getGroup;
+  const takeGroupCalls = () => h.calls.splice(0).filter(([method]) => method === 'group');
+  const snowyGroup = ['group', accountId, root, ''];
+  const otherGroup = ['group', accountId, otherRoot, ''];
+  const scan = () => h.monitor.runActivityUpdateScan({ maxAgeMs: 0 });
+
+  for (const restart of [false, true]) {
+    if (restart) h.reopen();
+    const report = await scan();
+    assert.deepEqual(report.online.unknownActivityIds, []);
+    assert.deepEqual(report.online.checkedActivityIds, [root]);
+    assert.deepEqual(report.endedActivityIds, []);
+    assert.equal(report.online.groups[0].reviewKind, 'known-active');
+    assert.deepEqual(report.online.groups[0].children.map(item => item.id), [2026122201, 2026122202, 2026122204, 2026122205]);
+    assert.deepEqual(takeGroupCalls(), [snowyGroup]);
+    assert.deepEqual(h.digest().unreviewed.filter(entry => entry.kind === 'unknown'), []);
+  }
+
+  activities = [...snowy, child(newChild, exchangeEnd), { id: otherRoot }];
+  const candidate = await scan();
+  assert.deepEqual(candidate.unknownActivityIds, [newChild, otherRoot]);
+  assert.deepEqual(candidate.online.groups.map(group => [group.id, group.reviewKind]), [
+    [root, 'candidate'], [otherRoot, 'candidate'],
+  ]);
+  assert.deepEqual(takeGroupCalls(), [snowyGroup, otherGroup]);
+  const reported = h.digest();
+  assert.deepEqual(reported.unreviewed.filter(entry => entry.kind === 'unknown').map(entry => entry.id),
+    [newChild, otherRoot]);
+
+  h.state.group = id => {
+    if (id === root) throw new Error('Synthetic group unavailable');
+    return getGroup(id);
+  };
+  const partial = await scan();
+  assert.equal(partial.online.groups[0].error, 'Synthetic group unavailable');
+  assert.deepEqual(partial.unknownActivityIds, [newChild, otherRoot]);
+  assert.deepEqual(partial.endedActivityIds, []);
+  assert.deepEqual(takeGroupCalls(), [snowyGroup, otherGroup]);
+  const partialDigest = h.digest();
+  assert.equal(partialDigest.sourceHashes.activities, reported.sourceHashes.activities);
+  assert.deepEqual(partialDigest.unreviewed, reported.unreviewed);
+  h.state.group = getGroup;
+
+  t.mock.timers.setTime(Date.parse('2027-01-11T00:00:00+08:00'));
+  h.state.list = () => { throw new Error(privateFixture); };
+  assertUnavailable(await scan(), '活动列表读取失败');
+  assert.deepEqual(h.calls.splice(0), failedScanCalls);
+  assert.deepEqual(h.digest(), partialDigest);
+
+  h.state.list = () => activities;
+  const exchange = await scan();
+  assert.deepEqual(exchange.endedActivityIds, [2026122205, 2026122204]);
+  assert.deepEqual(exchange.unknownActivityIds, [newChild, otherRoot]);
+  assert.deepEqual(takeGroupCalls(), [snowyGroup, otherGroup]);
+
+  t.mock.timers.setTime(Date.parse('2027-01-14T00:00:00+08:00'));
+  const ended = await scan();
+  assert.deepEqual(ended.unknownActivityIds, [otherRoot]);
+  assert.ok(ended.endedActivityIds.includes(root));
+  assert.deepEqual(takeGroupCalls(), [otherGroup]);
 });
 
 test('after a failed scan and restart, a confirmed empty List retires the previously known activity once', async t => {

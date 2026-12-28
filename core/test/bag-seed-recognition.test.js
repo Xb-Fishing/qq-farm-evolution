@@ -521,7 +521,7 @@ test('真实仓库胶囊恢复旧乱序重复签名并保留已报告集合', t 
   assert.deepEqual(issues, [{ type: 'bag_unclassified', level: 'warn' }]);
 });
 
-test('乌云使坏瓶 5006 按快照登记,非种子只读展示且不新增使用/出售能力', async () => {
+test('乌云使坏瓶、星尘和祈愿券在背包中合并分堆且仅展示', async () => {
   const utilsPath = require.resolve('../src/utils/utils');
   const networkPath = require.resolve('../src/utils/network');
   const protoPath = require.resolve('../src/utils/proto');
@@ -529,12 +529,15 @@ test('乌云使坏瓶 5006 按快照登记,非种子只读展示且不新增使�
   const previous = new Map([utilsPath, networkPath, protoPath, warehousePath]
     .map(path => [path, require.cache[path]]));
   const logs = [];
-  // 模拟 Bag 回包：5006 出现两堆（验证数量合并）+ 金币 + 已登记种子
   const bagReply = {
     item_bag: {
       items: [
         { id: 5006, count: 2 },
         { id: 5006, count: 3 },
+        { id: 1055, count: 12, uid: 21 },
+        { id: 1055, count: 8, uid: 22 },
+        { id: 1056, count: 2, uid: 23 },
+        { id: 1056, count: 5, uid: 24 },
         { id: 1001, count: 9999 },
         { id: 21625, count: 4 },
       ],
@@ -563,7 +566,8 @@ test('乌云使坏瓶 5006 按快照登记,非种子只读展示且不新增使�
   });
   delete require.cache[warehousePath];
   try {
-    const { getBagDetail } = require('../src/services/warehouse');
+    const { getBagDetail, invalidatePanelBagCache, getBagSeedsFromItems: getSeeds, useItem, sellItems } =
+      require('../src/services/warehouse');
     const detail = await getBagDetail();
     const entry = detail.items.find(item => item.id === 5006);
     assert.ok(entry, '5006 must appear in bag detail');
@@ -579,6 +583,37 @@ test('乌云使坏瓶 5006 按快照登记,非种子只读展示且不新增使�
     assert.equal(detail.seedRecognition.issues.filter(i => i.itemId === 5006).length, 0);
     // 日志：全部已登记物品，不得再报 bag_unclassified_item
     assert.equal(logs.filter(l => l.meta && l.meta.event === 'bag_unclassified_item').length, 0);
+
+    for (const [id, name, stacks, count] of [
+      [1055, '星尘', [12, 8], 20], [1056, '祈愿券', [2, 5], 7],
+    ]) {
+      const entries = detail.items.filter(item => item.id === id);
+      assert.equal(entries.length, 1);
+      const [material] = entries;
+      assert.equal(material.name, name);
+      assert.equal(material.count, count);
+      assert.equal(material.countDec, String(count));
+      assert.deepEqual(detail.originalItems.filter(item => item.id === id).map(item => item.count), stacks);
+      assert.equal(material.category, 'item');
+      assert.equal(material.catalogOnly, true);
+      assert.equal(material.usable, false);
+      assert.equal(material.sellable, false);
+      assert.equal(material.priceId, 0);
+      assert.equal(isSeedItem(id), false);
+      assert.ok(!getPlantBySeedId(id));
+      assert.ok(!detail.seedRecognition.issues.some(issue => issue.itemId === id));
+      await assert.rejects(useItem(id), { code: 'BAG_ITEM_CATALOG_ONLY' });
+      await assert.rejects(sellItems([{ id, count: 1 }]), { code: 'BAG_ITEM_CATALOG_ONLY' });
+    }
+    assert.deepEqual(getSeeds(bagReply.item_bag.items).map(seed => seed.seedId), [21625]);
+
+    const unknownId = 4299996;
+    bagReply.item_bag.items.push({ id: unknownId, count: 1 });
+    invalidatePanelBagCache();
+    const mixed = await getBagDetail();
+    assert.ok(mixed.seedRecognition.issues.some(issue => issue.itemId === unknownId && issue.kind === 'unclassified_item'));
+    assert.deepEqual(logs.filter(l => l.meta?.event === 'bag_unclassified_item')
+      .map(l => l.meta.unclassifiedItemIds), [[unknownId]]);
   } finally {
     delete require.cache[warehousePath];
     for (const [path, entry] of previous) {

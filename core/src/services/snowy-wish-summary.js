@@ -2,8 +2,13 @@
 
 // Beijing time. ActivityService sends inclusive end times in seconds.
 const SNOWY_WISH_GROUP_ID = 2026122200;
+const SNOWY_WISH_DRAW_ID = 2026122201;
 const SNOWY_WISH_EXCHANGE_ID = 2026122202;
 const SNOWY_WISH_SHARE_ID = 2026122204;
+const SNOWY_WISH_DROP_ID = 2026122205;
+const SNOWY_WISH_ACTIVITY_IDS = Object.freeze([
+    SNOWY_WISH_GROUP_ID, SNOWY_WISH_DRAW_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID, SNOWY_WISH_DROP_ID,
+]);
 const title = '雪乡围炉';
 const startsAt = Date.parse('2026-12-24T10:00:00+08:00');
 const mainEndsAt = Date.parse('2027-01-11T00:00:00+08:00');
@@ -150,5 +155,6 @@ function snowyItemName(id) {
 module.exports = {
     snowyItemName, mainEndsAt, exchangeEndsAt, startsAt,
     getSnowyWishSummary, snowyWishPhase, readSnowyWish,
-    SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID,
+    SNOWY_WISH_GROUP_ID, SNOWY_WISH_DRAW_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID, SNOWY_WISH_DROP_ID,
+    SNOWY_WISH_ACTIVITY_IDS,
 };

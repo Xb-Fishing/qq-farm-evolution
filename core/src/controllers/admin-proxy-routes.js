@@ -208,6 +208,16 @@ function registerAdminProxyRoutes({ app, logger }) {
         data = await wxLoginAdapter.getFarmCode(wxid, { sessionId, owner, intentKey: "browser-scan" });
       }
       if (data?.Success === false) {
+        const { wxStage, httpStatus } = data;
+        if (action === "jslogin" && wxStage === "node_discovery"
+          && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
+          && (httpStatus < 200 || httpStatus >= 300)) {
+          const reason = httpStatus === 403 ? "upstream_http_refused" : "upstream_http_error";
+          logger.warn?.("微信登录阶段未完成", {
+            event: "wx_login_stage_failure", phase: action, reason, stage: wxStage, httpStatus,
+          });
+          return res.json(data);
+        }
         const message = String(data.Message || "");
         const reason = wxLoginAdapter.isWxScopeError(message) ? "authorization_invalid"
           : /过期|会话无效|session.*expired/i.test(message) ? "session_expired"

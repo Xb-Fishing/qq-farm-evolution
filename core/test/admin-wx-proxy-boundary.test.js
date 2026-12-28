@@ -272,6 +272,48 @@ test('微信登录诊断不会把其他错误编号误标为授权失效', async
   }
 });
 
+test('浏览器内置换码只记录已验证的节点 HTTP 失败', async t => {
+  const stage = 'node_discovery';
+  const networkMessage = '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试';
+  for (const [name, fields, Message, diagnostic] of [
+    ['HTTP 403', { wxStage: stage, httpStatus: 403 }, '微信登录节点查询被拒绝（HTTP 403）',
+      { reason: 'upstream_http_refused', stage, httpStatus: 403 }],
+    ['HTTP 503', { wxStage: stage, httpStatus: 503 }, '微信登录节点查询失败（HTTP 503）',
+      { reason: 'upstream_http_error', stage, httpStatus: 503 }],
+    ['网络故障', {}, networkMessage, { reason: 'transport' }],
+    ['字符串状态', { wxStage: stage, httpStatus: '403' }, networkMessage, { reason: 'transport' }],
+    ['小数状态', { wxStage: stage, httpStatus: 403.5 }, networkMessage, { reason: 'transport' }],
+    ['成功状态', { wxStage: stage, httpStatus: 200 }, networkMessage, { reason: 'transport' }],
+    ['越界状态', { wxStage: stage, httpStatus: 600 }, networkMessage, { reason: 'transport' }],
+    ['未知阶段', { wxStage: 'fixture-private-stage', httpStatus: 403 }, networkMessage, { reason: 'transport' }],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture();
+      const sessionId = 'fixture-private-session';
+      const wxid = 'fixture-private-identity';
+      const reply = { Success: false, definitive: false, Message, ...fields };
+      f.native.getWxSessionInfo = (id, owner) => id === sessionId && owner === f.currentUser.username
+        ? { confirmed: true, openid: wxid } : null;
+      f.native.getFarmCode = async (...args) => {
+        f.calls.native.push(args);
+        return reply;
+      };
+      f.native.isWxScopeError = () => false;
+      const response = await f.invoke('/api/proxy', {
+        currentUser: f.currentUser, body: { action: 'jslogin', sessionId, wxid },
+      });
+      assert.equal(response.statusCode, 200);
+      assert.deepEqual(response.body, reply);
+      assert.deepEqual(f.calls.native, [[wxid, { sessionId, owner: f.currentUser.username, intentKey: 'browser-scan' }]]);
+      assert.deepEqual(f.calls.network, []);
+      assert.deepEqual(f.calls.logs, [['微信登录阶段未完成', {
+        event: 'wx_login_stage_failure', phase: 'jslogin', ...diagnostic,
+      }]]);
+      assert.doesNotMatch(JSON.stringify(f.calls.logs), /fixture-private|synthetic-owner|https?:/);
+    });
+  }
+});
+
 test('关闭普通用户扫码后，内置与兼容入口都在转发前拒绝，管理员仍能使用', async () => {
   for (const options of [{}, { config: { apiKey: adminConfiguredValue(), proxyApiUrl: base('configured') } }]) {
     const f = fixture({ config: { ...options.config, enabled: false } });
