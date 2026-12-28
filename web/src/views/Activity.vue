@@ -6,6 +6,7 @@ import ActivityHeader from '@/components/activity/ActivityHeader.vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
 import PetTravelPanel from '@/components/activity/PetTravelPanel.vue'
+import ReunionEvents from '@/components/activity/ReunionEvents.vue'
 import SnowyWishPanel from '@/components/activity/SnowyWishPanel.vue'
 import { useAccountStore } from '@/stores/account'
 import { useActivityStore } from '@/stores/activity'
@@ -41,6 +42,7 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
         <a href="#pet-travel"><span class="i-fas-paw mr-1.5 text-amber-600" />宠物游历</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
+      <ReunionEvents :key="`reunion-${currentAccountId}`" :account-id="String(currentAccountId)" />
       <SnowyWishPanel
         v-if="snowPhase" ref="snowPanel" :key="`snow-${currentAccountId}-${snowPhase}`"
         :account-id="String(currentAccountId)" :phase="snowPhase"

@@ -540,21 +540,22 @@ export interface ClaimAllItemResult {
 
 // Expired seasonal runtime has been removed; these independent reads remain.
 export const useActivityStore = defineStore('activity', () => {
-  type UpdateKind = 'evidence' | 'wish' | 'emails' | 'catalog' | 'dog' | 'collections'
+  type UpdateKind = 'evidence' | 'reunion' | 'wish' | 'emails' | 'catalog' | 'dog' | 'collections'
   const updateReads = ref<Record<UpdateKind, { data: any, loading: boolean, error: string }>>({
     evidence: { data: null, loading: false, error: '' },
+    reunion: { data: null, loading: false, error: '' },
     wish: { data: null, loading: false, error: '' },
     emails: { data: null, loading: false, error: '' },
     catalog: { data: null, loading: false, error: '' },
     dog: { data: null, loading: false, error: '' },
     collections: { data: null, loading: false, error: '' },
   })
-  const updateSeq: Record<UpdateKind, number> = { evidence: 0, wish: 0, emails: 0, catalog: 0, dog: 0, collections: 0 }
+  const updateSeq: Record<UpdateKind, number> = { evidence: 0, reunion: 0, wish: 0, emails: 0, catalog: 0, dog: 0, collections: 0 }
   function cancelUpdateReads(clear = false) {
-    for (const key of ['evidence', 'wish', 'emails', 'catalog', 'dog', 'collections'] as UpdateKind[]) {
+    for (const key of ['evidence', 'reunion', 'wish', 'emails', 'catalog', 'dog', 'collections'] as UpdateKind[]) {
       ++updateSeq[key]
       updateReads.value[key].loading = false
-      if (clear || key === 'wish')
+      if (clear || key === 'wish' || key === 'reunion')
         updateReads.value[key] = { data: null, loading: false, error: '' }
     }
   }
@@ -565,16 +566,16 @@ export const useActivityStore = defineStore('activity', () => {
     const current = () => seq === updateSeq[kind] && isCurrentAccount(accountId)
     updateReads.value[kind].loading = true
     updateReads.value[kind].error = ''
-    if (kind === 'wish')
-      updateReads.value.wish.data = null
-    const endpoint = { evidence: 'game-update-evidence', wish: 'snowy-wish', emails: 'emails', catalog: 'game-update-catalog', dog: 'dog-state', collections: 'collection-state' }[kind]
+    if (kind === 'wish' || kind === 'reunion')
+      updateReads.value[kind].data = null
+    const endpoint = { evidence: 'game-update-evidence', reunion: 'reunion-events', wish: 'snowy-wish', emails: 'emails', catalog: 'game-update-catalog', dog: 'dog-state', collections: 'collection-state' }[kind]
     try {
       const { data } = await api.get(`/api/activity/${endpoint}`, { headers: { 'x-account-id': accountId }, timeout: 120000 })
       if (!current())
         return { ok: false, cancelled: true }
       if (data?.ok !== true)
         throw new Error(data?.error || '读取失败，请稍后刷新')
-      const value = data[{ evidence: 'evidence', wish: 'state', emails: 'snapshot', catalog: 'catalog', dog: 'state', collections: 'state' }[kind]]
+      const value = data[{ evidence: 'evidence', reunion: 'state', wish: 'state', emails: 'snapshot', catalog: 'catalog', dog: 'state', collections: 'state' }[kind]]
       if (!value || typeof value !== 'object')
         throw new Error('状态不完整，请稍后刷新')
       if (kind === 'catalog' && (typeof value.source?.alias !== 'string' || !Array.isArray(value.series) || !Array.isArray(value.scores) || !Array.isArray(value.milestones)
@@ -583,6 +584,15 @@ export const useActivityStore = defineStore('activity', () => {
         || value.scores.some((row: any) => !row || !Array.isArray(row.scores))
         || value.milestones.some((row: any) => !row || !Array.isArray(row.buffs)))) {
         throw new Error('目录状态不完整，请稍后刷新')
+      }
+      if (kind === 'reunion' && value.active !== false) {
+        const states = ['listed', 'incomplete', 'absent']
+        const fields = ['tiers', 'perTier', 'activeDaily', 'bonusDaily', 'cooldownDays']
+        if (value.active !== true || !Number.isSafeInteger(value.readAt) || value.readAt <= 0
+          || value.readAt > 8_640_000_000_000_000 || !states.includes(value.reunion)
+          || !states.includes(value.packet) || (value.rules !== null && (value.reunion !== 'listed'
+            || fields.some(key => !Number.isInteger(value.rules?.[key]) || value.rules[key] < 1 || value.rules[key] > 999))))
+          throw new Error('活动列表格式异常')
       }
       if (kind === 'emails' && (!value.boxes || typeof value.boxes !== 'object'))
         throw new Error('邮箱状态不完整，请稍后刷新')
