@@ -138,6 +138,9 @@ async function add() {
         <p class="auto-muted mt-2" role="status">
           {{ caption }}
         </p>
+        <p v-if="store.qqSyncError" role="alert" class="mt-2 text-sm text-red-700 dark:text-red-300">
+          {{ store.qqSyncError }}
+        </p>
       </div>
       <div class="sync-actions flex flex-wrap items-center gap-2">
         <button type="button" class="auto-button" aria-label="刷新同步名单" title="刷新同步名单" :disabled="busy || store.loading" @click="refresh()">

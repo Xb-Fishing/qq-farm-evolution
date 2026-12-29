@@ -1,5 +1,6 @@
 'use strict';
 
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const { toLong, randomDelay } = require('../utils/utils');
 const QQ_FRIEND_LIST_BATCH_SIZE = 35;
 const AUTO_BATCHES_PER_TURN = 3;
@@ -36,9 +37,30 @@ async function readQqPanelRoster({ types, known, check, self, accountId, invalid
       roster.set(gid, row);
     }
   }
+  const coversKnown = () => roster.size > 0 && known.every(gid => !allowed(gid) || roster.has(gid));
+  function finish() {
+    check();
+    const exclude = new Set([...getFriendBlacklist(accountId), ...invalid()]);
+    const result = [...roster.values()].filter(row => !exclude.has(Number(row.gid)));
+    if (!result.length && known.some(gid => allowed(gid) && !exclude.has(gid)))
+      throw new Error('游戏暂未返回好友，已保留原名单，请稍后刷新');
+    return result;
+  }
+
+  // A failed optional lookup ends discovery. Never publish a partial
+  // fallback after a change of owner, local stop or request limit.
+  function checkFailure(error) {
+    check();
+    if (error.isGovernedRejection || error.unknown || error.isLocalRequestRejection || error.isSessionAuthorityRejection
+      || error.code === 'LOCAL_CONNECTION_CHANGED' || getGameRequestDeferral(error)) throw error;
+  }
+  function stopDiscovery(error) {
+    if (!coversKnown()) throw error;
+    return finish();
+  }
   function unsupported(error) {
-    return !error.isGovernedRejection && error.isServerBusinessError === true
-      && /method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口/i.test(error.message);
+    return error.isServerBusinessError === true && Number(error.serverErrorCode) !== 1000032
+      && /method.*(?:not found|not support)|unimplemented|未实现|不支持.*接口|接口(?:不存在|不支持|已下线)|方法不存在|未提供完整好友列表/i.test(error.message);
   }
   for (const method of ['GetAll', 'SyncAll']) {
     const request = types[method + 'FriendsRequest'];
@@ -48,13 +70,36 @@ async function readQqPanelRoster({ types, known, check, self, accountId, invalid
       const { body } = await send('gamepb.friendpb.FriendService', method, payload, 5000);
       merge(extractReplyFriends(reply.decode(body)));
     } catch (error) {
-      if (!unsupported(error)) throw error;
+      checkFailure(error);
+      if (!unsupported(error)) return stopDiscovery(error);
     }
   }
 
   // A nonempty page can still omit older contacts. Neither travel nor
   // visitor records are authoritative. Require a matching friend reply.
   const quiet = () => getDailyQuietRemainMs(getFriendQuietHours(accountId)) > 0;
+  const queried = new Set();
+  async function confirmMissing() {
+    const missing = [...wanted].filter(gid => !roster.has(gid) && !queried.has(gid));
+    for (let i = 0; i < missing.length; i += QQ_FRIEND_LIST_BATCH_SIZE) {
+      if (queried.size) await randomDelay(500, 1500);
+      const exclude = new Set([...getFriendBlacklist(accountId), ...invalid()]);
+      const paused = quiet();
+      const batch = missing.slice(i, i + QQ_FRIEND_LIST_BATCH_SIZE)
+        .filter(gid => !exclude.has(gid) && (!paused || known.includes(gid)));
+      if (!batch.length) continue;
+      for (const gid of batch) queried.add(gid);
+      try {
+        merge(await readGameFriendsBatch(types, send, batch, { timeout: 5000 }), new Set(batch));
+      } catch (error) {
+        checkFailure(error);
+        if (!unsupported(error) || !coversKnown()) throw error;
+        return false;
+      }
+    }
+    return true;
+  }
+
   if (!quiet()) {
     try {
       const { friends } = await require('./shop-travel-rpc').rpc('ListSentInvites', {}, send);
@@ -67,11 +112,17 @@ async function readQqPanelRoster({ types, known, check, self, accountId, invalid
       }
       if (!quiet()) for (const gid of seen) if (!duplicates.has(gid)) wanted.add(gid);
     } catch (error) {
-      check();
-      // A locked travel feature is not a refusal from the friend service.
-      const locked = error.isServerBusinessError && /尚未开放|未开启|未解锁|活动已结束|not unlocked/i.test(error.message);
-      if (error.isGovernedRejection || (!locked && !unsupported(error))) throw error;
+      checkFailure(error);
+      // Travel may be locked or awaiting the initial luggage claim.
+      const code = require('./operation-error-meta').strictServerBusinessError(error)?.code;
+      const locked = code === 1000026 || code === 1049016
+        || (error.isServerBusinessError === true && code !== 1000032
+          && /尚未开放|未开启|未解锁|活动已结束|not unlocked/i.test(error.message));
+      if (!locked && !unsupported(error)) return stopDiscovery(error);
     }
+    // On GID-only gateways secure the saved list and travel candidates
+    // before a visitor outage can prevent their confirmation.
+    if (!coversKnown() && !(await confirmMissing())) return finish();
     if (!quiet()) {
       check();
       try {
@@ -79,37 +130,13 @@ async function readQqPanelRoster({ types, known, check, self, accountId, invalid
         check();
         if (!quiet()) for (const { visitorGid } of visitors) if (allowed(visitorGid)) wanted.add(visitorGid);
       } catch (error) {
-        check();
-        // Never continue sending after a failed visitor read. A complete
-        // friend reply can still be displayed during visitor cooldown.
-        if (!roster.size || known.some(gid => allowed(gid) && !roster.has(gid))
-          || error.isGovernedRejection || require('../utils/game-request-deferral').getGameRequestDeferral(error))
-          throw error;
-        for (const gid of wanted) if (!roster.has(gid)) wanted.delete(gid);
+        checkFailure(error);
+        return stopDiscovery(error);
       }
     }
   }
-  const missing = [...wanted].filter(gid => !roster.has(gid));
-  for (let i = 0; i < missing.length; i += QQ_FRIEND_LIST_BATCH_SIZE) {
-    if (i) await randomDelay(500, 1500);
-    const exclude = new Set([...getFriendBlacklist(accountId), ...invalid()]);
-    const paused = quiet();
-    const batch = missing.slice(i, i + QQ_FRIEND_LIST_BATCH_SIZE)
-      .filter(gid => !exclude.has(gid) && (!paused || known.includes(gid)));
-    if (!batch.length) continue;
-    try {
-      merge(await readGameFriendsBatch(types, send, batch, { timeout: 5000 }), new Set(batch));
-    } catch (error) {
-      if (!unsupported(error) || !roster.size) throw error;
-      break;
-    }
-  }
-  check();
-  const exclude = new Set([...getFriendBlacklist(accountId), ...invalid()]);
-  const result = [...roster.values()].filter(row => !exclude.has(Number(row.gid)));
-  if (!result.length && known.some(gid => allowed(gid) && !exclude.has(gid)))
-    throw new Error('游戏暂未返回好友，已保留原名单，请稍后刷新');
-  return result;
+  await confirmMissing();
+  return finish();
 }
 
 module.exports = { readQqPanelRoster, QQ_FRIEND_LIST_BATCH_SIZE, AUTO_BATCHES_PER_TURN, nextRosterPageAt, extractReplyFriends, readGameFriendsBatch };

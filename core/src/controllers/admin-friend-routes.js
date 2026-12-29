@@ -127,6 +127,24 @@ function saveWatchlistAndRespond(store, provider, req, res, accountId, nextGids,
   });
 }
 
+// Only fixed local messages and worker classifications may reach the panel.
+const syncFailures = new Map([
+  ["QQ_SYNC_LIMIT", [429, "好友查询过于频繁，已保留原名单，请稍后刷新"]],
+  ["QQ_SYNC_REFUSED", [409, "游戏暂时无法提供好友名单，已保留原名单，请稍后刷新"]],
+  ["QQ_SYNC_TIMEOUT", [409, "查询游戏好友超时，已保留原名单，请稍后刷新"]],
+  ["API Timeout", [409, "同步好友超时，已保留原名单，请稍后刷新"]],
+  ["账号未运行", [409, "请在 QQ 账号上线后刷新好友列表"]],
+  ["账号连接状态未知", [409, "账号连接尚未就绪，请在上线后刷新好友列表"]],
+  ["账号业务尚未就绪", [409, "账号连接尚未就绪，请在上线后刷新好友列表"]],
+  ["账号未就绪（未登录或连接未打开），请稍后重试", [409, "账号连接尚未就绪，请在上线后刷新好友列表"]],
+]);
+for (const message of [
+  "请使用 QQ 账号同步好友", "好友连接已变更", "好友名单或连接已变化，请重新同步",
+  "好友名单已变化，请重新同步", "好友连接已变更，请重新读取名单", "同步好友超时，请稍后刷新",
+  "游戏暂未返回好友，已保留原名单，请稍后刷新", "访客记录接口暂停请求，请稍后再试",
+  "访客记录接口当前不可用，已停止请求", "未收到完整好友名单",
+]) syncFailures.set(message, [409, message]);
+
 function registerAdminFriendRoutes({
   app,
   provider,
@@ -168,7 +186,7 @@ function registerAdminFriendRoutes({
       const scope = provider.getGamePanelReadScope(accountId);
       const before = store.getKnownFriendGids(accountId);
       const data = await provider.syncQqFriends(accountId);
-      if (res.destroyed || res.writableEnded) return;
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
       if (!Array.isArray(data) || !canAccessAccount(req, accountId)
         || provider.getGamePanelReadScope(accountId) !== scope
         || JSON.stringify(before) !== JSON.stringify(store.getKnownFriendGids(accountId))) {
@@ -185,6 +203,9 @@ function registerAdminFriendRoutes({
       }
       res.json({ ok: true, data });
     } catch (error) {
+      if (res.destroyed || res.writableEnded || res.headersSent) return;
+      const failure = syncFailures.get(error.message);
+      if (failure) return res.status(failure[0]).json({ ok: false, error: failure[1] });
       sendProviderError(res, error);
     }
   });

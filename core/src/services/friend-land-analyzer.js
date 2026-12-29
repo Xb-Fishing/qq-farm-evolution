@@ -446,6 +446,15 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false, sync
       }
     }
   } catch (err) {
+    if (throwOnError && syncQQ) {
+      // The Worker transports only the message for list reads. Classify
+      // structured errors here, before the transport drops those fields.
+      const { strictBudgetRejection, strictServerBusinessError } = require('./operation-error-meta');
+      if (strictBudgetRejection(err)) throw new Error('QQ_SYNC_LIMIT');
+      if (strictServerBusinessError(err)) throw new Error('QQ_SYNC_REFUSED');
+      if (err.code === 'LOCAL_CONNECTION_CHANGED') throw new Error('好友连接已变更');
+      if (err.code === 'LOCAL_REQUEST_TIMEOUT') throw new Error('QQ_SYNC_TIMEOUT');
+    }
     if (throwOnError) throw err;
     log('好友', `获取好友列表失败: ${err.message}`, {
       module: 'friend',
