@@ -14,6 +14,7 @@ let stop;
 let session;
 let prepared;
 let pending;
+let panelData;
 
 function clearGitCheckoutOverrides() {
     // Git subprocesses must discover the repository from their own cwd. Keep
@@ -31,6 +32,7 @@ function launch(dataDir) {
         || process.argv.includes('--capture')) return false;
     if (process.env.FARM_PANEL_CHILD === '1' && process.connected) {
         clearGitCheckoutOverrides();
+        panelData = dataDir;
         delete process.env.FARM_PANEL_CHILD;
         boot = new Promise(resolve => {
             process.on('message', msg => {
@@ -83,10 +85,37 @@ function launch(dataDir) {
     });
     return true;
 }
+// Older supervisors do not pass the handoff back when reverting a failed
+// candidate. Keep only stopped IDs and generation fingerprints for this run.
+// A cold boot or a different update cannot inherit a temporary stop.
+function saveStoppedAccounts(stops) {
+    if (!stops.length) return;
+    const { read, put } = require('../services/program-update');
+    const state = read(path.join(panelData, 'program-update.json'));
+    const owner = read(path.join(panelData, 'program-update-lock', 'owner.json'));
+    if (!state.portable || state.phase !== 'applying' || !state.runId || state.runId !== owner.runId
+        || owner.pid !== process.pid || owner.manager !== process.ppid
+        || state.targetCommit !== pending.targetCommit) throw new Error('stale_update');
+    put(path.join(panelData, 'portable-stopped.json'), { runId: state.runId, stops });
+}
+function rollbackStops() {
+    const file = path.join(panelData, 'portable-stopped.json');
+    if (!fs.existsSync(file)) return [];
+    const { read } = require('../services/program-update');
+    const state = read(path.join(panelData, 'program-update.json'));
+    if (!state.portable || state.phase !== 'applying') return [];
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || info.size > 1024 * 1024) throw new Error('invalid_stop_record');
+    const saved = read(file);
+    return saved.runId === state.runId ? saved.stops : [];
+}
+
 async function shutdown(switchOver = false) {
     if (switchOver === true) {
         try {
-            if (!pending || !await require('./portable-accounts').validate(pending)) throw new Error('stale');
+            const accounts = require('./portable-accounts');
+            if (!pending || !await accounts.validate(pending)) throw new Error('stale');
+            saveStoppedAccounts(accounts.stoppedForRollback(pending));
         } catch {
             pending = null;
             reply('rejected');
@@ -121,7 +150,7 @@ async function beforeStart(detach) {
     if (!boot) return;
     stop = detach;
     await boot;
-    if (session.rollback) require('./portable-accounts').markRollback();
+    if (session.rollback) require('./portable-accounts').markRollback(rollbackStops());
     if (session.handoff) require('./portable-accounts').seed(session.handoff, session.expected);
 }
 function startFailed() {

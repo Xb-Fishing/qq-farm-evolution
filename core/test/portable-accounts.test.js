@@ -327,3 +327,67 @@ test('real thread startup uses the correct QQ and WX credentials, with no second
     }
     assert.deepEqual(requests, ['wx-1', 'wx-1', 'wx-1']);
 });
+
+test('only an explicit stop followed by exit crosses an update without restarting that account', async () => {
+    const qq = wx('4', { platform: 'qq', gid: '400', wxid: '', loginBuffer: '' });
+    const f = fixture([wx('1'), qq, wx('3', { autoLogin: false }), wx('2')]);
+    for (const id of ['1', '4']) {
+        const { EventEmitter } = require('node:events');
+        const thread = f.old.workers[id].process = new EventEmitter();
+        f.sourceEngine.stopping(id);
+        f.old.workers[id].stopping = true;
+        delete f.old.workers[id];
+        await assert.rejects(f.current.prepare(source));
+        thread.emit('exit', 0);
+    }
+    const packet = JSON.parse(JSON.stringify(await f.current.prepare(source)));
+    assert.deepEqual(packet.expected.map(a => a.state), ['stopped', 'wx', 'paused', 'stopped']);
+    assert.deepEqual(f.calls.codes, ['2']);
+    assert.equal(JSON.stringify(packet).includes('old-4'), false);
+    const saved = f.current.stoppedForRollback(packet);
+    assert.equal(saved.length, 2);
+    const rollback = f.make(33);
+    rollback.markRollback(saved);
+    const original = rollback.attach(f.next);
+    assert.ok(original.isStopped(f.accounts[0]));
+    assert.ok(!original.isStopped({ ...f.accounts[0], sessionGeneration: 'replaced' }));
+    f.target.seed(packet, source);
+    const next = f.target.attach(f.next);
+    await next.resume();
+    next.started();
+    f.next.workers['2'].status = { connection: { connected: true } };
+    assert.equal(await f.target.verify(packet), true);
+    assert.deepEqual(f.calls.starts, [['2', 'fresh-2']]);
+    assert.ok(next.isStopped(qq) && next.isStopped(f.accounts[0]));
+    assert.equal(qq.autoLogin, true);
+    assert.equal(f.accounts[0].autoLogin, true);
+    f.next.autoCodeRefresh.prepareRestartCode = async () => ({ code: 'another-new-code', generation: 4 });
+    const again = await f.target.prepare({ ...source, oldPid: 31, nonce: 'next-installation-proof' });
+    assert.deepEqual(again.expected.map(a => a.state), ['stopped', 'wx', 'paused', 'stopped']);
+    next.workerStarted('4');
+    await assert.rejects(f.target.validate(again));
+});
+
+test('a stale exit or another pending operation cannot authorize a stopped account handoff', async () => {
+    const { EventEmitter } = require('node:events');
+    for (const change of ['restart', 'pending', 'recovery', 'owner', 'credential', 'session', 'scan', 'newWorker']) {
+        const f = fixture([wx('1')]);
+        const a = f.accounts[0];
+        const old = f.old.workers['1'];
+        const thread = old.process = new EventEmitter();
+        f.sourceEngine.stopping('1');
+        old.stopping = true;
+        delete f.old.workers['1'];
+        if (change === 'restart') f.sourceEngine.workerStarted('1');
+        thread.emit('exit', 0);
+        if (change === 'pending') a.pending = true;
+        if (change === 'recovery') a.recovering = true;
+        if (change === 'owner') a.username = 'different';
+        if (change === 'credential') a.credentialGeneration = 'different';
+        if (change === 'session') a.sessionGeneration = 'different';
+        if (change === 'scan') a.checkpoint = {};
+        if (change === 'newWorker') f.old.workers['1'] = worker(a);
+        await assert.rejects(f.current.prepare(source), change);
+        assert.deepEqual(f.calls.codes, []);
+    }
+});

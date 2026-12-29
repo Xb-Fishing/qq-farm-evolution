@@ -39,9 +39,13 @@ function identity(request) {
     return { oldPid, oldStartTicks, nonce, targetCommit };
 }
 
-// Compare authorization/session generations independently of the fresh Code.
-// A successful exchange can rotate a long credential on the old process.
-function snapshot(ctx, live) {
+// A stop belongs to one owner, authorization and worker generation.
+function stopKey(a) {
+    return fingerprint([String(a.id), a.platform, a.username, a.credentialGeneration, a.sessionGeneration]);
+}
+
+// A successful exchange may rotate a long credential on the old process.
+function snapshot(ctx, live, stops) {
     const { store, workers, autoCodeRefresh, dataProvider } = ctx;
     const accounts = store.getAccounts().accounts;
     const list = new Map();
@@ -53,18 +57,20 @@ function snapshot(ctx, live) {
         const enabled = store.isAccountAutoLogin(a);
         const wx = a.platform === 'wx';
         const rescan = wx && ctx.reminder.needsRescan(id);
-        const state = !enabled ? 'paused' : rescan ? 'rescan' : a.platform;
-        const qq = state === 'qq';
+        const stopped = enabled && !rescan && stops.has(id) && stops.get(id) === stopKey(a);
+        const state = !enabled ? 'paused' : rescan ? 'rescan' : stopped ? 'stopped' : a.platform;
+        const qq = enabled && a.platform === 'qq';
         if (enabled) {
+            // A stopped thread does not need login material and must never receive a Code.
             const available = qq
-                ? typeof a.code === 'string' && a.code.trim() && /^[1-9]\d*$/.test(String(a.gid))
-                : wx && a.wxid && a.loginBuffer && !ctx.reminder.getScanCheckpoint(id);
+                ? stopped || (typeof a.code === 'string' && a.code.trim() && /^[1-9]\d*$/.test(String(a.gid)))
+                : wx && (stopped || (a.wxid && a.loginBuffer)) && !ctx.reminder.getScanCheckpoint(id);
             check(available && a.credentialGeneration && a.sessionGeneration, 'portable_accounts_unsupported');
             check(!autoCodeRefresh.getRecovery(id) && !dataProvider.hasCodeRefresh(id)
                 && autoCodeRefresh.isCredentialBlocked(id) === rescan);
         }
         const worker = workers[id];
-        if (!enabled || rescan) {
+        if (!enabled || rescan || stopped) {
             check(!worker && (!live || dataProvider.canCleanStoppedAccount(id) === true));
         } else if (live) {
             check(worker && !worker.stopping && !worker.wsError && !worker.process?.persistentSession
@@ -77,7 +83,8 @@ function snapshot(ctx, live) {
                     && (!a.openId || a.openId === profile.openId));
             }
         }
-        expected.push({ id, state, binding: fingerprint([id, a.platform, a.username, a.wxid, enabled,
+        expected.push({ id, state, ...(stopped && { stopKey: stops.get(id) }),
+            binding: fingerprint([id, a.platform, a.username, a.wxid, enabled,
             a.credentialGeneration, a.sessionGeneration, rescan, a.wxDefaultsApplied, store.getAutoCodeRefresh(id),
             qq ? [String(a.gid), a.openId, a.qq, a.uin, a.httpApiEnabled, a.httpApiUrl] : null,
             state === 'wx' ? null : accountStamp(a, store.isAccountAutoLogin)]) });
@@ -87,8 +94,8 @@ function snapshot(ctx, live) {
     return { accounts, list, expected };
 }
 
-function checkPacket(ctx, packet, live) {
-    const { accounts, list, expected } = snapshot(ctx, live);
+function checkPacket(ctx, packet, live, stops) {
+    const { accounts, list, expected } = snapshot(ctx, live, stops);
     const enabled = ctx.store.isAccountAutoLogin;
     check(fingerprint(expected) === fingerprint(packet.expected)
         && wxAccountsStamp(accounts, enabled) === packet.accountsStamp);
@@ -107,8 +114,37 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
     let ctx; let rollback = false; let ready = false; let preparing = false; let issued; let incoming; let received; let failed = false;
     const registered = new Map();
 
-    function markRollback() {
+    // Missing workers alone never prove that the user stopped the account.
+    // A late exit from an older thread cannot stop its replacement.
+    const stops = new Map();
+    function stopping(ref) {
+        if (!ready || ctx.runtimeMode !== 'thread') return;
+        const id = String(ref);
+        const worker = ctx.workers[id];
+        if (!worker || worker.stopping || worker.process?.persistentSession || typeof worker.process?.once !== 'function') return;
+        const a = ctx.store.getAccounts().accounts.find(account => String(account.id) === id);
+        if (!a || !ctx.store.isAccountAutoLogin(a) || !a.credentialGeneration || !a.sessionGeneration
+            || worker.credentialGeneration !== a.credentialGeneration || worker.sessionGeneration !== a.sessionGeneration) return;
+        const key = stopKey(a);
+        const pendingExit = Symbol();
+        stops.set(id, pendingExit);
+        worker.process.once('exit', () => {
+            if (stops.get(id) !== pendingExit) return;
+            if (worker.stopping && !ctx.workers[id]) stops.set(id, key);
+            else stops.delete(id);
+        });
+    }
+
+    function stoppedForRollback(packet) {
+        return packet.expected.filter(item => item.state === 'stopped').map(item => [item.id, item.stopKey]);
+    }
+
+    function markRollback(saved = []) {
         check(!ctx && !incoming && !received);
+        for (const [id, key] of saved) {
+            check(typeof id === 'string' && typeof key === 'string' && /^[a-f0-9]{64}$/.test(key));
+            stops.set(id, key);
+        }
         rollback = true;
     }
 
@@ -120,6 +156,9 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
             && Number.isSafeInteger(packet.expiresAt) && expected.targetCommit === head());
         const { checksum, ...body } = packet;
         check(checksum === fingerprint(body));
+        for (const item of packet.expected) {
+            if (item.state === 'stopped') stops.set(item.id, item.stopKey);
+        }
         incoming = structuredClone(packet);
         received = fingerprint(incoming);
     }
@@ -127,10 +166,10 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
     async function validate(packet) {
         check(ready && issued && issued.digest === fingerprint(packet)
             && validEnvelope(packet, issued.source, now()));
-        checkPacket(ctx, packet, true);
+        checkPacket(ctx, packet, true, stops);
         check(await ctx.wxRestart.validateWxRestart(packet));
         check(ready && issued && issued.digest === fingerprint(packet) && now() < packet.expiresAt);
-        checkPacket(ctx, packet, true);
+        checkPacket(ctx, packet, true, stops);
         return true;
     }
 
@@ -141,7 +180,7 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         preparing = true;
         issued = null;
         try {
-            const { expected } = snapshot(ctx, true);
+            const { expected } = snapshot(ctx, true, stops);
             const result = await ctx.wxRestart.prepareWxRestart({ ...source, guard: () => ready });
             check(result.ok, 'portable_accounts_unavailable');
             const packet = { ...result.handoff, expected };
@@ -158,7 +197,7 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         const { store, workers, withAccountCredentialLock, startWorker } = ctx;
         check(ctx.runtimeMode === 'thread' && !Object.keys(workers).length
             && packet.targetCommit === head() && now() < packet.expiresAt);
-        checkPacket(ctx, packet, false);
+        checkPacket(ctx, packet, false, stops);
         async function launch(account) {
             let actual;
             check(now() < packet.expiresAt && !workers[account.id]);
@@ -169,7 +208,7 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         for (const item of packet.accounts) {
             const id = item.accountId;
             await withAccountCredentialLock('', id, async () => {
-                const { list, expected } = snapshot(ctx, false);
+                const { list, expected } = snapshot(ctx, false, stops);
                 const account = list.get(id);
                 check(fingerprint(expected) === fingerprint(packet.expected) && !workers[id]
                     && accountStamp(account, store.isAccountAutoLogin) === item.accountStamp && now() < packet.expiresAt);
@@ -184,7 +223,7 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         }
         for (const { id, state } of packet.expected) {
             if (state !== 'qq') continue;
-            const { list, expected } = snapshot(ctx, false);
+            const { list, expected } = snapshot(ctx, false, stops);
             check(fingerprint(expected) === fingerprint(packet.expected));
             await launch(list.get(id));
         }
@@ -196,7 +235,9 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         ready = false;
         issued = null;
         return {
-            rollback, seeded: !!incoming,
+            rollback, seeded: !!incoming, stopping,
+            workerStarted(id) { stops.delete(String(id)); },
+            isStopped(account) { return stops.size > 0 && stops.get(String(account.id)) === stopKey(account); },
             async resume() {
                 check(incoming);
                 const packet = incoming;
@@ -218,7 +259,7 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
     async function verify(packet) {
         check(received && !failed && received === fingerprint(packet));
         check(ready, pending);
-        const { expected, list } = snapshot(ctx, true);
+        const { expected, list } = snapshot(ctx, true, stops);
         check(fingerprint(expected) === fingerprint(packet.expected));
         for (const { id, state } of expected) {
             if (state === 'qq' || state === 'wx') check(registered.get(id)?.deref() === ctx.workers[id]);
@@ -227,7 +268,7 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         return true;
     }
 
-    return { attach, prepare, validate, seed, verify, markRollback, trackThread };
+    return { attach, prepare, validate, seed, verify, markRollback, stoppedForRollback, trackThread };
 }
 
 module.exports = { ...createPortableAccounts(), createPortableAccounts };

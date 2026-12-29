@@ -260,7 +260,7 @@ function publicState({ dataDir = getDataDir(), root = ROOT, state } = {}) {
             ['frontend_build_failed', '新版面板构建失败。请检查 Node.js 版本和磁盘空间，再重新检查版本。'],
             ['dependency_install_failed', '新版依赖安装失败。请检查网络和磁盘空间后再试。'],
             ['pnpm_unavailable', '未找到可用的 pnpm，请按源码部署说明安装项目指定版本。'],
-            ['child_rejected', '当前账号或进程状态无法安全交接。请检查账号连接，再重新检查版本。'],
+            ['child_rejected', '账号交接未完成，原服务已保留。请在「设置 → 账号管理」检查连接，等待重连或取码完成。提示需要重新扫码时，请先授权，再检查新版本。'],
             ['upstream_changed_check_again', '上游版本或发布标签已变化，请重新检查版本。'],
         ]);
         messages.failed = details.get(status.failure) || messages.failed;

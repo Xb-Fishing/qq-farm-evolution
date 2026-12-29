@@ -755,9 +755,10 @@ function createAutoCodeRefreshService(deps) {
     workerStarted(accountId);
   }
 
-  function rescheduleAll() {
+  function rescheduleAll(isStopped) {
     const accounts = getAccounts()?.accounts || [];
     for (const account of accounts) {
+      if (isStopped?.(account)) continue;
       ensureCredentialKeepalive(account.id, offlineRecoveries.has(String(account.id)) ? 'offline' : 'online');
       updateAccountSettings(account.id);
     }
