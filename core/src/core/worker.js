@@ -1959,7 +1959,7 @@ async function handleApiCall(msg) {
                 result = await require('../services/farm-land-analyzer').getLandsDetailForPanel({ cachedOnly: args[0] === true });
                 break;
             case 'getFriends':
-                result = await getFriendsList(args[0] === true, { throwOnError: true });
+                result = await getFriendsList(args[0] === true, { throwOnError: true, syncQQ: args[1] === 'syncQQ' });
                 break;
             case 'probeFriendSummaryDrift':
                 // 只读探测（2026-09-22 在线信号验证）：间隔取两次全量好友摘要并

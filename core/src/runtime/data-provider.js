@@ -249,6 +249,7 @@ function createDataProvider(deps) {
         // ========== Friend API ==========
         getFriends: (ref, force = false) => callWorkerApi(resolveAccountId(ref), 'getFriends', force,
             force ? FRIEND_TIMEOUT : undefined),
+        syncQqFriends: ref => callWorkerApi(resolveAccountId(ref), 'getFriends', true, 'syncQQ', { _timeoutMs: 110000 }),
         clearFriendsCache: (ref) => callWorkerApi(resolveAccountId(ref), 'clearFriendsCache'),
         // 只读探测：摘要字段在线漂移（gapMs 秒间隔两次全量摘要 diff），超时放宽到 90s。
         probeFriendSummaryDrift: (ref, gapMs = 15_000) => callWorkerApi(

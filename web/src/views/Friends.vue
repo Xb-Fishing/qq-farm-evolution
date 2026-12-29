@@ -400,7 +400,7 @@ watch(() => [statusStore.logs, statusStore.logs.length, statusStore.logs[statusS
 // 后台巡查/重点巡田可能在用户不展开好友卡片时读到新的地块墙钟；
 // 重新取本地好友快照即可刷新显示，不会额外请求腾讯好友接口。
 useIntervalFn(() => {
-  if (currentAccountId.value && currentAccount.value?.running)
+  if (!loading.value && currentAccountId.value && currentAccount.value?.running)
     friendStore.fetchFriends(currentAccountId.value)
 }, 30_000)
 
@@ -467,8 +467,15 @@ async function confirmFriendDeletion() {
 }
 
 async function handleRefreshFriends() {
-  if (!currentAccountId.value)
+  const accountId = currentAccountId.value
+  if (!accountId)
     return
+  if (isQqAccount.value) {
+    await friendStore.fetchFriends(accountId, true, true)
+    if (currentAccountId.value === accountId)
+      await friendStore.fetchKnownFriendSettings(accountId)
+    return
+  }
   try {
     await api.post('/api/friends/clear-cache', {}, {
       headers: { 'x-account-id': currentAccountId.value },
@@ -477,7 +484,8 @@ async function handleRefreshFriends() {
   catch {
     // ignore
   }
-  await friendStore.fetchFriends(currentAccountId.value, true)
+  if (currentAccountId.value === accountId)
+    await friendStore.fetchFriends(accountId, true)
 }
 
 async function handleFetchDogInfo() {
@@ -754,7 +762,7 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
   const gid = Number(friend?.gid) || 0
   const name = String(friend?.name || `GID ${gid}`).trim()
   confirmAction(
-    `确定将 ${name} 移出同步列表吗？后续如果最近访客再次命中，这个 GID 仍可被自动同步回来。`,
+    `确定将 ${name} 移出同步列表吗？之后主动刷新游戏名单或收到新的访客记录时，仍可能重新同步。`,
     async () => {
       if (!await friendStore.removeKnownFriendGid(accountId, gid) || currentAccountId.value !== accountId)
         return
@@ -901,8 +909,11 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
             暂无好友数据
           </div>
           <p class="mt-2 text-sm text-gray-600 dark:text-gray-300">
-            可以先刷新好友列表，或等待最近访客为 QQ 账号补充新的 GID。
+            {{ isQqAccount ? '点击刷新列表，从游戏中补充好友。' : '可以先刷新好友列表。' }}
           </p>
+          <button type="button" class="auto-button mt-3" :disabled="loading || currentAccountDisconnected" @click="handleRefreshFriends">
+            刷新列表
+          </button>
         </div>
 
         <template v-else>
@@ -1162,7 +1173,7 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
             暂无访客记录
           </div>
           <p class="mt-2 text-sm text-gray-400">
-            有新访客后会同步展示在这里，QQ 账号也会用它补充已知 GID；如果这里长期为空，好友同步也会相对受限。
+            有新访客后会展示在这里。QQ 账号还可以在好友页点击「刷新列表」补充游戏好友。
           </p>
         </div>
 

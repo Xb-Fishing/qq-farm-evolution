@@ -159,6 +159,36 @@ function registerAdminFriendRoutes({
     }
   });
 
+  app.post("/api/friends/sync", async (req, res) => {
+    const accountId = getAccountOrRespond(req, res, access);
+    if (!accountId) return;
+    try {
+      req.setTimeout(115_000);
+      res.setTimeout(115_000);
+      const scope = provider.getGamePanelReadScope(accountId);
+      const before = store.getKnownFriendGids(accountId);
+      const data = await provider.syncQqFriends(accountId);
+      if (res.destroyed || res.writableEnded) return;
+      if (!Array.isArray(data) || !canAccessAccount(req, accountId)
+        || provider.getGamePanelReadScope(accountId) !== scope
+        || JSON.stringify(before) !== JSON.stringify(store.getKnownFriendGids(accountId))) {
+        return res.status(409).json({ ok: false, error: "账号或同步名单已变化，请重新刷新" });
+      }
+      const blocked = new Set(store.getFriendBlacklist(accountId));
+      const next = new Set(before);
+      for (const { gid } of data) {
+        if (Number.isSafeInteger(gid) && gid > 0 && !blocked.has(gid)) next.add(gid);
+      }
+      if (next.size > before.length) {
+        store.setKnownFriendGids(accountId, [...next]);
+        broadcastConfig(provider, accountId);
+      }
+      res.json({ ok: true, data });
+    } catch (error) {
+      sendProviderError(res, error);
+    }
+  });
+
   app.post("/api/friends/clear-cache", async (req, res) => {
     const accountId = getAccountOrRespond(req, res, access);
     if (!accountId) return;

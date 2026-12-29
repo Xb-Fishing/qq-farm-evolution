@@ -52,10 +52,10 @@ test('version rejection and platform-specific defaults are kept distinct', () =>
  assert.equal(configuredClientVersion('wx', {platform:'qq',clientVersion:platformVersion('qq')}), target);
  for (const platform of ['qq', 'wx']) {
   const expected = platformVersion(platform);
-  assert.ok(compareClientVersions(expected, '1.19.0.2_20261228') >= 0);
+  assert.ok(compareClientVersions(expected, '1.19.0.8_20261228') >= 0);
   assert.equal(configuredClientVersion(platform, { platform, clientVersion: '9.0.0.1_20300101' }), '9.0.0.1_20300101');
   for (const previous of ['1.18.0.6_20261201', '1.18.1.14_20261210', '1.18.1.20_20261210',
-   '1.18.2.24_20261218', '1.18.2.25_20261218', '1.18.3.29_20261223'])
+   '1.18.2.24_20261218', '1.18.2.25_20261218', '1.18.3.29_20261223', '1.19.0.2_20261228'])
    assert.equal(configuredClientVersion(platform, { platform, clientVersion: previous }), expected);
  }
  // 兼容旧版设置中保存的界面版本。

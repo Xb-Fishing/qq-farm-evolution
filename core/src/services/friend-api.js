@@ -868,13 +868,15 @@ function getRosterSnapshot() {
  * 回调异常不影响业务。
  * 自动调度传入 paged 后，每次只消费一段新摘要；手动读取会要求整表。
  */
-async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout, { paged = false } = {}) {
+async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout, { paged = false, syncQQ = false, isCurrent } = {}) {
   const reqSeq = ++rosterReqSeq; // 本请求序号；仅成功出口可发布快照
   const obs = createFriendReadObservation(requestTimeout, paged);
   obs.state.reqSeq = reqSeq;
   let ok = false;
   try {
-    const reply = await getAllFriendsObserved(reqSeq, obs);
+    const reply = syncQQ && !paged && CONFIG.platform === 'qq'
+      ? await syncQqPanelRoster(reqSeq, obs, isCurrent)
+      : await getAllFriendsObserved(reqSeq, obs);
     if ((!obs.state.partial && reqSeq === latestSuccessfulSeq) || (obs.state.members && obs.state.membersSeq === latestSuccessfulSeq)) {
       try {
         const self = toNum(getUserState?.()?.gid);
@@ -894,6 +896,38 @@ async function getAllFriends(_forceRefresh = false, observer = null, requestTime
   } finally {
     obs.finish(ok, observer);
   }
+}
+
+// Only an explicit panel sync may expand a nonempty QQ list. Background
+// summaries, post-removal refreshes and ordinary cache reads stay GID-only.
+async function syncQqPanelRoster(reqSeq, obs, isCurrent) {
+  const accountId = process.env.FARM_ACCOUNT_ID;
+  const self = toNum(getUserState()?.gid);
+  const origin = travelRosterOrigin();
+  const deadline = Date.now() + 100_000;
+  const known = getEffectiveKnownQqFriendGids();
+  function check() {
+    if (Date.now() >= deadline) throw new Error('同步好友超时，请稍后刷新');
+    const current = travelRosterOrigin();
+    if (!accountId || process.env.FARM_ACCOUNT_ID !== accountId || !self || self !== toNum(getUserState()?.gid)
+      || CONFIG.platform !== 'qq' || obs.generation !== farmScanGeneration || reqSeq < latestSuccessfulSeq
+      || origin.connection !== current.connection || origin.login !== current.login || isCurrent?.() === false)
+      throw new Error('好友名单或连接已变化，请重新同步');
+  }
+  const friends = await require('./friend-roster-pages').readQqPanelRoster({
+    types, known, check, self, accountId, invalid: getInvalidKnownFriendGidSet,
+    async send(...args) {
+      check();
+      obs.noteTry();
+      const result = await sendMsgAsync(...args);
+      check();
+      return result;
+    },
+  });
+  check();
+  // The owning panel process rechecks the account and saved list before persisting.
+  recordRosterReply(friends, reqSeq);
+  return buildFriendReply(friends);
 }
 
 async function getAllFriendsObserved(reqSeq, obs) {

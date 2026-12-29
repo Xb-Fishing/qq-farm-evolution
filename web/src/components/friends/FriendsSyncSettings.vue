@@ -48,11 +48,11 @@ const caption = computed(() => {
   if (!knownFriendListReady.value)
     return '刷新后查看已保存的好友编号'
   if (!entries.value.length)
-    return '名单为空时，首次同步会从最近访客补充好友编号。'
+    return '点击刷新同步名单，从游戏中补充好友编号。'
   if (!canCompare.value)
     return `已保存 ${entries.value.length} 个编号 · 暂无可比对的好友列表`
   const difference = entries.value.length - matched.value
-  return difference ? `已匹配 ${matched.value} 位 · ${difference} 个编号不在当前列表` : `${matched.value} 位好友均已匹配`
+  return difference ? `已匹配 ${matched.value} 位 · ${difference} 个编号不在当前列表` : `${matched.value} 个已保存编号均已匹配`
 })
 const title = computed(() => ({ add: '批量新增 GID', list: '好友同步名单', remove: '确认移出名单' })[mode.value])
 const parsed = computed(() => {
@@ -70,14 +70,14 @@ function present(view: typeof mode.value) {
     dialog.value?.showModal()
   void nextTick(() => dialog.value?.querySelector<HTMLElement>('[data-initial-focus]')?.focus())
 }
-async function refresh() {
+async function refresh(syncQQ = true) {
   if (busy.value)
     return
   const owner = props.accountId
   error.value = ''
   if (props.online) {
     try {
-      await store.fetchFriends(owner, true)
+      await store.fetchFriends(owner, true, syncQQ)
     }
     catch {
       // A saved list is still available when the game cannot supply the roster.
@@ -122,7 +122,7 @@ async function add() {
   else
     toast.info('名单中没有新增编号')
   if (props.online)
-    await refresh()
+    await refresh(false)
 }
 </script>
 
@@ -140,7 +140,7 @@ async function add() {
         </p>
       </div>
       <div class="sync-actions flex flex-wrap items-center gap-2">
-        <button type="button" class="auto-button" aria-label="刷新同步名单" title="刷新同步名单" :disabled="busy" @click="refresh">
+        <button type="button" class="auto-button" aria-label="刷新同步名单" title="刷新同步名单" :disabled="busy || store.loading" @click="refresh()">
           <span class="i-carbon-renew text-base" :class="{ 'animate-spin': knownFriendSettingsLoading }" aria-hidden="true" />
         </button>
         <button type="button" class="auto-button" :disabled="busy || !knownFriendListReady" @click="query = ''; present('list')">
@@ -163,7 +163,7 @@ async function add() {
         </header>
         <div v-if="knownFriendError || error" class="auto-note is-cost" role="alert">
           {{ knownFriendError || error }}
-          <button v-if="knownFriendError" type="button" class="auto-button" :disabled="busy" @click="refresh">
+          <button v-if="knownFriendError" type="button" class="auto-button" :disabled="busy" @click="refresh()">
             刷新名单
           </button>
         </div>

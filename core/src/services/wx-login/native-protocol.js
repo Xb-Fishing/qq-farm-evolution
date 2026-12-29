@@ -510,8 +510,7 @@ async function readDiscovery(kind) {
 function isNamedRecord(value) {
     return typeof value?.name === "string" && value.name.length > 0;
 }
-async function targets(kind) {
-    const data = await readDiscovery(kind);
+function parseTargets(data, kind) {
     const domainList = data?.dns?.domainlist;
     if (!Array.isArray(domainList) || !domainList.every(isNamedRecord))
         throw discoveryError(kind, "invalid_structure");
@@ -529,13 +528,29 @@ async function targets(kind) {
     // 端口排序：8080/443/5000 优先（服务器响应快，失败也立即拒绝），80 最后（最常挂起到 read timeout）
     const orderedPorts = [8080, 443, 5000, 80].filter((p) => ports.includes(p));
     const out = ipList.flatMap(({ ip }) => orderedPorts.map((port) => ({ ip, port })));
+    return out;
+}
+async function targets(kind, exchange) {
+    // Both directions come from the same credential-free GET. Keep only usable
+    // short-link addresses for this exchange, never across accounts or retries.
+    if (kind === "short" && exchange?.short?.length) return exchange.short;
+    const data = await readDiscovery(kind);
+    const out = parseTargets(data, kind);
+    if (kind === "long" && exchange) {
+        try { exchange.short = parseTargets(data, "short"); }
+        catch (error) {
+            if (error.discoveryFailure !== "invalid_structure") throw error;
+            exchange.short = [];
+        }
+    }
     return out.length ? out : [{ ip: kind === "long" ? "180.153.202.85" : "120.241.131.173", port: kind === "long" ? 8080 : 80 }];
 }
 async function getNativeWxLoginCode(loginBuffer, appId) {
     const { req, device, host } = manualRequest(loginBuffer, node_crypto_1.default.randomBytes(32));
     let session = null;
     const failures = [];
-    for (const t of (await targets("long")).slice(0, 12)) {
+    const exchange = {};
+    for (const t of (await targets("long", exchange)).slice(0, 12)) {
         try {
             const c = await socket(t.ip, t.port, 5e3);
             const a = ecdh();
@@ -678,7 +693,7 @@ X-Online-Host: shortcloud.weixin.com\r
         throw new Error("ShortLink AppData decrypt/parse failed");
     };
     let last = null;
-    for (const t of await targets("short"))
+    for (const t of await targets("short", exchange))
         try {
             return await early(t);
         }

@@ -201,7 +201,7 @@ export const useFriendStore = defineStore('friend', () => {
     return merged
   }
 
-  async function fetchFriends(accountId: string, forceSync = false) {
+  async function fetchFriends(accountId: string, forceSync = false, syncQQ = false) {
     if (!accountId)
       return
     const requestedId = String(accountId)
@@ -210,11 +210,14 @@ export const useFriendStore = defineStore('friend', () => {
     friendListReady.value = false
     loading.value = true
     try {
-      const res = await api.get('/api/friends', {
-        errorFeedback: forceSync ? 'global' : 'consumer',
-        headers: { 'x-account-id': accountId },
-        params: forceSync ? { forceSync: 'true' } : {},
-      })
+      const headers = { 'x-account-id': accountId }
+      const res = forceSync && syncQQ
+        ? await api.post('/api/friends/sync', {}, { headers, errorFeedback: 'global', timeout: 120000 })
+        : await api.get('/api/friends', {
+            errorFeedback: forceSync ? 'global' : 'consumer',
+            headers,
+            params: forceSync ? { forceSync: 'true' } : {},
+          })
       if (seq !== friendsReqSeq || !isCurrentAccount(requestedId))
         return
       if (res.data.ok && Array.isArray(res.data.data)) {

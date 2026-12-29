@@ -51,7 +51,7 @@ function networkFixture(env, axios, ...answers) {
   }, { filename });
   return {
     calls, timers,
-    async targets(kind) { return structuredClone(await module.exports.fixtureTargets(kind)); },
+    async targets(kind, exchange) { return structuredClone(await module.exports.fixtureTargets(kind, exchange)); },
     expire() {
       assert.equal(timers.size, 1);
       const { callback, delay } = timers.values().next().value;
@@ -308,4 +308,31 @@ test('HTTPS proxy stalls are bounded and each retry uses a fresh signal', async 
   assert.ok(signals.every(signal => signal.aborted));
   assert.equal(f.calls.length, 0);
   assert.equal(f.timers.size, 0);
+});
+
+test('one Code exchange uses both valid node lists from one HTTPS response, without sharing across exchanges', async () => {
+  const data = { dns: { domainlist: [
+    domain('long', 'mmtlsovertcp', ['192.0.2.1'], [8080]),
+    domain('short', 'http', ['192.0.2.2'], [80, 443]),
+  ] } };
+  const exchange = {};
+  const f = fixture(() => ok(data), rejected(networkError('UND_ERR_SOCKET')), rejected(networkError('UND_ERR_SOCKET')));
+  assert.equal((await f.targets('long', exchange))[0].ip, '192.0.2.1');
+  const [short] = await Promise.allSettled([f.targets('short', exchange)]);
+  assert.equal(f.calls.length, 1, 'the second lookup would fail even though both lists were available');
+  assert.deepEqual(short.value, [{ ip: '192.0.2.2', port: 443 }, { ip: '192.0.2.2', port: 80 }]);
+  await assert.rejects(f.targets('long', {}), failure('long', 'transient_network'));
+  assert.equal(f.calls.length, 3);
+});
+
+test('missing, unsupported or invalid short nodes still require a fresh lookup and respect its refusal', async () => {
+  for (const extra of [[], [domain('short', 'http', ['bad-ip'], [80])],
+    [domain('short', 'other', ['192.0.2.5'], [80])], [domain('short', 'http', ['192.0.2.6'], [12345])]]) {
+    const exchange = {};
+    const data = { dns: { domainlist: [domain('long', 'mmtlsovertcp', ['192.0.2.1'], [443]), ...extra] } };
+    const f = fixture(() => ok(data), () => ({ ok: false, status: 403 }));
+    await f.targets('long', exchange);
+    await assert.rejects(f.targets('short', exchange), failure('short', 'http_status', 403));
+    assert.equal(f.calls.length, 2);
+  }
 });
