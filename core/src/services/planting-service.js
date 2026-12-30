@@ -39,7 +39,7 @@ const {
   getPlantDelaySeconds,
 } = require('../models/store');
 const { shuffleInPlace, pauseSeconds } = require('../utils/behavior');
-const { getPlantRankings } = require('./analytics');
+const { getPlantRankings, parseSeedShopOverrides } = require('./analytics');
 const { getBagSeeds } = require('./warehouse');
 const { getShopInfo, buyGoods, getSeedShopId } = require('./farm-api');
 const { reconcileGold, seedGoldAmounts } = require('./wallet-reconciliation');
@@ -970,7 +970,9 @@ async function findBestSeed(overrideStrategy, accountId = getCurrentAccountId(),
   // 使用排行榜策略
   if (rankingType) {
     try {
-      const rankings = getPlantRankings(rankingType);
+      // 排行使用这一轮筛过的货架，买入仍使用候选原始商品。
+      const priceOverrides = parseSeedShopOverrides({ goods_list: usableSeeds.map(c => c.goods) });
+      const rankings = getPlantRankings(rankingType, priceOverrides);
       const candidateMap = new Map(usableSeeds.map(c => [c.seedId, c]));
       for (const rank of rankings) {
         const seedId = Number(rank && rank.seedId) || 0;

@@ -517,7 +517,12 @@ function startAdminServer(dataProvider) {
     canAccessAccount,
     sendProviderError,
   });
-  registerAdminAnalyticsRoutes({ app });
+  registerAdminAnalyticsRoutes({
+    app,
+    provider,
+    getAccountIdFromRequest,
+    canAccessAccount,
+  });
   registerAdminSettingsRoutes({
     app,
     provider,

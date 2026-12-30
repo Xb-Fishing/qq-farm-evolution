@@ -212,6 +212,46 @@ test('default panel readers coalesce/cool down reads and invalidate across owner
   failed.state.readError = null; failed.state.epoch++;
   await failed.mall.getMallCatalogForPanel(); assert.equal(failed.state.sends.length, 3);
 });
+
+test('analytics only uses explicit single-seed prices from decoded replies in the existing shop cache', async () => {
+  const { parseSeedShopOverrides } = require('../src/services/analytics');
+  for (const scenario of [
+    { price: undefined, level: undefined, count: '1', expected: undefined },
+    { price: '0', level: '0', count: '1', expected: { price: 0, requiredLevel: 0 } },
+    { price: '20', level: '1', count: '2', expected: { price: undefined, requiredLevel: 1 } },
+  ]) {
+    const f = fixture();
+    const seedId = Number(f.state.shopGoods.item_id);
+    f.state.shopGoods.item_count = scenario.count;
+    if (scenario.price === undefined) delete f.state.shopGoods.price;
+    else f.state.shopGoods.price = scenario.price;
+    f.state.shopGoods.conds = scenario.level === undefined ? [{ type: 1 }] : [{ type: 1, param: scenario.level }];
+
+    assert.equal(f.mall.readCachedSeedShopForAnalytics(), undefined);
+    assert.equal(f.state.sends.length, 0);
+    const panel = await f.mall.getRegularShopForPanel(2);
+    assert.equal(panel.goods_list[0].price, scenario.price ?? '0');
+    assert.equal(panel.goods_list[0].conds[0].param, scenario.level ?? '0');
+    assert.equal(Object.getOwnPropertySymbols(structuredClone(panel)).length, 0);
+
+    const snapshot = f.mall.readCachedSeedShopForAnalytics();
+    const cached = snapshot.reply;
+    assert.equal(f.mall.readCachedSeedShopForAnalytics().revision, snapshot.revision);
+    assert.equal(parseSeedShopOverrides(cached).get(seedId)?.price, scenario.expected?.price);
+    assert.equal(parseSeedShopOverrides(cached).get(seedId)?.requiredLevel, scenario.expected?.requiredLevel);
+    assert.equal(f.state.sends.filter(row => row.method === 'ShopInfo').length, 1);
+
+    await f.farm.buyGoods('7', '1', '5');
+    assert.equal(f.mall.readCachedSeedShopForAnalytics(), undefined);
+    assert.equal(f.state.sends.filter(row => row.method === 'ShopInfo').length, 1);
+
+    await f.mall.getRegularShopForPanel(2);
+    assert.notEqual(f.mall.readCachedSeedShopForAnalytics().revision, snapshot.revision);
+    f.state.ws = {};
+    assert.equal(f.mall.readCachedSeedShopForAnalytics(), undefined);
+  }
+});
+
 test('a read finishing after connection replacement cannot overwrite the new cached catalog', async () => {
   const f = fixture(); let resolve;
   f.state.readGate = new Promise(done => { resolve = done; });

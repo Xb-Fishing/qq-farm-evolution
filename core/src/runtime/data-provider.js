@@ -244,7 +244,20 @@ function createDataProvider(deps) {
             }
             return callWorkerApi(resolveAccountId(ref), 'buyGoods', shopId, goodsId, count);
         },
-        doAnalytics: (ref, days) => callWorkerApi(resolveAccountId(ref), 'getAnalytics', days),
+        doAnalytics: async (ref, sort) => {
+            const id = resolveAccountId(ref);
+            const worker = workers[id];
+            if (!worker) return null;
+            const timeout = { _timeoutMs: 2500 };
+            const summary = await callWorkerApi(id, 'getAnalytics', sort, { withQuoteRevision: true }, timeout);
+            if (workers[id] !== worker || !Array.isArray(summary?.data)) return null;
+            if (summary.quoteRevision === null) return summary.data;
+            if (!Number.isSafeInteger(summary.quoteRevision) || summary.quoteRevision <= 0) return null;
+            // Fork and thread Workers can reconnect without replacing the process.
+            // Confirm that the local quote survived until the panel read completed.
+            const current = await callWorkerApi(id, 'getAnalytics', sort, { checkQuoteRevision: summary.quoteRevision }, timeout);
+            return workers[id] === worker && current === true ? summary.data : null;
+        },
 
         // ========== Friend API ==========
         getFriends: (ref, force = false) => callWorkerApi(resolveAccountId(ref), 'getFriends', force,

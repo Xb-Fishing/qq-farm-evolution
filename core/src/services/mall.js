@@ -553,6 +553,14 @@ function buildMallGoodsPanelEntry(liveGoods, sourceOrder) {
 const MALL_PANEL_CACHE_MS = 60 * 1000;
 const { shops, catalog: mallCatalog } = require('./commerce-panels');
 const invalidateRegularShopPanels = shops.clear;
+const decodedSeedShop = Symbol('decodedSeedShop');
+let seedShopQuoteRevision = 0;
+
+function readCachedSeedShopForAnalytics() {
+  const owner = require('./commerce-ledger').ownership();
+  return shops.peek('2', owner)?.[decodedSeedShop];
+}
+
 async function getRegularShopForPanel(shopId) {
   const id = Number(shopId);
   const forage = require('./ranch-forage');
@@ -564,7 +572,13 @@ async function getRegularShopForPanel(shopId) {
       const item = forage.seedOffer(raw?.goods_list);
       return { goods_list: item ? [item] : [] };
     }
-    return types.ShopInfoReply.toObject(raw, { longs: String, defaults: true });
+    const panel = types.ShopInfoReply.toObject(raw, { longs: String, defaults: true });
+    // Analytics distinguishes omitted wire fields from explicit zero. Keep the
+    // decoded reply on the same cache entry without changing the panel payload.
+    if (id === 2) Object.defineProperty(panel, decodedSeedShop, {
+      value: { reply: raw, revision: ++seedShopQuoteRevision },
+    });
+    return panel;
   });
 }
 
@@ -1032,6 +1046,7 @@ module.exports = {
   parseMallLimitExact,
   parseMallItemsExact,
   getRegularShopForPanel,
+  readCachedSeedShopForAnalytics,
   invalidateRegularShopPanels,
   assertMallPurchaseArgs,
   getMallCatalogForPanel,

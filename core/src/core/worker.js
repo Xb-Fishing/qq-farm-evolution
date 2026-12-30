@@ -2092,8 +2092,24 @@ async function handleApiCall(msg) {
                 break;
             }
             case 'getAnalytics': {
-                const { getPlantRankings } = require('../services/analytics');
-                result = getPlantRankings(args[0]);
+                const { getPlantRankings, parseSeedShopOverrides } = require('../services/analytics');
+                const { readCachedSeedShopForAnalytics } = require('../services/mall');
+                let quote;
+                try {
+                    quote = readCachedSeedShopForAnalytics();
+                } catch {
+                    // 未建立本地连接时仍可提供静态排行。
+                }
+                const options = args[1];
+                if (Number.isSafeInteger(options?.checkQuoteRevision)) {
+                    result = quote?.revision === options.checkQuoteRevision;
+                    break;
+                }
+                const overrides = parseSeedShopOverrides(quote?.reply);
+                const data = getPlantRankings(args[0], overrides);
+                result = options?.withQuoteRevision === true
+                    ? { data, quoteRevision: overrides.size ? quote.revision : null }
+                    : data;
                 break;
             }
             case 'getShopInfo': {

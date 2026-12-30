@@ -52,3 +52,36 @@ test('a restored worker never serves an unidentified old price, and invalid owne
   assert.equal(await read(() => 13), 13);
   await assert.rejects(read(() => 14, 'catalog', { ...owner, valid: () => false }), /账号连接已变更/);
 });
+
+test('peek only returns a completed, unexpired quote for a valid matching owner and connection', async () => {
+  const { cache, owner, read } = fixture();
+  assert.equal(cache.peek('catalog', owner), undefined);
+  let resolve;
+  const pending = read(() => new Promise(accept => { resolve = accept; }));
+  await Promise.resolve();
+  assert.equal(cache.peek('catalog', owner), undefined);
+  resolve('active quote');
+  await pending;
+  assert.equal(cache.peek('catalog', { ...owner }), 'active quote');
+  assert.equal(cache.peek('catalog', { ...owner, key: 'another account' }), undefined);
+  assert.equal(cache.peek('catalog', { ...owner, connection: {} }), undefined);
+  assert.equal(cache.peek('catalog', { ...owner, valid: () => false }), undefined);
+  assert.equal(cache.peek('another shelf', owner), undefined);
+  await cache.read('expired', owner, 0, () => 'stale quote');
+  assert.equal(cache.peek('expired', owner), undefined);
+  await assert.rejects(read(() => { throw new Error('offline'); }, 'cooling down'), /offline/);
+  assert.equal(cache.peek('cooling down', owner), undefined);
+  cache.restore(cache.snapshot());
+  assert.equal(cache.peek('catalog', owner), undefined);
+  await read(() => 'replacement quote');
+  cache.clear();
+  assert.equal(cache.peek('catalog', owner), undefined);
+});
+
+test('peek rejects a quote whose recorded owner is no longer valid', async () => {
+  const { cache, owner, read } = fixture();
+  let valid = true;
+  await read(() => 'quote', 'catalog', { ...owner, valid: () => valid });
+  valid = false;
+  assert.equal(cache.peek('catalog', owner), undefined);
+});

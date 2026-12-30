@@ -53,7 +53,14 @@ function createPanelCache(cooldownMessage, changedMessage = '商品已更新，�
     clear();
     entries = new Map(Object.entries(snapshot || {}));
   }
-  return { read, clear, restore, snapshot: () => Object.fromEntries(entries), idle: () => reading === 0 };
+  function peek(key, current) {
+    if (!owner || !current || owner.key !== current.key || owner.connection !== current.connection
+      || !owner.valid() || !current.valid()) return undefined;
+    const entry = entries.get(key);
+    return entry?.until > Date.now() ? entry.value : undefined;
+  }
+
+  return { read, peek, clear, restore, snapshot: () => Object.fromEntries(entries), idle: () => reading === 0 };
 }
 
 const shops = createPanelCache('商店读取冷却中，请稍后再试');

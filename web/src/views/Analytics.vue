@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from 'pinia'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import api from '@/api'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
 import { useAccountStore } from '@/stores/account'
@@ -18,11 +18,13 @@ const { status } = storeToRefs(statusStore)
 
 const loading = ref(false)
 const list = ref<any[]>([])
+const priceSource = ref<'shop' | 'static' | null>(null)
 const sortKey = ref('exp')
 const imageErrors = ref<Record<string | number, boolean>>({})
 const searchKeyword = ref('')
 const batchLoading = ref(false)
 let analyticsRequestId = 0
+let disposed = false
 
 const activeTab = ref('crops')
 
@@ -73,6 +75,10 @@ const strategies = [
   },
 ]
 
+function compareGrowTime(a: { growTime: number, seedId: number }, b: { growTime: number, seedId: number }) {
+  return (a.growTime - b.growTime) || (a.seedId - b.seedId)
+}
+
 function getStrategyBestPlant(strategyKey: string) {
   const strategy = strategies.find(s => s.key === strategyKey)
   if (!strategy)
@@ -106,7 +112,7 @@ function getStrategyBestPlant(strategyKey: string) {
       return 1
     if (!Number.isFinite(bv))
       return -1
-    return bv - av
+    return (bv - av) || compareGrowTime(a, b)
   })[0]
 }
 
@@ -195,50 +201,48 @@ const sortedList = computed(() => {
     return filteredList.value
 
   const sorted = [...filteredList.value].sort((a, b) => {
-    const av = Number(a[metric])
-    const bv = Number(b[metric])
+    const av = Number(a[metric] ?? Number.NaN)
+    const bv = Number(b[metric] ?? Number.NaN)
     if (!Number.isFinite(av) && !Number.isFinite(bv))
-      return 0
+      return compareGrowTime(a, b)
     if (!Number.isFinite(av))
       return 1
     if (!Number.isFinite(bv))
       return -1
-    return sortOrder.value === 'desc' ? bv - av : av - bv
+    return (sortOrder.value === 'desc' ? bv - av : av - bv) || compareGrowTime(a, b)
   })
   return sorted
 })
 
 async function loadAnalytics() {
+  const requestId = ++analyticsRequestId
   const accountId = currentAccountId.value
+  list.value = []
+  priceSource.value = null
+  loading.value = Boolean(accountId)
   if (!accountId) {
-    list.value = []
     return
   }
-  const requestedId = String(accountId)
-  const requestId = ++analyticsRequestId
-  loading.value = true
+  const isCurrent = () => !disposed && requestId === analyticsRequestId && currentAccountId.value === accountId
   try {
     const res = await api.get(`/api/analytics`, {
       params: { sort: sortKey.value },
       headers: { 'x-account-id': accountId },
     })
-    if (requestId !== analyticsRequestId || String(currentAccountId.value || '') !== requestedId)
+    if (!isCurrent())
       return
     const data = res.data.data
-    if (Array.isArray(data)) {
+    if (res.data.ok && Array.isArray(data)) {
       list.value = data
-    }
-    else {
-      list.value = []
+      priceSource.value = res.data.priceSource === 'shop' ? 'shop' : 'static'
     }
   }
   catch (e) {
-    console.error(e)
-    if (requestId === analyticsRequestId && String(currentAccountId.value || '') === requestedId)
-      list.value = []
+    if (isCurrent())
+      console.error(e)
   }
   finally {
-    if (requestId === analyticsRequestId)
+    if (isCurrent())
       loading.value = false
   }
 }
@@ -285,23 +289,26 @@ onMounted(() => {
   plantBlacklistStore.fetchBlacklist()
 })
 
-watch([currentAccountId, sortKey], () => {
-  if (!currentAccountId.value) {
-    list.value = []
-    plantBlacklistStore.clearBlacklistData()
-    return
-  }
-  list.value = []
+onBeforeUnmount(() => {
+  disposed = true
+})
+
+watch(currentAccountId, () => {
   imageErrors.value = {}
   plantBlacklistStore.clearBlacklistData()
   loadAnalytics()
-  plantBlacklistStore.fetchBlacklist()
-})
+  if (currentAccountId.value)
+    plantBlacklistStore.fetchBlacklist()
+}, { flush: 'sync' })
+
+watch(sortKey, loadAnalytics, { flush: 'sync' })
 
 function formatLv(level: any) {
   if (level === null || level === undefined || level === '' || Number(level) < 0)
-    return '未知'
-  return String(level)
+    return '等级未知'
+  if (Number(level) === 0)
+    return '无等级要求'
+  return `Lv${level}`
 }
 
 function getSeedNameById(seedId: number) {
@@ -374,6 +381,9 @@ function formatGrowTime(seconds: any) {
     </div>
 
     <div>
+      <p v-if="priceSource && list.length && activeTab !== 'blacklist'" class="mb-3 text-sm text-gray-500 dark:text-gray-400">
+        {{ priceSource === 'shop' ? '种价采用当前货架报价，缺少报价的作物使用本地估算。' : '种价采用本地估算。' }}
+      </p>
       <div v-if="loading" class="flex justify-center py-12">
         <div class="i-svg-spinners-90-ring-with-bg text-4xl text-blue-500" />
       </div>
@@ -451,7 +461,8 @@ function formatGrowTime(seconds: any) {
                     </div>
                   </div>
                   <div class="mt-1 flex items-center gap-2">
-                    <span class="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-500 font-medium dark:bg-gray-700">Lv{{ formatLv(item.level) }}</span>
+                    <span class="rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-500 font-medium dark:bg-gray-700">{{ formatLv(item.level) }}</span>
+                    <span v-if="priceSource === 'shop'" class="text-xs text-gray-500 dark:text-gray-400">{{ item.priceKnown ? '货架报价' : '本地估算' }}</span>
                     <span class="text-xs text-gray-400">{{ item.seasons }}季</span>
                   </div>
                 </div>
@@ -542,7 +553,8 @@ function formatGrowTime(seconds: any) {
                             <span v-if="blacklist.includes(item.seedId)" class="ml-1 rounded bg-red-100 px-1.5 py-0.5 text-xs text-red-600 dark:bg-red-900/30 dark:text-red-400">黑名单</span>
                           </div>
                           <div class="mt-0.5 flex items-center gap-1.5">
-                            <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-500 font-medium dark:bg-gray-700">Lv{{ formatLv(item.level) }}</span>
+                            <span class="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] text-gray-500 font-medium dark:bg-gray-700">{{ formatLv(item.level) }}</span>
+                            <span v-if="priceSource === 'shop'" class="text-xs text-gray-500 dark:text-gray-400">{{ item.priceKnown ? '货架报价' : '本地估算' }}</span>
                             <span class="text-[10px] text-gray-400">ID:{{ item.seedId }}</span>
                           </div>
                         </div>
@@ -739,7 +751,7 @@ function formatGrowTime(seconds: any) {
                         {{ getStrategyBestPlant(strategy.key)?.name }}
                       </div>
                       <div class="text-xs text-gray-500">
-                        Lv{{ formatLv(getStrategyBestPlant(strategy.key)?.level) }}
+                        {{ formatLv(getStrategyBestPlant(strategy.key)?.level) }}
                       </div>
                     </div>
                   </div>

@@ -6,8 +6,45 @@
  * - 按经验/化肥经验/金币/利润/等级对各植物进行排名
  */
 const { getAllPlants, getFruitPrice, getSeedPrice, getItemImageById, getSeedLevel } = require('../config/gameConfig');
+const { decimalOf } = require('./item-amounts');
 
 const SECONDS_PER_HOUR = 3600;
+
+function safeAmount(value) {
+  const decimal = decimalOf(value);
+  const amount = Number(decimal);
+  return decimal && Number.isSafeInteger(amount) ? amount : undefined;
+}
+
+function parseSeedShopOverrides(shopReply) {
+  const overrides = new Map();
+  const seen = new Set();
+  const goodsList = shopReply?.goods_list;
+  if (!Array.isArray(goodsList)) return overrides;
+
+  const { shopRequiredLevel } = require('./manual-commerce');
+  for (const goods of goodsList) {
+    const seedId = safeAmount(goods?.item_id);
+    if (!seedId) continue;
+    if (seen.has(seedId)) {
+      overrides.delete(seedId);
+      continue;
+    }
+    seen.add(seedId);
+    // This calculation uses a per-seed cost. A pack quote gives the cost of
+    // the whole pack and cannot be used as the price of one seed.
+    const price = Object.hasOwn(goods, 'price') && safeAmount(goods.item_count) === 1
+      ? safeAmount(goods.price) : undefined;
+    let requiredLevel;
+    if (Array.isArray(goods.conds) &&
+        goods.conds.every(cond => safeAmount(cond?.type) === 1 &&
+          Object.hasOwn(cond, 'param') && safeAmount(cond.param) !== undefined)) {
+      requiredLevel = shopRequiredLevel(goods);
+    }
+    if (price !== undefined || requiredLevel !== undefined) overrides.set(seedId, { price, requiredLevel });
+  }
+  return overrides;
+}
 
 /**
  * 解析生长阶段字符串中的总时间（秒）
@@ -50,8 +87,10 @@ function formatTime(secs) {
 /**
  * 获取植物排名列表
  * @param {'exp'|'fert'|'gold'|'profit'|'fert_profit'|'level'} sortBy - 排序方式
+ * @param {Map<number, {price?: number, requiredLevel?: number}>|object|null} priceOverrides
+ *   种子商店覆盖表（key 为 seedId）。缺失的字段各自回退到本地目录。
  */
-function getPlantRankings(sortBy = 'exp') {
+function getPlantRankings(sortBy = 'exp', priceOverrides = null) {
   const allPlants = getAllPlants();
   const eligiblePlants = allPlants.filter(
     (p) => p.seed_id > 0 && p.grow_phases
@@ -87,7 +126,12 @@ function getPlantRankings(sortBy = 'exp') {
     const fruitId = Number(plant.fruit && plant.fruit.id) || 0;
     const fruitCountPerHarvest = Number(plant.fruit && plant.fruit.count) || 0;
     const fruitPrice = getFruitPrice(fruitId);
-    const seedPrice = getSeedPrice(Number(plant.seed_id) || 0);
+    const seedId = Number(plant.seed_id) || 0;
+    const override = priceOverrides
+      ? (priceOverrides instanceof Map ? priceOverrides.get(seedId) : priceOverrides[seedId])
+      : null;
+    const overridePrice = safeAmount(override?.price);
+    const seedPrice = overridePrice ?? getSeedPrice(seedId);
 
     // 总收入
     const income = fruitCountPerHarvest * fruitPrice * (isMultiSeason ? 2 : 1);
@@ -98,15 +142,15 @@ function getPlantRankings(sortBy = 'exp') {
     const profitPerHour = netProfit / effectiveGrowTime * SECONDS_PER_HOUR;
     const fertProfitPerHour = netProfit / fertEffectiveTime * SECONDS_PER_HOUR;
 
-    const level = getSeedLevel(Number(plant.seed_id) || 0);
-    const levelOrNull = Number.isFinite(level) && level > 0 ? level : null;
+    const staticLevel = getSeedLevel(seedId);
+    const level = safeAmount(override?.requiredLevel) ?? (staticLevel > 0 ? staticLevel : null);
 
     rankings.push({
       id: plant.id,
       seedId: plant.seed_id,
       name: plant.name,
       seasons,
-      level: levelOrNull,
+      level,
       growTime: effectiveGrowTime,
       growTimeStr: formatTime(effectiveGrowTime),
       reduceSec,
@@ -122,24 +166,26 @@ function getPlantRankings(sortBy = 'exp') {
       fruitCount: fruitCountPerHarvest,
       fruitPrice,
       seedPrice,
+      priceKnown: overridePrice !== undefined,
       image: getItemImageById(plant.seed_id),
     });
   }
 
-  // 排序
+  // 排序；并列时按有效周期升序，保证同收益档位的先后可预期
+  const byValue = (key) => (a, b) => (b[key] - a[key]) || (a.growTime - b.growTime) || (a.seedId - b.seedId);
   if (sortBy === 'exp') {
-    rankings.sort((a, b) => b.expPerHour - a.expPerHour);
+    rankings.sort(byValue('expPerHour'));
   } else if (sortBy === 'fert') {
-    rankings.sort((a, b) => b.normalFertilizerExpPerHour - a.normalFertilizerExpPerHour);
+    rankings.sort(byValue('normalFertilizerExpPerHour'));
   } else if (sortBy === 'gold') {
-    rankings.sort((a, b) => b.goldPerHour - a.goldPerHour);
+    rankings.sort(byValue('goldPerHour'));
   } else if (sortBy === 'profit') {
-    rankings.sort((a, b) => b.profitPerHour - a.profitPerHour);
+    rankings.sort(byValue('profitPerHour'));
   } else if (sortBy === 'fert_profit') {
-    rankings.sort((a, b) => b.normalFertilizerProfitPerHour - a.normalFertilizerProfitPerHour);
+    rankings.sort(byValue('normalFertilizerProfitPerHour'));
   } else if (sortBy === 'level') {
     const levelVal = (v) => (v === null || v === undefined ? -Infinity : Number(v));
-    rankings.sort((a, b) => levelVal(b.level) - levelVal(a.level));
+    rankings.sort((a, b) => (levelVal(b.level) - levelVal(a.level)) || (a.growTime - b.growTime) || (a.seedId - b.seedId));
   }
 
   return rankings;
@@ -147,4 +193,5 @@ function getPlantRankings(sortBy = 'exp') {
 
 module.exports = {
   getPlantRankings,
+  parseSeedShopOverrides,
 };
