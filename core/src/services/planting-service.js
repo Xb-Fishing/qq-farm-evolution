@@ -970,7 +970,11 @@ async function findBestSeed(overrideStrategy, accountId = getCurrentAccountId(),
   // 使用排行榜策略
   if (rankingType) {
     try {
-      const rankings = getPlantRankings(rankingType);
+      // 以本轮商店的实时报价与等级门槛覆盖静态快照，排行和下单用同一份数据
+      const priceOverrides = new Map(
+        usableSeeds.map((c) => [c.seedId, { price: c.price, requiredLevel: c.requiredLevel }])
+      );
+      const rankings = getPlantRankings(rankingType, priceOverrides);
       const candidateMap = new Map(usableSeeds.map(c => [c.seedId, c]));
       for (const rank of rankings) {
         const seedId = Number(rank && rank.seedId) || 0;

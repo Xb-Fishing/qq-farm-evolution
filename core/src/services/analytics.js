@@ -50,8 +50,11 @@ function formatTime(secs) {
 /**
  * 获取植物排名列表
  * @param {'exp'|'fert'|'gold'|'profit'|'fert_profit'|'level'} sortBy - 排序方式
+ * @param {Map<number, {price: number, requiredLevel: number}>|object|null} priceOverrides
+ *   实时种子商店覆盖表（key 为 seedId）。传入后种子价与等级门槛取商店实时值，
+ *   不再依赖客户端快照 ItemInfo.json；未命中或为 null 时回退静态表。
  */
-function getPlantRankings(sortBy = 'exp') {
+function getPlantRankings(sortBy = 'exp', priceOverrides = null) {
   const allPlants = getAllPlants();
   const eligiblePlants = allPlants.filter(
     (p) => p.seed_id > 0 && p.grow_phases
@@ -87,7 +90,13 @@ function getPlantRankings(sortBy = 'exp') {
     const fruitId = Number(plant.fruit && plant.fruit.id) || 0;
     const fruitCountPerHarvest = Number(plant.fruit && plant.fruit.count) || 0;
     const fruitPrice = getFruitPrice(fruitId);
-    const seedPrice = getSeedPrice(Number(plant.seed_id) || 0);
+    const seedId = Number(plant.seed_id) || 0;
+    const override = priceOverrides
+      ? (priceOverrides instanceof Map ? priceOverrides.get(seedId) : priceOverrides[seedId])
+      : null;
+    const overridePrice = Number(override && override.price);
+    const hasOverridePrice = Number.isFinite(overridePrice) && overridePrice > 0;
+    const seedPrice = hasOverridePrice ? overridePrice : getSeedPrice(seedId);
 
     // 总收入
     const income = fruitCountPerHarvest * fruitPrice * (isMultiSeason ? 2 : 1);
@@ -98,7 +107,8 @@ function getPlantRankings(sortBy = 'exp') {
     const profitPerHour = netProfit / effectiveGrowTime * SECONDS_PER_HOUR;
     const fertProfitPerHour = netProfit / fertEffectiveTime * SECONDS_PER_HOUR;
 
-    const level = getSeedLevel(Number(plant.seed_id) || 0);
+    const overrideLevel = Number(override && override.requiredLevel);
+    const level = Number.isFinite(overrideLevel) && overrideLevel > 0 ? overrideLevel : getSeedLevel(seedId);
     const levelOrNull = Number.isFinite(level) && level > 0 ? level : null;
 
     rankings.push({
@@ -122,24 +132,26 @@ function getPlantRankings(sortBy = 'exp') {
       fruitCount: fruitCountPerHarvest,
       fruitPrice,
       seedPrice,
+      priceKnown: Boolean(override),
       image: getItemImageById(plant.seed_id),
     });
   }
 
-  // 排序
+  // 排序；并列时按有效周期升序，保证同收益档位的先后可预期
+  const byValue = (key) => (a, b) => (b[key] - a[key]) || (a.growTime - b.growTime) || (a.seedId - b.seedId);
   if (sortBy === 'exp') {
-    rankings.sort((a, b) => b.expPerHour - a.expPerHour);
+    rankings.sort(byValue('expPerHour'));
   } else if (sortBy === 'fert') {
-    rankings.sort((a, b) => b.normalFertilizerExpPerHour - a.normalFertilizerExpPerHour);
+    rankings.sort(byValue('normalFertilizerExpPerHour'));
   } else if (sortBy === 'gold') {
-    rankings.sort((a, b) => b.goldPerHour - a.goldPerHour);
+    rankings.sort(byValue('goldPerHour'));
   } else if (sortBy === 'profit') {
-    rankings.sort((a, b) => b.profitPerHour - a.profitPerHour);
+    rankings.sort(byValue('profitPerHour'));
   } else if (sortBy === 'fert_profit') {
-    rankings.sort((a, b) => b.normalFertilizerProfitPerHour - a.normalFertilizerProfitPerHour);
+    rankings.sort(byValue('normalFertilizerProfitPerHour'));
   } else if (sortBy === 'level') {
     const levelVal = (v) => (v === null || v === undefined ? -Infinity : Number(v));
-    rankings.sort((a, b) => levelVal(b.level) - levelVal(a.level));
+    rankings.sort((a, b) => (levelVal(b.level) - levelVal(a.level)) || (a.growTime - b.growTime));
   }
 
   return rankings;

@@ -777,7 +777,13 @@ function getSeedLevel(seedId) {
 /** 获取果实单价 */
 function getFruitPrice(fruitId) {
     const item = itemInfoMap.get(Number(fruitId) || 0);
-    return item ? Number(item.price) || 0 : 0;
+    if (!item) return 0;
+    // 果实卖给商人的收益以 sells 为准（格式 "货币:单价"），price 是商店标价，不是收益
+    const pairs = String(item.sells || "").match(/\d+:\d+/g) || [];
+    const gold = pairs.find((pair) => pair.startsWith("1001:"));
+    const chosen = gold || pairs[0];
+    if (!chosen) return Number(item.price) || 0;
+    return Number(chosen.split(":")[1]) || 0;
 }
 
 /** 根据种子ID获取果实层级 */
