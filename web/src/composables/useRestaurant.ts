@@ -35,7 +35,8 @@ interface Snapshot {
   view: View
   readAt: number
   sceneRecoveryRequired: boolean
-  profile?: { name: string, level: number, exp: number, orders: number, stock: number | null, sellOutAt: number }
+  shopUnconfirmed?: boolean
+  profile?: { name: string, level: number, exp: number, orders: number, stock: number | null, sellOutAt: number } | null
   coins: number | null
   rows: Row[]
   actions: Action[]
@@ -90,6 +91,17 @@ function validPolicy(p?: Policy): p is Policy {
 }
 function validRows(rows: Row[]) {
   return Array.isArray(rows) && rows.every(row => typeof row?.label === 'string' && (row.detail == null || typeof row.detail === 'string'))
+}
+
+function validShopSnapshot(snapshot: Snapshot) {
+  if (!validRows(snapshot.rows) || !Array.isArray(snapshot.actions))
+    return false
+  if (snapshot.shopUnconfirmed === true) {
+    return snapshot.profile === null && !snapshot.actions.length
+      && (snapshot.view === 'tasks' || snapshot.view === 'events' || (snapshot.view === 'menu' && !snapshot.rows.length))
+  }
+  return (snapshot.shopUnconfirmed === undefined || snapshot.shopUnconfirmed === false)
+    && !!snapshot.profile && Number.isSafeInteger(snapshot.profile.level) && snapshot.profile.level > 0
 }
 
 function validPending(items?: PendingItem[]) {
@@ -236,7 +248,7 @@ export function useRestaurant() {
       if (!data?.ok || payload?.view !== next || (payload.friend || '') !== gid
         || (roster
           ? !Array.isArray(payload.friends) || payload.friends.some(person => !validFriend(person?.gid) || typeof person.name !== 'string')
-          : !payload.profile || !validRows(payload.rows) || !Array.isArray(payload.actions))) {
+          : !validShopSnapshot(payload))) {
         readError.value = message(data?.error, '餐厅数据不完整，请刷新。')
         return
       }

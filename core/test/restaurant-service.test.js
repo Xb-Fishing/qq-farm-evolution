@@ -29,7 +29,10 @@ function fixture(t) {
     send: async (name, method, body) => {
       f.calls.push(method === SCENE_METHOD ? body[1] : method);
       if (method === SCENE_METHOD) return { body };
-      if (method === 'GetRestaurant') return { body: encode('GetRestaurantReply', { restaurant: f.restaurant }) };
+      if (method === 'GetRestaurant') {
+        if (f.shopError) throw f.shopError;
+        return { body: encode('GetRestaurantReply', { restaurant: f.restaurant }) };
+      }
       if (method === 'TaskInfo') {
         assert.deepEqual([...body], [8, 3]);
         assert.equal(name, 'gamepb.taskpb.TaskService');
@@ -424,4 +427,87 @@ test('自动操作让位给农场优先任务，最后一次读回后仍需通�
   assert.equal(f.calls.at(-1), 1);
   f.gid = Number.MAX_SAFE_INTEGER + 1;
   assert.throws(() => f.bot.automation());
+});
+
+test('登录已解锁但店铺资料缺少正等级时仍查任务，不签发报价或拼出店内打扫', async t => {
+  const f = fixture(t);
+  for (const shop of [undefined, {}, { profile: {} }, { profile: { name: '小店' } },
+    { profile: { level: 0 }, social: { trashes: [{ trash_id: 5 }], can_clean_trash: true } },
+    { profile: { level: -1 } }, { profile: { level: '9007199254740992' } }]) {
+    f.restaurant = shop;
+    const state = await f.bot.state('tasks');
+    assert.deepEqual(f.calls.splice(0), [3, 'GetRestaurant', 'TaskInfo', 1]);
+    assert.equal(state.profile, null);
+    assert.equal(state.shopUnconfirmed, true);
+    assert.equal(state.sceneRecoveryRequired, false);
+    assert.equal(state.rows.length, 1);
+    assert.equal(state.rows[0].progress, 5);
+    assert.equal(state.rows[0].status, '已达标');
+    assert.equal(Object.hasOwn(state.rows[0], 'actionKey'), false);
+    assert.deepEqual(state.actions, []);
+  }
+  f.info = {};
+  assert.deepEqual((await f.bot.state('tasks')).rows, []);
+  f.info = undefined;
+  const missing = await f.bot.state('tasks');
+  assert.match(missing.note, /没有返回任务进度/);
+  assert.deepEqual(missing.actions, []);
+  assert.equal(f.writes.length, 0);
+});
+
+test('未确认开店可看活动本期进度，旧报价、托管、菜品与好友访问均不得发出操作', async t => {
+  const f = fixture(t);
+  f.configure({ enabled: true, tasks: true, clean: true, opening: true });
+  const quote = await f.quote();
+  const shop = f.restaurant;
+  f.restaurant = undefined;
+  const now = Math.floor(f.ms / 1000);
+  f.replies.List = ['PromoListReply', { activities: [{
+    activity: { activity_id: 90, name: '开业大吉', begin_time: now - 2 * 86400, end_time: now + 500, visible: true },
+    task: { tasks: [{ task_id: 71, progress: 2, target: 2, reward, status: 2, unlock_day: 2 }] },
+  }] }];
+  const events = await f.bot.state('events');
+  assert.deepEqual(f.calls.slice(-4), [3, 'GetRestaurant', 'List', 1]);
+  assert.equal(events.shopUnconfirmed, true);
+  assert.equal(events.rows[0].progress, 2);
+  assert.equal(events.rows[0].status, '开放日期待核实');
+  assert.equal(Object.hasOwn(events.rows[0], 'actionKey'), false);
+  assert.deepEqual(events.actions, []);
+  assert.throws(() => f.bot.operate(quote));
+  assert.equal((await f.bot.state('menu')).shopUnconfirmed, true);
+  f.roster = [{ gid: '202', name: '小店' }];
+  await assert.rejects(f.bot.state('friends', '202'));
+  await assert.rejects(f.bot.state('study', '202'));
+  f.ms += 61000;
+  const skipped = await f.bot.tick();
+  assert.equal(skipped.skipped, true);
+  assert.deepEqual(f.calls.slice(-12), Array.from({ length: 4 }, () => [3, 'GetRestaurant', 1]).flat());
+  assert.equal(f.bot.automation().pending, 0);
+  assert.equal(f.writes.length, 0);
+  f.restaurant = shop;
+  const next = await f.quote();
+  assert.ok(next && next !== quote);
+  f.restaurant = {};
+  await assert.rejects(f.bot.operate(next));
+  assert.deepEqual(f.calls.slice(-3), [3, 'GetRestaurant', 1]);
+  assert.equal(f.writes.length, 0);
+});
+
+test('仅明确的未创建业务错误允许继续查任务，传输故障和查询中断保留错误', async t => {
+  const f = fixture(t);
+  const code = { isServerBusinessError: true, serverErrorCode: 1054003 };
+  f.shopError = Object.assign(new Error('fixture'), code);
+  assert.equal((await f.bot.state('tasks')).shopUnconfirmed, true);
+  assert.deepEqual(f.calls.splice(0), [3, 'GetRestaurant', 'TaskInfo', 1]);
+  for (const error of [new Error('timeout'), { serverErrorCode: 1054003 }, { ...code, serverErrorCode: 1 }]) {
+    f.shopError = error;
+    await assert.rejects(f.bot.state('tasks'));
+    assert.deepEqual(f.calls.splice(0), [3, 'GetRestaurant', 1]);
+  }
+  f.shopError = null;
+  f.restaurant = null;
+  f.onRead = () => { f.gid = '102'; };
+  await assert.rejects(f.bot.state('tasks'));
+  assert.equal(f.calls.at(-1), 1);
+  assert.equal(f.writes.length, 0);
 });

@@ -41,7 +41,7 @@ function balance(bag, now) {
 function describe(restaurant) {
   const p = restaurant?.profile;
   const level = number(p?.level);
-  if (!level) throw failure('未读到已开业的餐厅，请先在小游戏确认餐厅已开通');
+  if (!level) return null;
   const slots = restaurant.dish_slots;
   const all = slots ? [...slots.main_slot, ...slots.side_slot].filter(s => s.unlocked) : [];
   const created = number(p.created_at) || 0;
@@ -176,8 +176,34 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           assertCurrent();
           return codec.decode(reply, body);
         }
-        const { restaurant } = await rpc('gamepb.restaurantpb.RestaurantService', 'GetRestaurant', 'Empty', 'GetRestaurantReply');
+        let restaurant;
+        try {
+          ({ restaurant } = await rpc('gamepb.restaurantpb.RestaurantService', 'GetRestaurant', 'Empty', 'GetRestaurantReply'));
+        } catch (error) {
+          // Only an explicit "shop not created" response can stand in for an empty shop.
+          if (error.isServerBusinessError !== true || error.serverErrorCode !== 1054003) throw error;
+          assertCurrent();
+        }
         const profile = describe(restaurant);
+        if (!profile) {
+          // A scene login permits reading progress. It is not proof of shop ownership.
+          quotes.clear();
+          if (quote) throw stale();
+          if (automatic) return { skipped: true };
+          if (handler === social) throw failure('未确认开店，请在小游戏确认餐厅开业后再访问好友');
+          const ctx = { rpc, assertCurrent, view, now, items, shopUnconfirmed: true };
+          const result = view === 'menu' ? { rows: [] } : await handler.read(ctx);
+          assertCurrent();
+          if (ledger.read(who.owner).revision !== data.revision) throw stale();
+          const rows = result.rows.map(row => {
+            if (!row.actionKey) return row;
+            const progress = { ...row, status: '已达标' };
+            delete progress.actionKey;
+            return progress;
+          });
+          return { view, readAt: now(), profile: null, coins: null, shopUnconfirmed: true,
+            rows, note: result.note || '', actions: [] };
+        }
         const coins = view === 'menu' ? balance(await rpc('gamepb.itempb.ItemService', 'GetBag',
           'GetBagRequest', 'GetBagReply', { global_scene_id: 3 }), now()) : null;
         const ctx = { rpc, assertCurrent, view, friend, now, gid: who.gid, automatic, coins, profile, items,

@@ -89,7 +89,9 @@ function cleanliness(social) {
 
 async function read(ctx) {
   const { task_info: info } = await ctx.rpc(SERVICE, 'TaskInfo', 'TaskInfoRequest', 'TaskInfoReply', { global_scene_id: 3 });
+  if (!info && ctx.shopUnconfirmed) return { rows: [], actions: [], note: '本次没有返回任务进度。' };
   const result = view(info, ctx);
+  if (ctx.shopUnconfirmed) return result;
   const { row, action } = cleanliness(ctx.social);
   result.rows.push(row);
   if (action) result.actions.push(action);

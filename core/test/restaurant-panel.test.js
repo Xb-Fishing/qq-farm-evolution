@@ -56,6 +56,90 @@ function mount(t, options = {}) {
     setRead: fn => { read = fn; }, setRules: fn => { rules = fn; } };
 }
 
+function preview(view, rows = []) {
+  return { view, readAt: Date.now(), shopUnconfirmed: true, profile: null, rows, actions: [] };
+}
+
+test('未确认开店仍能查看任务和活动，空菜品页不假设库存或余额，刷新开店状态后恢复操作', async t => {
+  const p = mount(t, { read: () => ok(preview('tasks', panel().rows)) });
+  await h.flush();
+  assert.match(p.text(), /暂未确认开店状态.*查看任务和活动.*小游戏.*开店后刷新.*供应主餐.*5 \/ 5/s);
+  assert.doesNotMatch(p.text(), /数据不完整|重新读取|剩余份数|领取奖励|仅可操作/);
+  p.setRead(() => ok(preview('events', [{ label: '开业大吉', progress: 2, total: 3 }])));
+  await p.click('活动');
+  assert.match(p.text(), /暂时不能领奖.*开业大吉.*2 \/ 3/s);
+  p.setRead(() => ok({ ...preview('events'), note: '本次未读到开放的餐厅活动任务或档位。' }));
+  await p.click('刷新');
+  assert.match(p.text(), /本次未读到开放的餐厅活动/);
+  assert.doesNotMatch(p.text(), /供应主餐|开业大吉|没有可显示的|重新读取/);
+  p.setRead(() => ok(preview('menu')));
+  await p.click('菜品');
+  assert.match(p.text(), /暂未确认开店状态/);
+  assert.doesNotMatch(p.text(), /可用美食金币|没有可显示的|重新读取/);
+  p.setRead(() => ok(preview('tasks')));
+  await p.click('任务');
+  assert.match(p.text(), /本次没有可显示的任务/);
+  p.setRead(() => ok(panel()));
+  await p.click('刷新');
+  assert.match(p.text(), /测试餐厅.*剩余份数.*领取奖励/s);
+  assert.doesNotMatch(p.text(), /暂未确认开店状态/);
+  await p.click('领取奖励');
+  assert.match(p.text(), /确认执行/);
+  assert.deepEqual(p.api.calls.post, []);
+});
+
+test('切到未确认开店时清除旧筛选和报价，旧请求晚到不能改变新账号的只读列表', async t => {
+  const first = panel();
+  first.rows = Array.from({ length: 7 }, (_, i) => ({ ...first.rows[0], actionKey: i ? undefined : 'daily:7' }));
+  const p = mount(t, { read: () => ok(first) });
+  await h.flush();
+  await p.click('仅可操作 · 1');
+  const previous = p.button('领取奖励');
+  assert.ok(previous);
+  const display = preview('tasks', Array.from({ length: 7 }, (_, i) => ({ label: `成长任务${i}`, actionKey: 'daily:7' })));
+  p.setRead(() => ok(display));
+  await p.click('刷新');
+  assert.match(p.text(), /成长任务6/);
+  assert.doesNotMatch(p.text(), /领取奖励|仅可操作|没有符合筛选/);
+  h.click(previous);
+  await h.flush();
+  assert.equal(p.button('确认执行'), undefined);
+  const late = h.deferred();
+  p.setRead((_, id) => id === 'a' ? late.promise : ok(preview('tasks', [{ label: '乙的任务' }])));
+  await p.click('刷新');
+  p.account.currentAccountId = 'b';
+  p.account.currentAccount = { id: 'b', name: '二号', gid: '200', running: true };
+  await h.flush();
+  late.resolve(ok(panel('tasks', '甲的餐厅')));
+  await h.flush();
+  assert.match(p.text(), /二号.*暂未确认开店状态.*乙的任务/s);
+  assert.doesNotMatch(p.text(), /甲的餐厅|成长任务|领取奖励/);
+  assert.deepEqual(p.api.calls.post, []);
+});
+
+test('未确认开店必须有明确标识且无报价，缺字段、矛盾回包和网络失败都不显示为空店', async t => {
+  const p = mount(t, { read: () => ok({ ...panel(), profile: null, actions: [] }) });
+  await h.flush();
+  assert.match(p.text(), /餐厅数据不完整/);
+  for (const bad of [
+    { ...preview('tasks', panel().rows), actions: panel().actions },
+    { ...panel(), shopUnconfirmed: true },
+    { ...panel(), profile: { level: 0 } },
+    { ...panel(), shopUnconfirmed: 'true' },
+    { ...preview('tasks'), rows: null },
+  ]) {
+    p.setRead(() => ok(bad));
+    await p.click('重新读取');
+    assert.match(p.text(), /餐厅数据不完整/);
+    assert.doesNotMatch(p.text(), /暂未确认开店状态|领取奖励|供应主餐/);
+  }
+  p.setRead(() => { throw new Error('network'); });
+  await p.click('重新读取');
+  assert.match(p.text(), /读取餐厅失败/);
+  assert.doesNotMatch(p.text(), /暂未确认开店状态|没有可显示/);
+  assert.deepEqual(p.api.calls.post, []);
+});
+
 test('餐厅首屏仅读当前账号，确认只提交一次报价，回读失败保留奖励回执', async t => {
   const p = mount(t);
   await h.flush();

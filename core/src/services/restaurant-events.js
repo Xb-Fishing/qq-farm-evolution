@@ -154,13 +154,14 @@ function taskRows(body, add, today) {
     const progress = number(task.progress ?? 0);
     const total = number(task.target);
     const unlock = number(task.unlock_day ?? 0);
-    const locked = task.status === 4 || unlock === null || unlock > today;
+    const unknownDate = today === null && unlock > 0 && task.status !== 4;
+    const locked = task.status === 4 || unlock === null || unknownDate || unlock > today;
     const desc = typeof task.desc === 'string' && !/\d{7}/.test(task.desc)
       && /^[\p{Script=Han}0-9 、，。！“”（）％%×]{1,80}$/u.test(task.desc)
       ? task.desc : `任务 ${validId(task.task_id) ? task.task_id : '待核实'}`;
     add(82, task.task_id, task.reward, {
       label: desc, detail: unlock ? `第 ${unlock} 天开放` : '活动任务',
-      status: task.status === 3 ? '已领取' : locked ? '未解锁' : '进行中', progress, total,
+      status: task.status === 3 ? '已领取' : unknownDate ? '开放日期待核实' : locked ? '未解锁' : '进行中', progress, total,
     }, task.status === 2 && !locked && total > 0 && progress >= total, 0,
       task.status === 3 && !locked && total > 0 && progress >= total);
   }
@@ -274,7 +275,8 @@ async function read(ctx) {
     } else {
       if (node.task) {
         const origin = kind === 'opening' ? Math.max(window.start, number(ctx.profile?.createdAt) || 0) : window.start;
-        taskRows(node.task, add, day(now) - day(origin) + 1);
+        const missingStart = kind === 'opening' && ctx.shopUnconfirmed;
+        taskRows(node.task, add, missingStart ? null : day(now) - day(origin) + 1);
       }
       if (kind === 'pass' && node.growth_fund) passRows(node.growth_fund, add);
     }
@@ -282,7 +284,7 @@ async function read(ctx) {
   const valid = new Set(rows.map(row => row.actionKey).filter(Boolean));
   return {
     rows, actions: actions.filter(action => valid.has(action.key)), claimed: [...claimed],
-    note: rows.length ? `${[...deadlines].join('，')}（北京时间）。仅领免费奖励，不发送邀请。`
+    note: rows.length ? `${[...deadlines].join('，')}（北京时间）。${ctx.shopUnconfirmed ? '' : '仅领免费奖励，不发送邀请。'}`
       : '本次未读到开放的餐厅活动任务或档位。',
   };
 }

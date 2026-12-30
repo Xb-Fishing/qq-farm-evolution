@@ -206,7 +206,9 @@ function assertDiscoveryFailure(f, result, diagnostic) {
   assert.equal(result.definitive, false);
   assert.equal(f.definitive(result.Message), false);
   if (diagnostic.httpStatus === null) {
-    assert.equal(result.Message, '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试');
+    assert.equal(result.Message, diagnostic.failure === 'unsupported_proxy'
+      ? '微信登录节点查询需要 HTTP 或 HTTPS 代理，请检查服务的代理设置'
+      : '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试');
     assert.equal(Object.hasOwn(result, 'wxStage'), false);
     assert.equal(Object.hasOwn(result, 'httpStatus'), false);
   } else {
@@ -242,6 +244,8 @@ test('账号换 Code 发现被拒绝后保留凭据且不刷新，下次可继�
 for (const [name, fields, diagnostic] of [
   ['HTTP 403', {}, { kind: 'short', failure: 'http_status', httpStatus: 403 }],
   ['HTTP 503', { httpStatus: 503 }, { kind: 'short', failure: 'http_status', httpStatus: 503 }],
+  ['不支持的代理', { discoveryFailure: 'unsupported_proxy', httpStatus: undefined },
+    { kind: 'short', failure: 'unsupported_proxy', httpStatus: null }],
   ['网络中断', { discoveryFailure: 'transient_network', httpStatus: undefined },
     { kind: 'short', failure: 'transient_network', httpStatus: null }],
   ['非法状态', { discoveryKind: 'fixture-private-direction', httpStatus: 40188 },

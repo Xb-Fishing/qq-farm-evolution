@@ -31,7 +31,7 @@ function networkFixture(env, axios, ...answers) {
   const calls = [];
   const timers = new Map();
   const module = { exports: {} };
-  vm.runInNewContext(source + '\nexports.fixtureTargets = targets;', {
+  vm.runInNewContext(`${source}\nexports.fixtureTargets = targets;`, {
     module, exports: module.exports, Buffer, AbortController, SyntaxError, process: { env },
     require(name) {
       if (['node:crypto', 'node:url', 'node:stream/consumers'].includes(name)) return require(name);
@@ -40,7 +40,7 @@ function networkFixture(env, axios, ...answers) {
       return { isIP: require('node:net').isIP };
     },
     setTimeout(callback, delay) {
-      const id = Symbol();
+      const id = Symbol('timer');
       timers.set(id, { callback, delay });
       return id;
     },
@@ -54,10 +54,10 @@ function networkFixture(env, axios, ...answers) {
   return {
     calls, timers,
     async targets(kind, exchange) { return structuredClone(await module.exports.fixtureTargets(kind, exchange)); },
-    expire() {
+    expire(expectedDelay = env.https_proxy || env.HTTPS_PROXY ? 5000 : 3000) {
       assert.equal(timers.size, 1);
       const { callback, delay } = timers.values().next().value;
-      assert.equal(delay, env.https_proxy || env.HTTPS_PROXY ? 5000 : 3000);
+      assert.equal(delay, expectedDelay);
       callback();
     },
   };
@@ -76,7 +76,7 @@ function failure(kind, discoveryFailure, httpStatus) {
 }
 
 function domain(name, proto, ips, ports) {
-  return { name: name + 'cloud.weixin.com', iplist: ips.map(ip => ({ ip })),
+  return { name: `${name}cloud.weixin.com`, iplist: ips.map(ip => ({ ip })),
     protocollist: [{ name: proto, portlist: ports }] };
 }
 
@@ -96,7 +96,7 @@ test('HTTPDNS selects each direction and preserves IP and preferred port order',
 });
 
 for (const kind of ['long', 'short']) {
-  test(kind + ' HTTPDNS retries only one identical GET with a fresh signal on transient failure', async () => {
+  test(`${kind} HTTPDNS retries only one identical GET with a fresh signal on transient failure`, async () => {
     const candidate = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', ['192.0.2.1'], [8080]);
     for (const code of transientCodes) {
       const interruption = networkError(code);
@@ -127,7 +127,7 @@ for (const kind of ['long', 'short']) {
     assert.equal(failed.timers.size, 0);
   });
 
-  test(kind + ' HTTPDNS rejects explicit HTTP errors before reading the body or using fallback', async () => {
+  test(`${kind} HTTPDNS rejects explicit HTTP errors before reading the body or using fallback`, async () => {
     for (const status of [403, 302, 503]) {
       let reads = 0;
       const f = fixture(() => ({ ok: false, status, json: async () => { reads++; return empty; } }));
@@ -139,7 +139,7 @@ for (const kind of ['long', 'short']) {
     }
   });
 
-  test(kind + ' HTTPDNS recovers when the first HTTP 200 JSON body is interrupted by UND_ERR_SOCKET', async () => {
+  test(`${kind} HTTPDNS recovers when the first HTTP 200 JSON body is interrupted by UND_ERR_SOCKET`, async () => {
     const port = kind === 'long' ? 8080 : 5000;
     const candidate = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', ['192.0.2.1'], [port]);
     const f = fixture(
@@ -155,7 +155,7 @@ for (const kind of ['long', 'short']) {
     assert.equal(f.timers.size, 0);
   });
 
-  test(kind + ' HTTPDNS classifies two interrupted HTTP 200 JSON bodies as a transient network failure', async () => {
+  test(`${kind} HTTPDNS classifies two interrupted HTTP 200 JSON bodies as a transient network failure`, async () => {
     const interruptedBody = () => ({ ok: true, status: 200, json: rejected(networkError('UND_ERR_SOCKET')) });
     const f = fixture(interruptedBody, interruptedBody);
     await assert.rejects(f.targets(kind), failure(kind, 'transient_network'));
@@ -165,7 +165,7 @@ for (const kind of ['long', 'short']) {
     assert.equal(f.timers.size, 0);
   });
 
-  test(kind + ' HTTPDNS retains original fallback for valid empty candidates', async () => {
+  test(`${kind} HTTPDNS retains original fallback for valid empty candidates`, async () => {
     const domainWithoutIps = domain(kind, kind === 'long' ? 'mmtlsovertcp' : 'http', [], [80]);
     const f = fixture(() => ok(empty), () => ok({ dns: { domainlist: [domainWithoutIps] } }));
     const fallback = await f.targets(kind);
@@ -270,6 +270,39 @@ test('HTTPS discovery works when the environment requires an HTTPS proxy and dir
   assert.equal(f.timers.size, 0);
 });
 
+test('只有通用代理环境变量时，节点查询仍交给支持代理和排除列表的适配器', async () => {
+  for (const env of [
+    { ALL_PROXY: 'fixture-proxy' },
+    { all_proxy: 'fixture-secondary' },
+    { ALL_PROXY: 'socks5://', HTTPS_PROXY: 'fixture-proxy' },
+  ]) {
+    let reads = 0;
+    const f = networkFixture(env, {
+      async get(_url, options) {
+        reads++;
+        assert.equal(options.maxRedirects, 0);
+        assert.equal(Object.hasOwn(options, 'proxy'), false);
+        return { status: 200, data: Readable.from([JSON.stringify(empty)]) };
+      },
+    });
+    assert.equal((await f.targets('long')).length, 1);
+    assert.equal(reads, 1);
+    assert.deepEqual(f.calls, []);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('不支持的代理协议不降级到直连，错误不带代理地址', async () => {
+  let calls = 0;
+  const f = networkFixture({ all_proxy: 'socks5h://' }, {
+    async get() { calls++; },
+  });
+  await assert.rejects(f.targets('long'), failure('long', 'unsupported_proxy'));
+  assert.equal(calls, 0);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.timers.size, 0);
+});
+
 test('HTTPS discovery via proxy never retries a refusal, switches to plaintext or ignores TLS errors', async () => {
   const env = { https_proxy: 'fixture-proxy' };
   for (const status of [301, 403, 407, 503, null]) {
@@ -351,13 +384,41 @@ test('HTTPS proxy stalls are bounded and each retry uses a fresh signal', async 
   const result = f.targets('long').catch(error => error);
   f.expire();
   await new Promise(resolve => setImmediate(resolve));
-  f.expire();
+  f.expire(8000);
   failure('long', 'timeout')(await result);
   assert.equal(signals.length, 2);
   assert.notEqual(signals[0], signals[1]);
   assert.ok(signals.every(signal => signal.aborted));
   assert.equal(f.calls.length, 0);
   assert.equal(f.timers.size, 0);
+});
+
+test('代理节点查询首次超时后为慢响应保留八秒，成功后释放定时器且不再请求', async () => {
+  const signals = [];
+  let respond;
+  const f = networkFixture({ https_proxy: 'fixture-proxy' }, {
+    get(_url, { signal }) {
+      signals.push(signal);
+      if (signals.length === 1) return waitForAbort(signal);
+      return new Promise(resolve => { respond = resolve; });
+    },
+  });
+  const pending = f.targets('short');
+  f.expire(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0].aborted, true);
+  assert.equal(f.timers.size, 1);
+  const delay = f.timers.values().next().value.delay;
+  if (delay <= 6000) f.expire(delay);
+  else respond({ status: 200, data: Readable.from([JSON.stringify({ dns: { domainlist: [
+    domain('short', 'http', ['192.0.2.5'], [5000]),
+  ] } })]) });
+  assert.equal(signals[1].aborted, false);
+  assert.deepEqual(await pending, [{ ip: '192.0.2.5', port: 5000 }]);
+  assert.equal(delay, 8000);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.calls.length, 0);
 });
 
 test('one Code exchange uses both valid node lists from one HTTPS response, without sharing across exchanges', async () => {

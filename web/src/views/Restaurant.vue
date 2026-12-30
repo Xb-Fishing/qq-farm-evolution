@@ -57,6 +57,20 @@ const rows = computed(() => entries.value.filter(row =>
 ))
 const friends = computed(() => state.value?.friends?.filter(person => !query.value || person.name.includes(query.value)) ?? [])
 const count = computed(() => roster.value ? friends.value.length : rows.value.length)
+const emptyMessage = computed(() => {
+  if (count.value)
+    return ''
+  if (query.value || actionable.value)
+    return '没有符合筛选的项目。'
+  if (roster.value)
+    return '本次没有可访问的好友。'
+  if (state.value?.shopUnconfirmed) {
+    if (view.value === 'menu' || (view.value === 'events' && state.value.note))
+      return ''
+    return `本次没有可显示的${views[view.value]}。`
+  }
+  return '本次没有可显示的项目。'
+})
 const actionCount = computed(() => entries.value.filter(row => row.action).length)
 const selectedAccount = computed(() => account.currentAccount?.name || '当前账号')
 const moochRisk = computed(() => `账号「${selectedAccount.value}」\n遇到守卫可能损失物品，损失种类和数量无法预知。每天最多自动偷吃一次，遇到守卫、损失或未确认结果后自动关闭此项。\n物品损失不受美食金币保底保护。`)
@@ -89,7 +103,7 @@ watch([accountId, online], () => {
   query.value = ''
   actionable.value = false
 }, { flush: 'sync' })
-watch([view, friend], () => {
+watch([view, friend, () => state.value?.shopUnconfirmed === true], () => {
   query.value = ''
   actionable.value = false
 })
@@ -299,7 +313,10 @@ function visit(gid: string, name: string) {
               返回好友列表
             </BaseButton>
           </div>
-          <p v-if="view === 'menu'" class="mt-4">
+          <p v-if="state.shopUnconfirmed" class="auto-note mt-3" role="status">
+            暂未确认开店状态。你仍可查看任务和活动，暂时不能领奖。请在小游戏里确认开店后刷新。
+          </p>
+          <p v-else-if="view === 'menu'" class="mt-4">
             <span class="i-fas-coins mr-1.5 inline-block text-amber-500" aria-hidden="true" />
             可用美食金币 <strong>{{ state.coins ?? '暂未读到余额' }}</strong>
           </p>
@@ -311,7 +328,7 @@ function visit(gid: string, name: string) {
           </p>
           <div v-if="roster || entries.length > 6 || query || actionable" class="auto-row mt-3">
             <BaseInput v-model="query" clearable :aria-label="roster ? '搜索好友' : '搜索当前列表'" :placeholder="roster ? '搜索好友' : '搜索当前列表'" class="min-w-0 flex-1" />
-            <button v-if="!roster" type="button" :aria-pressed="actionable" class="filter" @click="actionable = !actionable">
+            <button v-if="!roster && !state.shopUnconfirmed" type="button" :aria-pressed="actionable" class="filter" @click="actionable = !actionable">
               仅可操作 · {{ actionCount }}
             </button>
           </div>
@@ -345,8 +362,8 @@ function visit(gid: string, name: string) {
               </button>
             </li>
           </ul>
-          <p v-if="!count" class="auto-muted py-6 text-center">
-            {{ query || actionable ? '没有符合筛选的项目。' : roster ? '本次没有可访问的好友。' : '本次没有可显示的项目。' }}
+          <p v-if="emptyMessage" class="auto-muted py-6 text-center">
+            {{ emptyMessage }}
           </p>
           <BaseButton v-else-if="count > limit" variant="secondary" block @click="limit += pageSize">
             显示更多（剩余 {{ count - limit }}）

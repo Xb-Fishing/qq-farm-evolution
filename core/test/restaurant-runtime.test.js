@@ -53,7 +53,7 @@ async function fixture(t) {
       }
       state.calls.push(method);
       if (method === 'GetRestaurant') return { body: codec.encode('GetRestaurantReply', {
-        restaurant: { profile: { name: '春日餐厅', level: 8, exp: 83 } },
+        restaurant: state.missingShop ? undefined : { profile: { name: '春日餐厅', level: 8, exp: 83 } },
       }) };
       if (method === 'TaskInfo') {
         assert.deepEqual([...body], [8, 3]);
@@ -144,6 +144,15 @@ test('餐厅经 HTTP、账号路由、Worker 和场景 3 领取一次，重放�
   assert.equal(state.schedule, 1);
   assert.equal((await request('automation')).data.policy.tasks, true);
   assert.deepEqual(state.calls, []);
+  state.missingShop = true;
+  const preview = await request('state?view=tasks');
+  assert.equal(preview.ok, true);
+  assert.equal(preview.data.shopUnconfirmed, true);
+  assert.equal(preview.data.profile, null);
+  assert.equal(preview.data.rows[0].label, '接待两位客人');
+  assert.deepEqual(preview.data.actions, []);
+  assert.deepEqual(state.calls.splice(0), [3, 'GetRestaurant', 'TaskInfo', 1]);
+  state.missingShop = false;
   const snapshot = await request('state?view=tasks');
   assert.equal(snapshot.data.profile.name, '春日餐厅');
   assert.deepEqual(state.calls, [3, 'GetRestaurant', 'TaskInfo', 1]);

@@ -477,6 +477,9 @@ async function fetchDiscoveryResponse(signal, useProxy) {
 }
 const NODE_DISCOVERY_TIMEOUT_MS = 3000;
 const PROXY_DISCOVERY_TIMEOUT_MS = 5000;
+// A slow proxy handshake can consume the first window. Extend only its single
+// credential-free lookup retry. Refusals and authorization are never replayed.
+const PROXY_DISCOVERY_RETRY_MS = 8000;
 // Only the credential-free node lookup can retry a truncated response.
 const transientDiscoveryCodes = new Set([
     "EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "ERR_STREAM_PREMATURE_CLOSE",
@@ -488,8 +491,12 @@ function discoveryError(kind, failure, httpStatus) {
     });
 }
 async function readDiscovery(kind) {
-    const useProxy = Boolean(process.env.https_proxy || process.env.HTTPS_PROXY);
-    const timeout = useProxy ? PROXY_DISCOVERY_TIMEOUT_MS : NODE_DISCOVERY_TIMEOUT_MS;
+    const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.all_proxy || process.env.ALL_PROXY;
+    if (proxy && proxy.includes("://") && !/^https?:\/\//i.test(proxy)) {
+        throw discoveryError(kind, "unsupported_proxy");
+    }
+    const useProxy = Boolean(proxy);
+    let timeout = useProxy ? PROXY_DISCOVERY_TIMEOUT_MS : NODE_DISCOVERY_TIMEOUT_MS;
     for (let attempt = 0; attempt < 2; attempt++) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeout);
@@ -500,7 +507,10 @@ async function readDiscovery(kind) {
         } catch (error) {
             const timedOut = controller.signal.aborted;
             const transient = transientDiscoveryCodes.has(error?.code ?? error?.cause?.code);
-            if (attempt === 0 && (timedOut || transient)) continue;
+            if (attempt === 0 && (timedOut || transient)) {
+                if (useProxy && timedOut) timeout = PROXY_DISCOVERY_RETRY_MS;
+                continue;
+            }
             if (timedOut) throw discoveryError(kind, "timeout");
             if (transient) throw discoveryError(kind, "transient_network");
             throw discoveryError(kind, response && error instanceof SyntaxError ? "invalid_json" : "network");

@@ -91,7 +91,7 @@ function credentialFailureDiagnostic(error) {
     return { stage, httpStatus, upstreamStatus: Number.isInteger(source.wxCode) ? source.wxCode : httpStatus,
         refreshStageCompleted: source.tokenRefreshSucceeded === true };
 }
-const discoveryFailures = new Set(['timeout', 'transient_network', 'network', 'http_status', 'invalid_json', 'invalid_structure']);
+const discoveryFailures = new Set(['timeout', 'transient_network', 'network', 'http_status', 'invalid_json', 'invalid_structure', 'unsupported_proxy']);
 function nodeDiscoveryDiagnostic(error) {
     const { discoveryKind, discoveryFailure, httpStatus } = error;
     return {
@@ -658,6 +658,9 @@ async function issueFarmCode(openid, options = {}) {
             const diagnostic = nodeDiscoveryDiagnostic(error);
             logger.warn('微信登录节点发现失败', diagnostic);
             const { stage, httpStatus } = diagnostic;
+            if (diagnostic.failure === 'unsupported_proxy') {
+                return { Success: false, definitive: false, Message: '微信登录节点查询需要 HTTP 或 HTTPS 代理，请检查服务的代理设置' };
+            }
             if (httpStatus !== null) {
                 const Message = httpStatus === 403
                     ? '微信登录节点查询被拒绝（HTTP 403）'
