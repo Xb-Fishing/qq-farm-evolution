@@ -88,7 +88,7 @@ const controls = [
   { key: 'autoDecline', label: '谢绝没有多余卡的请求' },
   { key: 'autoMark', label: '新卡自动标为已读' },
 ] as const
-const extras = { quietTravel: false, joinWaitMinutes: 0, autoInvite: false, autoJoin: false, buyJoinFood: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
+const extras = { quietTravel: false, joinWaitMinutes: 0, autoInvite: false, autoJoin: false, buyJoinFood: false, buyForBetterRoute: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
 type ExtraPolicy = typeof extras
 interface Policy extends ExtraPolicy {
   inviteList?: string[] | null
@@ -278,7 +278,8 @@ function goldText(selected: Policy) {
     ? foodNames(goldFoods.value.map(row => row.id)) || '按行囊的有效金币报价'
     : foodNames(selected.buyFoodIds) || '空名单'
   const stockOnly = selected.dailyGold === 0 || selected.buyFoodIds?.length === 0
-  return `每天最多花费 ${amount(selected.dailyGold)} 金币。允许补购：${names}。${stockOnly ? '仅用现有库存，不补购。' : '没有可用现货时才补购。'}`
+  const route = selected.buyForBetterRoute ? '没有可用的优先库存时，即使有其他现货，也允许按现价为评分更高的路线补足本趟缺少的份数。' : '没有可用现货时才补购。'
+  return `每天最多花费 ${amount(selected.dailyGold)} 金币。允许补购：${names}。${stockOnly ? '仅用现有库存，不补购。' : route}`
 }
 
 const party = ref<TravelPartyState | null>(null)
@@ -479,7 +480,7 @@ const supplySummary = computed(() => {
   const p = policy.value
   if (!p.smart || !p.dailyGold || p.buyFoodIds?.length === 0)
     return '只用库存'
-  return `每日 ${amount(p.dailyGold)} 金币`
+  return `每日最多 ${amount(p.dailyGold)} 金币${p.buyForBetterRoute ? ' · 允许为更优路线补差' : ''}`
 })
 const policyGroups = computed(() => {
   const p = policy.value
@@ -633,6 +634,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
   if (!enabled) delete selected.travelFirst
   if (!checkBudget(selected))
     return
+  const acceptBetterRouteGold = enabled && selected.buyForBetterRoute && !data.value.policy.buyForBetterRoute
   const body = {
     acceptSocial: enabled,
     ...(selected.travelFirst && { acceptGuardGap: true }),
@@ -640,6 +642,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
     policy: { ...selected, rotateGuard: enabled && !!selected.rotateGuard, smart: enabled, dailyGold: cap, autoClaim: enabled, autoRewards: false, autoDepart: enabled },
     revision: data.value.revision,
     acceptGold: enabled && (cap > 0 || needsGoldConfirmation(selected, data.value.policy)),
+    ...(acceptBetterRouteGold && { acceptBetterRouteGold: true }),
   }
   if (enabled && (!Number.isInteger(cap) || cap < 0 || cap > 1000000)) {
     error.value = '请填写 0 至 100 万之间的整数'
@@ -650,7 +653,7 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
       return
     openReview({
       title: '开启智能托管',
-      text: `将自动出发、收信、结算并领取免费奖励。个人出游每次使用 ${selected.smartCount} 份食物，${smartToyLabel(selected.smartToyId)}。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
+      text: `将自动出发、收信、结算并领取免费奖励。个人出游每次使用 ${selected.smartCount} 份食物，${smartToyLabel(selected.smartToyId)}。${guardPlan(selected)}库存优先级：${foodNames(selected.foodPriority ?? [], ' → ') || '按地图和图册选食物'}。${acceptBetterRouteGold ? '确认允许为更优路线额外消耗金币。' : ''}${goldText(body.policy)}${socialText(body.policy)}${timingText(body.policy)}`,
       path: '/policy',
       body,
     })
@@ -663,6 +666,19 @@ function changeSmart(enabled = false) {
   policy.value.smart = enabled
   policy.value.autoClaim = enabled
   policy.value.autoDepart = enabled
+}
+function changeBetterRoute(enabled = false) {
+  const saved = data.value
+  if (!saved || stale.value || busy.value || requestReview.value)
+    return
+  if (!enabled && saved.policy.buyForBetterRoute) {
+    void submit('/policy', {
+      policy: { ...saved.policy, buyForBetterRoute: false },
+      revision: saved.revision,
+    }, { ...policy.value, buyForBetterRoute: false })
+    return
+  }
+  policy.value.buyForBetterRoute = enabled
 }
 function needsGoldConfirmation(selected: Policy, previous: Policy) {
   return selected.dailyGold > previous.dailyGold
@@ -715,7 +731,7 @@ function reviewPolicy() {
   }
   void submit('/policy', body)
 }
-async function submit(path: string, body: object) {
+async function submit(path: string, body: object, draft?: Policy) {
   if (busy.value)
     return
   requestReview.value = null
@@ -732,6 +748,8 @@ async function submit(path: string, body: object) {
     }
     data.value = { ...data.value, ...result }
     resetDraft(result.policy)
+    if (draft)
+      policy.value = draft
     rechecks = 0
     await refresh(false)
     message.value = result.policy.smart ? '智能托管已开启，将自动安排行程和领取奖励' : '已保存当前账号的游历设置'
@@ -1572,6 +1590,15 @@ defineExpose({ refresh, busy })
                   {{ cap ? amount(cap) : '仅用库存' }}
                 </button>
               </div>
+              <BaseSwitch
+                :model-value="policy.buyForBetterRoute"
+                :disabled="busy || stale || !!requestReview"
+                label="为更优路线补购食物"
+                @update:model-value="changeBetterRoute"
+              />
+              <p class="travel-hint">
+                开启并确认后，个人智能托管可从下方名单按现价补足本趟缺少的份数，计入每日金币上限。指定的可用现货优先，静默时段只用库存。关闭立即保存。
+              </p>
             </div>
           </section>
           <section v-else class="auto-block space-y-3">

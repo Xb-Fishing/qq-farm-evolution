@@ -29,6 +29,82 @@ async function order(f) {
   return { stamp: supplyStamp, action: 'buy', foodId: 8010011, count: 2, cost: 10000 };
 }
 
+test('smartPlan can fill only the shortage for a better personal route despite usable stock', () => {
+  const { smartPlan } = require('../src/services/pet-travel-planner');
+  const record = { policy: { ...solo, buyForBetterRoute: true }, spent: 1000,
+    progress: { visits: { 4010201: 4, 4010202: 4 } } };
+  const stocked = { id: 8010021, count: 3, unlocked: true };
+  const quoted = { id: 8010011, count: 1, unlocked: true, order: { remaining: 2, price: 4200 } };
+  const panel = { stage: 'home', canStart: true, guardKnown: true, canBuy: true, dogs: [{ id: 90003, state: 'idle' }],
+    toys: [], foods: [stocked, quoted] };
+  const wallet = () => ({ known: true, amount: 8400 });
+  const pick = (policy, state, gold = wallet, journal = {}) => smartPlan(
+    { ...record, ...journal, policy: { ...record.policy, ...policy } }, { ...panel, ...state }, gold);
+  const { action, foodId, count, cost, betterRoute } = pick();
+  assert.deepEqual({ action, foodId, count, cost, betterRoute }, { action: 'buy', foodId: 8010011, count: 2, cost: 8400, betterRoute: true });
+  for (const plan of [
+    pick({ buyForBetterRoute: undefined }),
+    pick({ dailyGold: 9399 }),
+    pick({ foodPriority: [8010021] }),
+    pick({ buyFoodIds: [] }),
+    pick({}, { dailyQuiet: true }),
+    pick({}, { awaitingSupply: true }),
+    pick({}, { goldLocked: true }),
+    pick({}, { foods: [stocked, { ...quoted, order: { remaining: 1, price: 4200 } }] }),
+    pick({}, {}, () => ({ known: true, amount: 8399 })),
+    pick({}, {}, wallet, { progress: { visits: { 4010101: 4, 4010102: 4 } } }),
+    pick({}, {}, wallet, { progress: { visits: { 4010101: 1, 4010102: 14, 4010201: 1, 4010202: 17 } } }),
+  ]) {
+    assert.equal(plan.action, 'start');
+    assert.equal(plan.foodId, stocked.id);
+  }
+  const hiddenToy = { id: 70110000, count: 1 };
+  for (const choice of ['auto', hiddenToy.id]) {
+    const plan = pick({ smartToyId: choice }, { toys: [hiddenToy] }, () => assert.fail('same destination needs no quote'));
+    assert.equal(plan.action, 'start');
+    assert.equal(plan.foodId, stocked.id);
+    assert.equal(plan.toyId, hiddenToy.id);
+  }
+});
+
+test('better-route gold consent is independent, persists and can be withdrawn without confirmation', async t => {
+  const f = shortage(t);
+  f.data.inventory.push({ id: 8010021, count: 3 });
+  f.GetMap.cities = [{ city: 4010201, visits: 4 }, { city: 4010202, visits: 4 }];
+  await f.configure(solo);
+  const settings = await f.api.panel();
+  assert.equal(settings.policy.buyForBetterRoute, false);
+  assert.equal(settings.travel.plan.foodId, 8010021);
+  const enable = { revision: settings.revision, policy: { ...settings.policy, buyForBetterRoute: true } };
+  await assert.rejects(f.api.configure({ ...enable, acceptGold: true }), /单独确认金币消耗/);
+  assert.equal(f.record().policy.buyForBetterRoute, false);
+  await f.api.configure({ ...enable, acceptBetterRouteGold: true });
+  const restarted = f.make();
+  const approved = await restarted.panel();
+  assert.equal(approved.policy.buyForBetterRoute, true);
+  assert.equal(approved.travel.plan.action, 'buy');
+  const legacy = { ...approved.policy };
+  delete legacy.buyForBetterRoute;
+  assert.equal((await restarted.configure({ revision: approved.revision, policy: legacy })).policy.buyForBetterRoute, true);
+  f.quiet = true;
+  assert.equal((await restarted.panel()).travel.plan.foodId, 8010021);
+  f.quiet = false;
+  f.onWrite = method => {
+    assert.equal(method, 'BuyGoods');
+    f.data.inventory[0].count += 2;
+    return receipt(2);
+  };
+  await restarted.tick(() => true);
+  assert.deepEqual(f.writes.map(row => [row.method, row.input]), [['BuyGoods', { goods: 30001, quantity: 2 }]]);
+  assert.equal(f.record().confirmedGold, 10000);
+  f.data.inventory[0].count = 1;
+  const fresh = await restarted.panel();
+  await restarted.configure({ revision: fresh.revision, policy: { ...fresh.policy, buyForBetterRoute: false } });
+  f.onWrite = null;
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes[1]?.input.food, { id: 8010021, count: 3 });
+});
+
 test('an unrelated listing cannot mask the unique approved food, including after an account restart', async t => {
   const f = shortage(t);
   f.data.supplies.unshift({ food: 8010011, goods: 30005, unlocked: false, price: 100 });

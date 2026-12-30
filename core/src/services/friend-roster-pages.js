@@ -2,6 +2,7 @@
 
 const { getGameRequestDeferral } = require('../utils/game-request-deferral');
 const { toLong, randomDelay } = require('../utils/utils');
+const { strictServerBusinessError } = require('./operation-error-meta');
 const QQ_FRIEND_LIST_BATCH_SIZE = 35;
 const AUTO_BATCHES_PER_TURN = 3;
 
@@ -71,6 +72,10 @@ async function readQqPanelRoster({ types, known, check, self, accountId, invalid
       merge(extractReplyFriends(reply.decode(body)));
     } catch (error) {
       checkFailure(error);
+      if (strictServerBusinessError(error)?.code === 1000020) {
+        if (method === 'GetAll') continue;
+        return stopDiscovery(error);
+      }
       if (!unsupported(error)) return stopDiscovery(error);
     }
   }
@@ -114,7 +119,7 @@ async function readQqPanelRoster({ types, known, check, self, accountId, invalid
     } catch (error) {
       checkFailure(error);
       // Travel may be locked or awaiting the initial luggage claim.
-      const code = require('./operation-error-meta').strictServerBusinessError(error)?.code;
+      const code = strictServerBusinessError(error)?.code;
       const locked = code === 1000026 || code === 1049016
         || (error.isServerBusinessError === true && code !== 1000032
           && /尚未开放|未开启|未解锁|活动已结束|not unlocked/i.test(error.message));

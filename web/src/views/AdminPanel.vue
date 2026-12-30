@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { AdminTabKey } from '@/components/admin/AdminPanelTabs.vue'
-import { onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AdminAlertModal from '@/components/admin/AdminAlertModal.vue'
 import AdminLoginLogConfirmModal from '@/components/admin/AdminLoginLogConfirmModal.vue'
 import AdminLoginLogPanel from '@/components/admin/AdminLoginLogPanel.vue'
@@ -14,14 +15,35 @@ import { useToastStore } from '@/stores/toast'
 
 const toast = useToastStore()
 
-const savedAdminTab = localStorage.getItem('admin-active-tab')
-const activeTab = ref<AdminTabKey>(['log', 'system'].includes(savedAdminTab || '')
-  ? savedAdminTab as AdminTabKey
-  : 'system')
+const route = useRoute()
+const panel = ref<HTMLElement | null>(null)
+let savedAdminTab: 'log' | 'system' = 'system'
+try {
+  if (localStorage.getItem('admin-active-tab') === 'log')
+    savedAdminTab = 'log'
+}
+catch {}
 
-watch(activeTab, (newTab) => {
-  localStorage.setItem('admin-active-tab', newTab)
+const displayedTab = ref(savedAdminTab)
+const activeTab = computed({
+  get: () => displayedTab.value,
+  set(tab: AdminTabKey) {
+    if (tab !== 'log' && tab !== 'system')
+      return
+    displayedTab.value = tab
+    savedAdminTab = tab
+    try { localStorage.setItem('admin-active-tab', tab) }
+    catch {}
+  },
 })
+watch(() => route.query.section, async (section) => {
+  displayedTab.value = section === 'program-update' ? 'system' : savedAdminTab
+  if (section === 'program-update') {
+    await nextTick()
+    if (route.query.section === section)
+      panel.value?.querySelector('[aria-label="程序更新"]')?.scrollIntoView?.({ block: 'start' })
+  }
+}, { immediate: true })
 
 const tabs = [
   { key: 'log', label: '日志', icon: 'i-carbon-document' },
@@ -122,7 +144,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="admin-panel">
+  <div ref="panel" class="admin-panel">
     <AdminPanelHeader
       :login-logs-total="loginLogsTotal"
     />

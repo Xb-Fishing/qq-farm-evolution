@@ -19,7 +19,7 @@ const guards = require('./pet-guard');
 const { quantity } = require('./pet-travel-season');
 const goldLedger = require('./pet-travel-gold');
 
-const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, autoClaim: false, autoRewards: false, autoDepart: false,
+const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, buyForBetterRoute: false, autoClaim: false, autoRewards: false, autoDepart: false,
   rotateGuard: false, quietTravel: false, joinWaitMinutes: 0, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1, smartCount: 1, smartToyId: 'auto' };
 const foodCatalog = model.foods.map(([id, name, , goods]) => ({ id, name, goldSupply: !!goods }));
 const foodLists = ['foodPriority', 'buyFoodIds'];
@@ -32,6 +32,7 @@ const validPriority = ids => ids === undefined || (Array.isArray(ids) && ids.len
 const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 1000000) && access.valid(p)
   && (p.smartToyId === undefined || p.smartToyId === 'auto' || p.smartToyId === 0 || model.toys.some(([id]) => id === p.smartToyId))
   && (p.smartCount === undefined || isInt(p.smartCount, 1, 9))
+  && (p.buyForBetterRoute === undefined || typeof p.buyForBetterRoute === 'boolean')
   && (p.quietTravel === undefined || typeof p.quietTravel === 'boolean')
   && (p.joinWaitMinutes === undefined || isInt(p.joinWaitMinutes, 0, 30))
   && validPriority(p.dogPriority) && validPriority(p.guardPriority) && (p.rotateGuard === undefined || typeof p.rotateGuard === 'boolean')
@@ -175,7 +176,7 @@ function tripTarget(state) {
 
 function sameSupply(a, b) {
   return a?.action === 'buy' && b?.action === 'buy' && a.foodId === b.foodId && a.count === b.count
-    && a.cost === b.cost && (a.remaining === undefined || a.remaining === b.remaining);
+    && a.cost === b.cost && a.betterRoute === b.betterRoute && (a.remaining === undefined || a.remaining === b.remaining);
 }
 
 function chooseAuto(record, panel) {
@@ -248,6 +249,9 @@ function configure(ctx, request) {
   if (enableSmart && request.acceptGold !== true) throw new Error('开启托管前请确认每日金币补给上限');
   access.authorize(record.policy, input, request);
   const policy = Object.fromEntries(Object.keys(defaultPolicy).map(key => [key, input[key] ?? defaultPolicy[key]]));
+  policy.buyForBetterRoute = input.smart && (input.buyForBetterRoute ?? record.policy.buyForBetterRoute) === true;
+  if (policy.buyForBetterRoute && !record.policy.buyForBetterRoute && request.acceptBetterRouteGold !== true)
+    throw new Error('有现货时为更优路线补购需要单独确认金币消耗');
   // Keep the field readable for older clients, but retired purchase consent
   // cannot fund a guest trip. Outstanding purchase receipts remain intact.
   policy.buyJoinFood = false;
@@ -549,6 +553,7 @@ function createPetTravel(deps = {}) {
     if (key === 'buy') {
       if (goldLedger.locked(record)) return payload();
       if (auto && ((record.policy.buyFoodIds && !record.policy.buyFoodIds.includes(input.foodId))
+        || !access.allowed(ctx) || (input.betterRoute && record.policy.buyForBetterRoute !== true)
         || !record.policy.smart || plan.hold.before + input.count !== (record.policy.smartCount ?? defaultPolicy.smartCount)
         || input.cost > record.policy.dailyGold - record.spent
         || dayOf(ctx.now() + 30000) !== day)) return payload();

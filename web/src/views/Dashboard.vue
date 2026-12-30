@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useIntervalFn } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
 import AccountDialog from '@/components/AccountDialog'
 import CheckCountdowns from '@/components/CheckCountdowns.vue'
@@ -20,6 +20,7 @@ import { recoveryLabel } from '@/utils/accountRecovery'
 import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory, matchesRuntimeLogFilter, RANCH_LOG_EVENT_LABELS } from '@/utils/automation-observability'
 import { formatDuration } from '@/utils/duration'
 
+const ProgramUpdateNotice = defineAsyncComponent(() => import('@/components/overview/ProgramUpdateNotice.vue'))
 const statusStore = useStatusStore()
 const accountStore = useAccountStore()
 const bagStore = useBagStore()
@@ -778,6 +779,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
     </BaseButton>
   </div>
   <div class="dashboard-content flex flex-col gap-4">
+    <ProgramUpdateNotice />
     <div
       v-if="slowdownActive"
       class="flex flex-wrap items-center justify-between gap-3 border border-amber-300 rounded-lg bg-amber-50 px-4 py-3 dark:border-amber-700 dark:bg-amber-900/20"

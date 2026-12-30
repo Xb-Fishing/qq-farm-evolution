@@ -225,6 +225,59 @@ function gameError(serverErrorCode, message = '游戏拒绝请求') {
   return Object.assign(new Error(message), { isServerBusinessError: true, serverErrorCode });
 }
 
+test('QQ manual GetAll parameter rejection uses one SyncAll and verifies travel and visitor candidates', async t => {
+  const batches = [];
+  const getAllRejected = gameError('1000020', '参数错误');
+  const f = await fixture(t, (method, ids) => {
+    if (method === 'GetAll') throw getAllRejected;
+    if (method === 'SyncAll') return rows(known);
+    if (method === 'ListSentInvites') return rows([18, 19]);
+    batches.push(ids);
+    return rows(ids.filter(id => id === 18 || id === 20));
+  });
+  require('../src/services/interact').getInteractRecords.mock.mockImplementation(async () => {
+    f.calls.push('visitors');
+    return [{ visitorGid: 20 }, { visitorGid: 21 }];
+  });
+  let roster;
+  try { roster = await f.read(); }
+  catch (error) {
+    if (error !== getAllRejected || f.calls.length !== 1 || f.calls[0] !== 'GetAll') throw error;
+  }
+  assert.deepEqual(roster, [...known, 18, 20]);
+  assert.deepEqual(f.calls, ['GetAll', 'SyncAll', 'ListSentInvites', 'visitors', 'GetGameFriends']);
+  assert.deepEqual(batches, [[18, 19, 20, 21]]);
+});
+
+test('QQ manual roster preserves the prior snapshot for local failures and SyncAll parameter rejection', async t => {
+  let methodToFail;
+  let failure;
+  const f = await fixture(t, (method, ids) => {
+    if (method === methodToFail) throw failure;
+    return rows(method === 'GetAll' ? [11] : ids);
+  });
+  assert.deepEqual(await f.read(false), known);
+  const original = f.api.getRosterSnapshot();
+  for (const marker of [
+    { isLocalRequestRejection: true }, { isGovernedRejection: true }, { isSessionAuthorityRejection: true },
+    { unknown: true }, { code: 'LOCAL_CONNECTION_CHANGED' }, { isServerBusinessError: false },
+    { serverErrorCode: '1.00002e6' }, { serverErrorCode: 1000021 },
+  ]) {
+    f.calls.length = 0;
+    methodToFail = 'GetAll';
+    failure = Object.assign(gameError(1000020, '参数错误'), marker);
+    await assert.rejects(f.read(), error => error === failure);
+    assert.deepEqual(f.calls, ['GetAll']);
+    assert.equal(f.api.getRosterSnapshot(), original);
+  }
+  f.calls.length = 0;
+  methodToFail = 'SyncAll';
+  failure = gameError(1000020, '不支持此接口，参数错误');
+  await assert.rejects(f.read(), error => error === failure);
+  assert.deepEqual(f.calls, ['GetAll', 'SyncAll']);
+  assert.equal(f.api.getRosterSnapshot(), original);
+});
+
 test('QQ gateways without legacy lists or unlocked travel still discover and confirm visitors', async t => {
   const f = await fixture(t, (method, ids) => {
     if (method === 'GetAll') throw gameError(101, '接口不存在');

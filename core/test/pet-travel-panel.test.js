@@ -552,6 +552,40 @@ test('local unread hints survive a failed read, reset on account switch and neve
   assert.equal(api.calls.post.length, 0);
 });
 
+test('better-route spending requires explicit review, and switching it off saves immediately', async t => {
+  const api = apiMock(), data = panel();
+  Object.assign(data.policy, { smart: true, dailyGold: 12000, buyFoodIds: [8010011] });
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = JSON.parse(JSON.stringify(body.policy));
+    data.revision += 'x';
+    return response(structuredClone(data));
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  const toggle = async checked => {
+    const [label] = findAll(root, node => node.tag === 'label' && textOf(node).includes('为更优路线补购食物'));
+    const [input] = findAll(label, node => node.tag === 'input');
+    input.props['onUpdate:modelValue'](checked);
+    await flush();
+  };
+  await toggle(true);
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  assert.match(textOf(root), /确认允许为更优路线额外消耗金币.*12,000 金币.*宠物香肠/s);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  await press('确定');
+  assert.equal(api.calls.post[0].body.acceptBetterRouteGold, true);
+  assert.equal(api.calls.post[0].body.policy.buyForBetterRoute, true);
+  await toggle(false);
+  assert.equal(api.calls.post.length, 2);
+  assert.equal(api.calls.post[1].body.acceptBetterRouteGold, undefined);
+  assert.equal(api.calls.post[1].body.policy.buyForBetterRoute, false);
+});
+
 test('higher gold presets require confirmation and never restrict the separate manual purchase', async t => {
   const api = apiMock();
   const data = panel();

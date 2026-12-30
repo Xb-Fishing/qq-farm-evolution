@@ -120,28 +120,41 @@ function smartPlan(record, panel, gold) {
   const { choice, requested, missingToy, count, options } = personalSupplies(applyPolicy ? record.policy : { smart: true }, panel);
   if (missingToy)
     return wait(`指定玩具${requested?.name || ''}不足，暂停个人出游和补购食物`);
-  const buyFoodIds = record.policy.buyFoodIds;
-  if (!options.length) {
-    const cost = food => (count - food.count) * food.order.price;
+  const { buyFoodIds, dailyGold, buyForBetterRoute } = record.policy;
+  const preferred = applyPolicy && record.policy.foodPriority?.map(id => options.find(food => food.id === id)).find(Boolean);
+  const stock = options.length ? preferredFood(preferred ? [preferred] : options, progress) : null;
+  const toy = stock && (choice === 'auto' ? chooseToy(panel.toys, stock.route, progress) : requested);
+  // The secret destination is chosen by the toy, regardless of the food.
+  const betterRoute = stock && !preferred && applyPolicy && buyForBetterRoute === true && toy?.id !== 70110000;
+  function supply() {
+    if (panel.dailyQuiet) return wait('静默时段仅使用现有库存');
     if (buyFoodIds?.length === 0) return wait('补购名单为空，仅使用已有库存');
-    const cheap = panel.foods.filter(row => row.order && row.unlocked && row.order.remaining >= count - row.count
+    const cost = food => (count - food.count) * food.order.price;
+    const quoted = panel.foods.filter(row => row.order && row.unlocked && row.count < count && row.order.remaining >= count - row.count
       && (!buyFoodIds || buyFoodIds.includes(row.id)));
-    if (!cheap.length && buyFoodIds) return wait('名单中的金币食物暂不可购');
-    if (!cheap.length) return wait('食物不足，等待金币商品上架或限购恢复');
+    if (!quoted.length && buyFoodIds) return wait('名单中的金币食物暂不可购');
+    if (!quoted.length) return wait('食物不足，等待金币商品上架或限购恢复');
     if (panel.goldLocked) return wait('今日游历只使用库存，明日按原设置恢复补购');
-    if (!panel.canBuy || record.replenishment) return wait('正在核对补给，暂不重复下单');
-    const affordable = cheap.filter(row => cost(row) <= record.policy.dailyGold - record.spent);
+    if (!panel.canBuy || panel.awaitingSupply || record.replenishment) return wait('正在核对补给，暂不重复下单');
+    if (record.blocked?.buy?.until > panel.now) return wait('暂未到补购重查时间');
+    const affordable = quoted.filter(row => cost(row) <= dailyGold - record.spent);
     if (!affordable.length) return wait('今日金币补给额度不足，有库存或明日额度恢复后继续');
     const wallet = gold();
     const safe = affordable.filter(row => affordsGold(wallet, cost(row)));
     if (!safe.length) return wait('金币余额不足或暂时不可读，稍后再检查');
-    const { food } = preferredFood(safe, progress);
+    const { food, score } = preferredFood(safe, progress);
+    // Equivalent route scores can differ by rounding in the visit weights.
+    if (stock && score - stock.score <= 1e-9) return wait('已有库存适合本趟出游');
     return { action: 'buy', foodId: food.id, count: count - food.count, cost: cost(food), remaining: food.order.remaining, city: food.destination,
+      ...(betterRoute && { betterRoute: true }),
       reason: `用 ${cost(food)} 金币补充 ${count - food.count} 份${food.name}，优先探索${food.destination}` };
   }
-  const preferred = applyPolicy && record.policy.foodPriority?.map(id => options.find(food => food.id === id)).find(Boolean);
-  const { food, route, missing, visits } = preferredFood(preferred ? [preferred] : options, progress);
-  const toy = choice === 'auto' ? chooseToy(panel.toys, route, progress) : requested;
+  if (!stock) return supply();
+  if (betterRoute) {
+    const plan = supply();
+    if (plan.action) return plan;
+  }
+  const { food, route, missing, visits } = stock;
   const dog = chooseDog(dogs, toy, panel.level, record.lastDog, record.policy.dogPriority);
   const secret = toy?.id === 70110000;
   const city = secret ? cities[hidden] : food.destination;

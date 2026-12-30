@@ -83,6 +83,12 @@ function registerAdminSuperAdminRoutes({
       catch (error) { rejectUpdateAction(res, 'install', error); }
     });
   }
+  app.get('/api/admin/release-notice', requireAdminToken, requireStatusViewer, async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    let notice = null;
+    try { notice = await require('../services/release-notice').readReleaseNotice(); } catch { /* Optional dashboard notice. */ }
+    if (!res.destroyed && !res.writableEnded) res.json({ ok: true, notice });
+  });
   app.post(
     "/api/super-admin/clear-data",
     requireAdminToken,
