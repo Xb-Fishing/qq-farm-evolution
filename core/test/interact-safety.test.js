@@ -1,10 +1,115 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { createAdminAccountAccess } = require('../src/controllers/admin-account-access');
+const { registerAdminFriendRoutes } = require('../src/controllers/admin-friend-routes');
 const { createAdminRouteHelpers } = require('../src/controllers/admin-route-helpers');
 
 const PAUSE_CODE = 'LOCAL_BUSINESS_PAUSED';
 const PAUSE_MESSAGE = '当前处于重点防护，业务请求已暂停，请到点后重试';
 const INTERACT_ROUTE = ['gamepb.interactpb.InteractService', 'InteractRecords'];
+
+function interactRouteHarness() {
+  let handler;
+  const calls = [];
+  const account = { id: 'account-a', username: 'owner' };
+  const state = { accountId: account.id, connected: true, scope: 'generation-1', read: async () => [] };
+  const store = { getGlobalWxConfig: () => ({}), getAccounts: () => ({ accounts: [account] }) };
+  const provider = {
+    resolveAccountId: ref => ref === 'alias' ? state.accountId : ref,
+    getStatus: id => { calls.push(['status', id]); return { connection: { connected: state.connected } }; },
+    getGamePanelReadScope: id => { calls.push(['scope', id]); return state.scope; },
+    getInteractRecords: id => { calls.push(['read', id]); return state.read(); },
+  };
+  registerAdminFriendRoutes({
+    app: {
+      get: (url, get) => { if (url === '/api/interact-records') handler = get; },
+      post() {},
+    },
+    ...createAdminAccountAccess({ store, getProvider: () => provider }),
+    provider,
+    store,
+    ...createAdminRouteHelpers({}),
+  });
+  return {
+    account, state, calls,
+    reads: () => calls.filter(([method]) => method === 'read'),
+    async request(ref = 'alias', username = 'owner') {
+      const response = {
+        statusCode: 200,
+        status(code) { this.statusCode = code; return this; },
+        json(body) { this.body = body; },
+      };
+      await handler({ headers: { 'x-account-id': ref }, currentUser: { username, role: 'user' } }, response);
+      return { status: response.statusCode, body: response.body };
+    },
+  };
+}
+
+test('访客管理 GET 先验证账号和归属，再读取当前连接的记录', async () => {
+  const h = interactRouteHarness();
+  assert.equal((await h.request('')).status, 400);
+  assert.equal((await h.request('alias', 'other')).status, 403);
+  assert.deepEqual(h.calls, []);
+
+  const records = [{ key: '10-20-1-0', visitorGid: 20 }];
+  h.state.read = async () => records;
+  assert.deepEqual(await h.request(), { status: 200, body: { ok: true, data: records } });
+  h.state.read = async () => [];
+  assert.deepEqual(await h.request(), { status: 200, body: { ok: true, data: [] } });
+  h.state.connected = false;
+  assert.equal((await h.request()).status, 409);
+  h.state.connected = true;
+  h.state.scope = null;
+  assert.equal((await h.request()).status, 409);
+  assert.deepEqual(h.reads(), [['read', 'account-a'], ['read', 'account-a']]);
+});
+
+for (const [name, change, expectedStatus] of [
+  ['归属转交', h => { h.account.username = 'other'; }, 403],
+  ['别名重新绑定', h => { h.state.accountId = 'account-b'; }, 403],
+  ['连接换代', h => { h.state.scope = 'generation-2'; }, 409],
+]) {
+  test(`访客管理 GET 丢弃${name}后的迟到成功和失败`, async () => {
+    for (const fail of [false, true]) {
+      const h = interactRouteHarness();
+      let settle;
+      h.state.read = () => new Promise((resolve, reject) => {
+        const privateInput = 'private-visitor-fixture';
+        settle = () => fail ? reject(new Error(privateInput)) : resolve([{ nick: privateInput }]);
+      });
+      const pending = h.request();
+      assert.deepEqual(h.reads(), [['read', 'account-a']]);
+      change(h);
+      settle();
+      const response = await pending;
+      assert.equal(response.status, expectedStatus);
+      assert.deepEqual(Object.keys(response.body).sort(), ['error', 'ok']);
+      assert.equal(response.body.ok, false);
+      assert.doesNotMatch(JSON.stringify(response.body), /private-visitor-fixture/);
+      assert.equal(h.reads().length, 1);
+    }
+  });
+}
+
+test('访客管理 GET 对未知结构和异常脱敏，保留固定冷却和暂缓提示', async () => {
+  const h = interactRouteHarness();
+  const failure = { status: 500, body: { ok: false, error: '加载访客记录失败' } };
+  for (const invalid of [undefined, { records: ['private-visitor-fixture'] }, [null]]) {
+    h.state.read = async () => invalid;
+    assert.deepEqual(await h.request(), failure);
+  }
+  h.state.read = async () => { throw new Error('private-visitor-fixture'); };
+  assert.deepEqual(await h.request(), failure);
+  const cooldown = '访客记录接口暂停请求，请稍后再试';
+  h.state.read = async () => { throw new Error(cooldown); };
+  assert.deepEqual(await h.request(), { status: 500, body: { ok: false, error: cooldown } });
+  h.state.read = async () => { throw Object.assign(new Error('private-visitor-fixture'), { code: PAUSE_CODE }); };
+  assert.deepEqual(await h.request(), {
+    status: 409,
+    body: { ok: false, code: PAUSE_CODE, error: PAUSE_MESSAGE },
+  });
+  assert.equal(h.reads().length, 6);
+});
 
 function providerErrorResponse(error) {
   const { sendProviderError } = createAdminRouteHelpers({});
