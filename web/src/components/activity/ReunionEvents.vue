@@ -43,8 +43,9 @@ onBeforeUnmount(() => {
       <BaseButton variant="secondary" :disabled="!accountId" :loading="read?.loading" @click="refresh">
         {{ current ? '刷新' : '查看' }}餐厅相聚与新手红包
       </BaseButton>
-      <span>北京时间 1 月 3 日 23:59 结束</span>
+      <span>本期活动于北京时间 1 月 3 日 23:59 结束</span>
     </div>
+    <p>这里可查「餐厅相聚」活动规则。补餐、学菜、打扫和领取经营任务奖励请在小游戏的餐厅里操作，农牧场托管不会代办。</p>
     <p v-if="read?.error" role="alert">
       活动列表读取失败，请稍后重试。
     </p>

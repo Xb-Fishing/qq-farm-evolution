@@ -54,6 +54,17 @@ const ids = (list, key = 'id') => {
   if (!Array.isArray(list) || list.length > 4000) throw new Error('状态列表不完整');
   return [...new Set(list.map(row => String(row?.[key] ?? '')).filter(Boolean))].sort();
 };
+// 仅保留确认时间和协议中的正整数编号。旧宿主或缺失字段不能证明场景未解锁。
+function readLoginScene(getUserState) {
+  try {
+    const { farmConfirmedAt, unlockedSceneIds } = getUserState?.()?.loginScene || {};
+    if (Number.isSafeInteger(farmConfirmedAt) && farmConfirmedAt > 0
+      && Array.isArray(unlockedSceneIds) && unlockedSceneIds.length > 0 && unlockedSceneIds.length <= 64
+      && unlockedSceneIds.every(id => Number.isInteger(id) && id > 0 && id <= 0x7FFFFFFF)) {
+      return { farmConfirmedAt, unlockedSceneIds: [...unlockedSceneIds] };
+    }
+  } catch { /* 观测不可用时仍保留其他来源。 */ }
+}
 function buildSemanticFingerprint(evidence) {
   const values = {};
   for (const name of Object.keys(evidence.sources).sort()) {
@@ -81,7 +92,7 @@ async function readMall() {
 }
 async function collectGameUpdateEvidence(options = {}) {
   const deps = {
-    now: Date.now, isConnected: network.isConnected, getConnection: network.getWs,
+    now: Date.now, isConnected: network.isConnected, getConnection: network.getWs, getUserState: network.getUserState,
     announcements: () => require('./official-announcements').getOfficialAnnouncements(),
     emails: () => require('./email').getEmailSnapshot(),
     solarCalendar: () => require('./solar-calendar').getSolarCalendar(),
@@ -167,7 +178,8 @@ async function collectGameUpdateEvidence(options = {}) {
         fetchedAt: raw.fetchedAt, boxes, factsHash: digest(Object.values(boxes).map(row => row.factsHash || 'unknown')) };
     });
     await record('solarCalendar', raw => {
-      const events = ids(raw?.events); const seasons = ids(raw?.seasons);
+      const events = ids(raw?.events);
+      ids(raw?.seasons); // 同样校验季节列表，下面按原始节点统计可领取数量。
       const eventClaimable = raw.events.filter(row => row.canClaim || row.canAnswer).length;
       const seasonClaimable = raw.seasons.filter(row => row.canClaim === true).length;
       return { count: events.length, open: raw.events.filter(row => row.open).length,
@@ -199,12 +211,15 @@ async function collectGameUpdateEvidence(options = {}) {
     });
     await record('mall', raw => ({ count: ids(raw, 'goods_id').length,
       free: raw.filter(row => row.is_free === true && row.enabled === true).length, factsHash: digest(ids(raw, 'goods_id')) }));
+    // 先取宿主的登录快照再核对连接，防止读取期间发生重连。
+    const loginScene = readLoginScene(deps.getUserState);
     if (!valid()) throw new Error('连接已变更，结果已丢弃');
     value.status = Object.values(value.sources).every(row => row.status === 'ok') ? 'partial_coverage' : 'partial';
     value.semanticHash = buildSemanticFingerprint(value);
     // 只有全部已审入口成功时才给变化检测提供有效指纹，失败不制造版本事件。
     value.factsComplete = Object.values(value.sources).every(row => row.status === 'ok');
-    try { deps.persist(value); } catch { value.persistenceFailed = true; }
+    // 账号解锁情况仅随本机文件保存，不进入接口、缓存或游戏更新指纹。
+    try { deps.persist(loginScene ? { ...value, loginScene } : value); } catch { value.persistenceFailed = true; }
     cached = value; cachedConnection = connection;
     return structuredClone(value);
   })();

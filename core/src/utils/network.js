@@ -159,6 +159,7 @@ function rejectAllPendingRequests(reason = '请求被中断') {
     const stopping = requestsStopping;
     requestsStopping = true;
     requestGeneration += 1;
+    delete userState.loginScene;
     const requests = Array.from(activeRequests.values());
     // Capture legacy callbacks too; preparing requests have not entered the
     // response map yet and must be cancelled before scheduler.clearAll().
@@ -559,6 +560,7 @@ function handleNotify(msg) {
 
         // 被踢下线
         if (type.includes('Kickout')) {
+            delete userState.loginScene;
             log('推送', `被踢下线! ${type}`);
             try {
                 const notify = types.KickoutNotify.decode(eventBody);
@@ -878,6 +880,7 @@ async function loginGameScene(globalSceneId, current) {
 }
 
 async function sendLogin(onLoginSuccess, deviceProtocol) {
+    delete userState.loginScene;
     const socket = ws;
     const generation = requestGeneration;
     const current = () => socket === ws && generation === requestGeneration
@@ -964,6 +967,12 @@ async function sendLogin(onLoginSuccess, deviceProtocol) {
             startHeartbeat();
             startAceService();
             if (sceneReady) reconnectAttempts = 0;
+            // 仅记录本次正常登录中服务端列出的编号。缺项和空列表都不能证明某场景未解锁。
+            const ids = reply.unlocked_scene_ids;
+            if (modern && sceneReady && current() && Array.isArray(ids) && ids.length > 0 && ids.length <= 64
+                && ids.every(id => Number.isInteger(id) && id > 0 && id <= 0x7FFFFFFF)) {
+                userState.loginScene = { farmConfirmedAt: Date.now(), unlockedSceneIds: [...new Set(ids)].sort((a, b) => a - b) };
+            }
             if (onLoginSuccess) onLoginSuccess();
         } catch (e) {
             if (!current()) return;

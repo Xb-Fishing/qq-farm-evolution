@@ -45,6 +45,38 @@ test('bounded collector coalesces six known readers, persists only sanitized fac
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   await h.read(); assert.equal(h.calls.length, 6); h.disconnect(); await assert.rejects(h.read()); assert.equal(h.calls.length, 6);
 });
+test('login scene numbers stay in the local snapshot, outside API responses, caches and update detection', async () => {
+  const h = evidenceHarness();
+  const loginScene = { farmConfirmedAt: h.deps.now() - 100, unlockedSceneIds: [1, 71] };
+  h.deps.getUserState = () => ({ loginScene: { ...loginScene, unexpected: 'never-store' }, gid: 'never-store' });
+  const value = await h.read();
+  const directory = path.join(h.dir, 'game-update-evidence');
+  const local = () => JSON.parse(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), 'utf8'));
+  assert.deepEqual(local().loginScene, loginScene);
+  assert.doesNotMatch(JSON.stringify(local()), /never-store/);
+  assert.doesNotMatch(JSON.stringify([value, await h.read()]), /loginScene|unlockedSceneIds|never-store/);
+  assert.equal(h.calls.length, 6);
+  h.replace();
+  h.deps.getUserState = () => ({});
+  const next = await h.read();
+  assert.equal(local().loginScene, undefined);
+  assert.equal(value.semanticHash, next.semanticHash);
+  assert.equal(value.factsComplete, next.factsComplete);
+});
+test('login observation cannot mix a replacement connection or block ordinary evidence', async () => {
+  const h = evidenceHarness();
+  h.deps.getUserState = () => {
+    h.replace();
+    return { loginScene: { farmConfirmedAt: h.deps.now(), unlockedSceneIds: [1] } };
+  };
+  await assert.rejects(h.read(), /连接已变更/);
+  assert.equal(fs.existsSync(path.join(h.dir, 'game-update-evidence')), false);
+  h.deps.getUserState = () => { throw new Error('private'); };
+  const value = await h.read();
+  assert.equal(value.factsComplete, true);
+  const directory = path.join(h.dir, 'game-update-evidence');
+  assert.doesNotMatch(fs.readFileSync(path.join(directory, fs.readdirSync(directory)[0]), 'utf8'), /private|loginScene/);
+});
 test('ordinary failure is not empty success; volatile progress does not change facts and a new mail/catalog does', async () => {
   const h = evidenceHarness(); const first = await h.read(); h.advance(60001); h.rows.tasks.task_info.growth_tasks[0].progress = 0;
   const second = await h.read(); assert.equal(first.semanticHash, second.semanticHash);

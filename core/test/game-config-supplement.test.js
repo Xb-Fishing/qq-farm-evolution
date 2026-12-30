@@ -21,7 +21,7 @@ const activityPlants = [
   { asset: 'Crop_1404', seedId: 21404, fruitId: 41404, plantId: 1021404, mutantId: 1041404, name: '白牵牛花' },
   { asset: 'Crop_108', seedId: 20108, fruitId: 40108, plantId: 1020108, mutantId: 1040108, name: '铃兰' },
   { asset: 'Crop_1037', seedId: 21037, fruitId: 41037, plantId: 1021037, mutantId: 1041037, name: '银星海棠' },
-  { asset: 'Crop_6032', seedId: 26032, fruitId: 46032, plantId: 1060032, mutantId: 1046032, name: '金盏花' },
+  { asset: 'Crop_6032', seedId: 26032, fruitId: 46032, plantId: 1026032, mutantId: 1046032, name: '金盏花' },
   { asset: 'Crop_1050', seedId: 21050, fruitId: 41050, plantId: 1021050, mutantId: 1041050, name: '卷丹百合' },
   { asset: 'Crop_1251', seedId: 21251, fruitId: 41251, plantId: 1021251, mutantId: 1041251, name: '紫玫瑰' },
   { asset: 'Crop_1380', seedId: 21380, fruitId: 41380, plantId: 1021380, mutantId: 1041380, name: '米兰花' },

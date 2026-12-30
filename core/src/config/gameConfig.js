@@ -90,6 +90,14 @@ function loadConfigs() {
             const eventPlants = JSON.parse(fs.readFileSync(eventPlantPath, 'utf8'));
             for (const entry of eventPlants) {
                 if (isInvalidPlant(entry)) continue;
+                // Keep old land labels even when no reviewed footprint can authorize planting.
+                // A display row must never replace the current seed or fruit index.
+                if (entry.display_only === true) {
+                    if (!plantMap.has(entry.id)) {
+                        plantMap.set(entry.id, { id: entry.id, name: entry.name, asset_name: entry.asset_name, size: 0 });
+                    }
+                    continue;
+                }
                 const existing = plantMap.get(Number(entry.id));
                 const plant = {
                     ...(existing || {}),

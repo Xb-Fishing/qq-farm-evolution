@@ -40,7 +40,7 @@ const {
 } = require('../models/store');
 const { shuffleInPlace, pauseSeconds } = require('../utils/behavior');
 const { getPlantRankings, parseSeedShopOverrides } = require('./analytics');
-const { getBagSeeds } = require('./warehouse');
+const { getBagSeeds, releasedSeed } = require('./warehouse');
 const { getShopInfo, buyGoods, getSeedShopId } = require('./farm-api');
 const { reconcileGold, seedGoldAmounts } = require('./wallet-reconciliation');
 const { buildLandMap, getDisplayLandContext } = require('./farm-land-analyzer');
@@ -113,6 +113,27 @@ function getPlantSizeBySeedId(seedId) {
 function isSeedLockedByLevel(seed, userLevel) {
   const requiredLevel = Number(seed && seed.requiredLevel);
   return Number.isFinite(requiredLevel) && requiredLevel > Number(userLevel || 0);
+}
+
+function currentReleasedSeed(seed) {
+  const plant = releasedSeed(seed.seedId)?.plant;
+  const level = Number(getUserState()?.level);
+  return plant && seed.releasedPlantId === plant.id && seed.plantSize === plant.size
+    && Number.isSafeInteger(level) && level > 0 && level >= plant.land_level_need;
+}
+
+function canPlantReleasedSeed(seed, accountId) {
+  return currentReleasedSeed(seed)
+    && !getBagSeedSkip(accountId).map(Number).includes(seed.seedId)
+    && (seed.plantSize !== 2 || getPrioritize2x2Crops(accountId));
+}
+
+function usableBagStock(seed) {
+  if (!seed?.releasedPlantId) return seed;
+  const locked = seed.lockedCount ?? 0;
+  const count = currentReleasedSeed(seed) && Number.isSafeInteger(seed.count)
+    && Number.isSafeInteger(locked) && locked >= 0 ? Math.max(0, seed.count - locked) : 0;
+  return { ...seed, count };
 }
 
 function isLockedPlantError(error) {
@@ -392,11 +413,10 @@ function expandRemoved2x2Lands(emptyLandIds, removedLandIds, lands) {
   return [...result];
 }
 
-async function plant2x2Seed(seedId, group) {
+async function plant2x2Seed(seedId, group, expected = Number(getPlantBySeedId(seedId)?.id)) {
   const payload = encodePlantRequest(seedId, group.landIds);
   const { body } = await sendMsgAsync('gamepb.plantpb.PlantService', 'Plant', payload);
   const reply = types.PlantReply.decode(body);
-  const expected = Number(getPlantBySeedId(seedId)?.id);
   const ids = new Set(group.landIds);
   const seen = new Set();
   // The game can return just the four links. If it also provides the crop,
@@ -442,7 +462,7 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
   const userState = getUserState();
   const userLevel = Number(userState && userState.level) || 0;
   const size2SkipIds = new Set(getBagSeedSkip(accountId).map(Number));
-  const size2BagSeeds = bagSeeds.filter(seed =>
+  const size2BagSeeds = bagSeeds.map(usableBagStock).filter(seed =>
     Number(seed?.count) > 0 && Number(seed?.plantSize) === 2
   );
   const skippedSize2Seeds = size2BagSeeds.filter(seed => size2SkipIds.has(Number(seed.seedId)));
@@ -494,10 +514,16 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
     for (const landId of group.landIds) reservedLandIdSet.delete(landId);
   }
 
+  // Directory validity and the skip list may change while another group is
+  // being planted. Discard unused reservations, never retry an expired seed.
+  function hasStock(seed) {
+    return seed.count > 0 && (!seed.releasedPlantId || canPlantReleasedSeed(seed, accountId));
+  }
+
   function hasRetryBlocked2x2Seed(group) {
     const now = Date.now();
     return size2Seeds.some((seed) => {
-      if (Number(seed.count || 0) <= 0) return false;
+      if (!hasStock(seed)) return false;
       const retryKey = `${group.key}:${seed.seedId}`;
       const retryAt = failed2x2Retries.get(retryKey) || 0;
       return retryAt > now;
@@ -507,7 +533,7 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
   function pickNext2x2Seed(group) {
     const now = Date.now();
     return size2Seeds.find((seed) => {
-      if (Number(seed.count || 0) <= 0) return false;
+      if (!hasStock(seed)) return false;
       const retryKey = `${group.key}:${seed.seedId}`;
       const retryAt = failed2x2Retries.get(retryKey) || 0;
       return retryAt <= now;
@@ -524,7 +550,7 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
     while (seed) {
       const retryKey = `${group.key}:${seed.seedId}`;
       try {
-        const result = await plant2x2Seed(seed.seedId, group);
+        const result = await plant2x2Seed(seed.seedId, group, seed.releasedPlantId);
         failed2x2Retries.delete(retryKey);
         seed.count -= 1;
         plantedMasterIds.push(result.masterLandId);
@@ -575,9 +601,12 @@ async function plantPrioritized2x2Crops(emptyLandIds, lands, accountId) {
 
   if (reservations.length > readyGroups.length) {
     const readyKeys = new Set(readyGroups.map(group => group.key));
-    const waiting = reservations
-      .filter(group => !readyKeys.has(group.key))
-      .map(group => group.landIds.join(','));
+    const waitingGroups = reservations.filter(group => !readyKeys.has(group.key));
+    if (size2Seeds.some(seed => seed.releasedPlantId)) {
+      const remaining = size2Seeds.filter(hasStock).reduce((sum, seed) => sum + seed.count, 0);
+      waitingGroups.splice(remaining).forEach(release2x2Reservation);
+    }
+    const waiting = waitingGroups.map(group => group.landIds.join(','));
     const waitingSignature = waiting.join('|');
     if (waiting.length > 0 && waitingSignature !== last2x2WaitingSignature) {
       log('种植', `已为 2x2 作物预留土地，等待区域清空: ${waiting.join(' | ')}`, {
@@ -650,7 +679,7 @@ async function plantSeeds(seedId, landIds, options = {}) {
   const remainingLandIds = new Set(ids);
   // One PlantItem describes one footprint. Adjacent independent crops
   // must never be encoded as the four cells of a single giant crop.
-  const single = getPlantSizeBySeedId(seedId) === 1;
+  const single = getPlantSizeBySeedId(seedId) === 1 || options.releasedSingle === true;
   const expected = options.expectedPlant || Number(getPlantBySeedId(seedId)?.id);
   if (options.batch && single) {
     const selected = [...remainingLandIds].filter(id => Number.isSafeInteger(id) && id > 0).slice(0, maxPlantCount);
@@ -769,7 +798,7 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
   }
   // The first pass takes only explicitly listed seeds. Once it is complete
   // the ordinary pass cannot use any leftovers, including shop-owned stock.
-  const allSeeds = bagSeeds.filter(seed => (!options.foraging || Number(seed?.seedId) !== forage.SEED)
+  const allSeeds = bagSeeds.map(usableBagStock).filter(seed => (!options.foraging || Number(seed?.seedId) !== forage.SEED)
     && (!options.phase || (options.phase === 'listed') === listed.has(Number(seed?.seedId))));
 
   const skipIds = new Set(getBagSeedSkip(accountId).map(Number));
@@ -814,6 +843,10 @@ async function plantFromBagSeeds(emptyLandIds, accountId = getCurrentAccountId()
 
     const plantOptions = {
       maxPlantCount: maxCount, stopOnError: true, batch: options.batch === true,
+      ...(seed.releasedPlantId ? {
+        releasedSingle: true, expectedPlant: seed.releasedPlantId,
+        canPlant: () => canPlantReleasedSeed(seed, accountId),
+      } : {}),
       landRanks: restricted && isListed ? ranks : undefined,
       bluePlots: !restricted && isListed ? bluePlots : undefined,
     };

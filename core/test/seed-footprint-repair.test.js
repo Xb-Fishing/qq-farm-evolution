@@ -121,7 +121,30 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   // Exact red-sweet-potato crop and item rows are exercised by sweet-potato-trade.test.js.
   const sweetPotatoPlants = new Set([1020307, 1120307]);
   const sweetPotatoItems = new Set([20307, 40307, 1040307, 1032, 1033]);
-  assert.equal(hash(plants.filter(x => !selectedPlants.has(x.id) && !novemberPlants.has(x.id) && !oilTeaPlants.has(x.id) && !pasturePlants.has(x.id)
+  // Verify only the reviewed footprint changes, then reproduce the original
+  // digest, including the exact names, fruit mappings and growth phases.
+  const historical = [20883, 29003, 21353, 20264, 21404, 20108, 21037, 26032, 21050, 21251, 21380, 20129, 20375, 20329];
+  const legacy = plants.find(row => row.id === 1060032);
+  assert.deepEqual(legacy, { id: 1060032, seed_id: null, asset_name: 'Crop_6032', name: '金盏花', display_only: true });
+  const original = plants.filter(row => row !== legacy).map(row => {
+    if (row.seed_id === 20207) {
+      const { display_only, ...other } = row;
+      assert.equal(display_only, true);
+      return other;
+    }
+    if (!historical.includes(row.seed_id)) return row;
+    assert.equal(row.land_level_need, 1);
+    assert.equal(row.size, row.seed_id === 29003 ? 2 : 1);
+    const old = { ...row };
+    delete old.land_level_need;
+    if (![20883, 29003].includes(row.seed_id)) delete old.size;
+    if (old.seed_id === 26032) {
+      assert.equal(old.id, 1026032);
+      old.id = 1060032;
+    }
+    return old;
+  });
+  assert.equal(hash(original.filter(x => !selectedPlants.has(x.id) && !novemberPlants.has(x.id) && !oilTeaPlants.has(x.id) && !pasturePlants.has(x.id)
     && !winterPlants.has(x.id) && !sweetPotatoPlants.has(x.id))), '74e6c25a895ffe9d969e1bdf17486181a82c1e9fbca3da295a36bc877d652a9d');
   // Preserve the original reviewed rows/hash while permitting the separately
   // verified reward additions, this one resolved image-provenance annotation,

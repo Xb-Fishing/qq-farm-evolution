@@ -37,6 +37,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
 const {
   getFruitName,
   getPlantByFruitId,
+  getPlantById,
   getPlantBySeedId,
   getItemById,
   getItemImageById,
@@ -55,6 +56,8 @@ const { updateStatusGold } = require('./status');
 const { reconcileGold } = require('./wallet-reconciliation');
 const { isGoldItem, isExperienceItem } = require('./item-amounts');
 const { auditBagSeedCoverage } = require('./seed-catalog-audit');
+const { isInvalidSeedId } = require('../config/invalidPlants');
+const { catalog, waitForLabels } = require('./upstream-seed-catalog');
 
 // ---- 常量 ----
 
@@ -114,8 +117,40 @@ const BAG_PANEL_CACHE_MS = 60 * 1000;
 const panelBag = createPanelCache('背包读取冷却中，请稍后再试', '背包已更新，请刷新');
 const invalidatePanelBagCache = panelBag.clear;
 
+function needsSeedMetadata(id) {
+  if (!Number.isSafeInteger(id) || id <= 0 || isInvalidSeedId(id)
+    || getPlantBySeedId(id) || getPlantByFruitId(id)) return false;
+  const info = getItemById(id);
+  return !info || (!info.catalogOnly && (isSeedItem(id) || isActivitySeedInfo(info)));
+}
+
+function refreshBagCatalog(items) {
+  if (items.some(item => toNum(item?.count) > 0 && needsSeedMetadata(toNum(item?.id))))
+    return catalog.refresh();
+}
+
+function releasedSeed(id) {
+  const extra = catalog.get(id);
+  if (!extra || !needsSeedMetadata(id)) return;
+  const local = getItemById(id);
+  if (local?.name && local.name !== extra.item.name) return;
+  if (extra.plant && getPlantById(extra.plant.id)) return { item: extra.item };
+  return extra;
+}
+
+const bagLookup = {
+  getItemById: id => getItemById(id) || releasedSeed(id)?.item,
+  getPlantBySeedId: id => getPlantBySeedId(id) || releasedSeed(id)?.plant,
+  isSeedItem: id => isSeedItem(id) || Boolean(releasedSeed(id)),
+  getSeedImageBySeedId,
+};
+
 async function getBagForPanel() {
-  return panelBag.read('inventory', require('./commerce-ledger').ownership(), BAG_PANEL_CACHE_MS, getBag);
+  return panelBag.read('inventory', require('./commerce-ledger').ownership(), BAG_PANEL_CACHE_MS, async () => {
+    const bag = await getBag();
+    await waitForLabels(refreshBagCatalog(getBagItems(bag)));
+    return bag;
+  });
 }
 
 function toSellItem(raw, exactMaterial = false) {
@@ -446,8 +481,8 @@ async function getBagDetail() {
     const count = toNum(item.count);
     if (id <= 0 || count <= 0) continue;
 
-    const info = getItemById(id) || null;
-    const seedPlant = getPlantBySeedId(id);
+    const info = bagLookup.getItemById(id) || null;
+    const seedPlant = bagLookup.getPlantBySeedId(id);
     const serverShowName = String(item && item.showName || '').trim();
     let name = info && info.name ? String(info.name) : serverShowName;
     let category = 'item';
@@ -463,7 +498,7 @@ async function getBagDetail() {
       // type 17 = 已登记黄金果实（官方提取 type 语义，如无本地 Plant 映射的
       // 1040525）；展示分类本身不代表物品可自动出售。
       category = 'fruit';
-    } else if (seedPlant || isSeedItem(id) || isActivitySeedInfo(info) || serverShowName.endsWith('种子')) {
+    } else if (seedPlant || bagLookup.isSeedItem(id) || isActivitySeedInfo(info) || serverShowName.endsWith('种子')) {
       if (!name) name = `${seedPlant?.name || serverShowName.replace(/种子$/, '') || '未知'}种子`;
       category = 'seed';
     }
@@ -588,7 +623,7 @@ async function getBagDetail() {
     totalKinds: resultItems.length,
     items: resultItems,
     originalItems,
-    seedRecognition: auditBagSeedCoverage(originalItems, getBagSeedsFromItems(items)),
+    seedRecognition: auditBagSeedCoverage(originalItems, getBagSeedsFromItems(items), bagLookup),
   };
 }
 
@@ -842,10 +877,11 @@ function getBagSeedsFromItems(items) {
     const count = toNum(item && item.count);
     if (id <= 0 || count <= 0) continue;
 
-    const plant = getPlantBySeedId(id);
-    const info = getItemById(id) || null;
+    const extra = releasedSeed(id);
+    const plant = getPlantBySeedId(id) || extra?.plant;
+    const info = getItemById(id) || extra?.item || null;
     const serverShowName = String(item && item.showName || '').trim();
-    const seedLike = !!plant || isSeedItem(id) || isActivitySeedInfo(info)
+    const seedLike = !!plant || !!extra || isSeedItem(id) || isActivitySeedInfo(info)
       || (!info && serverShowName.endsWith('种子'));
     if (!seedLike) {
       // 只记录本地索引完全没有条目的未知物品（可能是新活动种子/道具）；
@@ -875,7 +911,8 @@ function getBagSeedsFromItems(items) {
         || getSeedImageByName(name)
         || getPlantImageByPhase(0, 1),
       plantSize,
-      mappingStatus: plant ? 'mapped' : info && info.evidence ? 'item_only' : 'unknown',
+      ...(extra?.plant ? { releasedPlantId: extra.plant.id } : {}),
+      mappingStatus: plant ? 'mapped' : extra || info?.evidence ? 'item_only' : 'unknown',
     };
     existing.count += count;
     if (item.locked === true || item.is_locked === true) existing.lockedCount = (existing.lockedCount || 0) + count;
@@ -945,8 +982,11 @@ function getBagSeedsFromItems(items) {
 }
 
 async function getBagSeeds() {
-  const bag = await getBag();
-  return getBagSeedsFromItems(getBagItems(bag));
+  const items = getBagItems(await getBag());
+  // Never hold a live planting decision open for a network lookup. Newly
+  // resolved metadata applies on the next pass with a fresh inventory.
+  void refreshBagCatalog(items);
+  return getBagSeedsFromItems(items);
 }
 
 // 面板专用（worker RPC 'getBagSeeds'）：走 60s 缓存，下游固定轮询不穿透上游。
@@ -980,6 +1020,7 @@ module.exports = {
   BAG_PANEL_CACHE_MS,
   getContainerHoursFromBagItems,
   getBagSeedsFromItems,
+  releasedSeed,
   inspectBagItemShows,
 };
 

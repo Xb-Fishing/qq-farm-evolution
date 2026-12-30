@@ -537,6 +537,53 @@ test('client 1.15+ logs in with PlayerLogin and enters the farm scene before bus
   assert.ok(h.logs.some(row => /登录成功: fixture/.test(row.message)));
 }));
 
+test('only a confirmed farm login observes scene identifiers, without another request or a cross-connection cache', () => fixture(async h => {
+  h.config.clientVersion = '1.18.0.6_20261201';
+  h.config.tsdkAceEnabled = true;
+  let ready = 0;
+  h.network.connect('SYNTHETIC_ONLY', () => { ready++; });
+  let pending;
+  h.setReplies(frame => {
+    if (frame.meta.method_name === 'PlayerLogin') {
+      return h.respond(frame, 0, { basic: { gid: 42 }, unlocked_scene_ids: [71, 1, 71], guide_info: 'private' });
+    }
+    pending = frame;
+  });
+  h.getSockets().at(-1).emit('open');
+  await settle(() => pending);
+  assert.equal(h.network.getUserState().loginScene, undefined);
+  h.respond(pending, 0, { global_scene_id: 1 });
+  await settle(() => ready);
+  assert.equal(ready, 1);
+  assert.deepEqual(structuredClone(h.network.getUserState().loginScene), { farmConfirmedAt: baseNow, unlockedSceneIds: [1, 71] });
+  assert.deepEqual(h.transmissions.map(row => row.method), ['PlayerLogin', 'PlayerSceneLogin']);
+  assert.equal(h.network.reconnect(), true);
+  assert.equal(h.network.getUserState().loginScene, undefined);
+  h.setReplies(frame => h.respond(frame, 0, frame.meta.method_name === 'PlayerLogin'
+    ? { basic: { gid: 42 } } : { global_scene_id: 1 }));
+  h.getSockets().at(-1).emit('open');
+  await settle(() => ready === 2);
+  assert.equal(ready, 2);
+  assert.equal(h.network.getUserState().loginScene, undefined);
+}));
+
+test('invalid or empty scene identifiers are unknown and cannot fail a login', async () => {
+  for (const ids of [[], [0], [1, -1], ['1'], [1.25], [2147483648], Array.from({ length: 65 }, () => 1)]) {
+    await fixture(async h => {
+      h.config.clientVersion = '1.18.0.6_20261201';
+      h.config.tsdkAceEnabled = true;
+      let ready = false;
+      h.network.connect('SYNTHETIC_ONLY', () => { ready = true; });
+      h.setReplies(frame => h.respond(frame, 0, frame.meta.method_name === 'PlayerLogin'
+        ? { basic: { gid: 42 }, unlocked_scene_ids: ids } : { global_scene_id: 1 }));
+      h.getSockets().at(-1).emit('open');
+      await settle(() => ready);
+      assert.equal(ready, true);
+      assert.equal(h.network.getUserState().loginScene, undefined);
+    });
+  }
+});
+
 test('a late version recommendation cannot downgrade a newer connection', () => fixture(async h => {
   const baseline = require('../src/runtime/client-runtime-version').platformVersion('wx');
   h.config.clientVersion = baseline;
@@ -548,11 +595,12 @@ test('a late version recommendation cannot downgrade a newer connection', () => 
 test('client below 1.15 keeps the legacy Login layout and never sends a scene login', () => fixture(async h => {
   h.config.clientVersion = '1.14.0.1_20260101';
   h.setReplies(frame => (frame.meta.method_name === 'Login'
-    ? h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 } })
+    ? h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 }, unlocked_scene_ids: [71] })
     : h.respond(frame)));
   await h.run('sendLogin(() => {})');
   await settle(() => h.logs.some(row => /登录成功: fixture/.test(row.message)));
   assert.equal(h.transmissions[0].method, 'Login');
+  assert.equal(h.network.getUserState().loginScene, undefined);
   assert.ok(!h.transmissions.some(row => row.method === 'PlayerSceneLogin'));
   assert.equal(h.protoCalls.find(call => call.name === 'LoginRequest').value.scene_id, '1256');
 }));
@@ -561,7 +609,7 @@ test('a failed scene login is reported without losing the authenticated connecti
   h.config.clientVersion = '1.18.0.6_20261201';
   h.setReplies(frame => {
     if (frame.meta.method_name === 'PlayerLogin') {
-      return h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 } });
+      return h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 }, unlocked_scene_ids: [71] });
     }
     if (frame.meta.method_name === 'PlayerSceneLogin') return h.respond(frame, 10001);
     return h.respond(frame);
@@ -569,6 +617,7 @@ test('a failed scene login is reported without losing the authenticated connecti
   await h.run('sendLogin(() => {})');
   await settle(() => h.logs.some(row => /农场场景登录失败/.test(row.message)));
   assert.ok(h.logs.some(row => /农场场景登录失败/.test(row.message)));
+  assert.equal(h.network.getUserState().loginScene, undefined);
   assert.ok(h.transmissions.some(row => row.method === 'PlayerSceneLogin'));
 }));
 
@@ -635,7 +684,7 @@ for (const action of ['reconnect', 'stop', 'replace-after-reply']) {
     const errors = [];
     h.network.networkEvents.on('ws_error', event => errors.push(event));
     h.setReplies(frame => {
-      if (frame.meta.method_name === 'PlayerLogin') h.respond(frame, 0, { basic: { gid: 42, name: 'fixture' } });
+      if (frame.meta.method_name === 'PlayerLogin') h.respond(frame, 0, { basic: { gid: 42, name: 'fixture' }, unlocked_scene_ids: [71] });
       if (frame.meta.method_name === 'PlayerSceneLogin') scene = frame;
     });
     await h.run('globalThis.completedLogins = 0; sendLogin(() => { globalThis.completedLogins += 1; })');
@@ -647,6 +696,7 @@ for (const action of ['reconnect', 'stop', 'replace-after-reply']) {
     const replacement = h.network.getWs();
     await later();
     assert.equal(h.run('globalThis.completedLogins'), 0);
+    assert.equal(h.network.getUserState().loginScene, undefined);
     assert.equal(h.network.getWs(), replacement);
     assert.deepEqual(errors, []);
     assert.equal(h.logs.some(row => /农场场景登录(?:完成|失败)/.test(row.message)), false);
