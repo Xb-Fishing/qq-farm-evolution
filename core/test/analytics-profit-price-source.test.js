@@ -60,3 +60,35 @@ test('商店回包转成 seedId 覆盖表，等级取 conds type=1', () => {
   assert.equal(overrides.get(20242).requiredLevel, 140);
   assert.equal(parseSeedShopOverrides(null).size, 0);
 });
+
+test('活动作物：ItemInfo 无条目，果实价取 EventItems 的 sells，种子价与等级取商店', () => {
+  // 鸡蛋花 20381 / 果实 40381：ItemInfo.json 无此条目，EventItems.json 提供 sells=1001:196；
+  // 商店价 7872、门槛 166；单季 4h，200 个果实 => (39200 - 7872) / 4h = 7832
+  assert.equal(getFruitPrice(40381), 196);
+  assert.equal(getSeedPrice(20381), 0);
+  const overrides = new Map([[20381, { price: 7872, requiredLevel: 166 }]]);
+  const row = getPlantRankings('profit', overrides).find((item) => item.seedId === 20381);
+  assert.ok(row);
+  assert.equal(row.level, 166);
+  assert.equal(row.income, 39200);
+  assert.equal(row.seedPrice, 7872);
+  assert.equal(row.profitPerHour, 7832);
+});
+
+test('等级门槛以商店 requiredLevel 为准：仙人掌 101 -> 199', () => {
+  const overrides = new Map([[20107, { price: 9240, requiredLevel: 199 }]]);
+  const row = getPlantRankings('profit', overrides).find((item) => item.seedId === 20107);
+  assert.ok(row);
+  assert.equal(row.level, 199);
+  assert.equal(row.seedPrice, 9240);
+  assert.equal(row.profitPerHour, 7990);
+});
+
+test('166 级时覆盖商店价后，鸡蛋花排在六月雪之前', () => {
+  const overrides = new Map([
+    [20381, { price: 7872, requiredLevel: 166 }],
+    [20131, { price: 22344, requiredLevel: 160 }],
+  ]);
+  const rankings = getPlantRankings('profit', overrides).filter((item) => item.level && item.level <= 166);
+  assert.equal(rankings[0].seedId, 20381);
+});
