@@ -1,4 +1,16 @@
+const { capturePanelAccess } = require('./admin-activity-route-helpers');
+const { getGameRequestDeferral } = require('../utils/game-request-deferral');
+
 const DOG_INFO_HTTP_TIMEOUT_MS = 11 * 60 * 1000;
+const INTERACT_READ_ERROR = '加载访客记录失败';
+const INTERACT_WORKER_ERRORS = new Set([
+  '访客记录接口当前不可用，已停止请求',
+  '访客记录接口暂停请求，请稍后再试',
+  '访客记录 proto 未加载',
+  '账号未运行',
+  '账号未就绪（未登录或连接未打开），请稍后重试',
+  'API Timeout',
+]);
 
 function getAccountOrRespond(req, res, { getAccountIdFromRequest, canAccessAccount, includeMissingMessage = true }) {
   const accountId = getAccountIdFromRequest(req);
@@ -258,16 +270,23 @@ function registerAdminFriendRoutes({
   });
 
   app.get("/api/interact-records", async (req, res) => {
-    const accountId = getAccountIdFromRequest(req);
-    if (!accountId) {
-      return res.status(400).json({ ok: false, error: "Missing x-account-id" });
-    }
+    const accountId = getAccountOrRespond(req, res, access);
+    if (!accountId) return;
+    const panelAccess = capturePanelAccess({ ...access, provider }, req, accountId);
+    if (panelAccess.rejectChanged(res)) return;
 
     try {
       const data = await provider.getInteractRecords(accountId);
+      if (panelAccess.rejectChanged(res)) return;
+      if (!Array.isArray(data) || data.some(record => !record || typeof record !== 'object' || Array.isArray(record))) {
+        return sendProviderError(res, new Error(INTERACT_READ_ERROR));
+      }
       res.json({ ok: true, data });
     } catch (error) {
-      sendProviderError(res, error);
+      if (panelAccess.rejectChanged(res)) return;
+      const deferral = getGameRequestDeferral(error);
+      const message = INTERACT_WORKER_ERRORS.has(error?.message) ? error.message : INTERACT_READ_ERROR;
+      sendProviderError(res, deferral ?? new Error(message));
     }
   });
 

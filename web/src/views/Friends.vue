@@ -42,6 +42,7 @@ const {
   interactRecords,
   interactLoading,
   interactError,
+  interactReady,
   knownFriendGids,
 } = storeToRefs(friendStore)
 const { status, loading: statusLoading, currentStatusReady } = storeToRefs(statusStore)
@@ -160,11 +161,9 @@ const hasAnyFriendData = computed(() =>
   friends.value.length > 0 || blacklist.value.length > 0 || interactRecords.value.length > 0
   || watchlist.value.length > 0,
 )
-const pageLoading = computed(() =>
-  loading.value || statusLoading.value || (activeTab.value === 'visitors' && interactLoading.value),
-)
 const showInitialLoading = computed(() =>
-  !!currentAccountId.value && pageLoading.value && !hasAnyFriendData.value,
+  !!currentAccountId.value && activeTab.value !== 'visitors'
+  && (loading.value || statusLoading.value) && !hasAnyFriendData.value,
 )
 const currentAccountDisconnected = computed(() =>
   currentStatusReady.value && !status.value?.connection?.connected,
@@ -369,6 +368,7 @@ const unsubscribeOnlineEvidence = statusStore.onOnlineEvidence((entry: any) => {
 })
 onBeforeUnmount(() => {
   unsubscribeOnlineEvidence()
+  friendStore.cancelInteractRead()
 })
 
 // 实时在线桥（兜底）：后端 log:new 的 friend_activity_evidence（已证实在线源）立即点亮
@@ -813,7 +813,10 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
       </div>
     </div>
 
-    <div v-else-if="currentAccountDisconnected && !hasAnyFriendData" class="flex flex-col items-center justify-center gap-4 rounded-lg bg-white p-12 text-center text-gray-500 shadow dark:bg-gray-800">
+    <div
+      v-else-if="currentAccountDisconnected && !hasAnyFriendData && (activeTab !== 'visitors' || !(interactLoading || interactError || interactReady))"
+      class="flex flex-col items-center justify-center gap-4 rounded-lg bg-white p-12 text-center text-gray-500 shadow dark:bg-gray-800"
+    >
       <div class="i-carbon-connection-signal-off text-4xl text-gray-400" />
       <div>
         <div class="text-lg text-gray-700 font-medium dark:text-gray-300">
@@ -1103,7 +1106,7 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
       </div>
 
       <div v-else-if="activeTab === 'visitors'" class="space-y-4">
-        <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div v-if="interactReady" class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div class="rounded-2xl bg-white px-4 py-3 shadow dark:bg-gray-800">
             <div class="text-xs text-gray-500 dark:text-gray-400">
               访客总数
@@ -1139,18 +1142,20 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <button
-            v-for="item in interactFilters"
-            :key="item.key"
-            class="min-h-9 rounded-xl px-3 py-1 text-xs transition" :aria-pressed="interactFilter === item.key"
-            :class="interactFilter === item.key
-              ? 'text-white'
-              : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'"
-            :style="interactFilter === item.key ? { background: 'var(--theme-gradient)' } : {}"
-            @click="interactFilter = item.key"
-          >
-            {{ item.label }}
-          </button>
+          <template v-if="interactRecords.length">
+            <button
+              v-for="item in interactFilters"
+              :key="item.key"
+              class="min-h-9 rounded-xl px-3 py-1 text-xs transition" :aria-pressed="interactFilter === item.key"
+              :class="interactFilter === item.key
+                ? 'text-white'
+                : 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'"
+              :style="interactFilter === item.key ? { background: 'var(--theme-gradient)' } : {}"
+              @click="interactFilter = item.key"
+            >
+              {{ item.label }}
+            </button>
+          </template>
           <button
             class="rounded bg-gray-100 px-3 py-1.5 text-xs text-gray-600 transition disabled:cursor-not-allowed dark:bg-gray-700 hover:bg-gray-200 dark:text-gray-300 disabled:opacity-60 dark:hover:bg-gray-600"
             :disabled="interactLoading"
@@ -1158,26 +1163,30 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
           >
             {{ interactLoading ? '刷新中...' : '刷新' }}
           </button>
-          <div class="text-xs text-gray-400">
+          <div v-if="interactRecords.length" class="text-xs text-gray-400">
             仅展示最近 50 条访客记录
           </div>
         </div>
 
-        <div v-if="!!interactError" class="rounded-lg bg-red-50 px-4 py-6 text-center text-sm text-red-600 dark:bg-red-900/20 dark:text-red-300">
+        <div v-if="interactError" role="alert" class="rounded-lg bg-red-50 px-4 py-6 text-center text-sm text-red-600 dark:bg-red-900/20 dark:text-red-300">
           {{ interactError }}
         </div>
 
-        <div v-else-if="visibleInteractRecords.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
+        <div v-if="!interactReady && !interactError" role="status" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
+          {{ interactLoading ? '正在加载访客记录' : '尚未读取访客记录' }}
+        </div>
+
+        <div v-else-if="interactReady && !interactError && visibleInteractRecords.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">
           <div class="i-carbon-user-activity mx-auto mb-3 text-4xl text-gray-300" />
           <div class="text-base text-gray-700 font-medium dark:text-gray-200">
-            暂无访客记录
+            {{ interactRecords.length ? '当前筛选下暂无记录' : '暂无访客记录' }}
           </div>
-          <p class="mt-2 text-sm text-gray-400">
+          <p v-if="isQqAccount && !interactRecords.length" class="mt-2 text-sm text-gray-400">
             有新访客后会展示在这里。QQ 账号还可以在好友页点击「刷新列表」补充游戏好友。
           </p>
         </div>
 
-        <div v-else class="space-y-3">
+        <div v-else-if="visibleInteractRecords.length" class="space-y-3">
           <div
             v-for="record in visibleInteractRecords"
             :key="record.key"

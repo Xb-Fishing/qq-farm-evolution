@@ -53,7 +53,7 @@ function storeHarness(accountId = 'account-a') {
     const account = vue.reactive({ currentAccountId: accountId });
     const calls = [];
     const apiStub = {
-        get: (url) => { const d = deferred(); calls.push({ url, ...d }); return d.promise; },
+        get: (url, config) => { const d = deferred(); calls.push({ url, config, ...d }); return d.promise; },
         post: async () => ({ data: { ok: true } }),
     };
     const storeModule = evaluate(friendSource, {
@@ -65,6 +65,83 @@ function storeHarness(accountId = 'account-a') {
     const store = storeModule.useFriendStore(pinia.createPinia());
     return { store, account, calls };
 }
+
+test('访客 store 抑制同号在途请求并保留成功数据，明确空列表后可再次刷新', async () => {
+    const { store, calls } = storeHarness();
+    const first = store.fetchInteractRecords('account-a');
+    const duplicate = store.fetchInteractRecords('account-a');
+    const mismatched = store.fetchInteractRecords('other');
+    assert.equal(calls.length, 1);
+    await mismatched;
+    assert.equal(calls[0].url, '/api/interact-records');
+    assert.equal(calls[0].config.headers['x-account-id'], 'account-a');
+    assert.equal(calls[0].config.errorFeedback, 'consumer');
+    assert.equal(store.interactLoading, true);
+    assert.equal(store.interactReady, false);
+    const records = [{ key: 'a', nick: '访客甲' }];
+    calls[0].resolve({ data: { ok: true, data: records } });
+    await Promise.all([first, duplicate]);
+    assert.equal(store.interactLoading, false);
+    assert.equal(store.interactReady, true);
+    assert.deepEqual(store.interactRecords, records);
+
+    const failure = store.fetchInteractRecords('account-a');
+    calls[1].reject(new Error('private-visitor-fixture'));
+    await failure;
+    assert.equal(store.interactError, '加载访客记录失败');
+    assert.equal(store.interactReady, true);
+    assert.deepEqual(store.interactRecords, records);
+
+    const malformed = store.fetchInteractRecords('account-a');
+    calls[2].resolve({ data: { ok: true } });
+    await malformed;
+    assert.equal(store.interactError, '加载访客记录失败');
+    assert.deepEqual(store.interactRecords, records);
+
+    const empty = store.fetchInteractRecords('account-a');
+    calls[3].resolve({ data: { ok: true, data: [] } });
+    await empty;
+    assert.equal(store.interactReady, true);
+    assert.equal(store.interactError, '');
+    assert.deepEqual(store.interactRecords, []);
+});
+
+test('访客 store 切号、切回和清空后丢弃迟到结果，旧 finally 保留新请求的 loading', async () => {
+    const { store, account, calls } = storeHarness();
+    const oldFailure = store.fetchInteractRecords('account-a');
+    account.currentAccountId = 'account-b';
+    const b = store.fetchInteractRecords('account-b');
+    calls[0].reject({ response: { data: { error: 'private-visitor-fixture' } } });
+    await oldFailure;
+    assert.equal(store.interactLoading, true);
+    assert.equal(store.interactError, '');
+    calls[1].resolve({ data: { ok: true, data: [{ key: 'b' }] } });
+    await b;
+    assert.equal(store.interactRecords[0].key, 'b');
+
+    account.currentAccountId = 'account-a';
+    assert.deepEqual(store.interactRecords, []);
+    assert.equal(store.interactReady, false);
+    const oldSuccess = store.fetchInteractRecords('account-a');
+    account.currentAccountId = 'account-b';
+    account.currentAccountId = 'account-a';
+    const cleared = store.fetchInteractRecords('account-a');
+    calls[2].resolve({ data: { ok: true, data: [{ key: 'old' }] } });
+    await oldSuccess;
+    assert.deepEqual(store.interactRecords, []);
+    assert.equal(store.interactLoading, true);
+
+    store.clearFriendData();
+    assert.equal(store.interactLoading, false);
+    calls[3].resolve({ data: { ok: true, data: [{ key: 'cleared' }] } });
+    await cleared;
+    assert.deepEqual(store.interactRecords, []);
+    assert.equal(store.interactReady, false);
+    const retry = store.fetchInteractRecords('account-a');
+    calls[4].resolve({ data: { ok: true, data: [{ key: 'current' }] } });
+    await retry;
+    assert.equal(store.interactRecords[0].key, 'current');
+});
 
 test('store: reliable online evidence lights friend online immediately; unreliable ones do nothing', () => {
     const h = storeHarness();
@@ -502,10 +579,10 @@ function makeNodeOps() {
 
 const textOf = el => (el.type === 2 ? el.text : el.children.map(textOf).join(''));
 
-function watchlistPageHarness({ running = false, connected = true, api, renderFriendList = false } = {}) {
+function watchlistPageHarness({ running = false, connected = true, platform = 'qq', api, renderFriendList = false } = {}) {
     const account = {
         currentAccountId: vue.ref('account-a'),
-        currentAccount: vue.ref({ id: 'account-a', running, platform: 'qq' }),
+        currentAccount: vue.ref({ id: 'account-a', running, platform }),
     };
     const logsRef = vue.ref([]);
     const statusStub = {
@@ -913,6 +990,78 @@ const flushPage = async () => {
     await vue.nextTick();
     await new Promise(resolve => setImmediate(resolve));
 };
+
+for (const platform of ['qq', 'wx']) {
+    test(`访客页面（${platform}）区分未读取、加载、错误、空和记录，刷新只读当前账号`, async () => {
+        const reads = [];
+        const h = watchlistPageHarness({ platform, api: {
+            get(url, config) {
+                if (url !== '/api/interact-records')
+                    return Promise.resolve({ data: { ok: true, data: [] } });
+                const request = deferred();
+                reads.push({ accountId: config.headers['x-account-id'], ...request });
+                return request.promise;
+            },
+        } });
+        try {
+            h.app._instance.subTree.component.setupState.activeTab = 'visitors';
+            await flushPage();
+            assert.equal(reads.length, 0);
+            assert.match(h.text(), /尚未读取访客记录/);
+            assert.doesNotMatch(h.text(), /暂无访客记录|访客总数/);
+
+            h.account.currentAccount.running = true;
+            await flushPage();
+            assert.equal(reads.length, 1);
+            assert.equal(reads[0].accountId, 'account-a');
+            assert.equal(h.urls.includes('/api/friend-known-gids'), platform === 'qq');
+            assert.match(h.text(), /正在加载访客记录/);
+            assert.doesNotMatch(h.text(), /暂无访客记录/);
+            reads[0].reject(new Error('private-visitor-fixture'));
+            await flushPage();
+            assert.match(h.text(), /加载访客记录失败/);
+            assert.doesNotMatch(h.text(), /暂无访客记录|private-visitor-fixture/);
+            assert.equal(reads.length, 1);
+
+            h.account.currentAccountId = 'account-b';
+            h.account.currentAccount = { id: 'account-b', running: false, platform };
+            await flushPage();
+            assert.match(h.text(), /尚未读取访客记录/);
+            const empty = findClickable(h.container, '刷新').props.onClick();
+            assert.equal(reads[1].accountId, 'account-b');
+            reads[1].resolve({ data: { ok: true, data: [] } });
+            await empty;
+            assert.match(h.text(), /暂无访客记录/);
+            assert.match(h.text(), /访客总数/);
+            assert.equal(h.text().includes('有新访客后会'), platform === 'qq');
+
+            const populated = findClickable(h.container, '刷新').props.onClick();
+            reads[2].resolve({ data: { ok: true, data: [{ key: 'b', nick: '访客乙' }] } });
+            await populated;
+            assert.match(h.text(), /访客乙/);
+            assert.doesNotMatch(h.text(), /暂无访客记录/);
+
+            const closing = findClickable(h.container, '刷新').props.onClick();
+            h.app.unmount();
+            assert.equal(h.friendStore.interactLoading, false);
+            const reopened = h.friendStore.fetchInteractRecords('account-b');
+            if (platform === 'qq')
+                reads[3].resolve({ data: { ok: true, data: [{ key: 'old', nick: '迟到访客' }] } });
+            else
+                reads[3].reject({ response: { data: { error: 'private-visitor-fixture' } } });
+            await closing;
+            assert.equal(h.friendStore.interactRecords[0].key, 'b');
+            assert.equal(h.friendStore.interactError, '');
+            assert.equal(h.friendStore.interactLoading, true);
+            assert.equal(reads.length, 5);
+            reads[4].resolve({ data: { ok: true, data: [{ key: 'current' }] } });
+            await reopened;
+            assert.equal(h.friendStore.interactRecords[0].key, 'current');
+        } finally {
+            if (h.app._instance) h.app.unmount();
+        }
+    });
+}
 
 test('page（真实路由链）: 停止+断开+普通好友数据为空——暂停条目经真实 GET 可见可操作、零好友读取；移出后离线提示回归', async () => {
     const backend = realRouteApi();

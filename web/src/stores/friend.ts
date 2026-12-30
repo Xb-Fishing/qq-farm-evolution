@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, unref, watch } from 'vue'
 import api from '@/api'
 import { useAccountStore } from '@/stores/account'
 
@@ -74,6 +74,8 @@ export const useFriendStore = defineStore('friend', () => {
   const interactRecords = ref<any[]>([])
   const interactLoading = ref(false)
   const interactError = ref('')
+  const interactReady = ref(false)
+  let interactReadGeneration = 0
 
   const knownFriendGids = ref<number[]>([])
   let knownFriendRequest = 0
@@ -83,6 +85,22 @@ export const useFriendStore = defineStore('friend', () => {
   const qqSyncError = ref('')
   const knownFriendSettingsLoading = ref(false)
   const knownFriendSettingsSaving = ref(false)
+
+  function cancelInteractRead() {
+    interactReadGeneration++
+    interactLoading.value = false
+  }
+
+  function clearInteractRecords() {
+    cancelInteractRead()
+    interactRecords.value = []
+    interactError.value = ''
+    interactReady.value = false
+  }
+
+  const accountStore = useAccountStore()
+  // Observe each selection change, including A → B → A in a single tick.
+  watch(() => unref(accountStore.currentAccountId), clearInteractRecords, { flush: 'sync' })
 
   function clearFriendData() {
     // 代次前移：清空后没有新 fetch 时（A→B→A / 手动清空），旧响应 seq 不再匹配，不会写回旧列表
@@ -101,8 +119,7 @@ export const useFriendStore = defineStore('friend', () => {
     accountEpoch++
     autoBadList.value = []
     autoBadTarget.value = ''
-    interactRecords.value = []
-    interactError.value = ''
+    clearInteractRecords()
     knownFriendGids.value = []
     knownFriendRequest++
     knownFriendSettingsLoading.value = false
@@ -114,8 +131,7 @@ export const useFriendStore = defineStore('friend', () => {
   }
 
   function isCurrentAccount(accountId: string) {
-    const accountStore = useAccountStore()
-    const currentId = String((accountStore.currentAccountId as { value?: string })?.value ?? accountStore.currentAccountId ?? '')
+    const currentId = String(unref(accountStore.currentAccountId) ?? '')
     return currentId === String(accountId)
   }
 
@@ -377,30 +393,40 @@ export const useFriendStore = defineStore('friend', () => {
     return null
   }
   async function fetchInteractRecords(accountId: string) {
-    if (!accountId)
-      return
     const requestedId = String(accountId)
+    if (!accountId || !isCurrentAccount(requestedId) || interactLoading.value)
+      return
+    const generation = ++interactReadGeneration
+    const isCurrentRead = () => generation === interactReadGeneration && isCurrentAccount(requestedId)
+    const fallback = '加载访客记录失败'
     interactLoading.value = true
     interactError.value = ''
 
     try {
       const res = await api.get('/api/interact-records', {
-        headers: { 'x-account-id': accountId },
+        headers: { 'x-account-id': requestedId },
+        errorFeedback: 'consumer',
       })
-      if (!isCurrentAccount(requestedId))
+      if (!isCurrentRead())
         return
-      if (res.data.ok) {
-        interactRecords.value = Array.isArray(res.data.data) ? res.data.data : []
+      const { ok, data, error } = res.data ?? {}
+      if (ok === true && Array.isArray(data) && data.every(record => record && typeof record === 'object' && !Array.isArray(record))) {
+        interactRecords.value = data
+        interactReady.value = true
       }
       else {
-        interactError.value = res.data.error || '加载访客记录失败'
+        interactError.value = ok === false && typeof error === 'string' && error ? error : fallback
       }
     }
     catch (error: any) {
-      interactError.value = error?.response?.data?.error || error?.message || '加载访客记录失败'
+      if (isCurrentRead()) {
+        const message = error?.response?.data?.error
+        interactError.value = typeof message === 'string' && message ? message : fallback
+      }
     }
     finally {
-      interactLoading.value = false
+      if (isCurrentRead())
+        interactLoading.value = false
     }
   }
 
@@ -727,6 +753,7 @@ export const useFriendStore = defineStore('friend', () => {
     interactRecords,
     interactLoading,
     interactError,
+    interactReady,
     knownFriendGids,
     knownFriendListReady,
     knownFriendError,
@@ -749,6 +776,7 @@ export const useFriendStore = defineStore('friend', () => {
     fetchAutoBad,
     toggleAutoBad,
     fetchInteractRecords,
+    cancelInteractRead,
     fetchFriendLands,
     operate,
     fetchKnownFriendSettings,
