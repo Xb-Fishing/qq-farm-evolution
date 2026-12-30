@@ -395,7 +395,8 @@ function getRanchSceneControl() {
         identity: () => {
             const current = getWs();
             if (current !== ranchSocket) { ranchSocket = current; ranchSocketEpoch++; }
-            return { key: `${ranchProcessIdentity}:${ranchSocketEpoch}`, connected: isConnected(), level: userState.level, revision: 0 };
+            return { key: `${ranchProcessIdentity}:${ranchSocketEpoch}`, connected: isConnected(), level: userState.level,
+                unlockedSceneIds: userState.loginScene?.unlockedSceneIds, revision: 0 };
         },
         profile: () => requestGovernor.getRequestProfile(), urgent: () => requestGovernor.urgentModeActive(),
         onFarmRestored: () => networkEvents.emit('ranchSceneRestored'),
@@ -1222,6 +1223,7 @@ module.exports = {
     connect, reconnect, cleanup, stopNetwork, getWs, isConnected,
     sendMsg, sendMsgAsync: sendSceneAwareRpc,
     withRanchScene: (callback, options) => getRanchSceneControl().run(callback, options),
+    withRestaurantScene: (callback, options) => getRanchSceneControl().runRestaurant(callback, options),
     getRanchSceneState: () => getRanchSceneControl().snapshot(),
     getUserState,
     getWsErrorState,

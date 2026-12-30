@@ -3,10 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { Readable } = require('node:stream');
 
 const filename = path.join(__dirname, '../src/services/wx-login/native-protocol.js');
 const source = fs.readFileSync(filename, 'utf8');
-const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET'];
+const transientCodes = ['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'];
 const empty = { dns: { domainlist: [] } };
 const ok = data => ({ ok: true, status: 200, json: async () => data });
 const networkError = code => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture-private-network'), { code }) });
@@ -242,7 +244,6 @@ test('HTTPDNS fails safely on unknown network errors, bad JSON and malformed nod
 });
 
 test('HTTPS discovery works when the environment requires an HTTPS proxy and direct DNS fails', async () => {
-  const { Readable } = require('node:stream');
   const requests = [];
   const env = { HTTPS_PROXY: 'fixture-proxy' };
   const f = networkFixture(env, {
@@ -285,6 +286,55 @@ test('HTTPS discovery via proxy never retries a refusal, switches to plaintext o
     await assert.rejects(f.targets('short'), failure('short', status ? 'http_status' : 'network', status ?? undefined));
     assert.equal(issued, 1);
     assert.equal(closed, status ? 1 : 0);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('HTTPS discovery retries a prematurely closed proxy stream once and reuses only complete node lists', async () => {
+  const data = { dns: { domainlist: [
+    domain('long', 'mmtlsovertcp', ['192.0.2.1'], [8080]),
+    domain('short', 'http', ['192.0.2.2'], [443]),
+  ] } };
+  const requests = [];
+  const f = networkFixture({ HTTPS_PROXY: 'fixture-proxy' }, {
+    async get(url, { signal }) {
+      requests.push({ url, signal });
+      if (requests.length === 1) return interruptedProxyResponse();
+      return { status: 200, data: Readable.from([JSON.stringify(data)]) };
+    },
+  });
+  const exchange = {};
+  assert.deepEqual(await f.targets('long', exchange), [{ ip: '192.0.2.1', port: 8080 }]);
+  assert.deepEqual(await f.targets('short', exchange), [{ ip: '192.0.2.2', port: 443 }]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, requests[0].url);
+  assert.notEqual(requests[1].signal, requests[0].signal);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.timers.size, 0);
+});
+
+function interruptedProxyResponse() {
+  const data = new Readable({ read() {} });
+  data.push(Buffer.from('{"dns":{"domainlist":['));
+  setImmediate(() => data.destroy()); // The proxy closes before the end of an HTTP 200 body.
+  return { status: 200, data };
+}
+
+test('HTTPS discovery stops on a second interruption, explicit refusal or complete malformed proxy body', async () => {
+  const denied = () => ({ status: 403, data: Readable.from([]) });
+  const malformed = () => ({ status: 200, data: Readable.from(['{']) });
+  for (const [responses, reason, status] of [
+    [[interruptedProxyResponse, interruptedProxyResponse], 'transient_network'],
+    [[interruptedProxyResponse, denied], 'http_status', 403],
+    [[malformed], 'invalid_json'],
+  ]) {
+    let requests = 0;
+    const f = networkFixture({ https_proxy: 'fixture-proxy' }, {
+      async get() { return responses[requests++](); },
+    });
+    await assert.rejects(f.targets('short'), failure('short', reason, status));
+    assert.equal(requests, responses.length);
     assert.equal(f.calls.length, 0);
     assert.equal(f.timers.size, 0);
   }

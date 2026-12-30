@@ -64,6 +64,7 @@ test('real layout navigates away from a fragment-root dashboard repeatedly witho
         { path: '/', component: dashboard },
         { path: '/personal', component: { render: () => vue.h('article', 'personal-body') } },
         { path: '/activity', component: { render: () => vue.h('article', 'activity-body') } },
+        { path: '/restaurant', component: { render: () => vue.h('article', 'restaurant-body') } },
     ] });
     await router.push('/');
     const host = node('root');
@@ -72,7 +73,8 @@ test('real layout navigates away from a fragment-root dashboard repeatedly witho
     app.mount(host);
     try {
         assert.match(content(host), /dashboard-body/);
-        for (const [destination, marker] of [['/activity', 'activity-body'], ['/personal', 'personal-body'], ['/', 'dashboard-body'], ['/personal', 'personal-body'], ['/activity', 'activity-body']]) {
+        assert.match(content(host), /牧场.*餐厅.*活动.*更多/, 'mobile menu shows restaurant next to ranch');
+        for (const [destination, marker] of [['/restaurant', 'restaurant-body'], ['/activity', 'activity-body'], ['/personal', 'personal-body'], ['/', 'dashboard-body'], ['/personal', 'personal-body'], ['/activity', 'activity-body']]) {
             await router.push(destination);
             await vue.nextTick();
             await vue.nextTick();

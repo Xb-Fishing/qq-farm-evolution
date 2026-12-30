@@ -16,7 +16,7 @@ const { sidebarOpen } = storeToRefs(appStore)
 const route = useRoute()
 const viewport = ref<HTMLElement | null>(null)
 const page = computed(() => menuRoutes.find(item => item.name === route.name))
-const mobileTabs = menuRoutes.filter(item => !item.adminOnly && ['dashboard', 'personal', 'ranch', 'activity'].includes(item.name))
+const mobileTabs = menuRoutes.filter(item => !item.adminOnly && ['dashboard', 'personal', 'ranch', 'restaurant', 'activity'].includes(item.name))
 watch(() => route.path, () => {
   viewport.value?.scrollTo?.({ top: 0 })
   appStore.closeSidebar()
@@ -123,7 +123,7 @@ watch(() => route.path, () => {
   }
   .mobile-tabs {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     flex: none;
     align-items: center;
     padding: 0.32rem 0.6rem calc(0.32rem + env(safe-area-inset-bottom));

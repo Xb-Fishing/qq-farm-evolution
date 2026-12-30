@@ -189,7 +189,8 @@ test('实装活动页按需读取、展示分档与好友入口。切号、错�
   try {
     await h.flush();
     assert.ok(button(), '活动页没有当期入口');
-    assert.match(text(), /餐厅相聚.*活动规则.*补餐、学菜、打扫.*小游戏.*农牧场托管不会代办/s);
+    assert.match(text(), /餐厅相聚.*活动规则.*经营任务、补餐、学菜和打扫.*餐厅托管需单独开启/s);
+    assert.equal(h.findAll(page.root, n => n.tag === 'a' && n.props.href === '/restaurant').length, 1);
     assert.doesNotMatch(text(), /餐厅已解锁|餐厅未解锁|已开启餐厅托管/);
     assert.deepEqual(readCalls(), []);
     h.click(button());
@@ -240,7 +241,7 @@ test('实装活动页按需读取、展示分档与好友入口。切号、错�
     expire();
     await h.flush();
     assert.equal(button(), undefined);
-    assert.doesNotMatch(text(), /餐厅相聚|新手红包|补餐、学菜、打扫/);
+    assert.doesNotMatch(text(), /餐厅相聚|新手红包|去餐厅/);
     assert.equal(api.calls.post.length, 0);
   } finally { h.render(null, page.root); }
 });

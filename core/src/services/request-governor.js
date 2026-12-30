@@ -28,6 +28,15 @@ function effectiveTotalBudget(totalLimit, now) {
 
 // Classify the encoded target at the physical transport, including manual and fallback callers.
 function isFriendRequest(service, method, body, ownGid) {
+    if (service === 'gamepb.restaurantpb.RestaurantStudyService'
+        || (service === 'gamepb.restaurantpb.RestaurantService' && method === 'GetRestaurantVisitorView')) return true;
+    if (service === 'gamepb.restaurantpb.RestaurantSocialService') {
+        if (method !== 'CleanTrash') return true;
+        try {
+            const target = require('./restaurant-codec').decode('CleanTrashRequest', body).host_gid;
+            return !!target && target !== '0' && target !== String(ownGid || '0');
+        } catch { return true; }
+    }
     if (service === 'gamepb.friendpb.FriendService' || service === 'gamepb.visitpb.VisitService') return true;
     if (service === 'gamepb.userpb.UserService' && ['BatchGetBasicInfo', 'GetBriefInfo'].includes(method)) return true;
     if ((service === 'gamepb.animalpb.AnimalService' && ['GetRanchDetail', 'StealProduce'].includes(method))

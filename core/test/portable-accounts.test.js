@@ -391,3 +391,79 @@ test('a stale exit or another pending operation cannot authorize a stopped accou
         assert.deepEqual(f.calls.codes, []);
     }
 });
+
+test('a stop during startup survives an update only after startup and thread exit are both confirmed', async () => {
+    const { EventEmitter } = require('node:events');
+    for (const platform of ['qq', 'wx']) {
+        const account = wx('1', { platform, gid: '100' });
+        const f = fixture([account, wx('2')]);
+        const boot = f.current.attach(f.old);
+        const old = f.old.workers['1'];
+        const thread = old.process = new EventEmitter();
+        boot.stopping('1');
+        old.stopping = true;
+        delete f.old.workers['1'];
+        await assert.rejects(f.current.prepare(source), /portable_accounts_unsupported/);
+        thread.emit('exit', 0);
+        await assert.rejects(f.current.prepare(source), /portable_accounts_unsupported/);
+        boot.started();
+        const packet = await f.current.prepare(source);
+        assert.deepEqual(packet.expected.map(a => a.state), ['stopped', 'wx']);
+        assert.deepEqual(f.calls.codes, ['2']);
+        assert.equal(account.autoLogin, true);
+    }
+});
+
+test('pending exit suppresses keepalive only for the matching authorization and never substitutes for exit', async () => {
+    const { EventEmitter } = require('node:events');
+    const f = fixture([wx('1')]);
+    const boot = f.current.attach(f.old);
+    const old = f.old.workers['1'];
+    const thread = old.process = new EventEmitter();
+    boot.stopping('1');
+    old.stopping = true;
+    boot.started();
+    assert.equal(boot.skipRefresh(f.accounts[0]), true);
+    assert.equal(boot.skipRefresh({ ...f.accounts[0], credentialGeneration: 'other' }), false);
+    assert.equal(boot.isStopped(f.accounts[0]), false);
+    delete f.old.workers['1'];
+    await assert.rejects(f.current.prepare(source));
+    assert.deepEqual(f.calls.codes, []);
+    boot.detached();
+    thread.emit('exit', 0);
+    boot.started();
+    await assert.rejects(f.current.prepare(source));
+    const next = f.current.attach(f.old);
+    next.started();
+    await assert.rejects(f.current.prepare(source));
+});
+
+test('an explicit cancellation of a workerless retry waits for exchange, recovery and restart to settle', async () => {
+    for (const change of ['cancel', 'missing', 'waiting', 'no exchange', 'new authorization', 'new session', 'scan']) {
+        const f = fixture([wx('1')]);
+        const account = f.accounts[0];
+        delete f.old.workers['1'];
+        account.recovering = change === 'missing' ? null : { state: change === 'waiting' ? 'waiting' : 'retrying' };
+        account.pending = change !== 'no exchange';
+        f.old.autoCodeRefresh.hasCodeRefresh = id => id === '1' && account.pending;
+        f.sourceEngine.stopping('1');
+        await assert.rejects(f.current.prepare(source));
+        account.recovering = null;
+        if (account.pending) await assert.rejects(f.current.prepare(source));
+        account.pending = false;
+        f.old.dataProvider.canCleanStoppedAccount = () => false;
+        await assert.rejects(f.current.prepare(source));
+        f.old.dataProvider.canCleanStoppedAccount = () => true;
+        if (change === 'new authorization') account.credentialGeneration = 'changed';
+        if (change === 'new session') account.sessionGeneration = 'changed';
+        if (change === 'scan') account.checkpoint = {};
+        if (change === 'cancel') {
+            const packet = await f.current.prepare(source);
+            assert.equal(packet.expected[0].state, 'stopped');
+            assert.equal(f.sourceEngine.skipRefresh(account), true);
+        } else {
+            await assert.rejects(f.current.prepare(source), change);
+        }
+        assert.deepEqual(f.calls.codes, []);
+    }
+});

@@ -349,6 +349,14 @@ async function getQRCode(owner) {
         registrationsInFlight--;
     }
 }
+// The phone has granted access, but the game login buffer is still missing.
+// The shorter of the local session and the grant lifetime bounds every retry.
+function bufferResumeWindow(entry) {
+    const { session } = entry;
+    if (session.oauthCallbackComplete !== true || !session.guid || !session.openid || !session.accesstoken
+        || session.loginBuffer || !Number.isSafeInteger(session.credentialExpiresAt)) return 0;
+    return Math.max(0, Math.min(entry.createdAt + WX_SESSION_TTL_MS, session.credentialExpiresAt) - Date.now());
+}
 /**
  * 轮询扫码状态
  * 返回: { Success, Data: { status } } 或 { Success, Data: { acctSectResp } }
@@ -359,7 +367,8 @@ async function checkQR(uuid, owner) {
     if (!entry || String(entry.owner || '') !== String(owner || '')) {
         return { Success: false, Message: '二维码已过期，请重新获取' };
     }
-    if (Date.now() - entry.createdAt >= WX_SESSION_TTL_MS) {
+    if (Date.now() - entry.createdAt >= WX_SESSION_TTL_MS
+        || (!entry.checkPromise && !entry.confirmed && entry.session.oauthCallbackComplete && !bufferResumeWindow(entry))) {
         retireQrSession(sessionId, entry);
         return { Success: false, Message: '二维码已过期，请重新获取' };
     }
@@ -448,11 +457,20 @@ async function checkSession(sessionId, entry) {
         } else if (error?.wxStage === 'login_buffer') {
             logCredentialFailure('微信登录凭据兑换未完成', error);
         }
-        const definitive = denied || ['oauth_callback', 'qr_registration'].includes(error?.wxStage);
+        const bufferFailure = error?.wxStage === 'login_buffer';
+        const transient = [502, 503, 504].includes(error?.httpStatus)
+            || (error?.httpStatus == null && error?.wxCode == null && error?.transientTransport === true);
+        const resumeForMs = bufferFailure && transient && !expired() ? bufferResumeWindow(entry) : 0;
+        const definitive = denied || ['oauth_callback', 'qr_registration'].includes(error?.wxStage)
+            || (bufferFailure && !resumeForMs);
+        // Retire only this QR transaction, never the account's saved credentials.
         if (definitive) retireQrSession(sessionId, entry);
         return { Success: false, definitive,
+            ...(resumeForMs ? { wxStage: 'login_buffer', resumeForMs } : {}),
             ...(denied ? { wxStage: error.wxStage, httpStatus: 403 } : {}),
-            Message: `检查登录状态失败: ${errorMessage(error)}` };
+            Message: bufferFailure && definitive && !denied
+                ? '本次微信登录凭据兑换未完成，请刷新二维码重新扫码'
+                : `检查登录状态失败: ${errorMessage(error)}` };
     }
 }
 /**

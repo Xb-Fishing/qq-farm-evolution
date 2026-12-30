@@ -24,6 +24,7 @@ function registerAdminActivityRoutes({
   };
 
   registerAdminRanchRoutes(routeContext);
+  require('./admin-restaurant-routes').registerAdminRestaurantRoutes(routeContext);
   registerAdminSolarCalendarRoutes(routeContext);
   registerAdminOfficialAnnouncementRoutes(routeContext);
   registerAdminGameUpdateRoutes(routeContext);

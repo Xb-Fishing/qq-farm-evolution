@@ -553,7 +553,7 @@ function createRuntimeEngine(options = {}) {
         if (shouldAutoStart && !restored) {
             await startAllAccounts();
         }
-        autoCodeRefresh.rescheduleAll(portable.isStopped);
+        autoCodeRefresh.rescheduleAll(portable.skipRefresh);
         // 扫码维护参考计划的本地巡检：只读注册表与账号状态，零网络探测。
         try {
             getSharedWxLoginReminder().startMaintenanceSweep();

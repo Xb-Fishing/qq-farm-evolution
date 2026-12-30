@@ -131,7 +131,8 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
   const scene = require('./ranch-scene-binding').bindRanchScene({
     send: dispatchRequest,
     identity: () => ({ key: `${facts.host.hostId}:${facts.game.connectionEpoch}:${facts.game.loginEpoch}`,
-      connected: facts.game.connected === true, level: facts.game.userState?.level || 0, revision: facts.game.configRevision }),
+      connected: facts.game.connected === true, level: facts.game.userState?.level || 0,
+      unlockedSceneIds: facts.game.userState?.loginScene?.unlockedSceneIds, revision: facts.game.configRevision }),
     profile: () => query('network.getRequestProfile'),
     urgent: () => query('governor.urgentModeActive'),
     onFarmRestored: () => networkEvents.emit('ranchSceneRestored'),
@@ -161,6 +162,7 @@ function createSessionBusinessBridge({ port, gate, initialFacts, onControlFailur
     connect: (code, callback) => { onReady = callback; return command('network.connect', [code]); },
     sendMsgAsync,
     withRanchScene: (callback, options) => scene.run(callback, options),
+    withRestaurantScene: (callback, options) => scene.runRestaurant(callback, options),
     getRanchSceneState: () => scene.snapshot(),
     sendMsg: async (service, method, body, callback, timeout, options) => {
       try { const value = await sendMsgAsync(service, method, body, timeout, options); callback?.(null, value.body, value.meta); }

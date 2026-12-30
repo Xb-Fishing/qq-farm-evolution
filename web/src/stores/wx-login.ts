@@ -44,13 +44,49 @@ export const useWxLoginStore = defineStore('wx-login', () => {
       && !!wxid.value && !!uuid.value && !!qrCreatedAt.value && Date.now() - qrCreatedAt.value < CONFIRMED_SESSION_TTL_MS
   }
 
-  let generation = 0
   let cancellable = false
+  const resumeUntil = ref(0)
+  let resumeTimer: ReturnType<typeof setTimeout> | undefined
+
+  function canResumeLogin() {
+    return status.value === 'error' && !isLoading.value && !!uuid.value && !wxid.value
+      && !!qrCreatedAt.value && Date.now() < resumeUntil.value
+  }
+
+  function clearResume() {
+    clearTimeout(resumeTimer)
+    resumeTimer = undefined
+    resumeUntil.value = 0
+  }
+
+  function offerResume(result: Record<string, any>) {
+    const ms = result.resumeForMs
+    if (!cancellable || result.Success !== false || result.definitive !== false
+      || result.wxStage !== 'login_buffer' || result.httpStatus != null
+      || !Number.isSafeInteger(ms) || ms <= 0 || ms > CONFIRMED_SESSION_TTL_MS) {
+      return
+    }
+    const now = Date.now()
+    const until = Math.min(qrCreatedAt.value + CONFIRMED_SESSION_TTL_MS, now + ms)
+    if (until <= now)
+      return
+    resumeUntil.value = until
+    const timer = setTimeout(() => {
+      if (resumeTimer !== timer)
+        return
+      clearResume()
+      errorMessage.value = '本次扫码会话已过期，请刷新二维码重新扫码'
+    }, until - now)
+    resumeTimer = timer
+  }
+
+  let generation = 0
   const requests = new Set<AbortController>()
 
   // 重置登录状态
   function resetState() {
     generation++
+    clearResume()
     if (cancellable && uuid.value && !wxid.value && userStore.token) {
       // Best effort. The server also expires abandoned sessions independently.
       void fetch('/api/proxy', {
@@ -186,8 +222,12 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     }
 
     const requestGeneration = generation
+    const resuming = canResumeLogin()
+    clearResume()
     status.value = 'scanning'
-    if (!waitingForPhone.value)
+    if (resuming)
+      statusMessage.value = '微信已确认，正在继续登录…'
+    else if (!waitingForPhone.value)
       statusMessage.value = '正在检查登录状态...'
     errorMessage.value = ''
 
@@ -230,6 +270,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
           cancellable = false
         }
         errorMessage.value = result.Message || result.msg || '登录检查失败'
+        offerResume(result)
         return { success: false }
       }
     }
@@ -309,6 +350,7 @@ export const useWxLoginStore = defineStore('wx-login', () => {
     getQRCode,
     checkLogin,
     getFarmCode,
+    canResumeLogin,
     canRetryFarmCode,
   }
 })

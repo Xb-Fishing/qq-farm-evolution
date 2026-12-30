@@ -57,8 +57,10 @@ const wxFinishing = computed(() => activeTab.value === 'wx' && wxChecking.value 
 watch(wxFinishing, value => emit('wxPending', value), { flush: 'sync' })
 let modalGeneration = 0
 let ownsWxSession = false
+let resumeWxGuard: (() => boolean) | null = null
 let confirmedWxLogin: null | { result: { wxid: string, nickname?: string, avatar?: string }, sessionId: string, panelSession: string, target: { id: any, name: string } | null, generation: number } = null
 function resetWxSession() {
+  resumeWxGuard = null
   confirmedWxLogin = null
   if (ownsWxSession)
     wxLoginStore.resetState()
@@ -194,15 +196,24 @@ const captureNextStep = computed(() => {
   return `即将自动${props.editData ? '更新' : '添加'}账号`
 })
 
-const { pause: stopWxCheck, resume: startWxCheck } = useIntervalFn(async () => {
+const { pause: stopWxCheck, resume: startWxCheck } = useIntervalFn(() => checkWxLogin(false), 2000, { immediate: false })
+
+async function checkWxLogin(resume: boolean) {
   if (!props.show || activeTab.value !== 'wx' || wxLoginStore.isLoading || wxChecking.value)
     return
-  if (shouldRefreshWxQr()) {
-    await loadWxQRCode()
-    return
+  if (resume) {
+    if (!resumeWxGuard?.() || !wxLoginStore.canResumeLogin())
+      return
   }
-  if (wxLoginStore.status !== 'qr_ready' && wxLoginStore.status !== 'confirming')
-    return
+  else {
+    if (shouldRefreshWxQr()) {
+      await loadWxQRCode()
+      return
+    }
+    if (wxLoginStore.status !== 'qr_ready' && wxLoginStore.status !== 'confirming')
+      return
+  }
+  resumeWxGuard = null
 
   const requestGeneration = modalGeneration
   const sessionId = wxLoginStore.uuid
@@ -220,12 +231,16 @@ const { pause: stopWxCheck, resume: startWxCheck } = useIntervalFn(async () => {
       confirmedWxLogin = { result: { ...result, wxid: result.wxid }, sessionId, panelSession: session, target, generation: requestGeneration }
       await completeWxLogin(confirmedWxLogin)
     }
+    else if (wxLoginStore.canResumeLogin()) {
+      stopWxCheck()
+      resumeWxGuard = isCurrent
+    }
   }
   finally {
     if (requestGeneration === modalGeneration)
       wxChecking.value = false
   }
-}, 2000, { immediate: false })
+}
 
 function isCurrentWxLogin(context: NonNullable<typeof confirmedWxLogin>) {
   return context.generation === modalGeneration && props.show && activeTab.value === 'wx'
@@ -797,7 +812,7 @@ onUnmounted(() => {
               <img :src="wxQrImageSrc" alt="微信登录二维码" class="h-48 w-48">
             </div>
             <div
-              v-else-if="!wxLoginStore.waitingForPhone && !wxLoginStore.wxid && !errorMessage && !wxLoginStore.errorMessage"
+              v-else-if="!wxChecking && !wxLoginStore.waitingForPhone && !wxLoginStore.wxid && !errorMessage && !wxLoginStore.errorMessage"
               class="h-48 w-48 flex cursor-pointer items-center justify-center rounded-lg transition-opacity hover:opacity-80"
               :style="{ background: 'color-mix(in srgb, var(--theme-bg) 90%, var(--theme-text))' }"
               role="button"
@@ -818,6 +833,14 @@ onUnmounted(() => {
               {{ wxLoginStore.errorMessage }}
             </p>
 
+            <template v-if="wxLoginStore.canResumeLogin()">
+              <p class="text-center text-sm">
+                微信已确认，可在本次会话内继续登录，无需重新扫码。
+              </p>
+              <BaseButton variant="primary" size="sm" :disabled="wxChecking" @click="checkWxLogin(true)">
+                继续登录
+              </BaseButton>
+            </template>
             <BaseButton v-if="wxLoginStore.canRetryFarmCode()" variant="primary" size="sm" :disabled="wxChecking" @click="retryWxCode">
               重试获取 Code
             </BaseButton>

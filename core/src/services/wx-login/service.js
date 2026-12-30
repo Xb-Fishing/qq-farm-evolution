@@ -110,7 +110,13 @@ async function request(stage, url, cookies, init = {}, timeout = 35e3) {
                     mayRetry = false;
                     continue;
                 }
-                throw Object.assign(new Error((stageLabel[stage] || "微信授权兑换") + "网络异常，请稍后重试"), { wxStage: stage });
+                // Only an identified connection failure before headers qualifies for
+                // manual continuation. A partial reply has an unknown outcome.
+                const transientTransport = stage === "login_buffer" && !response
+                    && transientQrErrors.has(error?.code ?? error?.cause?.code);
+                throw Object.assign(new Error(`${stageLabel[stage] || "微信授权兑换"}网络异常，请稍后重试`), {
+                    wxStage: stage, ...(transientTransport ? { transientTransport } : {}),
+                });
             }
             response.body?.cancel().catch(() => {});
             let next;

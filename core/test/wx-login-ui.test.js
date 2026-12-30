@@ -159,7 +159,7 @@ test('route changes discard unconfirmed scans, explicit close and account switch
     } finally { app.unmount(); }
 });
 
-function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture' }) {
+function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture' }, nativeStore) {
     const intervals = []; const saves = []; const notices = []; const emitted = []; const pendingCode = deferred();
     let saveResponder = async () => ({ data: { ok: true, startup: { state: 'submitted', queued: true } } });
     let qrCount = 0; let codeCalls = 0; let codeResponder = () => pendingCode.promise;
@@ -172,7 +172,7 @@ function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture'
         async getFarmCode() { codeCalls++; const result = await codeResponder(); this.retryable = result.definitive !== true; this.status = result.success ? 'success' : 'error'; return result; },
     });
     const filename = path.join(root, 'web/src/components/AccountModal.vue');
-    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ activeTab, wxChecking, loading, errorMessage, close, retryWxCode, loadWxQRCode, wxQrImageSrc, get finishing() { return wxFinishing.value } })\n</script>'), { filename });
+    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8').replace('</script>', '\ndefineExpose({ activeTab, wxChecking, loading, errorMessage, close, checkWxLogin, retryWxCode, loadWxQRCode, wxQrImageSrc, get finishing() { return wxFinishing.value } })\n</script>'), { filename });
     const source = compiler.compileScript(descriptor, { id: 'wx-modal-test' }).content;
     const stub = { __esModule: true, default: {} };
     const Modal = evaluate(source, {
@@ -183,7 +183,7 @@ function modalHarness(show = true, editData = { id: 'account-a', name: 'fixture'
         '@/components/MengkaNtLoginGuide.vue': stub, '@/components/QqLoginPanel.vue': stub,
         '@/components/AccountHttpApiPanel.vue': stub,
         '@/stores/toast': { useToastStore: () => ({ info: message => notices.push(message) }) },
-        '@/stores/wx-login': { useWxLoginStore: () => wx }, '@/utils/gateway-url': { parseManualLoginInput: () => ({}) },
+        '@/stores/wx-login': { useWxLoginStore: () => nativeStore || wx }, '@/utils/gateway-url': { parseManualLoginInput: () => ({}) },
     }, { localStorage: storage }).default;
     Modal.render = () => null;
     const renderer = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null });
@@ -283,6 +283,85 @@ test('late QR from a reset generation cannot replace current image or clear its 
     assert.equal(h.store.uuid, 'current'); assert.equal(h.store.isLoading, false);
 });
 
+
+const resumeOffer = { Success: false, definitive: false, wxStage: 'login_buffer', resumeForMs: 60_000 };
+
+async function pausedLogin(t) {
+    const h = storeHarness();
+    const modal = modalHarness(true, undefined, h.store);
+    t.after(() => modal.app.unmount());
+    h.calls.at(-1).resolve(response({ Success: true, Data: { Uuid: 'session-a', QrBase64: 'fixture', CanCancel: true } }));
+    await new Promise(resolve => setImmediate(resolve));
+    const polling = modal.intervals[0].callback();
+    h.calls.at(-1).resolve(response(resumeOffer));
+    await polling;
+    assert.equal(h.store.canResumeLogin(), true);
+    assert.equal(h.store.canRetryFarmCode(), false);
+    assert.equal(h.store.qrCode, null);
+    assert.equal(modal.intervals[0].active, false);
+    return { ...h, modal, resume: () => modal.instance().checkWxLogin(true) };
+}
+
+test('继续微信登录只使用原扫码会话，重复点击仅兑换一次并保存到原账号', async t => {
+    const h = await pausedLogin(t);
+    await h.modal.intervals[0].callback();
+    assert.equal(h.calls.length, 2);
+    const work = h.resume();
+    await h.resume();
+    assert.equal(h.store.canResumeLogin(), false);
+    assert.equal(h.calls.length, 3);
+    assert.deepEqual(h.calls.at(-1).body, { action: 'checkqr', uuid: 'session-a' });
+    h.calls.at(-1).resolve(response({ Success: true, Data: { acctSectResp: { userName: 'fixture-user' } } }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.calls.at(-1).body, { action: 'jslogin', wxid: 'fixture-user', sessionId: 'session-a' });
+    h.calls.at(-1).resolve(response({ Success: true, Data: { code: 'fixture-code' } }));
+    await work;
+    assert.equal(h.modal.saves.length, 1);
+    assert.equal(h.modal.saves[0].id, 'account-a');
+    assert.equal(h.modal.saves[0].wxSessionId, 'session-a');
+    assert.equal(h.calls.length, 4);
+});
+
+test('继续微信登录前过期、切换用户或等待中切换账号，旧会话不能换码或保存', async t => {
+    for (const mode of ['expiry', 'user', 'account']) {
+        const h = await pausedLogin(t);
+        const timer = h.timers.at(-1);
+        if (mode === 'expiry') timer.fn();
+        if (mode === 'user') h.user.token = panelSession('b');
+        const work = h.resume();
+        if (mode === 'account') {
+            const pending = h.calls.at(-1);
+            h.modal.props.editData = { id: 'account-b' };
+            await vue.nextTick();
+            assert.equal(pending.signal.aborted, true);
+            pending.resolve(response({ Success: true, Data: { acctSectResp: { userName: 'late' } } }));
+        }
+        await work;
+        assert.equal(h.store.canResumeLogin(), false);
+        assert.equal(h.calls.filter(c => c.body.action === 'checkqr').length, mode === 'account' ? 2 : 1);
+        assert.ok(!h.calls.some(c => c.body.action === 'jslogin'));
+        assert.equal(h.modal.saves.length, 0);
+    }
+});
+
+test('兼容二维码、拒绝和不确定的扫码状态不能触发继续登录', async () => {
+    const h = storeHarness();
+    await ready(h);
+    const check = async body => {
+        const pending = h.store.checkLogin();
+        h.calls.at(-1).resolve(response(body));
+        await pending;
+        assert.equal(h.store.canResumeLogin(), false);
+    };
+    await check(resumeOffer);
+    const getting = h.store.getQRCode();
+    h.calls.at(-1).resolve(response({ Success: true, Data: { Uuid: 'session-b', QrBase64: 'fixture', CanCancel: true } }));
+    await getting;
+    await check({ ...resumeOffer, wxStage: 'oauth_callback' });
+    await check({ ...resumeOffer, httpStatus: 403 });
+    await check({ ...resumeOffer, resumeForMs: 0 });
+    await check({ ...resumeOffer, definitive: true });
+});
 
 test('temporary Code failure permits one manual retry using the same confirmed session', async () => {
     const h = modalHarness();

@@ -45,7 +45,12 @@ onBeforeUnmount(() => {
       </BaseButton>
       <span>本期活动于北京时间 1 月 3 日 23:59 结束</span>
     </div>
-    <p>这里可查「餐厅相聚」活动规则。补餐、学菜、打扫和领取经营任务奖励请在小游戏的餐厅里操作，农牧场托管不会代办。</p>
+    <p>
+      这里可查「餐厅相聚」活动规则。经营任务、补餐、学菜和打扫可在餐厅页操作，餐厅托管需单独开启。
+      <RouterLink class="friend-link" to="/restaurant">
+        去餐厅
+      </RouterLink>
+    </p>
     <p v-if="read?.error" role="alert">
       活动列表读取失败，请稍后重试。
     </p>
@@ -60,7 +65,7 @@ onBeforeUnmount(() => {
           <p v-else-if="!current.rules">已列出餐厅相聚，本次未读到完整规则。可在小游戏内查看当期玩法。</p>
           <template v-else>
             <p>在小游戏内召回老友或邀请新玩家。受邀好友加入或回归后提升餐厅等级，就能帮你完成任务。</p>
-            <p><strong>{{ current.rules.tiers }} 档相聚任务，每档最多 {{ current.rules.perTier }} 次。</strong>进度与礼包领取见小游戏的「餐厅相聚」。成功回归后有 {{ current.rules.cooldownDays }} 天召回冷却期。</p>
+            <p><strong>{{ current.rules.tiers }} 档相聚任务，每档最多 {{ current.rules.perTier }} 次。</strong>个人进度请在餐厅页的「活动」中查看，互动礼包以小游戏为准。成功回归后有 {{ current.rules.cooldownDays }} 天召回冷却期。</p>
             <p>和新手或回归玩家互访，浇水、除草、除虫都有机会获得互动礼包。活跃玩家每天最多 {{ current.rules.activeDaily }} 次，新手和回归玩家每天最多 {{ current.rules.bonusDaily }} 次，每天零点重置。</p>
             <RouterLink class="friend-link" to="/friends">去好友农场</RouterLink>
           </template>

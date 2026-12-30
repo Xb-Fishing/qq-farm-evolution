@@ -31,6 +31,13 @@ export const menuRoutes: MenuItem[] = [
     component: () => import('@/views/Ranch.vue'),
   },
   {
+    path: 'restaurant',
+    name: 'restaurant',
+    label: '餐厅',
+    icon: 'i-fas-utensils',
+    component: () => import('@/views/Restaurant.vue'),
+  },
+  {
     path: 'friends',
     name: 'friends',
     label: '好友',

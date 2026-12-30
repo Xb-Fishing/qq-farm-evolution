@@ -7,6 +7,12 @@ function sceneError(code, message) {
 }
 const SCENE_SERVICE = 'gamepb.globalscenepb.GlobalSceneService';
 const SCENE_METHOD = 'PlayerSceneLogin';
+const RANCH = { id: 2, label: '牧场', field: 'big_farm_scene_ext_data' };
+const RESTAURANT = { id: 3, label: '餐厅', field: 'restaurant_scene_ext_data' };
+function requireRestaurant(state) {
+  if (!Array.isArray(state.unlockedSceneIds) || !state.unlockedSceneIds.includes(RESTAURANT.id))
+    throw sceneError('RESTAURANT_SCENE_UNCONFIRMED', '本次登录尚未确认餐厅入口，请先在小游戏中查看餐厅');
+}
 const INITIAL_RECOVERY_DELAY = 1000;
 const nextRecoveryDelay = delay => Math.min(30000, delay * 2);
 const maintenance = (service, method) => (service === 'gamepb.userpb.UserService' && method === 'Heartbeat')
@@ -97,21 +103,43 @@ function createGameSceneCoordinator(options) {
     finally { if (recovery === pending) recovery = null; scheduleRecovery(); }
   }
   function checkOwner(current, forSend = false) {
+    if (!current.live || lease !== current || context.getStore() !== current)
+      throw sceneError('RANCH_SESSION_CHANGED', `本次${current.target.label}操作已结束，请刷新后重试`);
+    // In a resident session the priority query also refreshes the host facts.
+    const priority = current.yieldRequested || options.priority?.();
     const state = syncIdentity();
-    if (!current.live || context.getStore() !== current || state.key !== current.identity.key || !state.connected)
-      throw sceneError('RANCH_SESSION_CHANGED', '账号连接已变化，未继续发送牧场操作');
+    if (state.key !== current.identity.key || !state.connected)
+      throw sceneError('RANCH_SESSION_CHANGED', `账号连接已变化，未继续发送${current.target.label}操作`);
+    if (current.target === RESTAURANT) requireRestaurant(state);
     if (state.revision !== current.identity.revision) throw sceneError('RANCH_SETTINGS_CHANGED', '账号设置已变化，请刷新后重试');
-    if (now() >= current.deadline) throw sceneError('RANCH_BUSY', '本次牧场场景处理超时，请稍后重试');
-    if (current.yieldRequested || options.priority?.())
+    if (now() >= current.deadline) throw sceneError('RANCH_BUSY', `本次${current.target.label}场景处理超时，请稍后重试`);
+    if (priority)
       throw sceneError('RANCH_FARM_PRIORITY', '农场收获或好友抢收优先，请稍后重试');
-    if (forSend && current.calls >= current.maxCalls - 2) throw sceneError('RANCH_REQUEST_BOUND', '本次牧场读取已达上限，请分次操作');
+    if (forSend && current.calls >= current.maxCalls - 2) throw sceneError('RANCH_REQUEST_BOUND', `本次${current.target.label}请求已达上限，请分次操作`);
+  }
+  function sendInScene(current, service, method, body, timeout, extra) {
+    checkOwner(current, true); current.calls++;
+    return options.send(service, method, body, Math.min(timeout > 0 ? timeout : rpcMs, rpcMs, Math.max(1, current.deadline - now())), extra, false);
   }
   async function send(service, method, body, timeout, extra) {
     if (maintenance(service, method)) return options.send(service, method, body, timeout, extra, false);
     const current = context.getStore();
-    if (current && current === lease) {
-      checkOwner(current, true); current.calls++;
-      return options.send(service, method, body, Math.min(timeout > 0 ? timeout : rpcMs, rpcMs, Math.max(1, current.deadline - now())), extra, false);
+    if (service === SCENE_SERVICE && method === SCENE_METHOD)
+      throw sceneError('SCENE_CHANGE_UNAVAILABLE', '请通过场景入口进入游戏场景');
+    if (service.startsWith('gamepb.restaurantpb.') && current?.target !== RESTAURANT)
+      throw sceneError('RESTAURANT_SCENE_UNAVAILABLE', '请先进入餐厅场景');
+    // A timer inherited from a previous visit must never submit a shared task
+    // request as ordinary farm traffic after that visit has ended.
+    if (current) {
+      const result = await sendInScene(current, service, method, body, timeout, extra);
+      if (current.target === RESTAURANT) {
+        const state = syncIdentity();
+        // The server might already have processed this request. Do not mark
+        // a late response as a local rejection or let it update a new login.
+        if (!current.live || state.key !== current.identity.key || !state.connected)
+          throw Object.assign(new Error('餐厅请求期间连接已变化，请重新核对结果'), { code: 'RANCH_SESSION_CHANGED', outcome: 'unknown' });
+      }
+      return result;
     }
     const started = now();
     if (lease) {
@@ -126,7 +154,7 @@ function createGameSceneCoordinator(options) {
       let timer;
       try {
         await Promise.race([active.released, new Promise((_, reject) => {
-          timer = setTimeout(() => reject(sceneError('LOCAL_REQUEST_TIMEOUT', '请求等待牧场场景恢复已超时，未发送')), timeout > 0 ? timeout : 20000);
+          timer = setTimeout(() => reject(sceneError('LOCAL_REQUEST_TIMEOUT', '请求等待农场场景恢复已超时，未发送')), timeout > 0 ? timeout : 20000);
         })]);
       } finally { clearTimeout(timer); waitingFarm--; }
       const resumed = syncIdentity();
@@ -140,18 +168,19 @@ function createGameSceneCoordinator(options) {
     ordinary.add(pending);
     try { return await pending; } finally { ordinary.delete(pending); }
   }
-  async function run(callback, config = {}) {
+  async function runInScene(target, callback, config = {}) {
     if (waitingFarm) throw sceneError('RANCH_FARM_BUSY', '农场请求正在等待恢复，请稍后重试');
-    if (lease) throw sceneError('RANCH_BUSY', '牧场正在处理另一项操作，请稍候');
+    if (lease) throw sceneError('RANCH_BUSY', `${lease.target.label}正在处理另一项操作，请稍候`);
     const current = syncIdentity();
     if (!current.connected) throw sceneError('RANCH_OFFLINE', '账号尚未连接');
-    if (Number(current.level) < 25) throw sceneError('RANCH_LEVEL_REQUIRED', '农场达到25级后可开启牧场');
+    if (target === RESTAURANT) requireRestaurant(current);
+    else if (Number(current.level) < 25) throw sceneError('RANCH_LEVEL_REQUIRED', '农场达到25级后可开启牧场');
     if (scene !== 1) { scheduleRecovery(); throw localError(); }
-    const maxCalls = Math.min(10, Math.max(4, Number(config.maxCalls) || 7));
+    const maxCalls = Math.min(10, Math.max(4, Math.floor(Number(config.maxCalls) || 7)));
     if (options.priority?.()) throw sceneError('RANCH_FARM_PRIORITY', '农场收获或好友抢收优先，请稍后重试');
     if (!profileAllows(maxCalls, 3, config.backgroundFriend)) throw sceneError('RANCH_BUDGET_BUSY', '本轮请求预算不足，已为农场与场景恢复保留额度');
     let release;
-    const active = { identity: Object.freeze({ ...current }), live: true, calls: 0, maxCalls, deadline: now() + totalMs,
+    const active = { target, identity: Object.freeze({ ...current }), live: true, calls: 0, maxCalls, deadline: now() + totalMs,
       yieldRequested: false, wakeDrain: null, released: new Promise(resolve => { release = resolve; }) };
     lease = active;
     let value; let failure; let changed = false; let restored = true;
@@ -175,7 +204,7 @@ function createGameSceneCoordinator(options) {
         checkOwner(active);
         save(0); changed = true; scene = 0;
         let response;
-        try { response = await send(SCENE_SERVICE, SCENE_METHOD, options.encodeScene(2), rpcMs); }
+        try { response = await sendInScene(active, SCENE_SERVICE, SCENE_METHOD, options.encodeScene(target.id), rpcMs); }
         catch (failure) {
           if (failure.code === 'LOCAL_BUSINESS_PAUSED' && Number.isFinite(failure.pauseRemainMs)
               && failure.pauseRemainMs > 0 && getGameRequestDeferral(failure) && syncIdentity().key === active.identity.key) {
@@ -184,27 +213,29 @@ function createGameSceneCoordinator(options) {
             scene = 1;
             try { save(1); storageWarning = false; } catch { storageWarning = true; }
           }
-          if (failure.isServerBusinessError === true && failure.serverErrorCode === 1045002) {
+          if (target === RANCH && failure.isServerBusinessError === true && failure.serverErrorCode === 1045002) {
             throw Object.assign(new Error('当前游戏连接暂未开放牧场，农场连接已保留；待下次正常登录后再检查'), {
               code: 'RANCH_SESSION_UPDATE_REQUIRED', isServerBusinessError: true, serverErrorCode: 1045002,
             });
           }
           throw failure;
         }
-        const reply = options.decodeScene(response.body);
-        if (Number(reply.global_scene_id) !== 2 || !reply.big_farm_scene_ext_data?.length)
-          throw sceneError('RANCH_SCENE_UNAVAILABLE', '牧场场景暂不可用或尚未开启');
-        scene = 2;
         checkOwner(active);
-        value = await callback({ initial: reply.big_farm_scene_ext_data, assertCurrent: () => checkOwner(active) });
+        const reply = options.decodeScene(response.body);
+        if (Number(reply.global_scene_id) !== target.id || !reply[target.field]?.length)
+          throw sceneError(target === RANCH ? 'RANCH_SCENE_UNAVAILABLE' : 'RESTAURANT_SCENE_UNAVAILABLE',
+            `${target.label}场景暂不可用或尚未开启`);
+        scene = target.id;
+        value = await callback({ initial: reply[target.field], assertCurrent: () => checkOwner(active) });
       });
     } catch (error) { failure = error; }
     finally {
+      active.live = false;
       if (changed) {
         try { await restore(active.identity.key); }
         catch { restored = false; }
       }
-      active.live = false; lease = null; release();
+      lease = null; release();
       if (!restored) scheduleRecovery();
     }
     if (failure) { if (!restored) failure.sceneRecoveryRequired = true; throw failure; }
@@ -226,7 +257,9 @@ function createGameSceneCoordinator(options) {
     scene = 0;
     return current.key;
   }
-  return { send, run, recover, acceptsEvent, adoptRecoverySchedule,
+  return { send, recover, acceptsEvent, adoptRecoverySchedule,
+    run: (callback, config) => runInScene(RANCH, callback, config),
+    runRestaurant: (callback, config) => runInScene(RESTAURANT, callback, config),
     snapshot: () => ({ scene, busy: !!lease, recoveryRequired: scene !== 1 && !lease, storageWarning }) };
 }
 module.exports = { createGameSceneCoordinator, sceneError, SCENE_SERVICE, SCENE_METHOD };

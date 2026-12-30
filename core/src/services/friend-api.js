@@ -37,7 +37,8 @@ const {
   getFriendBlacklist,
   removeFriendFromCache,
 } = require('../models/store');
-const { sendMsgAsync, getUserState, getWs } = require('../utils/network');
+const { sendMsgAsync, getUserState, getWs, isConnected } = require('../utils/network');
+const { decimalOf } = require('./item-amounts');
 const { types } = require('../utils/proto');
 const { toLong, toNum, log, logWarn, randomDelay } = require('../utils/utils');
 const { getInteractRecords } = require('./interact');
@@ -244,6 +245,8 @@ function markKnownFriendGidInvalid(gid, now = Date.now()) {
   const numericGid = toNum(gid);
   if (!numericGid) return;
   invalidKnownFriendGidCooldownUntil.set(numericGid, now + INVALID_KNOWN_FRIEND_GID_COOLDOWN_MS);
+  restaurantRemovalSeq = rosterReqSeq;
+  restaurantOrigins.get(rosterSnapshot)?.eligible.delete(numericGid);
   if (travelFriendRoster && travelFriendRoster.accountId === process.env.FARM_ACCOUNT_ID)
     travelFriendRoster.gids = travelFriendRoster.gids.filter(id => id !== numericGid);
 }
@@ -644,8 +647,13 @@ async function fetchQqFriendsByKnownGids(obs = null) {
   let scan;
   let eligible;
   if (obs?.paged && (farmSummaryScan || gids.length > QQ_FRIEND_LIST_BATCH_SIZE)) {
-    farmSummaryScan ??= { gids, offset: 0, nextAt: 0, members: [], missing: false, seq: obs.state.reqSeq };
+    if (!farmSummaryScan) {
+      farmSummaryScan = { gids, offset: 0, nextAt: 0, members: [], missing: false, seq: obs.state.reqSeq };
+      if (obs.restaurantOrigin) restaurantOrigins.set(farmSummaryScan, obs.restaurantOrigin);
+    }
     scan = farmSummaryScan;
+    // A page after a reconnect cannot vouch for membership on preceding pages.
+    if (!sameRestaurantOrigin(restaurantOrigins.get(scan), obs.restaurantOrigin)) restaurantOrigins.delete(scan);
     eligible = new Set(gids);
     gids = scan.gids;
     obs.state.sharded = true;
@@ -699,10 +707,12 @@ async function fetchQqFriendsByKnownGids(obs = null) {
   if (scan) {
     obs.markPartial(); // Even the final slice only carries its own fresh rows.
     if (scan !== farmSummaryScan) return [];
+    if (!sameRestaurantOrigin(restaurantOrigins.get(scan))) restaurantOrigins.delete(scan);
     if (scan.offset === gids.length) {
       if (!scan.missing) {
         obs.state.members = dedupeFriendsByGid(scan.members.filter(row => eligible.has(toNum(row.gid))));
         obs.state.membersSeq = scan.seq;
+        obs.restaurantOrigin = restaurantOrigins.get(scan);
       }
       farmSummaryScan = undefined;
     } else if (!obs.state.governedRejection) scan.nextAt = nextRosterPageAt(Date.now());
@@ -768,6 +778,56 @@ async function fetchQqFriendsByLegacyMethod(obs = null) {
 // at 不变）；空数组 = 权威空表（好友删净）。不改变任何 RPC 与调用语义，
 // 不给其它路径加缓存。
 let rosterSnapshot = null;
+
+// Only a real read in this login may authorize a restaurant visit. Keep the
+// proof off both the checkpoint and the shared farm/ranch snapshot.
+let restaurantOrigins = new WeakMap();
+let restaurantRemovalSeq = 0;
+const RESTAURANT_ROSTER_TTL = 15 * 60 * 1000;
+
+function restaurantOrigin() {
+  try {
+    const account = process.env.FARM_ACCOUNT_ID;
+    const bridge = globalThis.__farmSessionBridge;
+    const game = bridge?.readFacts()?.game;
+    if ((bridge || process.env.FARM_SESSION_BUSINESS === '1') && (game?.connected !== true || game.terminal
+      || !Number.isSafeInteger(game.connectionEpoch) || game.connectionEpoch <= 0
+      || !Number.isSafeInteger(game.loginEpoch) || game.loginEpoch <= 0)) return null;
+    const state = getUserState?.();
+    const self = Number(decimalOf(state?.gid));
+    if (game?.userState && Number(decimalOf(game.userState.gid)) !== self) return null;
+    const connection = game ? game.connectionEpoch : getWs?.();
+    if (!account || !Number.isSafeInteger(self) || self <= 0 || !connection || (!game && isConnected?.() !== true)) return null;
+    // Normal mode creates a socket per login. Modern logins also replace loginScene.
+    return { account, self, connection, login: game ? game.loginEpoch : state.loginScene,
+      bridge, platform: CONFIG.platform, generation: restaurantOrigins, at: Date.now() };
+  } catch { return null; } // Unavailable session facts must not interrupt ordinary roster reads.
+}
+
+function sameRestaurantOrigin(origin, current = restaurantOrigin()) {
+  return origin && current && origin.generation === current.generation && origin.bridge === current.bridge
+    && origin.account === current.account && origin.self === current.self && origin.platform === current.platform
+    && origin.connection === current.connection && origin.login === current.login
+    && current.at >= origin.at && current.at - origin.at <= RESTAURANT_ROSTER_TTL;
+}
+
+function getRestaurantRosterSnapshot() {
+  const snapshot = rosterSnapshot;
+  const proof = restaurantOrigins.get(snapshot);
+  if (!proof) return null;
+  const current = restaurantOrigin();
+  if (!sameRestaurantOrigin(proof.origin, current) || snapshot.at !== proof.at || current.at < snapshot.at) {
+    restaurantOrigins.delete(snapshot);
+    return null;
+  }
+  const invalid = getInvalidKnownFriendGidSet(current.at);
+  const gids = snapshot.gids.filter(id => proof.eligible.has(id) && !invalid.has(id));
+  const select = rows => Object.fromEntries(gids.filter(id => Object.hasOwn(rows, id)).map(id => [id, rows[id]]));
+  return { gids, at: snapshot.at, names: select(snapshot.names),
+    ...(snapshot.ranchSummaries && { ranchSummaries: select(snapshot.ranchSummaries) }),
+    ...(snapshot.ranchExcluded && { ranchExcluded: [] }) };
+}
+
 let ranchRosterListener;
 const removalListeners = new Set();
 
@@ -788,7 +848,7 @@ let latestSuccessfulSeq = 0;
  * friend-activity 的运行时名册（零新增请求；惰性 require 防初始化循环）。
  * reqSeq 省略时视为最新请求（测试直调用）。小于最新成功序号的迟到回包
  * 直接丢弃。 */
-function recordRosterReply(reply, reqSeq) {
+function recordRosterReply(reply, reqSeq, origin) {
   const seq = reqSeq === undefined ? rosterReqSeq : reqSeq;
   if (seq < latestSuccessfulSeq) return rosterSnapshot;
   latestSuccessfulSeq = seq;
@@ -822,6 +882,13 @@ function recordRosterReply(reply, reqSeq) {
     ...(Object.keys(ranchSummaries).length && { ranchSummaries }),
     ...(ranchExcluded.length && { ranchExcluded }),
   };
+  // A GID invalidated during a read must not be revived by a delayed QQ batch.
+  if (origin && seq > restaurantRemovalSeq && sameRestaurantOrigin(origin)) {
+    const excluded = new Set([origin.self, ...ranchExcluded]);
+    const eligible = new Set(friends.map(row => Number(decimalOf(row?.gid)))
+      .filter(id => Number.isSafeInteger(id) && id > 0 && !excluded.has(id)));
+    restaurantOrigins.set(rosterSnapshot, { origin, at: rosterSnapshot.at, eligible });
+  }
   try { ranchRosterListener?.(rosterSnapshot); } catch { /* Ranch scheduling cannot invalidate the farm roster. */ }
   return rosterSnapshot;
 }
@@ -839,6 +906,11 @@ function forgetRemovedFriend(gid, accountId) {
       delete next[key][gid];
     }
     if (next.ranchExcluded) next.ranchExcluded = next.ranchExcluded.filter(id => id !== gid);
+    const proof = restaurantOrigins.get(rosterSnapshot);
+    if (proof) {
+      proof.eligible.delete(gid);
+      restaurantOrigins.set(next, proof);
+    }
     rosterSnapshot = next;
   }
   if (CONFIG.platform === 'qq') {
@@ -872,6 +944,7 @@ async function getAllFriends(_forceRefresh = false, observer = null, requestTime
   const reqSeq = ++rosterReqSeq; // 本请求序号；仅成功出口可发布快照
   const obs = createFriendReadObservation(requestTimeout, paged);
   obs.state.reqSeq = reqSeq;
+  obs.restaurantOrigin = restaurantOrigin();
   let ok = false;
   try {
     const reply = syncQQ && !paged && CONFIG.platform === 'qq'
@@ -926,7 +999,7 @@ async function syncQqPanelRoster(reqSeq, obs, isCurrent) {
   });
   check();
   // The owning panel process rechecks the account and saved list before persisting.
-  recordRosterReply(friends, reqSeq);
+  recordRosterReply(friends, reqSeq, obs.restaurantOrigin);
   return buildFriendReply(friends);
 }
 
@@ -942,10 +1015,10 @@ async function getAllFriendsObserved(reqSeq, obs) {
     obs.requestTimeout?.();
     if (obs.generation !== farmScanGeneration) { obs.markPartial(); return buildFriendReply([]); }
     const { members, sharded, governedRejection, partial } = obs.state;
-    if (members?.length) recordRosterReply(members, obs.state.membersSeq);
+    if (members?.length) recordRosterReply(members, obs.state.membersSeq, obs.restaurantOrigin);
     if (knownFriends.length || governedRejection || (sharded && !members) || members?.length) {
       syncKnownFriendGidsFromFriends(knownFriends);
-      if (!partial) recordRosterReply(knownFriends, reqSeq);
+      if (!partial) recordRosterReply(knownFriends, reqSeq, obs.restaurantOrigin);
       return buildFriendReply(knownFriends);
     }
 
@@ -969,7 +1042,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
       obs.state.partial = false;
       obs.state.members = fallbackFriends;
       obs.state.membersSeq = reqSeq;
-      recordRosterReply(fallbackFriends, reqSeq);
+      recordRosterReply(fallbackFriends, reqSeq, obs.restaurantOrigin);
       return buildFriendReply(fallbackFriends);
     } catch (err) {
       obs.requestTimeout?.();
@@ -1001,7 +1074,7 @@ async function getAllFriendsObserved(reqSeq, obs) {
   obs.requestTimeout?.();
   if (obs.generation !== farmScanGeneration) { obs.markPartial(); return buildFriendReply([]); }
   const reply = types.GetAllFriendsReply.decode(body);
-  recordRosterReply(reply, reqSeq);
+  recordRosterReply(reply, reqSeq, obs.restaurantOrigin);
   return reply;
 }
 
@@ -1293,7 +1366,7 @@ module.exports = {
   parseTimeToMinutes,
   inFriendQuietHours,
   getAllFriends,
-  getRosterSnapshot, getNextFarmSummaryPageAt, resetFarmSummaryScan, onFriendRemoved,
+  getRosterSnapshot, getRestaurantRosterSnapshot, getNextFarmSummaryPageAt, resetFarmSummaryScan, onFriendRemoved,
   setRanchRosterListener: listener => { ranchRosterListener = listener; },
   recordRosterReply,
   rememberTravelFriendGids,
@@ -1323,5 +1396,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       restoreContainer(precheckFailureSignatures, value.precheckFailureSignatures);
       precheckFailureLogCount = value.precheckFailureLogCount;
       travelFriendRoster = undefined;
+      restaurantOrigins = new WeakMap();
+      restaurantRemovalSeq = 0;
   }, { });
 }

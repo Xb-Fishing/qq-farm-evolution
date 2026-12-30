@@ -234,7 +234,7 @@ test('微信续期或缓冲兑换的 403 不因响应体断流丢失，保留已
 });
 
 test('扫码缓冲遇到临时故障不自动重发，用户重试只发缓冲兑换', async () => {
-  for (const status of [0, 503]) {
+  for (const status of [0, 502, 503, 504]) {
     let count = 0;
     const { adapter, logs, incidents } = fixture(async () => {
       count++;
@@ -247,14 +247,49 @@ test('扫码缓冲遇到临时故障不自动重发，用户重试只发缓冲�
     const first = await adapter.checkQR(id, 'owner');
     assert.equal(first.Success, false);
     assert.equal(first.definitive, false);
+    assert.equal(first.wxStage, 'login_buffer');
+    assert.ok(first.resumeForMs > 0 && first.resumeForMs <= 300_000);
+    assert.equal((await adapter.checkQR(id, 'another-owner')).resumeForMs, undefined);
+    assert.equal(adapter.getWxSessionInfo(id, 'owner').confirmed, false);
     assert.equal(count, 2);
     assert.doesNotMatch(first.Message, /private-|one-use/);
     assert.deepEqual(logs.map(row => [row.stage, row.httpStatus]), [['login_buffer', status || null]]);
     assert.equal(incidents.length, 0);
-    assert.equal((await adapter.checkQR(id, 'owner')).Success, true);
+    const retry = () => adapter.checkQR(id, 'owner');
+    const resumed = await Promise.all([retry(), retry()]);
+    assert.ok(resumed.every(result => result.Success && !result.resumeForMs));
     assert.equal(count, 3);
     adapter.cancelWxSession(id, 'owner');
   }
+});
+
+test('扫码拒绝、未知网络故障、业务错误或半截响应不能继续兑换', async () => {
+  for (const fail of [
+    () => interrupted(403), () => interrupted(200), () => new Response('invalid'),
+    () => Response.json({ code: -101 }), () => { throw networkError('unknown'); },
+  ]) {
+    let count = 0;
+    const { adapter } = fixture(async () => ++count === 1 ? interrupted(302) : fail());
+    const id = (await adapter.getQRCode('owner')).Data.Uuid;
+    const failure = await adapter.checkQR(id, 'owner');
+    assert.equal(failure.resumeForMs, undefined);
+    assert.equal(failure.definitive, true);
+    assert.equal(adapter.getWxSessionInfo(id, 'owner'), null);
+    assert.equal((await adapter.checkQR(id, 'owner')).Success, false);
+    assert.equal(count, 2);
+  }
+});
+
+test('凭据已过期时，即使扫码会话尚未到期也不继续兑换', async () => {
+  let count = 0;
+  const active = session();
+  const { adapter } = fixture(async () => ++count === 1 ? interrupted(302) : new Response(null, { status: 503 }), () => active);
+  const id = (await adapter.getQRCode('owner')).Data.Uuid;
+  assert.ok((await adapter.checkQR(id, 'owner')).resumeForMs > 0);
+  active.credentialExpiresAt = Date.now() - 1;
+  assert.equal((await adapter.checkQR(id, 'owner')).Success, false);
+  assert.equal(adapter.getWxSessionInfo(id, 'owner'), null);
+  assert.equal(count, 2);
 });
 
 test('二维码页面及图像临时失败各补读一次，复用原超时，不采用半截响应中的 Cookie', async () => {

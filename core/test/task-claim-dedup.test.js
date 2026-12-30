@@ -427,3 +427,22 @@ test('农场图鉴明确未派发的请求可在下一轮重新读资格，回�
   await checkBook(state, options);
   assert.equal(count, 2);
 });
+
+test('农场扫描和迟到的餐厅推送都不能领取餐厅任务或混合快照的活跃奖励', async () => {
+  const info = {
+    daily_tasks: [taskEntry(103, { task_type: 8 })],
+    growth_tasks: [taskEntry(104, { task_type: 7 })],
+    tasks: [taskEntry(105, { task_type: 9 }), taskEntry(106)],
+    actives: [{ type: 1, rewards: [{ status: 2, point_id: 8 }] }],
+  };
+  const h = installHarness({ send: entry => entry.method === 'TaskInfo' ? { body: encodeTaskInfoReply(info) } : null });
+  try {
+    enable(); disableQuiet();
+    await h.service.checkAndClaimTasks();
+    assert.deepEqual(claimIds(h), [106]);
+    h.service.initTaskSystem();
+    h.events.emit('taskInfoNotify', decodedNotify({ ...info, tasks: info.tasks.slice(0, 1) }));
+    assert.equal(h.timers.has('task_claim_debounce'), false);
+    assert.equal(h.sent.some(item => item.method === 'ClaimDailyReward'), false);
+  } finally { h.restore(); }
+});

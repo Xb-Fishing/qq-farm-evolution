@@ -530,6 +530,7 @@ function onRanchScheduleChanged() {
 function retireRanchInterval() { workerScheduler.clear('ranch_automation'); }
 // Old business capsules require a callback for this exact interval key.
 function retireSweetPotatoInterval() { workerScheduler.clear('sweet_potato_automation'); }
+function retireRestaurantInterval() { workerScheduler.clear('restaurant_tick'); }
 function quietTravelDue(now, next) {
     return require('../services/pet-travel-timing').quietDue(getFriendQuietHours(), now, getIdleProtectionUntil(now), next);
 }
@@ -577,10 +578,64 @@ function canRunActivityAction(ws) {
         && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
 }
 
+// 餐厅复用统一唤醒，但独立判断到期。只有登录、热更、保存策略和巡查结束才读本地记录。
+let restaurantWakeAt = Infinity;
+let restaurantGeneration = 0;
+const RESTAURANT_RETRY_MS = 5000;
+
+function refreshRestaurantSchedule(retry = false) {
+    const previous = restaurantWakeAt;
+    restaurantGeneration++;
+    restaurantWakeAt = Infinity;
+    if (isRunning && loginReady) {
+        try {
+            const at = require('../services/restaurant-service').getRestaurantNextAt();
+            const now = Date.now();
+            if (Number.isFinite(at)) restaurantWakeAt = retry && at <= now ? now + RESTAURANT_RETRY_MS : at;
+        } catch { /* 缺少餐厅模块时保留其余业务时钟。 */ }
+    }
+    if (previous > 0 && restaurantWakeAt > previous && getIdleProtectionUntil() === previous)
+        setIdleProtectionUntil(0);
+}
+
+async function onRestaurantTimer() {
+    const generation = restaurantGeneration;
+    const ws = getWs();
+    const restaurantReady = () => {
+        if (generation !== restaurantGeneration || !unifiedSchedulerRunning || !canRunRanchAutomation()
+            || !ws || ws !== getWs() || ws.readyState !== 1 || getIdleProtectionUntil()
+            || ownHarvestStrikeRunning || farmTaskRunning || stealTaskRunning || helpTaskRunning
+            || harvestSellRunning || isFarmSummaryReadActive() || ranchScheduler.isRunning() || snowyWishBusy)
+            return false;
+        const auto = getAutomation();
+        const now = Date.now();
+        // 过期记录可能要等退避后才清掉。只保护临近、刚到点和仍在执行的收获。
+        const reserved = (at, lead) => at > 0 && now - at <= 1500 && at - now <= lead;
+        if (auto.farm && auto.harvest && reserved(ownHarvestDueAt(), OWN_HARVEST_RESERVE_MS)) return false;
+        return !(auto.friend !== false && auto.friend_steal && (sentinelPreEnter || reserved(getStealDueAt(), 1500)));
+    };
+    // 场景锁只在发起前检查。进入餐厅后锁由本次巡查持有。
+    const scene = getRanchSceneState();
+    if (scene.busy || scene.recoveryRequired || !restaurantReady()) {
+        restaurantWakeAt = Date.now() + RESTAURANT_RETRY_MS;
+        return;
+    }
+    try {
+        const result = await require('../services/restaurant-service').runRestaurantAutomation(restaurantReady);
+        if (result?.ok === false && generation === restaurantGeneration)
+            log('餐厅', result.error, { module: 'restaurant', event: '餐厅检查', result: 'deferred' });
+    } catch {
+        log('餐厅', '餐厅巡查未完成，稍后重试', { module: 'restaurant', event: '餐厅检查', result: 'deferred' });
+    } finally {
+        if (generation === restaurantGeneration) refreshRestaurantSchedule(true);
+    }
+}
+
 function startRanchAutomationTimer() {
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
     retireRanchInterval();
     retireSweetPotatoInterval();
+    retireRestaurantInterval();
     if (!loginReady) return;
     ranchScheduler.start();
 }
@@ -1347,7 +1402,8 @@ function scheduleUnifiedNextTick() {
     const activityAt = nextActivityRewardsAt(now);
     const checks = farmCheckTimes(now);
     const helpAt = nextHelpDispatchAt(checks);
-    const earlier = Math.min(checks.dogAt, activityAt);
+    const restaurantAt = typeof restaurantWakeAt === 'number' && !friendSyncPaused ? restaurantWakeAt : Infinity;
+    const earlier = Math.min(checks.dogAt, activityAt, restaurantAt);
     if (earlier < getIdleProtectionUntil(now)) {
         setIdleProtectionUntil(earlier);
     }
@@ -1357,7 +1413,7 @@ function scheduleUnifiedNextTick() {
         const scene = getRanchSceneState();
         const until = planIdleProtection({
             enabled: !ranchScheduler.isRunning() && !scene.busy && !scene.recoveryRequired,
-            now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, activityAt, checks.dogAt),
+            now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, earlier),
             helpAt: Math.min(helpAt, ranch.helpAt),
             ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, ranch.knownStealAt ?? Infinity),
             horizonMs: nextIdleHorizonMs(now), activeMs: effectiveWakeBeforeMs(now),
@@ -1380,7 +1436,7 @@ function scheduleUnifiedNextTick() {
         workerScheduler.setTimeoutTask('unified_next_tick', Math.min(pauseRemain, travelDelay), onTimer_unified_next_tick);
         return;
     }
-    const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, activityAt, checks.dogAt);
+    const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, earlier);
     const waitMs = Math.max(100, nearest - now);
     if (waitMs >= 60_000) {
         markIdleQuietUntil(now + waitMs);
@@ -1405,6 +1461,7 @@ function stopUnifiedScheduler() {
     setIdleProtectionUntil(0);
     markIdleQuietUntil(0);
     unifiedSchedulerRunning = false;
+    refreshRestaurantSchedule();
     ranchScheduler.stop();
     farmDiscoveryAt = farmStealRetryAt = stealOverdueStrikes = 0;
     helpRetryAt = 0;
@@ -1851,6 +1908,7 @@ async function handleApiCall(msg) {
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
         || ['getSnowyWishPanel', 'setSnowyWishPolicy', 'runSnowyWishAction'].includes(method)
+        || ['getRestaurantState', 'operateRestaurant', 'getRestaurantAutomation', 'setRestaurantAutomation'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -2203,6 +2261,16 @@ async function handleApiCall(msg) {
                 result = await getEmailSnapshot(args[0] || {});
                 break;
             }
+            case 'getRestaurantState':
+            case 'operateRestaurant':
+            case 'getRestaurantAutomation':
+            case 'setRestaurantAutomation':
+                result = await require('../services/restaurant-service')[method](...args);
+                if (method === 'setRestaurantAutomation' && result?.ok) {
+                    refreshRestaurantSchedule();
+                    if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                }
+                break;
             case 'getRanchFriends':
             case 'getRanchFriend':
             case 'getRanchCleanOperation':
@@ -2373,6 +2441,8 @@ async function handleApiCall(msg) {
     if (isFriendSync) {
         friendSyncPaused = false;
         onRanchScheduleChanged();
+        if (typeof restaurantWakeAt === 'number' && Number.isFinite(restaurantWakeAt) && !unifiedTickActive)
+            scheduleUnifiedNextTick();
         log('系统', '好友同步操作完成，已恢复自动化进程', {
             module: 'system', event: '好友同步恢复', method
         });
@@ -2690,6 +2760,7 @@ async function onLoginReady() {
     armOwnHarvestGuard();
 
     // 启动统一调度器
+    refreshRestaurantSchedule();
     if (unifiedSchedulerRunning) {
         ranchScheduler.stop();
         farmDiscoveryAt = farmStealRetryAt = stealOverdueStrikes = 0;
@@ -2754,6 +2825,7 @@ function bindWorkerNetworkEvents() {
     onDisconnectHandler = () => {
         if (!loginReady) return;
         loginReady = false;
+        refreshRestaurantSchedule();
         ripenClock?.stop();
         log('系统', '连接断开，暂停自动化任务，等待重连...');
     };
@@ -2808,7 +2880,10 @@ async function onTimer_unified_next_tick() {
         if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
         if (pauseRemainMsNow() > 0) {
             if (getFriendQuietHours().enabled === true) await runQuietTravel();
-        } else if (nextActivityRewardsAt() <= Date.now()) await onTimer_shop_travel();
+        } else {
+            if (nextActivityRewardsAt() <= Date.now()) await onTimer_shop_travel();
+            if (typeof restaurantWakeAt === 'number' && restaurantWakeAt <= Date.now()) await onRestaurantTimer();
+        }
     } finally {
         unifiedTickActive = false;
         scheduleUnifiedNextTick();
@@ -2876,6 +2951,7 @@ function bindWorkerSessionState() {
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
     workerScheduler.bindIntervalTask('ranch_automation', retireRanchInterval);
     workerScheduler.bindTimeoutTask('ranch_next_tick', onTimer_ranch_next_tick);
+    workerScheduler.bindIntervalTask('restaurant_tick', retireRestaurantInterval);
     workerScheduler.bindIntervalTask('sweet_potato_automation', retireSweetPotatoInterval);
     workerScheduler.bindTimeoutTask('sentinel_strike', runSentinelStrike);
     workerScheduler.bindTimeoutTask('sentinel_pre_enter', onSentinelPreEnterTimer);
@@ -2906,6 +2982,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
     module.exports.sessionRuntime = {
         refreshRewardsSchedule: () => {
             refreshScheduledRipen();
+            if (typeof refreshRestaurantSchedule === 'function') refreshRestaurantSchedule();
             startRanchAutomationTimer();
             // Active rewardSchedule scope, never the checkpoint preparation gate.
             require('../services/fertilizer-watch').retireFertilizerWatchMode();

@@ -477,7 +477,11 @@ async function fetchDiscoveryResponse(signal, useProxy) {
 }
 const NODE_DISCOVERY_TIMEOUT_MS = 3000;
 const PROXY_DISCOVERY_TIMEOUT_MS = 5000;
-const transientDiscoveryCodes = new Set(["EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+// Only the credential-free node lookup can retry a truncated response.
+const transientDiscoveryCodes = new Set([
+    "EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "ERR_STREAM_PREMATURE_CLOSE",
+    "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"
+]);
 function discoveryError(kind, failure, httpStatus) {
     return Object.assign(new Error("WeChat node discovery failed"), {
         wxStage: "node_discovery", discoveryKind: kind, discoveryFailure: failure, httpStatus

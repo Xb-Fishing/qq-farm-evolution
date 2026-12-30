@@ -1,0 +1,459 @@
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import api from '@/api'
+import { useAccountStore } from '@/stores/account'
+import { useStatusStore } from '@/stores/status'
+
+export const views = {
+  tasks: '任务',
+  menu: '菜品',
+  events: '活动',
+  friends: '好友',
+  study: '偷师',
+}
+
+type View = keyof typeof views
+interface Item { id: string, name: string, count: string }
+interface Row {
+  label: string
+  detail: string
+  status?: string
+  progress?: number
+  total?: number
+  rewards?: Item[]
+  actionKey?: string
+}
+interface Action {
+  key: string
+  quoteId: string
+  label: string
+  detail: string
+  kind: string
+  cost: number
+  manualOnly?: boolean
+}
+interface Snapshot {
+  view: View
+  readAt: number
+  sceneRecoveryRequired: boolean
+  profile?: { name: string, level: number, exp: number, orders: number, stock: number | null, sellOutAt: number }
+  coins: number | null
+  rows: Row[]
+  actions: Action[]
+  note: string
+  friends?: { gid: string, name: string }[]
+  friend?: string
+}
+interface Receipt {
+  confirmed: boolean
+  message: string
+  rewards?: Item[]
+  sceneRecoveryRequired?: boolean
+}
+
+export const groups = [
+  { title: '经营任务', options: [['tasks', '领取达标任务奖励'], ['active', '领取活跃奖励'], ['clean', '打扫自家餐厅']] },
+  { title: '限时活动', options: [['opening', '开业大吉'], ['pass', '爆单计划免费奖励'], ['reunion', '餐厅相聚']] },
+  { title: '菜品管理', options: [['restock', '库存不超过两成时补餐'], ['research', '试配和研发新菜'], ['replace', '换上已掌握的高等级菜']] },
+  { title: '好友互动', options: [['friendClean', '帮好友打扫'], ['mooch', '自动偷吃（每天最多一次）'], ['study', '偷师未学菜品'], ['recall', '收回偷师']] },
+] as const
+
+type Switch = (typeof groups)[number]['options'][number][0]
+export type Policy = Record<Switch | 'enabled', boolean> & { dailyCoins: number, reserveCoins: number }
+interface PendingItem {
+  id: string
+  at: number
+  label: string
+  cost: number
+  canCheck: boolean
+}
+interface Automation {
+  revision: string
+  policy: Policy
+  spent: number
+  pending: number
+  pendingItems?: PendingItem[]
+  paymentBlocked?: boolean
+  moochStop?: { at: number, message: string }
+  last?: { message: string, at: number, confirmed: boolean }
+  nextAt: number
+}
+
+const quoteLifetime = 90_000
+const switches = groups.flatMap(group => group.options.map(([key]) => key))
+const fields: (keyof Policy)[] = ['enabled', ...switches, 'dailyCoins', 'reserveCoins']
+const samePolicy = (policy: Policy, other?: Policy) => fields.every(key => other?.[key] === policy[key])
+const validCoins = (n: number) => Number.isInteger(n) && n >= 0 && n <= 100_000_000
+const validBudget = (p: Policy) => validCoins(p.dailyCoins) && validCoins(p.reserveCoins)
+function validPolicy(p?: Policy): p is Policy {
+  return !!p && validBudget(p) && typeof p.enabled === 'boolean'
+    && switches.every(key => typeof p[key] === 'boolean') && Object.keys(p).length === fields.length
+}
+function validRows(rows: Row[]) {
+  return Array.isArray(rows) && rows.every(row => typeof row?.label === 'string' && (row.detail == null || typeof row.detail === 'string'))
+}
+
+function validPending(items?: PendingItem[]) {
+  if (items === undefined)
+    return true
+  return Array.isArray(items) && items.every(item => typeof item?.id === 'string' && item.id.length > 0
+    && typeof item.label === 'string' && item.label.trim() && Number.isSafeInteger(item.cost) && item.cost >= 0 && Number.isSafeInteger(item.at)
+    && typeof item.canCheck === 'boolean') && new Set(items.map(item => item.id)).size === items.length
+}
+
+const validFriend = (gid: string) => typeof gid === 'string' && /^[1-9]\d{0,18}$/.test(gid)
+function request(accountId: string) {
+  return {
+    headers: { 'x-account-id': accountId },
+    errorFeedback: 'consumer' as const,
+    timeout: 25_000,
+  }
+}
+function message(value: unknown, fallback: string) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, 240) : fallback
+}
+
+function failure(error: unknown, fallback: string) {
+  return message((error as { response?: { data?: { error?: string } } })?.response?.data?.error, fallback)
+}
+
+const clock = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+})
+export function localTime(ms: number) {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= 8.64e15 ? clock.format(ms) : '—'
+}
+
+// Each page owns its quotes. Reusing a quote after reselecting the same account
+// is as unsafe as using a quote on a different account.
+export function useRestaurant() {
+  const account = useAccountStore()
+  const status = useStatusStore()
+  const accountId = computed(() => String(account.currentAccountId || ''))
+  const online = computed(() => !!accountId.value && String(account.currentAccount?.id) === accountId.value
+    && account.currentAccount?.running !== false && status.currentStatusReady
+    && status.status?.connection?.connected === true && !status.error)
+  const view = ref<View>('tasks')
+  const friend = ref('')
+  const visitors = computed(() => view.value === 'friends' || view.value === 'study')
+  const state = ref<Snapshot>()
+  const automation = ref<Automation>()
+  const draft = ref<Policy>()
+  const quote = ref<Action>()
+  const checkItem = ref<PendingItem>()
+  const checked = ref('')
+  const moochPrompt = ref(false)
+  const receipt = ref<Receipt>()
+  const loading = ref(false)
+  const posting = ref(false)
+  const loadingPolicy = ref(false)
+  const saving = ref(false)
+  const readError = ref('')
+  const policyError = ref('')
+  const saved = ref(false)
+  const expired = ref(false)
+  const dirty = computed(() => {
+    const policy = automation.value?.policy
+    return !!policy && !samePolicy(policy, draft.value)
+  })
+  const budgetValid = computed(() => !!draft.value && validBudget(draft.value))
+  const busy = computed(() => posting.value || saving.value || !!quote.value || !!checkItem.value || moochPrompt.value)
+  const policyReady = computed(() => online.value && !quote.value && !posting.value && !saving.value && !policyError.value && !loadingPolicy.value)
+  const canCheck = computed(() => policyReady.value && !moochPrompt.value && !loading.value && !dirty.value)
+  const canSave = computed(() => policyReady.value && !checkItem.value && dirty.value && budgetValid.value)
+  const needsMoochConsent = computed(() => {
+    const previous = automation.value?.policy
+    return !!draft.value?.mooch && (!previous?.mooch || (draft.value.enabled && !previous.enabled))
+  })
+  const actions = computed(() => {
+    const available = new Map<string, Action>()
+    if (!state.value || expired.value || state.value.sceneRecoveryRequired || (visitors.value && !friend.value))
+      return available
+    const ids = new Set<string>()
+    for (const action of state.value.actions) {
+      if (automation.value?.paymentBlocked && action?.cost)
+        continue
+      if (!action?.key || !action.quoteId || !action.label || !action.detail || !validCoins(action.cost)
+        || typeof action.quoteId !== 'string' || typeof action.label !== 'string' || typeof action.detail !== 'string') {
+        continue
+      }
+      // A duplicate would make the confirmation ambiguous.
+      if (available.has(action.key) || ids.has(action.quoteId))
+        return new Map<string, Action>()
+      available.set(action.key, action)
+      ids.add(action.quoteId)
+    }
+    return available
+  })
+  const entries = computed(() => (state.value?.rows || []).map(row => ({
+    ...row,
+    action: row.actionKey ? actions.value.get(row.actionKey) : undefined,
+  })))
+
+  let epoch = 0
+  let reads = 0
+  let policies = 0
+  let expiresAt = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function expire() {
+    expired.value = true
+    if (!posting.value)
+      quote.value = undefined
+  }
+
+  function clearSnapshot() {
+    clearTimeout(timer)
+    state.value = quote.value = undefined
+    expired.value = false
+    readError.value = ''
+    expiresAt = 0
+  }
+
+  async function load(next: View = view.value, gid = '') {
+    if (!online.value || busy.value || (gid && !validFriend(gid)))
+      return
+    const seq = ++reads
+    const id = accountId.value
+    const started = performance.now()
+    view.value = next
+    friend.value = gid
+    clearSnapshot()
+    loading.value = true
+    try {
+      const { data } = await api.get('/api/restaurant/state', {
+        ...request(id),
+        params: { view: next, ...(gid && { friend: gid }) },
+      })
+      if (seq !== reads)
+        return
+      const payload: Snapshot = data?.data
+      const roster = visitors.value && !gid
+      if (!data?.ok || payload?.view !== next || (payload.friend || '') !== gid
+        || (roster
+          ? !Array.isArray(payload.friends) || payload.friends.some(person => !validFriend(person?.gid) || typeof person.name !== 'string')
+          : !payload.profile || !validRows(payload.rows) || !Array.isArray(payload.actions))) {
+        readError.value = message(data?.error, '餐厅数据不完整，请刷新。')
+        return
+      }
+      state.value = roster ? { ...payload, rows: [], actions: [] } : payload
+      if (payload.actions?.length && !payload.sceneRecoveryRequired) {
+        // Start at dispatch so slow responses cannot extend the server quote.
+        expiresAt = started + quoteLifetime
+        timer = setTimeout(expire, Math.max(0, expiresAt - performance.now()))
+      }
+    }
+    catch (error) {
+      if (seq === reads)
+        readError.value = failure(error, '读取餐厅失败，请刷新。')
+    }
+    finally {
+      if (seq === reads)
+        loading.value = false
+    }
+  }
+
+  function reviewCheck(item: PendingItem) {
+    if (!busy.value && canCheck.value && item.canCheck && automation.value?.pendingItems?.includes(item))
+      checkItem.value = item
+  }
+
+  async function settings(mode: 'read' | 'reload' | 'save' | 'check' | 'accept' = 'read') {
+    const item = mode === 'check' ? checkItem.value : undefined
+    const save = mode === 'save' || mode === 'accept'
+    if (mode === 'accept') {
+      if (!moochPrompt.value || !needsMoochConsent.value || !canSave.value)
+        return
+    }
+    else if (mode === 'check') {
+      if (!canCheck.value || !item?.canCheck || !automation.value?.pendingItems?.includes(item))
+        return
+    }
+    else if (!online.value || busy.value || (mode === 'save' && !canSave.value)) {
+      return
+    }
+    if (mode === 'save' && needsMoochConsent.value) {
+      moochPrompt.value = true
+      return
+    }
+    const seq = ++policies
+    const id = accountId.value
+    const path = '/api/restaurant/automation'
+    policyError.value = ''
+    loadingPolicy.value = true
+    saving.value = save || !!item
+    saved.value = false
+    const fallback = item ? '核对结果未确认，请重新读取记录。' : saving.value ? '保存结果未确认，请重新读取设置后核对。' : '暂时读不到托管设置，请重试。'
+    if (saving.value) {
+      checked.value = ''
+      // Changing settings invalidates every quote, even if the reply is lost.
+      ++reads
+      loading.value = false
+      clearSnapshot()
+    }
+    try {
+      const body = item
+        ? { checkedReceiptId: item.id }
+        : { policy: { ...draft.value }, ...(mode === 'accept' && { acceptMoochRisk: true }) }
+      const { data } = saving.value
+        ? await api.post(path, { revision: automation.value!.revision, ...body }, request(id))
+        : await api.get(path, request(id))
+      if (seq !== policies)
+        return
+      const next: Automation = data?.data
+      if (!data?.ok || !next?.revision || typeof next.revision !== 'string' || !validPolicy(next.policy)
+        || !validPending(next.pendingItems) || (save && !samePolicy(next.policy, draft.value))
+        || (item && (next.policy.enabled || next.pendingItems?.some(entry => entry.id === item.id)))) {
+        policyError.value = message(data?.error, fallback)
+        return
+      }
+      // An external edit must never silently rebase a draft onto its revision.
+      if (mode === 'read' && dirty.value) {
+        if (next.revision !== automation.value?.revision) {
+          policyError.value = '托管设置已在其他页面变更，请核对并重新读取。'
+          return
+        }
+      }
+      else {
+        draft.value = { ...next.policy }
+      }
+      automation.value = next
+      saved.value = save
+      if (item)
+        checked.value = item.label
+      else if (next.policy.enabled)
+        checked.value = ''
+    }
+    catch (error) {
+      if (seq === policies)
+        policyError.value = failure(error, fallback)
+    }
+    finally {
+      if (seq === policies) {
+        loadingPolicy.value = saving.value = false
+        checkItem.value = undefined
+        moochPrompt.value = false
+      }
+    }
+    if (seq === policies && (saved.value || item))
+      void load(view.value)
+  }
+
+  function refresh() {
+    if (busy.value)
+      return
+    void load(view.value, friend.value)
+    void settings()
+  }
+
+  function review(action: Action) {
+    if (!online.value || busy.value || actions.value.get(action.key) !== action)
+      return
+    if (performance.now() >= expiresAt) {
+      expire()
+      return
+    }
+    quote.value = action
+  }
+
+  async function operate() {
+    const selected = quote.value
+    if (!selected || posting.value || saving.value || !online.value)
+      return
+    if (performance.now() >= expiresAt || actions.value.get(selected.key)?.quoteId !== selected.quoteId) {
+      expire()
+      return
+    }
+    const owner = epoch
+    posting.value = true
+    clearTimeout(timer)
+    const unknown = '操作结果未确认，请刷新并核对游戏记录。'
+    try {
+      const { data } = await api.post('/api/restaurant/operate', { quoteId: selected.quoteId }, request(accountId.value))
+      if (owner !== epoch)
+        return
+      const result: Receipt = data?.data
+      receipt.value = data?.ok && typeof result?.confirmed === 'boolean' && result.message
+        ? result
+        : { confirmed: false, message: message(data?.error, unknown) }
+    }
+    catch (error) {
+      if (owner === epoch)
+        receipt.value = { confirmed: false, message: failure(error, unknown) }
+    }
+    finally {
+      if (owner === epoch) {
+        posting.value = false
+        clearSnapshot()
+      }
+    }
+    if (owner !== epoch)
+      return
+    void settings()
+    if (receipt.value?.confirmed && !receipt.value.sceneRecoveryRequired) {
+      // Refresh the roster only. A read of a selected friend enters their scene.
+      void load(view.value)
+    }
+    else {
+      friend.value = ''
+    }
+  }
+
+  function reset() {
+    epoch++
+    reads++
+    policies++
+    clearSnapshot()
+    loading.value = loadingPolicy.value = saving.value = posting.value = saved.value = false
+    readError.value = policyError.value = friend.value = checked.value = ''
+    receipt.value = automation.value = draft.value = checkItem.value = undefined
+    moochPrompt.value = false
+    view.value = 'tasks'
+  }
+  watch([accountId, online, () => account.currentAccount?.gid], () => {
+    reset()
+    if (online.value)
+      refresh()
+  }, { immediate: true, flush: 'sync' })
+  onBeforeUnmount(reset)
+
+  return {
+    accountId,
+    online,
+    view,
+    visitors,
+    friend,
+    state,
+    automation,
+    draft,
+    quote,
+    receipt,
+    entries,
+    busy,
+    loading,
+    saving,
+    posting,
+    saved,
+    loadingPolicy,
+    readError,
+    policyError,
+    budgetValid,
+    canSave,
+    canCheck,
+    checkItem,
+    checked,
+    moochPrompt,
+    reviewCheck,
+    dirty,
+    expired,
+    load,
+    refresh,
+    settings,
+    review,
+    operate,
+  }
+}

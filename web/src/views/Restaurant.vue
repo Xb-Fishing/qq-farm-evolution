@@ -1,0 +1,542 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import ConfirmModal from '@/components/ConfirmModal.vue'
+import BaseButton from '@/components/ui/BaseButton.vue'
+import BaseInput from '@/components/ui/BaseInput.vue'
+import BaseSwitch from '@/components/ui/BaseSwitch.vue'
+import { groups, localTime, useRestaurant, views } from '@/composables/useRestaurant'
+import { useAccountStore } from '@/stores/account'
+
+const account = useAccountStore()
+const {
+  accountId,
+  online,
+  view,
+  visitors,
+  friend,
+  state,
+  automation,
+  draft,
+  quote,
+  receipt,
+  entries,
+  busy,
+  loading,
+  saving,
+  posting,
+  saved,
+  loadingPolicy,
+  readError,
+  policyError,
+  budgetValid,
+  canSave,
+  canCheck,
+  checkItem,
+  checked,
+  moochPrompt,
+  reviewCheck,
+  dirty,
+  expired,
+  load,
+  refresh,
+  settings,
+  review,
+  operate,
+} = useRestaurant()
+
+const edit = ref(false)
+const query = ref('')
+const actionable = ref(false)
+const friendName = ref('')
+const pageSize = 20
+const limit = ref(pageSize)
+const profile = computed(() => state.value?.profile)
+const roster = computed(() => visitors.value && !friend.value)
+const rows = computed(() => entries.value.filter(row =>
+  (!actionable.value || row.action) && (!query.value || row.label.includes(query.value) || row.detail?.includes(query.value)),
+))
+const friends = computed(() => state.value?.friends?.filter(person => !query.value || person.name.includes(query.value)) ?? [])
+const count = computed(() => roster.value ? friends.value.length : rows.value.length)
+const actionCount = computed(() => entries.value.filter(row => row.action).length)
+const selectedAccount = computed(() => account.currentAccount?.name || '当前账号')
+const moochRisk = computed(() => `账号「${selectedAccount.value}」\n遇到守卫可能损失物品，损失种类和数量无法预知。每天最多自动偷吃一次，遇到守卫、损失或未确认结果后自动关闭此项。\n物品损失不受美食金币保底保护。`)
+const prompt = computed(() => {
+  if (!quote.value)
+    return ''
+  const target = friend.value ? `，好友「${friendName.value}」` : ''
+  const risk = quote.value.kind === 'mooch' ? '\n物品损失不受美食金币保底保护。' : ''
+  return `${selectedAccount.value}${target}。\n${quote.value.detail}\n本次消耗 ${quote.value.cost} 美食金币。${risk}`
+})
+const checkPrompt = computed(() => {
+  const item = checkItem.value
+  if (!item)
+    return ''
+  return `${selectedAccount.value} · 北京时间 ${localTime(item.at)}\n${item.label}\n已占用 ${item.cost} 美食金币额度。\n核对后会关闭餐厅总托管，不会重发操作或退还额度。冷却期仍生效，再次操作前请手动核实。\n如付费结果存疑，今天暂停所有付费操作。`
+})
+const statusLine = computed(() => {
+  if (policyError.value)
+    return '托管设置待核对'
+  if (!automation.value)
+    return '正在读取托管设置'
+  if (!automation.value.policy.enabled)
+    return '托管已关闭'
+  return automation.value.nextAt ? `下次检查 ${localTime(automation.value.nextAt)}` : '托管已开启，暂未安排检查'
+})
+
+watch([accountId, online], () => {
+  edit.value = false
+  friendName.value = ''
+  query.value = ''
+  actionable.value = false
+}, { flush: 'sync' })
+watch([view, friend], () => {
+  query.value = ''
+  actionable.value = false
+})
+watch([query, actionable, view, friend], () => {
+  limit.value = pageSize
+})
+
+function visit(gid: string, name: string) {
+  if (busy.value || loading.value)
+    return
+  friendName.value = name
+  void load(view.value, gid)
+}
+</script>
+
+<template>
+  <section class="restaurant auto-surface auto-stack" aria-label="餐厅经营">
+    <div v-if="!online" class="auto-block py-10 text-center" role="status">
+      <span class="i-fas-utensils mb-2 inline-block text-2xl opacity-60" aria-hidden="true" />
+      <p>{{ !accountId ? '请先选择账号。' : '账号尚未连接，连接后会自动读取餐厅。' }}</p>
+    </div>
+    <template v-else>
+      <header class="shopfront ui-card">
+        <div class="auto-row">
+          <div class="min-w-0 flex-1">
+            <p class="auto-muted">
+              {{ selectedAccount }} · {{ state ? `北京时间 ${localTime(state.readAt)}` : '餐厅经营' }}
+            </p>
+            <h1 class="mt-1 flex flex-wrap items-center gap-2 text-lg font-bold sm:text-xl">
+              <span class="accent i-fas-utensils" aria-hidden="true" />
+              {{ profile?.name || '我的餐厅' }}
+              <span v-if="profile?.level" class="badge">Lv.{{ profile.level }}</span>
+            </h1>
+          </div>
+          <BaseButton variant="secondary" :disabled="busy" :loading="loading" @click="refresh">
+            <span v-if="!loading" class="i-carbon-renew mr-1.5" aria-hidden="true" />
+            {{ loading ? '读取中' : '刷新' }}
+          </BaseButton>
+        </div>
+        <dl v-if="profile" class="metrics">
+          <div>
+            <dt>当前订单</dt><dd>{{ profile.orders ?? '—' }}</dd>
+          </div>
+          <div>
+            <dt>剩余份数</dt><dd>{{ profile.stock ?? '—' }}</dd>
+          </div>
+          <div>
+            <dt>经验</dt><dd>{{ profile.exp ?? '—' }}</dd>
+          </div>
+          <div>
+            <dt>预计售罄</dt><dd>{{ localTime(profile.sellOutAt) }}</dd>
+          </div>
+        </dl>
+        <button type="button" class="manage auto-row" :aria-expanded="edit" aria-controls="restaurant-settings" @click="edit = !edit">
+          <span class="flex flex-wrap items-center gap-2">
+            <span class="accent i-carbon-settings text-lg" aria-hidden="true" />
+            <strong>托管与预算</strong>
+            <span class="auto-muted">{{ statusLine }}</span>
+            <span v-if="automation?.pending" class="auto-pending">{{ automation.pending }} 项待核对</span>
+            <span v-if="dirty" class="auto-pending">未保存</span>
+          </span>
+          <span :class="edit ? 'i-carbon-chevron-up' : 'i-carbon-chevron-down'" aria-hidden="true" />
+        </button>
+      </header>
+
+      <div v-if="policyError" role="alert" class="auto-note is-cost auto-row">
+        <span>{{ policyError }}</span>
+        <BaseButton v-if="!edit" variant="secondary" :disabled="busy || loadingPolicy" @click="settings()">
+          重新读取设置
+        </BaseButton>
+      </div>
+      <div v-if="checked" class="auto-note" role="status">
+        已核对「{{ checked }}」，餐厅总托管已关闭。额度未退还，冷却期仍生效。再次操作前请手动核实。
+      </div>
+      <p v-if="automation?.paymentBlocked" class="auto-note is-cost" role="status">
+        付费结果存疑，今天已暂停所有付费操作，包括手动操作。
+      </p>
+      <div v-if="automation?.moochStop" class="auto-note is-cost" role="status">
+        <strong>最近停用自动偷吃 · 北京时间 {{ localTime(automation.moochStop.at) }}</strong>
+        <p>{{ automation.moochStop.message }}</p>
+      </div>
+      <section v-if="automation?.pending" class="auto-block" aria-label="待核对记录">
+        <p class="auto-title">
+          请在小游戏核对 {{ automation.pending }} 项操作
+        </p>
+        <p class="auto-caption mt-1">
+          {{ dirty ? '请先保存或放弃设置更改，再标记核对结果。' : '核对前请勿重复操作。标记后会关闭餐厅总托管，不重发操作，也不退还额度。' }}
+        </p>
+        <ul v-if="automation.pendingItems?.length" class="rows">
+          <li v-for="item in automation.pendingItems" :key="item.id">
+            <div class="min-w-0 flex-1">
+              <strong>{{ item.label }}</strong>
+              <p class="auto-caption">
+                北京时间 {{ localTime(item.at) }} · 已占用 {{ item.cost }} 美食金币额度
+              </p>
+            </div>
+            <button v-if="item.canCheck" type="button" class="auto-button" :disabled="!canCheck || busy" @click="reviewCheck(item)">
+              标记已核对
+            </button>
+            <span v-else class="auto-muted">暂不可标记，请稍后刷新。</span>
+          </li>
+        </ul>
+      </section>
+
+      <section v-if="edit" id="restaurant-settings" class="auto-block auto-stack" aria-label="托管与预算">
+        <template v-if="automation && draft">
+          <div>
+            <BaseSwitch v-model="draft.enabled" :disabled="busy || loadingPolicy" label="开启餐厅托管" />
+            <p class="auto-muted">
+              只执行已勾选的项目。关闭托管后仍可手动操作。
+            </p>
+          </div>
+          <div class="choices">
+            <section v-for="group in groups" :key="group.title">
+              <h3 class="accent font-semibold">
+                {{ group.title }}
+              </h3>
+              <BaseSwitch
+                v-for="[key, label] in group.options" :key="key"
+                v-model="draft[key]" :label="label" :disabled="busy || loadingPolicy"
+              />
+            </section>
+          </div>
+          <p class="auto-muted">
+            好友互动遵循好友开关、黑名单和静默设置。偷师只派往确认免学费的餐厅。偷吃可能损失物品，不受美食金币保底保护。手动偷吃需逐次确认。
+          </p>
+          <div>
+            <h3 class="auto-title mb-2">
+              美食金币预算
+            </h3>
+            <div class="auto-fields">
+              <BaseInput v-model="draft.dailyCoins" label="每日最多使用" type="number" :min="0" :max="100000000" :step="1" :disabled="busy || loadingPolicy" />
+              <BaseInput v-model="draft.reserveCoins" label="余额至少保留" type="number" :min="0" :max="100000000" :step="1" :disabled="busy || loadingPolicy" />
+            </div>
+            <p class="auto-caption">
+              手动和托管共用预算。每日上限为 0 时仅处理免费项目。今日已用 {{ automation.spent }}，含待核对金额。
+            </p>
+            <p v-if="!budgetValid" class="auto-note is-cost mt-2" role="alert">
+              请输入 0 到 1 亿之间的整数。
+            </p>
+          </div>
+          <div v-if="automation.last" class="auto-note" :class="{ 'is-cost': !automation.last.confirmed }">
+            <strong>最近操作 · {{ localTime(automation.last.at) }}</strong>
+            <p>{{ automation.last.message }}</p>
+          </div>
+          <footer class="auto-savebar">
+            <span class="auto-muted" role="status">{{ dirty ? '更改尚未生效' : saved ? '设置已保存' : '当前账号的设置' }}</span>
+            <button type="button" class="auto-button" :disabled="busy || loadingPolicy" @click="settings('reload')">
+              {{ dirty ? '放弃更改并重读' : '重新读取' }}
+            </button>
+            <button class="auto-button is-primary" type="button" :disabled="busy || !canSave" @click="settings('save')">
+              {{ saving && !checkItem ? '保存中' : '保存设置' }}
+            </button>
+          </footer>
+        </template>
+        <BaseButton v-else variant="secondary" :loading="loadingPolicy" :disabled="busy" @click="settings()">
+          重新读取设置
+        </BaseButton>
+      </section>
+
+      <div class="auto-block">
+        <nav class="sections" aria-label="餐厅功能">
+          <button
+            v-for="(name, key) in views" :key="key" type="button" :aria-pressed="view === key"
+            :disabled="busy" @click="view !== key && load(key)"
+          >
+            {{ name }}
+          </button>
+        </nav>
+        <div v-if="receipt" class="auto-note mt-3" :class="{ 'is-cost': !receipt.confirmed }" role="status">
+          <strong>{{ receipt.confirmed ? '操作已确认' : '操作未确认' }}</strong>
+          <p>{{ receipt.message }}</p>
+          <span v-for="(item, i) in receipt.rewards" :key="i" class="mr-3">{{ item.name }} × {{ item.count }}</span>
+          <p v-if="!receipt.confirmed && !state && !loading">
+            操作不会自动重发，请刷新状态后核对。
+          </p>
+          <p v-if="receipt.sceneRecoveryRequired && !state">
+            正在恢复农场连接，请稍后刷新。
+          </p>
+        </div>
+        <div v-if="loading" role="status" class="auto-muted py-8 text-center">
+          正在读取{{ views[view] }}…
+        </div>
+        <div v-else-if="!state" class="auto-row mt-3">
+          <p v-if="readError" role="alert">
+            {{ readError }}
+          </p>
+          <BaseButton v-if="visitors && friend" variant="secondary" :disabled="busy" @click="load(view)">
+            返回好友列表
+          </BaseButton>
+          <BaseButton :disabled="busy" @click="refresh">
+            重新读取
+          </BaseButton>
+        </div>
+        <template v-else>
+          <div v-if="expired || state.sceneRecoveryRequired" class="auto-note is-cost auto-row mt-3" role="status">
+            <span>{{ expired ? '操作信息已过期，请刷新后再确认。' : '农场场景正在恢复，请稍后刷新。' }}</span>
+            <BaseButton variant="secondary" :disabled="busy" @click="refresh">
+              刷新状态
+            </BaseButton>
+          </div>
+          <div v-if="visitors && friend" class="auto-row mt-3">
+            <h2 class="auto-title">
+              {{ friendName }}的餐厅
+            </h2>
+            <BaseButton variant="secondary" :disabled="busy" @click="load(view)">
+              返回好友列表
+            </BaseButton>
+          </div>
+          <p v-if="view === 'menu'" class="mt-4">
+            <span class="i-fas-coins mr-1.5 inline-block text-amber-500" aria-hidden="true" />
+            可用美食金币 <strong>{{ state.coins ?? '暂未读到余额' }}</strong>
+          </p>
+          <p v-if="state.note" class="auto-note mt-3">
+            {{ state.note }}
+          </p>
+          <p v-if="roster" class="auto-caption mt-3">
+            选择一位好友后才会进入对方餐厅。
+          </p>
+          <div v-if="roster || entries.length > 6 || query || actionable" class="auto-row mt-3">
+            <BaseInput v-model="query" clearable :aria-label="roster ? '搜索好友' : '搜索当前列表'" :placeholder="roster ? '搜索好友' : '搜索当前列表'" class="min-w-0 flex-1" />
+            <button v-if="!roster" type="button" :aria-pressed="actionable" class="filter" @click="actionable = !actionable">
+              仅可操作 · {{ actionCount }}
+            </button>
+          </div>
+          <div v-if="roster" class="friend-list mt-3">
+            <button v-for="person in friends.slice(0, limit)" :key="person.gid" type="button" :disabled="busy" @click="visit(person.gid, person.name)">
+              <span class="i-carbon-user-avatar" aria-hidden="true" />
+              <span>{{ person.name }}</span>
+              <span class="i-carbon-chevron-right" aria-hidden="true" />
+            </button>
+          </div>
+          <ul v-else class="rows">
+            <li v-for="(row, index) in rows.slice(0, limit)" :key="index">
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <strong class="text-base">{{ row.label }}</strong>
+                  <span v-if="row.status" class="badge">{{ row.status }}</span>
+                </div>
+                <p v-if="row.detail" class="auto-caption">
+                  {{ row.detail }}
+                </p>
+                <div v-if="row.progress != null && row.total && row.total > 0" class="progress">
+                  <progress :aria-label="row.label" :max="row.total" :value="row.progress" />
+                  <span>{{ row.progress }} / {{ row.total }}</span>
+                </div>
+                <div v-if="row.rewards?.length" class="rewards">
+                  <span v-for="(item, i) in row.rewards" :key="i">{{ item.name }} × {{ item.count }}</span>
+                </div>
+              </div>
+              <button v-if="row.action" type="button" class="auto-button is-primary" :disabled="busy" @click="review(row.action)">
+                {{ row.action.label }}<span v-if="row.action.cost"> · {{ row.action.cost }} 美食金币</span>
+              </button>
+            </li>
+          </ul>
+          <p v-if="!count" class="auto-muted py-6 text-center">
+            {{ query || actionable ? '没有符合筛选的项目。' : roster ? '本次没有可访问的好友。' : '本次没有可显示的项目。' }}
+          </p>
+          <BaseButton v-else-if="count > limit" variant="secondary" block @click="limit += pageSize">
+            显示更多（剩余 {{ count - limit }}）
+          </BaseButton>
+        </template>
+      </div>
+      <Teleport to="body">
+        <ConfirmModal
+          :show="!!quote" :title="quote?.label" :message="prompt" :loading="posting"
+          :type="quote?.manualOnly || quote?.kind === 'mooch' ? 'danger' : 'primary'" confirm-text="确认执行"
+          @close="quote = undefined" @cancel="quote = undefined" @confirm="operate"
+        />
+        <ConfirmModal
+          :show="!!checkItem" title="确认已在小游戏核对？" :message="checkPrompt" :loading="saving"
+          type="danger" confirm-text="已在小游戏核对"
+          @close="checkItem = undefined" @cancel="checkItem = undefined" @confirm="settings('check')"
+        />
+        <ConfirmModal
+          :show="moochPrompt" title="允许自动偷吃？" :message="moochRisk" :loading="saving"
+          type="danger" confirm-text="接受风险并保存"
+          @close="moochPrompt = false" @cancel="moochPrompt = false" @confirm="settings('accept')"
+        />
+      </Teleport>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.restaurant {
+  container: restaurant / inline-size;
+  font-variant-numeric: tabular-nums;
+  --accent: var(--theme-primary);
+}
+.accent {
+  color: var(--accent);
+}
+.shopfront {
+  padding: calc(var(--auto-space) + 0.4rem) var(--auto-space) 0;
+  position: relative;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: linear-gradient(110deg, var(--surface-1), color-mix(in srgb, var(--surface-1) 85%, #e9b550));
+}
+.shopfront::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0.38rem;
+  background: repeating-linear-gradient(90deg, var(--accent) 0 1.3rem, transparent 1.3rem 2.6rem);
+  opacity: 0.72;
+}
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(9rem, 1fr);
+  gap: 0.8rem;
+  margin: 1rem 0 0.85rem;
+}
+.metrics dt {
+  color: var(--auto-muted);
+  font-size: 0.8125rem;
+}
+.metrics dd {
+  font-size: 1.05rem;
+  margin-top: 0.15rem;
+  font-weight: 650;
+}
+.manage {
+  border-top: 1px solid var(--surface-border);
+  padding: 0.7rem 0;
+  margin-top: 0.8rem;
+  width: 100%;
+  min-height: 3rem;
+  text-align: left;
+}
+.choices,
+.friend-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 0.7rem;
+}
+.choices section,
+.friend-list button {
+  background: var(--surface-2);
+  border: 1px solid var(--surface-border);
+  padding: 0.75rem;
+  border-radius: 0.85rem;
+}
+.friend-list button {
+  display: grid;
+  text-align: left;
+  grid-template-columns: 1.25rem 1fr auto;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.8rem;
+}
+.friend-list button:hover {
+  border-color: var(--accent);
+}
+.sections {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  background: var(--surface-3);
+  padding: 0.25rem;
+  border-radius: 0.9rem;
+}
+.sections button,
+.filter {
+  padding: 0.4rem;
+  min-height: 2.65rem;
+  font-weight: 600;
+  color: var(--auto-muted);
+  border-radius: 0.65rem;
+}
+.sections button[aria-pressed='true'],
+.filter[aria-pressed='true'] {
+  background: var(--surface-1);
+  box-shadow: var(--surface-shadow-soft);
+  color: var(--accent);
+}
+.filter {
+  border: 1px solid var(--surface-border);
+}
+.filter[aria-pressed='true'] {
+  border-color: var(--accent);
+}
+.rows li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.8rem;
+  padding: 1rem 0;
+}
+.rows li > div {
+  flex-basis: min(100%, 13rem);
+}
+.rows li + li {
+  border-top: 1px solid var(--surface-border);
+}
+.rows li:last-child {
+  padding-bottom: 0.25rem;
+}
+.badge {
+  display: inline-block;
+  font-size: 0.7625rem;
+  color: var(--accent);
+  background: var(--auto-tint);
+  padding: 0.125rem 0.5rem;
+  border-radius: 0.55rem;
+}
+.progress,
+.rewards {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 0.5rem;
+  gap: 0.4rem 0.8rem;
+  font-size: 0.8125rem;
+  color: var(--auto-muted);
+}
+.progress progress {
+  height: 0.42rem;
+  width: min(100%, 10rem);
+  overflow: hidden;
+  border-radius: 1rem;
+  appearance: none;
+  border: 0;
+  background: var(--surface-3);
+  accent-color: var(--accent);
+}
+.progress progress::-webkit-progress-bar {
+  background: var(--surface-3);
+}
+.progress progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 1rem;
+}
+@container restaurant (min-width: 36rem) and (max-width: 69rem) {
+  .choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container restaurant (max-width: 32rem) {
+  .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .rows li > div {
+    flex-basis: 100%;
+  }
+  .rows li > button {
+    width: 100%;
+  }
+}
+</style>

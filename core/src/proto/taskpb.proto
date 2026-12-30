@@ -22,6 +22,7 @@ message Task {
     int32 task_type = 10;            // 任务类型
     int64 group = 11;                // 分组
     int64 cond_type = 12;            // 条件类型
+    repeated corepb.Item activity_rewards = 14;
     int64 is_show_text = 13;         // 是否显示文本
 }
 
@@ -66,7 +67,7 @@ message TaskInfo {
 // ============ 请求/回复 ============
 
 // --- 获取任务信息 ---
-message TaskInfoRequest {}
+message TaskInfoRequest { int32 global_scene_id = 1; }
 
 message TaskInfoReply {
     TaskInfo task_info = 1;

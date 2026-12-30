@@ -117,21 +117,30 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
     // Missing workers alone never prove that the user stopped the account.
     // A late exit from an older thread cannot stop its replacement.
     const stops = new Map();
-    function stopping(ref) {
-        if (!ready || ctx.runtimeMode !== 'thread') return;
+    let activeExits;
+    function recordStop(ref, exits) {
+        if (activeExits !== exits || ctx.runtimeMode !== 'thread') return;
         const id = String(ref);
         const worker = ctx.workers[id];
-        if (!worker || worker.stopping || worker.process?.persistentSession || typeof worker.process?.once !== 'function') return;
         const a = ctx.store.getAccounts().accounts.find(account => String(account.id) === id);
-        if (!a || !ctx.store.isAccountAutoLogin(a) || !a.credentialGeneration || !a.sessionGeneration
-            || worker.credentialGeneration !== a.credentialGeneration || worker.sessionGeneration !== a.sessionGeneration) return;
+        if (!a || !ctx.store.isAccountAutoLogin(a) || !a.credentialGeneration || !a.sessionGeneration) return;
         const key = stopKey(a);
-        const pendingExit = Symbol();
-        stops.set(id, pendingExit);
+        if (!worker) {
+            // The panel can also stop a current recovery while its Code is
+            // being fetched. snapshot still requires cancellation and drain.
+            if (!exits.has(id) && ctx.autoCodeRefresh.getRecovery(id)?.state === 'retrying'
+                && ctx.autoCodeRefresh.hasCodeRefresh?.(id) === true) stops.set(id, key);
+            return;
+        }
+        if (worker.stopping || worker.process?.persistentSession || typeof worker.process?.once !== 'function'
+            || worker.credentialGeneration !== a.credentialGeneration || worker.sessionGeneration !== a.sessionGeneration) return;
+        const pendingExit = { key };
+        stops.delete(id);
+        exits.set(id, pendingExit);
         worker.process.once('exit', () => {
-            if (stops.get(id) !== pendingExit) return;
+            if (activeExits !== exits || exits.get(id) !== pendingExit) return;
+            exits.delete(id);
             if (worker.stopping && !ctx.workers[id]) stops.set(id, key);
-            else stops.delete(id);
         });
     }
 
@@ -234,10 +243,24 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
         ctx = context;
         ready = false;
         issued = null;
+        // The panel accepts stops while other accounts are still starting.
+        // Suppress keepalive immediately, but hand off only proven exits.
+        const exits = new Map();
+        activeExits = exits;
+        const isStopped = account => stops.size > 0 && stops.get(String(account.id)) === stopKey(account);
         return {
-            rollback, seeded: !!incoming, stopping,
-            workerStarted(id) { stops.delete(String(id)); },
-            isStopped(account) { return stops.size > 0 && stops.get(String(account.id)) === stopKey(account); },
+            rollback, seeded: !!incoming, isStopped,
+            stopping(id) { recordStop(id, exits); },
+            workerStarted(id) {
+                if (activeExits !== exits) return;
+                exits.delete(String(id));
+                stops.delete(String(id));
+            },
+            skipRefresh(account) {
+                if (activeExits !== exits) return true;
+                const exit = exits.get(String(account.id));
+                return isStopped(account) || (!!exit && exit.key === stopKey(account));
+            },
             async resume() {
                 check(incoming);
                 const packet = incoming;
@@ -251,8 +274,13 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
                     throw new Error('portable_accounts_restore_failed');
                 }
             },
-            started() { ready = true; },
-            detached() { ready = false; issued = null; },
+            started() { if (activeExits === exits) ready = true; },
+            detached() {
+                if (activeExits !== exits) return;
+                activeExits = null;
+                ready = false;
+                issued = null;
+            },
         };
     }
 

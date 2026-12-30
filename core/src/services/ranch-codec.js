@@ -21,6 +21,7 @@ message PlayerSceneLoginReply {
     
     bytes farm_scene_ext_data = 10;
     bytes big_farm_scene_ext_data = 11;
+    bytes restaurant_scene_ext_data = 12;
 }
 message AnimalRef {
     int64 ranch_inst_id = 1;
