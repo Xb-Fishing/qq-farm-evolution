@@ -1515,6 +1515,12 @@ function createWxLoginReminderService(deps = {}) {
               stopWatcher(accountId, watcher);
               return;
             }
+            if (result?.Success === false && result.definitive === true && result.wxStage === 'qr_poll') {
+              markPendingState(accountId, watcher.sessionId, 'error', '微信扫码状态无法确认，请刷新二维码后重新扫码');
+              revokeImageTokensFor(accountId, watcher.sessionId);
+              stopWatcher(accountId, watcher);
+              return;
+            }
             const message = String((result && result.Message) || '');
             if (/过期|已取消|用户取消/.test(message)) {
               markPendingState(accountId, watcher.sessionId, 'expired', sanitizeErrorText(message));

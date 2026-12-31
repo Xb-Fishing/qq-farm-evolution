@@ -209,6 +209,18 @@ function registerAdminProxyRoutes({ app, logger }) {
       }
       if (data?.Success === false) {
         const { wxStage, httpStatus } = data;
+        if (action === "checkqr" && wxStage === "qr_poll" && data.definitive === true && data.wxFailure) {
+          const reason = ["poll_empty", "poll_incomplete", "poll_unknown_status", "poll_format", "poll_conflict",
+            "poll_invalid_grant", "poll_oversize", "poll_page"].includes(data.wxFailure) ? data.wxFailure : "unknown";
+          const status = data.pollStatus;
+          logger.warn?.("微信扫码状态未确认", {
+            event: "wx_login_stage_failure", phase: action, stage: wxStage, reason,
+            ...(reason === "poll_unknown_status" && Number.isInteger(status) && status >= 100 && status <= 999
+              ? { pollStatus: status } : {}),
+          });
+          // The browser uses Success. Generic request diagnostics use ok.
+          return res.json({ ...data, ok: false });
+        }
         if (action === "jslogin" && wxStage === "node_discovery"
           && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
           && (httpStatus < 200 || httpStatus >= 300)) {

@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.WxLoginService = void 0;
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const { registerQrSession } = require("./qr-registration");
+const { parseQrPoll } = require("./qr-poll");
 const { getNativeWxLoginCode } = require("./native-protocol");
 function asRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -233,34 +234,32 @@ class WxLoginService {
             throw new Error(`Unable to download WeChat QR image (HTTP ${qr.status})`);
         return { session: { cookies, uuid, guid }, qr: qr.body };
     }
-    async poll(session) {
+    async poll(session, isCurrent = () => true) {
         if (session.oauthCode || session.oauthCallbackComplete)
             return "authorized";
-        assertRegistration(session);
-        const params = new URLSearchParams({ uuid: String(session.uuid || ""), _: String(Date.now()) });
-        const response = await request("qr_poll", `${QR_POLL_URL}?${params}`, session.cookies, {}, 35e3);
+        const { uuid, guid, registration, cookies } = session;
+        const ensureCurrent = () => {
+            if (!isCurrent() || session.uuid !== uuid || session.guid !== guid
+                || session.registration !== registration || session.cookies !== cookies)
+                throw Object.assign(new Error("本次扫码已过期，请重新获取二维码"), { wxStage: "qr_registration" });
+            assertRegistration(session);
+        };
+        ensureCurrent();
+        const params = new URLSearchParams({ uuid: String(uuid || ""), _: String(Date.now()) });
+        // A failed, cancelled or late poll must not modify the live cookie jar.
+        const pending = new Map(cookies);
+        const response = await request("qr_poll", `${QR_POLL_URL}?${params}`, pending, {}, 35e3);
+        ensureCurrent();
         if (response.status < 200 || response.status >= 300)
             throw Object.assign(new Error(`微信扫码状态查询失败（HTTP ${response.status}）`), {
                 wxStage: "qr_poll", httpStatus: response.status,
             });
-        const body = response.body.toString("utf8");
-        const errcode = /wx_errcode\s*=\s*(\d+)/.exec(body)?.[1];
-        if (errcode === "408")
-            return "waiting";
-        if (errcode === "404")
-            return "scanned";
-        if (errcode === "403")
-            return "cancelled";
-        if (errcode === "402")
-            return "expired";
-        if (errcode === "405") {
-            const code = /wx_code\s*=\s*["']([^"']+)["']/.exec(body)?.[1];
-            if (!code)
-                throw new Error("WeChat authorization response did not include a code");
-            session.oauthCode = code;
-            return "authorized";
+        const { state, code } = parseQrPoll(response.body);
+        if (state !== "cancelled" && state !== "expired") {
+            for (const [name, value] of pending) cookies.set(name, value);
         }
-        throw new Error("Unrecognized WeChat QR polling response");
+        if (state === "authorized") session.oauthCode = code;
+        return state;
     }
     async confirm(session) {
         if (session.loginBuffer && session.openid)

@@ -144,7 +144,7 @@ function load(name, deps, fetch) {
 
 function fixture(fetch, createSession = session) {
   const { WxLoginService } = load('wx-login/service', {
-    './qr-registration': {}, './native-protocol': {},
+    './qr-registration': {}, './native-protocol': {}, './qr-poll': require('../src/services/wx-login/qr-poll'),
   }, fetch);
   const logs = [];
   const incidents = [];

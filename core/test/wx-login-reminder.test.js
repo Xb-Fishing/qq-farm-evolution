@@ -757,3 +757,26 @@ test('自助重扫只在等扫码时回传图片，凭据已消费且登录仍�
     assert.equal(view().qrBase64, '');
   } finally { next.resolve(); phone.resolve(); resumed.resolve(); }
 });
+
+test('自助扫码在状态补查结束后停下，保留原账号和二维码失败原因', async () => {
+  const h = harness();
+  const account = h.accountList[0];
+  const before = { ...account };
+  let checks = 0;
+  h.adapter.checkQR = async () => {
+    checks++;
+    return { Success: false, wxStage: 'qr_poll', definitive: true, wxFailure: 'poll_format', Message: 'fixture-private' };
+  };
+  const first = await h.service.requestQrPush({ account });
+  assert.ok(await waitFor(() => h.service.getPendingSession(account.id)?.state === 'error'));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const pending = h.service.getPendingSession(account.id);
+  assert.match(pending.detail, /扫码状态.*刷新二维码/);
+  assert.doesNotMatch(pending.detail, /fixture-private/);
+  assert.equal(checks, 1);
+  assert.equal(pending.qrBase64, '');
+  assert.equal(h.service.getQrImage(first.imageToken), null);
+  assert.equal(h.completions.length, 0);
+  assert.equal(h.service.needsRescan(account.id), false);
+  assert.deepEqual(account, before);
+});
