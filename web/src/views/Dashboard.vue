@@ -176,6 +176,7 @@ const modules = [
   { label: '任务', value: 'task' },
   { label: '活动', value: 'activity' },
   { label: '牧场', value: 'ranch' },
+  { label: '餐厅', value: 'restaurant' },
   { label: '系统', value: 'system' },
 ]
 

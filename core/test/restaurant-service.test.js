@@ -18,7 +18,7 @@ function task(id, type, fields) {
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'restaurant-control-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const f = { ms: Date.parse('2026-12-30T14:00:00+08:00'), socket: {}, gid: '101', connection: 'a',
+  const f = { reports: [], ms: Date.parse('2026-12-30T14:00:00+08:00'), socket: {}, gid: '101', connection: 'a',
     calls: [], writes: [], allowed: true, coins: 100, login: 300, roster: [], replies: {},
     info: { daily_tasks: [task(27, 8)] }, restaurant: { profile: { name: '小饭馆', level: 6, exp: 12 } } };
   const scene = createGameSceneCoordinator({
@@ -58,7 +58,7 @@ function fixture(t) {
     },
   });
   f.restart = () => {
-    f.bot = createRestaurantService({ account: 'demo', now: () => f.ms, wall: () => f.ms,
+    f.bot = createRestaurantService({ account: 'demo', report: (...args) => f.reports.push(args), now: () => f.ms, wall: () => f.ms,
       admission: ({ friend }) => f.allowed && (!friend || !f.quiet), roster: () => f.roster,
       refreshRoster: timeout => !f.fresh && f.refresh?.(timeout), file: owner => path.join(dir, `${owner}.json`),
       network: { getWs: () => f.socket, isConnected: () => true, getUserState: () => ({ gid: f.gid, loginScene: { farmConfirmedAt: f.login } }),
@@ -905,4 +905,566 @@ test('餐厅分页借读时每次先查农场优先级，临近收获就停止�
   assert.deepEqual(pages, [2500]);
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.writes, []);
+});
+
+test('停用换菜后仍按托管周期只读核对已有的免费换菜，不把上架现状记成扣费或成功操作', async t => {
+  const f = await pendingSwap(t);
+  f.configure({ replace: false, restock: false });
+  f.restart();
+  const pending = f.bot.automation();
+  assert.equal(pending.pendingItems[0].view, 'menu');
+  assert.equal(pending.history.recent[0].status, 'pending');
+  f.ms += 60000;
+  const i = f.calls.length;
+  await f.bot.tick();
+  assert.deepEqual(f.calls.slice(i), [3, 'GetRestaurant', 'GetBag', 'GetAllRecipeProgress', 1]);
+  const { history } = f.bot.automation();
+  assert.equal(history.recent.length, 1);
+  assert.equal(history.recent[0].status, 'reconciled');
+  const [row] = history.entries;
+  assert.deepEqual([row.action, row.confirmed, row.reconciled, row.paid, row.automatic], ['replace', 0, 1, '0', false]);
+  assert.equal(f.reports.at(-1)[3].event, '餐厅核对');
+  assert.equal(f.reports.at(-1)[3].result, 'reconciled');
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.bot.nextAt(), Infinity);
+});
+
+test('总开关关闭不后台核对，子项关闭且无证据时控制复查频率，人工检查与已确认区分', async t => {
+  const f = await pendingSwap(t);
+  f.configure({ enabled: false, replace: false, restock: false });
+  f.ms += 60000;
+  await f.bot.tick();
+  assert.equal(f.bot.automation().pending, 1);
+  f.slot.dish_id = 0;
+  f.configure({ enabled: true });
+  f.ms += 60000;
+  const i = f.calls.length;
+  await f.bot.tick();
+  assert.ok(f.calls.length > i);
+  const j = f.calls.length;
+  f.ms += 60000;
+  await f.bot.tick();
+  assert.equal(f.calls.length, j);
+  assert.equal(f.writes.length, 1);
+  const pending = f.bot.automation();
+  const checked = f.bot.automation({ revision: pending.revision, checkedReceiptId: pending.pendingItems[0].id });
+  assert.equal(checked.history.entries[0].checked, 1);
+  assert.equal(checked.history.entries[0].confirmed, 0);
+  assert.equal(checked.history.recent[0].status, 'checked');
+  assert.equal(f.reports.at(-1)[3].result, 'checked');
+});
+
+test('餐厅记录跟随账号、来源和服务日，重复读和重启不重复累计', async t => {
+  const f = fixture(t);
+  f.configure({ enabled: true, tasks: true });
+  f.ms += 60000;
+  await f.bot.tick();
+  const snapshot = f.bot.automation();
+  assert.equal(snapshot.history.day, '2026-12-30');
+  const [row] = snapshot.history.entries;
+  assert.deepEqual([row.day, row.action, row.automatic, row.confirmed, row.coins, row.paid, row.xp],
+    ['2026-12-30', 'tasks', true, 1, '20', '0', '0']);
+  const detail = f.reports[0][3];
+  assert.equal(detail.event, '餐厅托管');
+  assert.equal(detail.result, 'ok');
+  assert.match(detail.actionReceipt.id, /^[0-9a-f-]{36}$/);
+  assert.equal(detail.actionReceipt.at, f.ms);
+  f.restart();
+  assert.deepEqual(f.bot.automation().history, snapshot.history);
+  f.gid = '202';
+  assert.equal(f.bot.automation().history.entries.length, 0);
+  f.gid = '101';
+  f.ms += 86400000;
+  assert.equal(f.bot.automation().history.entries.length, 1);
+  await f.bot.operate(await f.quote());
+  const next = f.bot.automation().history;
+  assert.equal(next.entries.length, 2);
+  assert.equal(next.recent[0].automatic, false);
+  f.ms += 6 * 86400000;
+  assert.equal(f.bot.automation().history.entries.length, 1);
+  f.ms += 86400000;
+  assert.equal(f.bot.automation().history.recent.length, 0);
+});
+
+const staffing = { enabled: true, hire: true, hireCook: 1, hireHours: 6, hireMaxCoins: 6, dailyCoins: 20, reserveCoins: 1 };
+function staffFarm(t, friend = false) {
+  const f = fixture(t);
+  f.roster = [{ gid: '303', name: '邻居' }];
+  f.employer = { staffs: [], max_staffs: 2, quotas: [{ job: 1, count: 0, max: 0 }] };
+  f.price = { tier_id: 1, wage: 4, hire_sec: 21600 };
+  f.candidate = { target: friend ? { source: 2, gid: 303, name: '邻居' } : { source: 1, name: '阿青' },
+    state: 1, working_job: 1, cfg_id: friend ? 0 : 7, hire_costs: [f.price] };
+  f.replies.GetEmployOverview = ['StaffOverview', { employer_state: f.employer }];
+  f.replies.GetStaffCandidates = ['StaffCandidates', { candidates: [f.candidate] }];
+  f.grant = (settings = {}) => {
+    const { revision, policy } = f.bot.automation();
+    return f.bot.automation({ revision, acceptHireCost: true, policy: { ...policy, ...staffing, hireFriends: friend, ...settings } });
+  };
+  f.onWrite = () => encode('StaffHireReply', { results: [{ source: friend ? 2 : 1, code: 0, gid: friend ? 303 : 0,
+    staff: { staff_id: 9, cfg_id: friend ? 0 : 7, job: 1, end_at: Math.floor(f.ms / 1000) + 21600 } }],
+    total_cost: { id: 1034, count: 4 } });
+  f.step = async () => { f.ms += 60000; return f.bot.tick(); };
+  return f;
+}
+
+test('旧版托管设置完整迁移，续雇默认关闭，必须有目标、明确确认，改预算及重新开启需再确认', async t => {
+  const f = staffFarm(t);
+  f.configure({ tasks: true, dailyCoins: 7 });
+  const file = f.recordFile();
+  const old = JSON.parse(fs.readFileSync(file));
+  for (const k of Object.keys(old.policy)) if (k.startsWith('hire') || ['studyMaxCoins', 'studyTuition'].includes(k)) delete old.policy[k];
+  fs.writeFileSync(file, JSON.stringify(old));
+  f.restart();
+  const initial = f.bot.automation();
+  assert.equal(initial.policy.hire, false);
+  assert.equal(initial.policy.tasks, true);
+  assert.equal(initial.policy.dailyCoins, 7);
+  assert.throws(() => f.configure(staffing), /雇佣/);
+  for (const bad of [{ hireCook: 0 }, { hireCook: 21 }, { hireGuard: -1 }, { hireHours: 9 }, { hireMaxCoins: 0.1 }, { hireFriends: 1 }])
+    assert.throws(() => f.grant(bad));
+  f.grant();
+  f.configure({ tasks: false });
+  assert.throws(() => f.configure({ reserveCoins: 0 }), /雇佣/);
+  assert.throws(() => f.configure({ hireFriends: true }), /雇佣/);
+  assert.throws(() => f.configure({ hireCook: 2 }), /雇佣/);
+  f.configure({ enabled: false });
+  assert.throws(() => f.configure({ enabled: true }), /雇佣/);
+  assert.equal(f.writes.length, 0);
+  fs.writeFileSync(file, JSON.stringify({ ...old, policy: { ...old.policy, hire: true } }));
+  assert.throws(() => f.bot.automation(), /记录不可用/);
+});
+
+test('雇佣重新核对报价、名额和余额，按回执记支出，名册延迟、重启及在岗期间不重复雇佣', async t => {
+  const f = staffFarm(t);
+  f.grant();
+  f.restart();
+  const r = await f.step();
+  assert.equal(r.confirmed, true);
+  assert.deepEqual(f.calls, [3, 'GetRestaurant', 'GetEmployOverview', 'GetStaffCandidates',
+    'GetEmployOverview', 'GetStaffCandidates', 'GetBag', 'HireStaff', 1]);
+  const [w] = f.writes;
+  assert.deepEqual(decode('StaffHireRequest', w.body).targets, [{ source: 1, tier_id: '1', job: 1, cfg_id: '7' }]);
+  assert.equal(isFriendRequest(w.name, w.method, w.body), false);
+  const after = f.bot.automation();
+  assert.equal(after.spent, 4);
+  assert.equal(after.history.entries[0].paid, '4');
+  assert.equal(after.history.recent[0].action, 'hire');
+  f.restart();
+  f.candidate.cfg_id = 8;
+  await f.step();
+  f.candidate.cfg_id = 7;
+  f.price.wage = 5;
+  await f.step();
+  assert.equal(f.writes.length, 1);
+  f.price.wage = 4;
+  f.ms += 21600000;
+  f.employer.staffs.push({ staff_id: 9, cfg_id: 7, job: 1, end_at: Math.floor(f.ms / 1000) - 10 });
+  f.employer.quotas[0].count = 1;
+  await f.step();
+  assert.equal(f.writes.length, 1);
+  f.employer.staffs = [];
+  f.employer.quotas[0].count = 0;
+  await f.step();
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.bot.automation().history.entries[0].paid, '8');
+});
+
+test('确认前后工资、目标授权或余额变化均不发送，自动续雇受单笔、每日预算及保留额共同限制', async t => {
+  for (const patch of [{ dailyCoins: 3 }, { reserveCoins: 97 }, { hireMaxCoins: 3 }]) {
+    const f = staffFarm(t);
+    f.grant(patch);
+    await f.step();
+    assert.equal(f.writes.length, 0);
+  }
+  for (const change of ['wage', 'wallet', 'quiet', 'removed', 'stop', 'account']) {
+    const f = staffFarm(t, true);
+    f.grant();
+    let reads = 0;
+    f.onRequest = method => {
+      if (change === 'wage' && method === 'GetStaffCandidates' && ++reads === 2) f.price.wage = 5;
+    };
+    f.onBalance = () => {
+      if (change === 'quiet') f.quiet = true;
+      if (change === 'removed') f.roster = [];
+      if (change === 'stop') f.configure({ enabled: false });
+      if (change === 'account') f.gid = '202';
+      if (change === 'wallet') return 4;
+      return 100;
+    };
+    if (change === 'wallet') assert.equal((await f.step()).skipped, true);
+    else await assert.rejects(f.step());
+    assert.equal(f.writes.length, 0, change);
+  }
+});
+
+test('好友雇佣需单独开启，手动使用一次性报价，无法识别的雇佣信息按好友请求限流', async t => {
+  const f = staffFarm(t, true);
+  f.grant({ hireFriends: false });
+  await f.step();
+  assert.equal(f.writes.length, 0);
+  const quote = await f.quote('staff');
+  assert.equal((await f.bot.operate(quote)).confirmed, true);
+  await assert.rejects(async () => f.bot.operate(quote));
+  const [w] = f.writes;
+  assert.equal(w.name, 'gamepb.restaurantpb.RestaurantStaffService');
+  assert.equal(isFriendRequest(w.name, w.method, w.body), true);
+  assert.equal(isFriendRequest(w.name, w.method, Buffer.from([255])), true);
+  const system = { source: 1, cfg_id: 7, job: 1, tier_id: 1 };
+  for (const targets of [[], [system, system], [{ ...system, target_id: 303 }], [{ ...system, ark_token: 'x' }]])
+    assert.equal(isFriendRequest(w.name, w.method, encode('StaffHireRequest', { targets })), true);
+  assert.equal(f.bot.automation().history.entries[0].automatic, false);
+});
+
+test('雇佣超时或回执工资不符不会再次扣款，确认未扣的实名好友拒绝归还预算', async t => {
+  for (const mode of ['timeout', 'extra', 'refusal']) {
+    const f = staffFarm(t, true);
+    f.grant();
+    f.onWrite = () => {
+      if (mode === 'timeout') throw new Error('timeout');
+      return encode('StaffHireReply', mode === 'extra' ? { total_cost: { id: 1034, count: 8 } }
+        : { results: [{ source: 2, code: 4, gid: 303 }] });
+    };
+    await f.step();
+    f.restart();
+    const current = f.bot.automation();
+    assert.equal(current.spent, mode === 'timeout' ? 4 : mode === 'extra' ? 8 : 0);
+    assert.equal(current.paymentBlocked, mode !== 'refusal');
+    assert.equal(current.history.recent[0].status, mode === 'refusal' ? 'rejected' : 'pending');
+    assert.equal(current.history.recent[0].paid, '0');
+    if (mode !== 'refusal') {
+      f.ms += 86400000;
+      f.candidate = { ...f.candidate, cfg_id: 8, target: { source: 1 } };
+      f.replies.GetStaffCandidates[1].candidates = [f.candidate];
+    }
+    await f.step();
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+
+function tuitionFarm(t) {
+  const f = staffFarm(t);
+  visit(f);
+  f.preview = { max_tuition: { id: 1034, count: 9 }, plan_study_sec: 300, expected_proficiency: 2 };
+  f.records = [];
+  f.replies.GetStudyDispatches = ['VisitRecords', { records: f.records }];
+  f.replies.GetStudyCandidates = ['VisitChoices', { candidates: [{ dish_id: 1902001, proficiency_cap: 10, preview: f.preview }] }];
+  f.onWrite = method => {
+    if (method === 'DispatchStudy') return encode('VisitStarted', { dispatch_id: 7, preview: f.preview });
+    if (method === 'PayStudyTuition') return encode('VisitPaid', { cost: { id: 1034, count: 6 },
+      gain_result: { gained_proficiency: 2, total_proficiency: 4 } });
+    throw new Error('unexpected write');
+  };
+  f.rules = { study: true, recall: true, enabled: true, dailyCoins: 10, reserveCoins: 2, studyTuition: true, studyMaxCoins: 9 };
+  f.accept = (settings = {}) => {
+    const { policy, revision } = f.bot.automation();
+    return f.bot.automation({ revision, policy: { ...policy, ...f.rules, ...settings }, acceptStudyCost: true });
+  };
+  f.ready = (patch = {}) => {
+    f.records.push({ dispatch_id: 7, state: 2, host_gid: 202, dish_id: 1902001,
+      tuition: { id: 1034, count: 6 }, pending_proficiency: 2, ...patch });
+    f.ms += 300000;
+  };
+  f.dispatch = async () => {
+    f.accept();
+    assert.equal((await turn(f)).skipped, true);
+    assert.equal(f.writes.length, 0);
+    assert.equal((await turn(f)).confirmed, true);
+    assert.deepEqual(f.writes.map(w => w.method), ['DispatchStudy']);
+  };
+  return f;
+}
+
+test('付费偷师独立授权，同一候选先读余额再派遣，名额预算与在岗补人共享，仅按结算回执记支出', async t => {
+  const f = tuitionFarm(t);
+  assert.throws(() => f.configure(f.rules), /学费/);
+  assert.throws(() => f.accept({ studyMaxCoins: 0 }));
+  await f.dispatch();
+  assert.throws(() => f.configure({ studyMaxCoins: 10 }), /学费/);
+  assert.equal(f.bot.automation().spent, 0);
+  assert.equal(f.bot.automation().tuitionHeld, 9);
+  assert.equal(f.bot.automation().history.entries[0].paid, '0');
+  assert.equal(await f.quote('staff'), undefined);
+  f.restart();
+  f.roster.reverse();
+  f.ready();
+  const before = f.calls.length;
+  assert.equal((await turn(f)).confirmed, true);
+  assert.deepEqual(f.calls.slice(before), [3, 'GetRestaurant', 'GetStudyDispatches', 'GetStudyDispatches', 'GetBag', 'PayStudyTuition', 1]);
+  assert.equal(decode('VisitPay', f.writes[1].body).dispatch_id, '7');
+  const done = f.bot.automation();
+  assert.equal(done.tuitionHeld, 0);
+  assert.equal(done.spent, 6);
+  assert.equal(done.history.entries.find(e => e.action === 'recall').paid, '6');
+  assert.ok(await f.quote('staff'));
+  f.records[0].pending_proficiency = 3;
+  f.restart();
+  await turn(f);
+  assert.equal(f.writes.length, 2);
+});
+
+test('换人换菜、超报价、币种变更、外部派遣及余额不足不得托管缴费，失去授权后不再自动补扣', async t => {
+  for (const patch of [{ dispatch_id: 8 }, { host_gid: 203 }, { dish_id: 1901002 },
+    { tuition: { id: 1034, count: 10 } }, { tuition: { id: 1004, count: 1 } }]) {
+    const f = tuitionFarm(t);
+    await f.dispatch();
+    f.ready(patch);
+    await turn(f);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.bot.automation().tuitionHeld, 9);
+  }
+  const external = tuitionFarm(t);
+  external.accept();
+  external.ready();
+  await turn(external);
+  assert.equal(external.writes.length, 0);
+  const quote = (await external.bot.state('study', '202')).actions[0];
+  assert.equal(quote.cost, 6);
+  assert.equal((await external.bot.operate(quote.quoteId)).confirmed, true);
+  assert.equal(external.writes.length, 1);
+  for (const mode of ['wallet', 'disabled', 'revoked', 'late']) {
+    const f = tuitionFarm(t);
+    await f.dispatch();
+    f.ready();
+    if (mode === 'wallet') f.coins = 7;
+    if (mode === 'disabled') f.configure({ studyTuition: false });
+    if (mode === 'revoked') f.roster = [];
+    if (mode === 'late') {
+      f.onBalance = () => { f.configure({ studyTuition: false }); return 100; };
+      await assert.rejects(turn(f));
+    } else await turn(f);
+    assert.equal(f.writes.length, 1);
+  }
+});
+
+test('工资与学费共用保留额，余额不足、预览过期、变价或未开启收回时没有付费派遣', async t => {
+  for (const mode of ['wallet', 'cap', 'budget', 'recall', 'restart', 'reprice']) {
+    const f = tuitionFarm(t);
+    if (mode === 'wallet') f.coins = 10;
+    f.accept({ studyMaxCoins: mode === 'cap' ? 8 : 9, dailyCoins: mode === 'budget' ? 8 : 10, recall: mode !== 'recall' });
+    await turn(f);
+    if (mode === 'restart') f.restart();
+    if (mode === 'reprice') f.preview.max_tuition.count = 8;
+    await turn(f);
+    assert.equal(f.writes.length, 0, mode);
+  }
+});
+
+test('收回扣费回执丢失或金额异常跨日不重发，人工核对关闭授权并清掉当笔预留，不记成功', async t => {
+  for (const mode of ['timeout', 'mismatch', 'manual']) {
+    const f = tuitionFarm(t);
+    await f.dispatch();
+    f.ready();
+    if (mode === 'manual') {
+      const { tuitionItem, revision } = f.bot.automation();
+      f.bot.automation({ revision, checkedReceiptId: tuitionItem.id });
+    } else {
+      f.onWrite = () => {
+        if (mode === 'timeout') throw new Error('timeout');
+        return encode('VisitPaid', { cost: { id: 1034, count: 12 }, gain_result: { gained_proficiency: 2, total_proficiency: 5 } });
+      };
+      await turn(f);
+      const state = f.bot.automation();
+      assert.equal(state.spent, mode === 'timeout' ? 6 : 12);
+      assert.equal(state.tuitionHeld, 0);
+      f.restart();
+      f.ms += 86400000;
+      await turn(f);
+      assert.equal(f.writes.length, 2);
+      const { revision, pendingItems } = f.bot.automation();
+      assert.equal(pendingItems.length, 1);
+      f.bot.automation({ revision, checkedReceiptId: pendingItems[0].id });
+    }
+    const status = f.bot.automation();
+    assert.equal(status.paymentBlocked, true);
+    assert.equal(status.policy.studyTuition, false);
+    assert.equal(status.policy.enabled, false);
+    assert.equal(status.tuitionHeld, 0);
+    assert.ok(status.history.entries.every(e => e.paid === '0'));
+  }
+});
+
+
+test('小游戏内已自行结算时只清匹配的学费预留，不据完成状态认定扣费，也不解除丢失回包的锁', async t => {
+  for (const lost of [false, true]) {
+    const f = tuitionFarm(t);
+    await f.dispatch();
+    f.ready();
+    if (lost) {
+      f.onWrite = () => Buffer.alloc(0);
+      await turn(f);
+    }
+    const [record] = f.records;
+    Object.assign(record, { state: 3, gained_proficiency: 2, pending_proficiency: 0, start_at: f.ms - 300000 });
+    record.dispatch_id = 8;
+    await turn(f);
+    assert.equal(f.bot.automation().tuitionHeld, lost ? 0 : 9);
+    record.dispatch_id = 7;
+    await turn(f);
+    const after = f.bot.automation();
+    assert.equal(after.tuitionHeld, 0);
+    assert.equal(after.paymentBlocked, true);
+    assert.equal(after.pending, lost ? 1 : 0);
+    assert.equal(f.writes.length, lost ? 2 : 1);
+    assert.equal(after.history.entries.some(row => row.paid !== '0'), false);
+  }
+});
+
+test('同一条派遣在名单延迟、重启和待收数量变化期间只发起和收回一次', async t => {
+  const f = tuitionFarm(t);
+  f.preview.max_tuition.count = 0;
+  f.configure({ study: true, recall: true, enabled: true });
+  await turn(f);
+  f.restart();
+  await turn(f);
+  assert.deepEqual(f.writes.map(w => w.method), ['DispatchStudy']);
+  f.ready({ tuition: { id: 1034, count: 0 } });
+  f.onWrite = () => encode('VisitRecalled', { gain_result: { gained_proficiency: 2, total_proficiency: 5 } });
+  await turn(f);
+  f.records[0].pending_proficiency = 3;
+  await turn(f);
+  assert.deepEqual(f.writes.map(w => w.method), ['DispatchStudy', 'RecallStudy']);
+});
+
+test('零价雇佣提交后无回执照样暂停付款，换号后不将前账号的结果记入新日志', async t => {
+  const f = staffFarm(t);
+  f.price.wage = 0;
+  f.grant();
+  f.onWrite = () => { f.gid = '202'; throw new Error('timeout'); };
+  await f.step();
+  assert.equal(f.reports.length, 0);
+  assert.equal(f.bot.automation().pending, 0);
+  f.gid = '101';
+  assert.equal(f.bot.automation().paymentBlocked, true);
+});
+
+test('跨日成功的雇佣跟随原始请求日期，与经营记录和今日事件日期一致', async t => {
+  const f = staffFarm(t);
+  f.ms = Date.parse('2026-12-31T23:58:59.500+08:00');
+  const send = f.onWrite;
+  f.onWrite = (...args) => { f.ms += 900; return send(...args); };
+  f.grant();
+  await f.step();
+  const after = f.bot.automation();
+  assert.equal(after.history.day, '2027-01-01');
+  assert.equal(after.history.recent[0].day, '2026-12-31');
+  assert.equal(f.reports[0][3].actionReceipt.at, after.history.recent[0].at);
+  assert.equal(after.spent, 0);
+});
+
+test('托管未执行时按项目保留最近一次检查，显示偷师门槛与静默限制，不当作已完成的操作', async t => {
+  const f = tuitionFarm(t);
+  f.configure({ enabled: true, study: true, recall: true });
+  await turn(f);
+  const { history } = f.bot.automation();
+  assert.deepEqual(history.entries, []);
+  assert.deepEqual(history.recent, []);
+  assert.match(history.checks[0].message, /学费/);
+  f.restart();
+  f.quiet = true;
+  await turn(f);
+  const updated = f.bot.automation().history;
+  assert.equal(updated.checks.length, 1);
+  assert.match(updated.checks[0].message, /静默/);
+  assert.equal(f.writes.length, 0);
+  assert.equal(f.reports.length, 0);
+  f.gid = '404';
+  assert.deepEqual(f.bot.automation().history.checks, []);
+});
+
+test('自动偷师选择可负担的最低学费，新的钱包读数和工资支出会使失效报价停止派遣', async t => {
+  const f = tuitionFarm(t);
+  f.coins = 8;
+  f.accept();
+  const cheaper = { ...f.preview, max_tuition: { id: 1034, count: 4 } };
+  f.replies.GetStudyCandidates[1].candidates.push({ dish_id: 1902002, proficiency_cap: 10, preview: cheaper });
+  f.onWrite = () => encode('VisitStarted', { dispatch_id: 12, preview: cheaper });
+  await turn(f);
+  await turn(f);
+  assert.equal(f.bot.automation().tuitionHeld, 4);
+  assert.equal(decode('VisitStart', f.writes[0].body).dish_id, '1902002');
+  for (const auto of [true, false]) {
+    const g = tuitionFarm(t);
+    g.accept();
+    const quote = auto ? await turn(g) : (await g.bot.state('study', '202')).actions[0];
+    g.coins = 5;
+    assert.equal((await g.bot.state('staff')).coins, 5);
+    if (auto) await turn(g);
+    else await assert.rejects(async () => g.bot.operate(quote.quoteId));
+    assert.equal(g.writes.length, 0);
+  }
+});
+
+test('原派遣的开始时间与时长冲突时不付款，已结算编号不能作为一笔新的成功派遣', async t => {
+  for (const fields of [{ plan_study_sec: 1800 }, { start_at: Date.parse('2026-12-30T13:00:00+08:00') }]) {
+    const f = tuitionFarm(t);
+    await f.dispatch();
+    f.ready(fields);
+    await turn(f);
+    assert.equal(f.writes.length, 1);
+  }
+  const f = tuitionFarm(t);
+  await f.dispatch();
+  f.ready({ start_at: Math.floor(f.ms / 1000), plan_study_sec: 300 });
+  await turn(f);
+  f.records.splice(0);
+  f.ms += 86400000;
+  f.restart();
+  await turn(f);
+  assert.equal((await turn(f)).confirmed, false);
+  assert.equal(f.bot.automation().pending, 1);
+});
+
+test('手动雇佣入口和多项授权经管理接口校验，只向获准账号转发有效请求', async t => {
+  const f = staffFarm(t);
+  const routes = new Map();
+  const app = Object.fromEntries(['get', 'post'].map(method => [method, (path, fn) => routes.set(method + path, fn)]));
+  const calls = [];
+  registerAdminRestaurantRoutes({
+    app, getAccountIdFromRequest: () => 'a', canAccessAccount: () => true,
+    provider: {
+      getStatus: () => ({ connection: { connected: true } }), getGamePanelReadScope: () => 'active',
+      getRestaurantState: async (id, view, friend) => { calls.push([id, view, friend]); return { ok: true, data: await f.bot.state(view) }; },
+      setRestaurantAutomation: async (id, change) => { calls.push([id, change.revision]); return { ok: true, data: f.bot.automation(change) }; },
+    },
+  });
+  async function send(endpoint, payload) {
+    const res = { status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
+    await routes.get(endpoint)(payload, res);
+    return res;
+  }
+  const { policy, revision } = f.bot.automation();
+  const settings = { revision, policy: { ...policy, ...staffing, mooch: true, studyTuition: true, studyMaxCoins: 12 },
+    acceptHireCost: true, acceptStudyCost: true, acceptMoochRisk: true };
+  const post = 'post/api/restaurant/automation';
+  const get = 'get/api/restaurant/state';
+  for (const extra of [{ acceptHireCost: false }, { acceptStudyCost: 1 }, { method: 'HireStaff' }, { checkedReceiptId: 'a'.repeat(64) }])
+    assert.equal((await send(post, { body: { ...settings, ...extra } })).code, 400);
+  assert.equal((await send(get, { query: { view: 'staff', friend: '303' } })).code, 400);
+  assert.equal(calls.length, 0);
+  assert.equal((await send(post, { body: settings })).body.ok, true);
+  assert.equal((await send(get, { query: { view: 'staff' } })).body.data.actions[0].kind, 'hire');
+  assert.deepEqual(calls, [['a', revision], ['a', 'staff', undefined]]);
+  assert.deepEqual(f.writes, []);
+});
+
+test('经营汇总不依赖最近记录的条数，超大回执使用整数串，多次处理同一编号只计一次', () => {
+  const history = require('../src/services/restaurant-history');
+  const state = { day: '2026-12-30' };
+  history.prune(state);
+  for (let i = 0; i < 85; i++) {
+    const at = Date.parse('2026-12-30T14:00:00+08:00') + i;
+    const ticket = { at, id: `fixture-${i}`, action: 'tasks', automatic: false, cost: 0, label: '不应出现在记录中的店名' };
+    history.record(state, ticket, 'pending', at);
+    for (let step = 0; step < 2; step++)
+      history.record(state, ticket, 'confirmed', at, [{ id: '1034', count: '9007199254740999' }, { id: '1104', count: '5' }]);
+  }
+  history.prune(state);
+  const snapshot = history.snapshot(state);
+  assert.equal(snapshot.recent.length, 60);
+  assert.equal(snapshot.entries.length, 1);
+  assert.equal(snapshot.entries[0].confirmed, 85);
+  assert.equal(snapshot.entries[0].coins, String(9007199254740999n * 85n));
+  assert.equal(snapshot.entries[0].xp, '425');
+  assert.doesNotMatch(JSON.stringify(snapshot), /fixture-|店名/);
 });

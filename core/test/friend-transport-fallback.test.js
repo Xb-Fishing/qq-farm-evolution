@@ -29,7 +29,7 @@ function fixture(outcomes = [], flags = {}) {
   const utils = { toNum: n => Number(n) || 0, log: (...args) => { if (flags.logThrows && args[2]?.event === 'friend_visit_failure') throw new Error('synthetic diagnostic sink'); logs.push(args); }, logWarn() {}, randomDelay: async () => {}, sleep: async () => {} };
   install('../src/utils/utils', utils);
   install('../src/config/config', { PlantPhase: { MATURE: 4 } });
-  install('../src/models/store', { getPlantBlacklist: () => [], isAutomationOn: key => (key === 'friend_steal' && flags.steal !== false) || flags.help && key === 'friend_help' || flags.bad && key === 'friend_bad', getPauseRemainMs: () => 0 });
+  install('../src/models/store', { getPlantBlacklist: () => [], getFriendBlacklist: () => [], isAutomationOn: key => key === 'friend' || (key === 'friend_steal' && flags.steal !== false) || flags.help && key === 'friend_help' || flags.bad && key === 'friend_bad', getPauseRemainMs: () => 0 });
   let socket = {};
   const actor = { gid: 7, accountId: 'synthetic-owner' };
   const switchAt = phase => {
@@ -55,7 +55,13 @@ function fixture(outcomes = [], flags = {}) {
   install('../src/services/friend-activity', { noteEnterPresence: () => ({ onlineEdge: false }) });
   install('../src/services/farm-land-analyzer', { getCurrentPhase: () => ({ phase: 4 }) });
   install('../src/services/friend-land-analyzer', { analyzeFriendLands: () => ({ stealable: [...lands], stealableInfo: lands.map(landId => ({ landId, name: 'synthetic crop' })), needWeed: flags.helpTargets || [31], needBug: flags.helpTargets || [32], needWater: flags.helpTargets || [33], canPutBug: flags.noBadTargets ? [] : [34], canPutWeed: flags.noBadTargets ? [] : [35] }) });
-  const write = async (_gid, ids) => { calls.push([...ids]); switchAt('write'); const value = outcomes.shift(); if (value instanceof Error) throw value; if (value?.then) return value; return value || { qty: ids.length * 2 }; };
+  const write = async (_gid, ids) => {
+    calls.push([...ids]);
+    switchAt('write');
+    const value = outcomes.shift();
+    if (value instanceof Error) throw value;
+    return value || { qty: ids.length * 2, land: ids.map(id => ({ id, plant: { id: 40001, stealable: false } })) };
+  };
   const help = async () => {
     calls.push('help'); switchAt('write');
     if (flags.helpError) throw flags.helpError;
@@ -148,7 +154,7 @@ test('捣乱资格拒绝、暂缓和次数耗尽均不报成功，空目标正�
   }
 });
 
-test('手动采摘只按当前地块回执计数，空回包不出售，单地保留果实数量确认', async () => {
+test('采摘只按当前地块回执计数，空回包不出售，单地保留果实数量确认', async () => {
   const taken = id => ({ id, plant: { id: 40001, stealable: false } });
   const unchanged = { id: 11, plant: { id: 40001, stealable: true } };
   for (const [ids, reply, count, quantity] of [
@@ -178,10 +184,21 @@ test('手动采摘只按当前地块回执计数，空回包不出售，单地�
       assert.deepEqual(h.calls, ['enter', 'precheck', ids, ...(count ? ['sell'] : []), 'leave']);
       assert.deepEqual(h.records, count ? [['steal', quantity || count]] : []);
     } finally { h.restore(); }
+    for (const mode of ['visitFriend', 'visitFriendForSteal']) {
+      const auto = fixture([reply]);
+      try {
+        auto.setLands(ids);
+        const result = await auto.run(mode);
+        assert.equal(result.acted, count > 0);
+        assert.equal(auto.tally.steal, count);
+        assert.deepEqual(auto.calls.filter(Array.isArray), [ids]);
+        assert.deepEqual(auto.records, count ? [['steal', quantity || count]] : []);
+      } finally { auto.restore(); }
+    }
   }
 });
 
-test('手动帮忙仅按本轮目标地对应状态确认，不把解决另一种问题计入结果', async () => {
+test('帮忙仅按本轮目标地对应状态确认，不把解决另一种问题计入结果', async () => {
   for (const [action, record, field, before, after] of [
     ['water', 'helpWater', 'dry_num', 1, 0],
     ['weed', 'helpWeed', 'weed_owners', [5], []],
@@ -203,6 +220,20 @@ test('手动帮忙仅按本轮目标地对应状态确认，不把解决另一�
         assert.deepEqual(h.calls, ['enter', 'precheck', 'help', 'leave']);
         assert.deepEqual(h.records, count ? [[record, count]] : []);
       } finally { h.restore(); }
+      for (const mode of ['visitFriend', 'visitFriendForHelp']) {
+        const operationId = { weed: 10005, bug: 10006, water: 10007 }[action];
+        const auto = fixture([], {
+          steal: false, help: true, helpTargets: [11, 12, 13], helpReply: { land },
+          precheck: id => ({ canOperate: id === operationId }),
+        });
+        try {
+          const result = await auto.run(mode);
+          assert.equal(result.acted, count > 0);
+          assert.equal(auto.tally[action], count);
+          assert.equal(auto.calls.filter(call => call === 'help').length, 1);
+          assert.deepEqual(auto.records, count ? [[record, count]] : []);
+        } finally { auto.restore(); }
+      }
     }
   }
 });
@@ -243,14 +274,16 @@ test('手动好友操作进门、预检或写入时换号或换连接，停止�
 
 test('inconclusive prechecks keep successful writes, actual denials and timeouts distinct', async () => {
   const queried = [];
-  const h = fixture([], { help: true, precheck(op) {
+  const h = fixture([], { help: true, helpTargets: [11],
+    helpReply: { land: [{ id: 11, plant: { id: 40001, weed_owners: [], dry_num: 0 } }] },
+    precheck(op) {
     queried.push(op);
     if (op === 10006) return { canOperate: false, canStealNum: 0 };
     return { canOperate: true, canStealNum: 0, inconclusiveOperationId: op };
   } });
   try {
     assert.equal((await h.run('visitFriend')).acted, true);
-    assert.deepEqual(queried, [10004, 10005, 10006, 10007]);
+    assert.deepEqual(queried, [10008, 10005, 10006, 10007]);
     assert.equal(h.tally.steal, 3);
     assert.equal(h.tally.weed, 1);
     assert.equal(h.tally.bug, 0);
@@ -335,7 +368,7 @@ test('help-only visit stops at the same non-business batch boundary and retains 
 });
 
 test('ordinary friends skip rejected batches and stop short-cycle retries; a later normal visit can still succeed', async () => {
-  const h = fixture([biz(12345), { qty: 6 }], { priority: false });
+  const h = fixture([biz(12345)], { priority: false });
   try {
     const first = await h.run('visitFriendForSteal');
     assert.equal(first.retryNeeded, false); assert.equal(h.calls.filter(Array.isArray).length, 1); assert.equal(h.tally.steal, 0);

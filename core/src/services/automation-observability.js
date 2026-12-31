@@ -7,9 +7,11 @@ const CATEGORIES = {
   land: { label: '土地', module: 'farm' }, shop: { label: '商城', module: 'warehouse' },
   friend: { label: '好友互动', module: 'friend' }, activity: { label: '活动', module: 'activity' },
   ranch: { label: '牧场', module: 'ranch' },
+  restaurant: { label: '餐厅', module: 'restaurant' },
   login: { label: '登录维护', module: 'system' },
 };
 const ACTIONS = {
+  '餐厅托管': 'restaurant',
   '领取任务': 'task', '领取活跃奖励': 'task', '图鉴奖励': 'task',
   ranch_automation_action: 'ranch', dog_skill_gift_claim: 'rewards',
   email_rewards: 'rewards', daily_share: 'rewards', month_card_gift: 'rewards',
@@ -37,6 +39,12 @@ const ACTIVITY_ACTIONS = {
   plum_quote: '琼酿换万金：获得报价', plum_sale: '琼酿换万金：分享出售',
   qingmei_seed: '青梅活动：领取种子', qingmei_wine: '青梅活动：售出青梅酿',
   season_passport: '荷风游记：领取奖励', solar_terms: '节令小札：领取奖励', star_record: '观星礼录：领取奖励',
+};
+const RESTAURANT_ACTIONS = {
+  tasks: '领取任务奖励', active: '领取活跃奖励', clean: '店内打扫',
+  opening: '开业大吉领奖', pass: '爆单计划领奖', reunion: '餐厅相聚领奖',
+  restock: '补货', replace: '换菜', trial: '试配', research: '开始研发',
+  friendClean: '帮好友打扫', mooch: '偷吃', study: '派遣偷师', recall: '收回偷师任务', hire: '雇佣员工',
 };
 const RANCH_FRIEND_ACTIONS = { stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
 // Call only after a positive action is confirmed, never for a query or replay.
@@ -87,6 +95,12 @@ function actionFromLog(message, meta = {}) {
     : ['task', 'rewards'].includes(category) ? 'task'
       : category === 'fertilizer' ? (['购买化肥', '开启化肥礼包'].includes(event) ? 'warehouse' : 'farm') : category;
   if (meta.module !== expectedModule) return null;
+  if (category === 'restaurant') {
+    if (meta.event !== '餐厅托管' || meta.result !== 'ok' || meta.replayed
+      || typeof meta.action !== 'string' || !Object.hasOwn(RESTAURANT_ACTIONS, meta.action)
+      || !require('./daily-events').validActionReceipt(meta.actionReceipt)) return null;
+    return { category, message: `餐厅托管 · ${RESTAURANT_ACTIONS[meta.action]}`, level: 'info' };
+  }
   if (event === 'friend_item_used') {
     if (meta.result !== 'ok' || meta.count !== 1 || meta.replayed || !['manual', 'automatic'].includes(meta.source)
       || !Number.isSafeInteger(meta.itemId) || !Object.hasOwn(friendItems, meta.itemId)) return null;
@@ -158,10 +172,10 @@ function observeAutomationLog(accountId, tag, message, isWarn, meta = {}, record
   const normalized = { ...meta };
   if (category) normalized.automationCategory = category;
   if (['mall', 'shop'].includes(normalized.module)) normalized.module = 'warehouse';
+  if (action || normalized.module === 'restaurant' || category === 'restaurant') delete normalized.actionReceipt;
   if (action) {
     normalized.logKind = 'action';
-    const receipt = meta.event === 'activity_confirmed' ? meta.actionReceipt : undefined;
-    delete normalized.actionReceipt;
+    const receipt = meta.event === 'activity_confirmed' || action.category === 'restaurant' ? meta.actionReceipt : undefined;
     try { (record || require('./daily-events').recordAutomationEvent)(accountId, action.category, action.message, action.level, receipt); }
     catch { /* Keep the original runtime log even when the event sink fails. */ }
   }

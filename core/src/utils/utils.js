@@ -86,6 +86,7 @@ function resolveModuleTag(moduleName) {
     const moduleMap = {
         farm: '农场',
         ranch: '牧场',
+        restaurant: '餐厅',
         friend: '好友',
         warehouse: '仓库',
         task: '任务',
@@ -101,6 +102,7 @@ function inferModuleFromTag(tag) {
     const tagMap = {
         农场: 'farm',
         牧场: 'ranch',
+        餐厅: 'restaurant',
         商店: 'warehouse',
         购买: 'warehouse',
         仓库: 'warehouse',

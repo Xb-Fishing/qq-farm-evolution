@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { decimalOf } = require('./item-amounts');
 const dishes = require('../gameConfig/RestaurantDishes.json');
 
@@ -52,6 +53,7 @@ message VisitStarted { int64 dispatch_id = 1; VisitPreview preview = 2; }
 message VisitRecord {
   int64 dispatch_id = 1; int32 state = 2; int64 host_gid = 3; int64 dish_id = 4;
   int64 start_at = 5; int64 learned_sec = 6; int64 plan_study_sec = 7;
+  int64 protection_end_at = 8; int64 expected_proficiency = 9;
   int64 pending_proficiency = 10; int64 gained_proficiency = 11;
   int64 recall_ready_at = 12; VisitTuition tuition = 13; int32 end_reason = 14; int32 host_type = 15;
 }
@@ -59,6 +61,8 @@ message VisitRecords { repeated VisitRecord records = 1; }
 message VisitRecall { int64 dispatch_id = 1; }
 message VisitGain { int64 gained_proficiency = 1; int64 total_proficiency = 2; bool proficiency_full = 3; }
 message VisitRecalled { VisitGain gain_result = 3; }
+message VisitPay { int64 dispatch_id = 1; }
+message VisitPaid { VisitTuition cost = 1; VisitGain gain_result = 2; int64 abandoned_proficiency = 3; }
 `;
 
 function positive(value) {
@@ -88,14 +92,18 @@ function current(ctx) {
   return session;
 }
 
+function validRecords(records) {
+  return Array.isArray(records) && records.every(r => positive(r?.dispatch_id) && positive(r.host_gid)
+    && positive(r.dish_id) && [1, 2, 3].includes(r.state))
+    && new Set(records.map(r => String(r.dispatch_id))).size === records.length;
+}
+
 // Own study records must be checked before visiting. A completed dispatch can
 // be settled at home, even if this friend is no longer accepting visitors.
 async function prepareStudy(ctx, session) {
   const { records } = await ctx.rpc(STUDY, 'GetStudyDispatches', 'Empty', 'VisitRecords');
   current(ctx);
-  if (!Array.isArray(records) || records.some(r => !positive(r?.dispatch_id) || !positive(r.host_gid)
-    || !positive(r.dish_id) || ![1, 2, 3].includes(r.state))
-    || new Set(records.map(r => String(r.dispatch_id))).size !== records.length) {
+  if (!validRecords(records)) {
     session.note = '偷师记录不完整，已暂停派遣。';
     return;
   }
@@ -197,8 +205,23 @@ function offer(session, out, row, kind, label, fields, execute) {
   const action = { key, kind, label, detail: row.detail, cost: 0 };
   if (kind === 'mooch') action.manualOnly = !session.allowMooch;
   if (kind === 'friendClean') action.ids = fields;
-  if (kind === 'study') action.studyDish = fields[0];
-  if (kind === 'recall') { action.studyDish = fields[1]; action.dispatch = fields[0]; }
+  if (kind === 'study') {
+    action.studyDish = fields[0];
+    action.seconds = fields[3];
+    action.expected = fields[4];
+    action.tuitionMax = fields[5];
+  }
+  if (kind === 'recall') {
+    action.studyDish = fields[1];
+    action.dispatch = fields[0];
+    action.cost = fields[3];
+    if (fields[4] !== undefined) {
+      const stamp = amount(fields[4]);
+      action.startedAt = stamp < 1e11 ? stamp * 1000 : stamp;
+    }
+    action.seconds = fields[5];
+    if (fields[9] !== undefined) action.expected = amount(fields[9]);
+  }
   session.offers.set(key, { action: Object.freeze(action), execute });
   // The account-wide daily attempt is bounded by the ledger. A fresh pile
   // of trash on every visit must not indefinitely displace that one attempt.
@@ -288,13 +311,23 @@ async function visitRows(ctx, session, out) {
     [meal.stage_id, meal.next_mooch_at_ms], () => mooch(ctx, host));
 }
 
-async function start(ctx, host, id, seconds, expected) {
+function allowedFee(ctx, fee) {
+  const { studyTuition, studyMaxCoins } = ctx.policy || {};
+  return ctx.allowTuition !== false && studyTuition === true && fee > 0
+    && Number.isSafeInteger(studyMaxCoins) && fee <= studyMaxCoins;
+}
+
+async function start(ctx, host, id, seconds, expected, fee) {
+  const session = current(ctx);
+  if (fee !== 0 && !allowedFee(ctx, fee)) fail();
   const reply = await ctx.send(STUDY, 'DispatchStudy', 'VisitStart', 'VisitStarted', { host_gid: host, dish_id: id });
   const preview = reply?.preview;
-  if (!positive(reply?.dispatch_id) || tuition(preview?.max_tuition) !== 0
+  const dispatch = positive(reply?.dispatch_id);
+  if (!dispatch || session.records.some(r => String(r.dispatch_id) === dispatch) || tuition(preview?.max_tuition) !== fee
     || amount(preview.plan_study_sec) !== seconds || amount(preview.expected_proficiency) !== expected)
     return uncertain('偷师派遣回执与预览不符');
-  return { confirmed: true, message: `已派遣学习${ctx.dishName(id)}，预计 ${Math.ceil(seconds / 60)} 分钟` };
+  const hold = fee ? `，已预留 ${fee} 美食金币，收回时另行结算` : '';
+  return { confirmed: true, dispatch, message: `已派遣学习${ctx.dishName(id)}，预计 ${Math.ceil(seconds / 60)} 分钟${hold}` };
 }
 
 async function recall(ctx, record) {
@@ -305,8 +338,43 @@ async function recall(ctx, record) {
   return { confirmed: true, message: `已收回${ctx.dishName(record.dish_id)}的偷师任务，熟练度 +${gained}，当前 ${total}` };
 }
 
+function payable(ctx, record) {
+  const start = amount(record.start_at ?? 0);
+  const seconds = amount(record.plan_study_sec ?? 0);
+  const elapsed = amount(record.learned_sec ?? 0);
+  const ready = amount(record.recall_ready_at ?? 0);
+  return allowedFee(ctx, tuition(record.tuition)) && amount(record.gained_proficiency ?? 0) === 0
+    && (ready < 1e11 ? ready * 1000 : ready) <= ctx.now()
+    && (start < 1e11 ? start * 1000 : start) <= ctx.now()
+    && Number.isSafeInteger(elapsed) && Number.isSafeInteger(seconds) && (!seconds || elapsed <= seconds);
+}
+
+// The payment request has no price field. Re-read the complete dispatch and
+// require the same quote before asking the ledger to check the wallet.
+async function pay(ctx, record) {
+  const { records } = await ctx.rpc(STUDY, 'GetStudyDispatches', 'Empty', 'VisitRecords');
+  current(ctx);
+  const active = validRecords(records) && records.filter(r => r.state !== 3);
+  if (!active || active.length !== 1 || !isDeepStrictEqual(active[0], record) || !payable(ctx, record))
+    fail('偷师学费或派遣状态已变化，请刷新后确认');
+  const reply = await ctx.send(STUDY, 'PayStudyTuition', 'VisitPay', 'VisitPaid', { dispatch_id: record.dispatch_id });
+  const charged = tuition(reply?.cost);
+  const gained = amount(reply?.gain_result?.gained_proficiency);
+  const total = amount(reply?.gain_result?.total_proficiency);
+  const abandoned = amount(reply?.abandoned_proficiency ?? 0);
+  if (charged !== tuition(record.tuition) || !(gained > 0 && total >= gained)
+    || gained + abandoned !== amount(record.pending_proficiency)) {
+    return { ...uncertain('学费或熟练度未确认'), costUnclear: true, chargedCoins: Number.isSafeInteger(charged) ? charged : 0 };
+  }
+  const loss = abandoned ? `，放弃 ${abandoned} 点` : '';
+  return { confirmed: true, message: `已支付 ${charged} 美食金币收回${ctx.dishName(record.dish_id)}，熟练度 +${gained}，当前 ${total}${loss}` };
+}
+
 function activeRows(ctx, session, out) {
-  // Private scheduling hint only. The next turn must still verify its roster.
+  // Internal scheduling hints. The next turn must still verify its roster.
+  out.readyToRecall = session.active.some(row => row.state === 2);
+  out.studyWaiting = session.active.some(row => row.state === 1);
+  out.tuitionRequired = session.active.some(row => row.state === 2 && tuition(row.tuition) > 0);
   if (ctx.automatic && ctx.policy?.recall && session.active.length === 1 && !session.active[0].host_type)
     out.activeHost = String(session.active[0].host_gid);
   for (const record of session.active) {
@@ -314,26 +382,41 @@ function activeRows(ctx, session, out) {
     const selected = String(record.host_gid) === session.host && (record.host_type ?? 0) === 0;
     const fee = tuition(record.tuition);
     const elapsed = amount(record.learned_sec ?? 0);
-    const seconds = amount(record.plan_study_sec);
+    const seconds = amount(record.plan_study_sec ?? 0);
     const ready = amount(record.recall_ready_at ?? 0);
     const pending = amount(record.pending_proficiency);
     const status = complete ? '待结算' : '偷师中';
-    const canRecall = complete && selected && session.active.length === 1 && pending > 0 && fee === 0
+    const eligible = complete && selected && session.active.length === 1 && pending > 0
       && [0, 1, 2].includes(record.end_reason ?? 0) && (ready < 1e11 ? ready * 1000 : ready) <= ctx.now();
+    const canPay = eligible && payable(ctx, record);
     const row = { label: ctx.dishName(record.dish_id), status, detail: !selected
       ? '已有其他餐厅的偷师记录，请切换到对应好友查看。'
       : !complete ? '已有派遣，等完成后再结算。'
-      : canRecall ? `待收回熟练度 ${pending}，学费为零。`
+      : eligible && fee === 0 ? `待收回熟练度 ${pending}，学费为零。`
+      : canPay ? `待收回熟练度 ${pending}，需支付 ${fee} 美食金币学费。`
+      : fee > 0 ? `学费 ${fee} 美食金币，请核对进度、付费授权和单笔上限。`
       : '当前无法确认可免费收回，请在小游戏里核对学费与进度。' };
     if (seconds > 0 && elapsed <= seconds) Object.assign(row, { progress: elapsed, total: seconds });
     out.rows.push(row);
-    if (canRecall) offer(session, out, row, 'recall', '收回', [record.dispatch_id, record.dish_id, pending], () => recall(ctx, record));
+    if (eligible && (fee === 0 || canPay)) {
+      const fields = [record.dispatch_id, record.dish_id, pending, fee, record.start_at, seconds, elapsed, ready,
+        record.end_reason, record.expected_proficiency, record.protection_end_at];
+      offer(session, out, row, 'recall', canPay ? '缴费收回' : '收回', fields,
+        () => canPay ? pay(ctx, record) : recall(ctx, record));
+    }
   }
 }
 
 async function studyRows(ctx, session, out) {
-  out.study = (session.records || []).filter(r => String(r.host_gid) === session.host
-    && !r.host_type && tuition(r.tuition) === 0).map(r => ({
+  const sameHost = (session.records || []).filter(r => String(r.host_gid) === session.host && !r.host_type);
+  // A completed dispatch with a known fee can release the matching plan
+  // only. It cannot prove what was paid or confirm an uncertain payment.
+  out.studyResolved = sameHost.filter(r => r.state === 3 && amount(r.gained_proficiency) > 0 && tuition(r.tuition) >= 0)
+    .map(r => ({ dispatch: positive(r.dispatch_id), dish: positive(r.dish_id), state: 3,
+      gain: amount(r.gained_proficiency), fee: tuition(r.tuition),
+      startedAt: r.start_at === undefined ? undefined : amount(r.start_at) < 1e11 ? amount(r.start_at) * 1000 : amount(r.start_at),
+      seconds: amount(r.plan_study_sec ?? 0), ...(r.expected_proficiency !== undefined && { expected: amount(r.expected_proficiency) }) }));
+  out.study = sameHost.filter(r => tuition(r.tuition) === 0).map(r => ({
     dispatch: r.dispatch_id, dish: r.dish_id, state: r.state, gain: amount(r.gained_proficiency),
     start: amount(r.start_at) < 1e11 ? amount(r.start_at) * 1000 : amount(r.start_at),
   }));
@@ -354,16 +437,23 @@ async function studyRows(ctx, session, out) {
     const seconds = amount(candidate?.preview?.plan_study_sec);
     const expected = amount(candidate?.preview?.expected_proficiency);
     const fee = tuition(candidate?.preview?.max_tuition);
-    if (!dish || !(dish.level > 0 && dish.level <= ctx.profile.level && progress < cap && seconds > 0 && expected > 0)) continue;
+    if (!dish || !(dish.level > 0 && dish.level <= ctx.profile.level && progress < cap && seconds > 0 && expected > 0)
+      || !Number.isSafeInteger(ctx.now() + seconds * 1000)) continue;
     // Foreign recipes can be absent from our own cuisine. A known recipe must
     // still be unmastered, at the same proficiency and eligible for learning.
-    if (own ? (own.recipe_state !== 1 || amount(own.proficiency ?? 0) !== progress) : candidate.is_my_cuisine === true) continue;
+    const unlearned = own?.recipe_state === 0 && dish.type === 1;
+    if (own ? ((!unlearned && own.recipe_state !== 1) || amount(own.proficiency ?? 0) !== progress) : candidate.is_my_cuisine === true) continue;
+    const authorized = allowedFee(ctx, fee);
+    if (fee > 0) out.tuitionRequired = true;
+    const summary = `偷师${dish.name}，约 ${Math.ceil(seconds / 60)} 分钟，预计增加 ${expected} 点熟练度`;
     const row = { label: dish.name, progress, total: cap, status: '熟练度',
-      detail: fee === 0 ? `偷师${dish.name}，约 ${Math.ceil(seconds / 60)} 分钟，预计增加 ${expected} 点熟练度，学费为零。`
-        : fee > 0 ? `最高学费 ${fee} 美食金币，请在小游戏内确认。` : '学费未确认，暂不派遣。' };
+      detail: fee === 0 ? `${summary}，学费为零。`
+        : authorized ? `${summary}。预留最高学费 ${fee} 美食金币，收回时另行结算。`
+        : fee > 0 ? `最高学费 ${fee} 美食金币，请核对付费授权及单笔上限。` : '学费未确认，暂不派遣。' };
     out.rows.push(row);
-    if (fee === 0) offer(session, out, row, 'study', '免费偷师', [id, progress, cap, seconds, expected],
-      () => start(ctx, host, id, seconds, expected));
+    if (fee === 0 || authorized) offer(session, out, row, 'study', authorized ? '预留学费偷师' : '免费偷师',
+      [id, progress, cap, seconds, expected, fee, own?.recipe_state, candidate.is_my_cuisine],
+      () => start(ctx, host, id, seconds, expected, fee));
   }
   if (!out.rows.length) out.note = '这家餐厅暂无确认可学的新菜。';
 }

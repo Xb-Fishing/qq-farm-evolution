@@ -303,52 +303,6 @@ function pskClientHello(ticket, timestamp) {
     ]);
     return hs(1, body);
 }
-async function socket(host, port, timeout = 3e4) {
-    const s = net.createConnection({ host, port });
-    const chunks = [];
-    let ended = false;
-    s.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-    s.on("end", () => {
-        ended = true;
-    });
-    await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("connection timeout")), timeout);
-        s.once("connect", () => {
-            clearTimeout(timer);
-            resolve();
-        });
-        s.once("error", (error) => {
-            clearTimeout(timer);
-            reject(error);
-        });
-    });
-    let offset = 0;
-    async function take() {
-        const until = Date.now() + timeout;
-        for (;;) {
-            const all = Buffer.concat(chunks);
-            if (all.length - offset >= 5) {
-                const n = all.readUInt16BE(offset + 3);
-                if (all.length - offset >= n + 5) {
-                    const out = { type: all[offset], body: all.subarray(offset + 5, offset + 5 + n) };
-                    offset += 5 + n;
-                    return out;
-                }
-            }
-            if (ended || Date.now() > until)
-                throw new Error("socket read timeout");
-            await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-    }
-    return {
-        s,
-        take,
-        send: (data) => new Promise((resolve, reject) => {
-            s.write(data, (error) => error ? reject(error) : resolve());
-        }),
-        close: () => s.destroy()
-    };
-}
 function keys(secret, label, hash, size = 56) {
     const z = expand(secret, label, hash, size);
     return { ck: z.subarray(0, 16), sk: z.subarray(16, 32), ci: z.subarray(32, 44), si: z.subarray(44, 56) };
@@ -417,9 +371,9 @@ function parseManual(body, temp) {
     const bodyFields = pbf(requiredField(manual, 3, "ManualAuthResponse field 3"));
     if (!Buffer.isBuffer(bodyFields.get(2))) {
         const code = bodyFields.get(4);
-        const message = bodyFields.get(5);
-        const detail = Buffer.isBuffer(message) ? message.toString("utf8") : "unknown error";
-        throw new Error(`ManualAuth rejected: code=${typeof code === "bigint" ? code : "unknown"} message=${detail}`);
+        throw Object.assign(new Error("ManualAuth rejected"), {
+            manualAuthRejected: true, wxCode: typeof code === "bigint" ? Number(code) : undefined
+        });
     }
     const sessionFields = pbf(requiredField(bodyFields, 2, "ManualAuthResponse session block"));
     const identityFields = pbf(requiredField(bodyFields, 3, "ManualAuthResponse identity block"));
@@ -454,9 +408,6 @@ function envelope(s, plain) {
     n.writeUInt32BE(b.length);
     return Buffer.concat([n, b]);
 }
-function errorMessage(error) {
-    return error instanceof Error ? error.message : String(error);
-}
 async function fetchDiscoveryResponse(signal, useProxy) {
     const url = require("node:url").format({
         protocol: "https:", hostname: "aedns.weixin.qq.com", pathname: "/cgi-bin/default/getdns",
@@ -480,17 +431,12 @@ const PROXY_DISCOVERY_TIMEOUT_MS = 5000;
 // A slow proxy handshake can consume the first window. Extend only its single
 // credential-free lookup retry. Refusals and authorization are never replayed.
 const PROXY_DISCOVERY_RETRY_MS = 8000;
-// Only the credential-free node lookup can retry a truncated response.
-const transientDiscoveryCodes = new Set([
-    "EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "ERR_STREAM_PREMATURE_CLOSE",
-    "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"
-]);
 function discoveryError(kind, failure, httpStatus) {
     return Object.assign(new Error("WeChat node discovery failed"), {
         wxStage: "node_discovery", discoveryKind: kind, discoveryFailure: failure, httpStatus
     });
 }
-async function readDiscovery(kind) {
+async function readDiscovery(kind, checkCurrent) {
     const proxy = process.env.https_proxy || process.env.HTTPS_PROXY || process.env.all_proxy || process.env.ALL_PROXY;
     if (proxy && proxy.includes("://") && !/^https?:\/\//i.test(proxy)) {
         throw discoveryError(kind, "unsupported_proxy");
@@ -498,6 +444,7 @@ async function readDiscovery(kind) {
     const useProxy = Boolean(proxy);
     let timeout = useProxy ? PROXY_DISCOVERY_TIMEOUT_MS : NODE_DISCOVERY_TIMEOUT_MS;
     for (let attempt = 0; attempt < 2; attempt++) {
+        checkCurrent?.();
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeout);
         let response;
@@ -505,8 +452,10 @@ async function readDiscovery(kind) {
             response = await fetchDiscoveryResponse(controller.signal, useProxy);
             if (response.ok) return await response.json();
         } catch (error) {
-            const timedOut = controller.signal.aborted;
-            const transient = transientDiscoveryCodes.has(error?.code ?? error?.cause?.code);
+            const { isTransientReadFailure, isReadTimeout } = require("./transient-read");
+            const transient = isTransientReadFailure(error);
+            // A late timer must not turn a certificate or refusal error into a retry.
+            const timedOut = isReadTimeout(error, controller.signal) || (controller.signal.aborted && transient);
             if (attempt === 0 && (timedOut || transient)) {
                 if (useProxy && timedOut) timeout = PROXY_DISCOVERY_RETRY_MS;
                 continue;
@@ -548,7 +497,8 @@ async function targets(kind, exchange) {
     // Both directions come from the same credential-free GET. Keep only usable
     // short-link addresses for this exchange, never across accounts or retries.
     if (kind === "short" && exchange?.short?.length) return exchange.short;
-    const data = await readDiscovery(kind);
+    const data = await readDiscovery(kind, exchange?.checkCurrent);
+    exchange?.checkCurrent?.();
     const out = parseTargets(data, kind);
     if (kind === "long" && exchange) {
         try { exchange.short = parseTargets(data, "short"); }
@@ -559,14 +509,17 @@ async function targets(kind, exchange) {
     }
     return out.length ? out : [{ ip: kind === "long" ? "180.153.202.85" : "120.241.131.173", port: kind === "long" ? 8080 : 80 }];
 }
-async function getNativeWxLoginCode(loginBuffer, appId) {
+async function getNativeWxLoginCode(loginBuffer, appId, isCurrent) {
+    const { withTargets } = require("./code-link");
+    const checkCurrent = () => {
+        if (isCurrent && !isCurrent())
+            throw Object.assign(new Error("微信取码已取消"), { wxStage: "issue_code", wxFailure: "aborted" });
+    };
     const { req, device, host } = manualRequest(loginBuffer, node_crypto_1.default.randomBytes(32));
-    let session = null;
-    const failures = [];
-    const exchange = {};
-    for (const t of (await targets("long", exchange)).slice(0, 12)) {
-        try {
-            const c = await socket(t.ip, t.port, 5e3);
+    const exchange = { checkCurrent };
+    const long = await targets("long", exchange);
+    const activeSession = await withTargets(
+        "long", long.slice(0, 12), checkCurrent, async (c) => {
             const a = ecdh();
             const b = ecdh();
             const hello = ch(a.pub, b.pub);
@@ -610,7 +563,7 @@ async function getNativeWxLoginCode(loginBuffer, appId) {
                     await c.send(rec(22, gcm(hsKeys.ck, hsKeys.ci, 1, 22, finish)));
                     const h = hybrid(req);
                     const body = Buffer.concat([wpkg({ 1: 1, 2: 0, 3: 0, 4: 0, 5: 524545, 6: 11, 7: 0, 8: 0, 9: 0, 10: 1, 11: 0, 12: 0, 13: 0, 17: 0, 18: 1, 20: 1504, 21: 0, 22: 0, 23: 0, 25: 17, 26: 4, 28: 1, 29: 1, 30: 0 }, { 14: Buffer.alloc(0), 24: device, 27: Buffer.alloc(0) }), h.wire]);
-                    await c.send(rec(23, gcm(appKeys.ck, appKeys.ci, 2, 23, short(3453, 0, body))));
+                    await c.submit(rec(23, gcm(appKeys.ck, appKeys.ci, 2, 23, short(3453, 0, body))));
                     const ar = await c.take();
                     const auth = parseShort(gcm(appKeys.sk, appKeys.si, rxSeq++, ar.type, ar.body, true));
                     const s = parseManual(auth.body, h.temp);
@@ -619,23 +572,13 @@ async function getNativeWxLoginCode(loginBuffer, appId) {
                     const firstTicket = tickets[0];
                     if (!s.sendKey.length || !s.recvKey.length || !s.uin || !firstTicket)
                         throw new Error("ManualAuth did not return a usable session");
-                    session = { ...s, deviceId: device, hostAppId: host, ...firstTicket };
-                    c.close();
-                    break;
+                    return { ...s, deviceId: device, hostAppId: host, ...firstTicket };
                 }
             }
-        }
-        catch (error) {
-            failures.push(`${t.ip}:${t.port} ${errorMessage(error).slice(0, 120)}`);
-        }
-        if (session)
-            break;
-    }
-    if (!session)
-        throw new Error(`Unable to establish WeChat protocol session: ${failures.join("; ") || "no HTTPDNS target succeeded"}`);
-    const activeSession = session;
+        });
     const env = envelope(activeSession, jsPlain(activeSession.uin, appId, activeSession.hostAppId));
-    const early = async (target) => {
+    const shortLinks = await targets("short", exchange);
+    return withTargets("short", shortLinks, checkCurrent, async (c) => {
         const ts = Math.floor(Date.now() / 1e3);
         const ticket = activeSession.ticket;
         const hello = pskClientHello(ticket, ts);
@@ -655,16 +598,8 @@ User-Agent: MicroMessenger Client\r
 X-Online-Host: shortcloud.weixin.com\r
 \r
 `;
-        const c = await socket(target.ip, target.port, 8e3);
-        const chunks = [];
-        c.s.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        await c.send(Buffer.concat([U8(requestHead), body]));
-        await new Promise((resolve) => {
-            c.s.on("end", () => resolve());
-            setTimeout(resolve, 8e3);
-        });
-        c.close();
-        const raw = Buffer.concat(chunks);
+        await c.submit(Buffer.concat([U8(requestHead), body]));
+        const raw = await c.readReply();
         const headerEnd = raw.indexOf("\r\n\r\n");
         if (headerEnd < 0)
             throw new Error("ShortLink returned an invalid HTTP response");
@@ -705,17 +640,6 @@ X-Online-Host: shortcloud.weixin.com\r
             }
         }
         throw new Error("ShortLink AppData decrypt/parse failed");
-    };
-    let last = null;
-    for (const t of await targets("short", exchange))
-        try {
-            return await early(t);
-        }
-        catch (e) {
-            last = e;
-        }
-    if (last instanceof Error)
-        throw last;
-    throw new Error(last ? String(last) : "Unable to request wx.login code");
+    });
 }
 

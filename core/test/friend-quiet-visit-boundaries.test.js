@@ -126,7 +126,12 @@ test.mock.method(network, 'sendMsgAsync', async (_service, method, payload) => {
   }
   if (method === 'PutInsects' && state.returnLimit)
     return response('PutInsectsReply', { operation_limits: [state.returnLimit] });
-  if (method === 'Harvest') state.harvested.add(gid);
+  if (method === 'Harvest') {
+    state.harvested.add(gid);
+    return response('HarvestReply', { land: request.land_ids.map(id => ({ id, plant: { id: 1, stealable: false } })) });
+  }
+  if (method === 'WaterLand')
+    return response('WaterLandReply', { land: request.land_ids.map(id => ({ id, plant: { id: 1, dry_num: 0 } })) });
   return method === 'Leave' ? {} : response(`${method}Reply`, {});
 });
 
@@ -161,6 +166,7 @@ test.before(async () => {
   store.writeFriendDogInfoCache(accountId, { [first]: { dogId: 1 } });
 });
 test.beforeEach(t => {
+  require('../src/services/friend-harvest-evidence').plots.clear();
   state = {
     now: quietStart - 1, land: 'mature', harvested: new Set(), rpc: [], logs: [],
     stats: [], sales: 0, summaries: 0, summary: [], unexpected: [], delays: [],

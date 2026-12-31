@@ -7,6 +7,7 @@ exports.WxLoginService = void 0;
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const { registerQrSession } = require("./qr-registration");
 const { parseQrPoll } = require("./qr-poll");
+const { isTransientReadFailure } = require("./transient-read");
 const { getNativeWxLoginCode } = require("./native-protocol");
 function asRecord(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -118,14 +119,14 @@ async function request(stage, url, cookies, init = {}, timeout = 35e3) {
             } catch (error) {
                 // The original deadline and registration cover both reads.
                 if (mayRetry && method === "GET" && currentUrl === url && !controller.signal.aborted
-                    && transientQrErrors.has(error?.code ?? error?.cause?.code)) {
+                    && isTransientReadFailure(error)) {
                     mayRetry = false;
                     continue;
                 }
                 // Only an identified connection failure before headers qualifies for
                 // manual continuation. A partial reply has an unknown outcome.
-                const transientTransport = stage === "login_buffer" && !response
-                    && transientQrErrors.has(error?.code ?? error?.cause?.code);
+                const transientTransport = stage === "login_buffer" && !response && !controller.signal.aborted
+                    && isTransientReadFailure(error, transientQrErrors);
                 throw Object.assign(new Error(`${stageLabel[stage] || "微信授权兑换"}网络异常，请稍后重试`), {
                     wxStage: stage, wxFailure: requestFailure(error, response, controller.signal.aborted),
                     ...(transientTransport ? { transientTransport } : {}),
@@ -393,10 +394,10 @@ class WxLoginService {
             throw new Error(`Unable to fetch WeChat user info (HTTP ${response.status})`);
         return responseData(response, "user_info");
     }
-    async issueCode(session, appId) {
+    async issueCode(session, appId, isCurrent) {
         if (!session.loginBuffer)
             throw new Error("WeChat login session has not been confirmed");
-        return getNativeWxLoginCode(session.loginBuffer, appId);
+        return getNativeWxLoginCode(session.loginBuffer, appId, isCurrent);
     }
     async refreshLoginBuffer(session, options = {}) {
         if (!session || !session.openid || !session.refreshtoken)

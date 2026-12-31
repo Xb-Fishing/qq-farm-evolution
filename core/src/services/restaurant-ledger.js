@@ -3,20 +3,40 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const history = require('./restaurant-history');
+const study = require('./restaurant-study-ledger');
 const { day } = require('./restaurant-tasks');
 const dishes = require('../gameConfig/RestaurantDishes.json');
 
 const LANES = {
   tasks: ['tasks', 'active', 'clean'], events: ['opening', 'pass', 'reunion'],
-  menu: ['restock', 'replace', 'research'], friends: ['friendClean', 'mooch'], study: ['study', 'recall'],
+  menu: ['restock', 'replace', 'research'], friends: ['friendClean', 'mooch'], study: ['study', 'recall'], staff: ['hire'],
 };
-const flags = ['enabled', ...Object.values(LANES).flat()];
-const limits = ['dailyCoins', 'reserveCoins'];
-const defaults = () => Object.fromEntries([...flags.map(key => [key, false]), ...limits.map(key => [key, 0])]);
+const flags = ['enabled', ...Object.values(LANES).flat(), 'hireFriends', 'studyTuition'];
+const limits = ['dailyCoins', 'reserveCoins', 'hireMaxCoins', 'studyMaxCoins'];
+const roles = ['hireCook', 'hireServer', 'hireGuard'];
+const tuitionKeys = ['studyTuition', 'studyMaxCoins'];
+const hiring = ['hire', 'hireFriends', 'hireMaxCoins', 'hireHours', ...roles];
+const defaults = () => ({ ...Object.fromEntries([...flags.map(key => [key, false]), ...[...limits, ...roles].map(key => [key, 0])]),
+  hireHours: 6 });
+const bounded = (policy, key, max) => Object.hasOwn(policy, key)
+  && Number.isSafeInteger(policy[key]) && policy[key] >= 0 && policy[key] <= max;
 const policyValid = policy => policy && typeof policy === 'object' && !Array.isArray(policy)
   && flags.every(k => Object.hasOwn(policy, k) && typeof policy[k] === 'boolean')
-  && limits.every(k => Object.hasOwn(policy, k) && Number.isSafeInteger(policy[k]) && policy[k] >= 0 && policy[k] <= 100000000)
-  && Object.keys(policy).length === flags.length + limits.length;
+  && limits.every(k => bounded(policy, k, 100000000)) && roles.every(k => bounded(policy, k, 20))
+  && Object.hasOwn(policy, 'hireHours') && [6, 12, 24].includes(policy.hireHours)
+  && (!policy.hire || roles.some(k => policy[k] > 0))
+  && (!policy.studyTuition || policy.studyMaxCoins > 0)
+  && Object.keys(policy).length === flags.length + limits.length + roles.length + 1;
+
+function needsHireConsent(before, next) {
+  return next.hire && ((next.enabled && !before.enabled)
+    || [...hiring, 'dailyCoins', 'reserveCoins'].some(key => before[key] !== next[key]));
+}
+function needsTuitionConsent(before, next) {
+  return next.studyTuition && ((next.enabled && !before.enabled) || (next.recall && !before.recall)
+    || (next.study && !before.study) || [...tuitionKeys, 'dailyCoins', 'reserveCoins'].some(key => before[key] !== next[key]));
+}
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const validTable = value => value && typeof value === 'object' && !Array.isArray(value);
 const blocked = () => Object.assign(new Error('餐厅记录不可用，已停止操作'), { code: 'RESTAURANT_LEDGER' });
@@ -32,7 +52,14 @@ function createLedger(file, now) {
       data = { version: 1, owner, policy: defaults(), revision: 'initial', day: day(now()),
         spent: 0, trialCount: 0, hold: false, moochUsed: false, receipts: {}, trials: {}, cursor: 0, friends: {}, nextAt: 0 };
     }
-    if (data.version !== 1 || data.owner !== owner || !policyValid(data.policy) || !data.revision
+    // Only the old schema (no staff or tuition fields) can be upgraded. Partial or
+    // malformed authorizations must still fail validation.
+    const added = [...hiring, ...tuitionKeys];
+    if (validTable(data?.policy) && added.every(k => !Object.hasOwn(data.policy, k))) {
+      const initial = defaults();
+      for (const key of added) data.policy[key] = initial[key];
+    }
+    if (!data || data.version !== 1 || data.owner !== owner || !policyValid(data.policy) || !data.revision
       || !Number.isSafeInteger(data.trialCount) || data.trialCount < 0 || typeof data.hold !== 'boolean' || typeof data.moochUsed !== 'boolean'
       || !validTable(data.receipts) || !validTable(data.trials) || !validTable(data.friends)
       || !Number.isSafeInteger(data.spent) || data.spent < 0 || !Number.isSafeInteger(data.cursor)
@@ -43,8 +70,13 @@ function createLedger(file, now) {
     const today = day(now());
     if (data.day > today) throw blocked();
     if (data.day < today) { data.day = today; data.spent = 0; data.trialCount = 0; data.hold = false; data.moochUsed = false; }
+    if (!study.restore(data, now())) throw blocked();
+    history.prune(data);
     for (const [id, receipt] of Object.entries(data.receipts)) {
-      if (receipt.until && receipt.until <= now()) delete data.receipts[id];
+      if (receipt.until && receipt.until <= now()) {
+        if (receipt.state === 'pending') history.record(data, receipt, 'expired', now());
+        delete data.receipts[id];
+      }
     }
     return data;
   }
@@ -68,6 +100,7 @@ function createLedger(file, now) {
 
 // A slot cannot be sold as two different quotes while the first payment is unknown.
 function targetKey(action, friend) {
+  if (action.kind === 'hire') return `hire:${digest(`${action.source}:${action.staffTarget}`)}`;
   if (action.slotId) return `slot:${action.slotId}`;
   if (action.kind === 'research') return `recipe:${action.dishId}`;
   if (action.kind === 'study' || action.kind === 'recall') return 'study';
@@ -80,33 +113,57 @@ function pendingMooch(data) {
 }
 
 function paymentBlocked(data) {
-  return data.hold || Object.values(data.receipts).some(r => r.state === 'pending' && (r.cost > 0 || r.costUnclear));
+  return data.hold || Object.values(data.receipts).some(r => r.state === 'pending' && (r.cost > 0 || r.costUnclear || r.key.startsWith('hire:') || r.tuitionMax > 0));
 }
 
-function eligible(data, ctx, action) {
+function eligible(data, ctx, action, shortlist = false) {
   const { kind, cost } = action;
   if (!Number.isSafeInteger(cost) || cost < 0 || (ctx.automatic && (!data.policy.enabled
     || data.policy[kind] !== true || action.manualOnly))) return false;
+  if (kind === 'hire') {
+    if (paymentBlocked(data) || !(ctx.staffOccupants instanceof Set)
+      || (action.source === 2 && (!ctx.canHireFriend(action.staffTarget) || (ctx.automatic && !data.policy.hireFriends)))
+      || (ctx.automatic && cost > data.policy.hireMaxCoins)) return false;
+    // A stale roster must not refill the same vacancy with a second candidate.
+    const active = new Map([...ctx.staffOccupants].map(id => [`hire:${digest(id)}`, ctx.staffAssignments.get(id)]));
+    for (const [id, r] of Object.entries(data.receipts)) {
+      if (!id.startsWith('hire:')) continue;
+      const assignment = active.get(id);
+      if (r.state === 'pending' || (r.state === 'done' && (!assignment || assignment.job !== r.job
+        || !Number.isFinite(assignment.end) || Math.abs(assignment.end - r.until) > 1000))) return false;
+    }
+  }
+  if ((kind === 'study' || kind === 'recall') && !study.allowed(data, ctx, action, digest(ctx.friend))) return false;
   if (kind === 'mooch' && ((ctx.automatic && data.moochUsed) || pendingMooch(data))) return false;
   if (action.phase === 'trial' && data.trialCount >= 10) return false;
-  if (cost && (paymentBlocked(data) || !Number.isSafeInteger(ctx.coins) || ctx.coins - cost < data.policy.reserveCoins
-    || data.spent + cost > data.policy.dailyCoins)) return false;
+  const due = kind === 'study' ? action.tuitionMax || 0 : cost;
+  const reserved = kind === 'recall' ? 0 : study.held(data);
+  if (due && (paymentBlocked(data) || data.spent + reserved + due > data.policy.dailyCoins)) return false;
+  if ((due || kind === 'hire') && !shortlist
+    && (!Number.isSafeInteger(ctx.coins) || ctx.coins - due - reserved < data.policy.reserveCoins)) return false;
   const receipt = data.receipts[targetKey(action, ctx.friend)];
   if (!receipt) return true;
-  return receipt.state === 'done' && receipt.key !== action.key;
+  return kind !== 'hire' && receipt.state === 'done' && receipt.key !== action.key;
 }
 
 function reserve(data, ctx, action) {
   const id = targetKey(action, ctx.friend);
   const at = ctx.now();
   const label = [action.label, ctx.friendName, action.detail].filter(Boolean).join(' · ').slice(0, 190);
-  const entry = { key: action.key, state: 'pending', at, until: 0, cost: action.cost, label };
+  const entry = { id: crypto.randomUUID(), action: action.phase === 'trial' ? 'trial' : action.kind,
+    key: action.key, state: 'pending', at, until: 0, cost: action.cost, label, automatic: ctx.automatic === true };
+  if (action.kind === 'hire') entry.job = action.job;
   if (action.kind === 'replace') entry.replace = { type: action.type, capacity: action.capacity };
   if (action.phase === 'trial') data.trialCount++;
   if (action.kind === 'mooch' && ctx.automatic) data.moochUsed = true;
   // Keep a stable target for reconciliation without storing any friend's raw GID.
   if (action.kind === 'study' || action.kind === 'recall') {
     entry.study = { friend: digest(ctx.friend), dish: action.studyDish, dispatch: action.dispatch };
+    if (action.kind === 'study') {
+      entry.seconds = action.seconds;
+      entry.expected = action.expected;
+      entry.tuitionMax = action.tuitionMax || 0;
+    }
   }
   if (action.kind === 'clean' || action.kind === 'friendClean') entry.trash = action.ids;
   // Daily and weekly points have a new identity on the next server period.
@@ -114,6 +171,7 @@ function reserve(data, ctx, action) {
     entry.until = Date.parse(`${action.key.slice(-10)}T00:00:00+08:00`) + (action.type === 2 ? 7 : 1) * 86400000;
   if (action.until) entry.until = action.until * 1000;
   data.receipts[id] = entry;
+  history.record(data, entry, 'pending', at);
   data.spent += action.cost;
   data.last = { at, confirmed: false, message: `${action.label}结果待核对，暂不重复操作` };
   return entry;
@@ -124,18 +182,24 @@ function settle(data, action, entry, result, rejected, at) {
     if (day(entry.at) === data.day) {
       data.spent -= entry.cost;
       if (action.phase === 'trial') data.trialCount--;
+      // A server refusal consumes the daily attempt. Only this automatic
+      // reservation can give it back, and only with proof of zero sends.
+      if (action.kind === 'mooch' && entry.automatic === true && result.unsent === true) data.moochUsed = false;
     }
     entry.state = 'rejected';
     entry.until = at + 5 * 60000;
   } else if (result.confirmed) {
     entry.state = 'done';
+    if (action.kind === 'study') study.recordStart(data, entry, result.dispatch, at);
+    if (action.kind === 'recall') study.recordSettlement(data, entry, at);
+    if (action.kind === 'hire') entry.until = result.hiredUntil;
     if (result.trial) data.trials[action.dishId] = result.trial;
     if (!entry.until) {
       const cooldown = { restock: 60000, clean: 60000, study: 60000, friendClean: 60000, mooch: 1800000 };
       entry.until = at + (cooldown[action.kind] || 30 * 86400000);
     }
   }
-  if (!rejected && !result.confirmed && (entry.cost > 0 || result.costUnclear)) {
+  if (!rejected && !result.confirmed && (entry.cost > 0 || result.costUnclear || action.kind === 'hire')) {
     entry.costUnclear = true;
     const extra = Math.max(0, (result.chargedCoins || 0) - entry.cost);
     if (day(entry.at) === data.day && Number.isSafeInteger(data.spent + extra)) data.spent += extra;
@@ -147,6 +211,7 @@ function settle(data, action, entry, result, rejected, at) {
     data.revision = crypto.randomUUID();
     data.moochStop = { at, message: `${result.message}。自动偷吃已关闭。` };
   }
+  history.record(data, entry, rejected ? 'rejected' : result.confirmed ? 'confirmed' : 'pending', at, result.rewards);
   data.last = { at, confirmed: result.confirmed === true, message: result.message };
 }
 
@@ -165,6 +230,13 @@ function matchesReplacement(ticket, slot, at) {
 
 // A read can prove that the target is gone or already claimed. It cannot
 // establish a price, so pending charges always require a separate user check.
+function reviewView(ticket) {
+  if (ticket.state !== 'pending' || ticket.cost || ticket.costUnclear) return;
+  if (ticket.key.startsWith('replace:')) return 'menu';
+  if (ticket.key === 'clean' || /^(?:task|active):/.test(ticket.key)) return 'tasks';
+  if (/^(?:opening|pass|reunion):/.test(ticket.key)) return 'events';
+}
+
 function reconcile(data, ctx, result) {
   let changed = false;
   const at = ctx.now();
@@ -172,6 +244,8 @@ function reconcile(data, ctx, result) {
     if (!ticket || ticket.state !== 'pending' || ticket.cost || ticket.costUnclear) return;
     ticket.state = 'done';
     ticket.until ||= at + cooldown;
+    history.record(data, ticket, 'reconciled', at);
+    (ctx.reconciled ||= []).push({ ticket, message, at });
     data.last = { at, message, confirmed: true };
     changed = true;
   }
@@ -191,16 +265,37 @@ function reconcile(data, ctx, result) {
       complete(ticket, '已确认原有垃圾清除，收益请在小游戏核对', 60000);
   }
   const ticket = data.receipts.study;
-  if (result.study && ticket?.state === 'pending' && ticket.study?.friend === digest(ctx.friend)) {
+  const plan = data.studyPlan;
+  if (plan?.limit && ticket?.state !== 'pending' && result.studyResolved && ctx.friend
+    && result.studyResolved.some(row => study.matches(plan, { ...row, studyDish: row.dish }, digest(ctx.friend))
+      && row.state === 3 && row.gain > 0 && row.fee >= 0 && row.fee <= plan.limit)) {
+    // The game may have settled it elsewhere. End automatic payment for this
+    // dispatch, but never claim a cost, release an uncertain RPC or pay again.
+    const resolved = { study: plan, action: 'recall' };
+    study.recordSettlement(data, resolved, at);
+    data.hold = true;
+    const message = '已从派遣记录核对偷师结束。未取得扣费回执，今天暂停付费操作。';
+    data.last = { at, message, confirmed: false };
+    (ctx.reconciled ||= []).push({ ticket: resolved, message, at });
+    changed = true;
+  }
+  if (result.study && ticket?.state === 'pending' && !ticket.cost && !ticket.costUnclear && !ticket.tuitionMax && ticket.study?.friend === digest(ctx.friend)) {
     const matching = result.study.filter(row => row.dish === ticket.study.dish);
     if (ticket.study.dispatch) {
-      if (matching.some(row => row.dispatch === ticket.study.dispatch && row.state === 3 && row.gain > 0))
+      if (matching.some(row => row.dispatch === ticket.study.dispatch && row.state === 3 && row.gain > 0)) {
+        study.recordSettlement(data, ticket, at);
         complete(ticket, '已从派遣记录确认偷师结算', 60000);
-    } else if (matching.filter(row => row.start >= ticket.at - 1000 && row.start <= ticket.at + 12000).length === 1) {
-      complete(ticket, '已从派遣记录确认免费偷师', 60000);
+      }
+    } else {
+      const fresh = matching.filter(row => row.start >= ticket.at - 1000 && row.start <= ticket.at + 12000);
+      if (fresh.length === 1) {
+        if (fresh[0].state !== 3) study.recordStart(data, ticket, fresh[0].dispatch, fresh[0].start);
+        complete(ticket, '已从派遣记录确认免费偷师', 60000);
+      }
     }
   }
   return changed;
 }
 
-module.exports = { LANES, defaults, policyValid, digest, createLedger, eligible, reserve, settle, paymentBlocked, pendingMooch, reconcile };
+module.exports = { LANES, defaults, policyValid, digest, createLedger, eligible, reserve, settle, paymentBlocked, pendingMooch, reconcile,
+  reviewView, needsHireConsent, needsTuitionConsent };

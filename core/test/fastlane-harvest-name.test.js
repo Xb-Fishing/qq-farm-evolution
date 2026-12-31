@@ -23,6 +23,10 @@ const state = {
   checks: 0,
   daily: [],          // recordEvent 捕获
   replyItems: null,   // 当前场景 HarvestReply.items
+  replyLands: [],
+  operations: [],
+  successes: [],
+  sales: 0,
   priorityGids: new Set(),
   online: true,
 };
@@ -48,6 +52,7 @@ require.cache[networkPath] = mockModule(networkPath, {
       return {
         body: types.HarvestReply.encode(types.HarvestReply.create({
           items: state.replyItems || [],
+          land: state.replyLands,
         })).finish(),
       };
     }
@@ -64,7 +69,7 @@ require.cache[dailyPath] = mockModule(dailyPath, {
   },
 });
 require.cache[warehousePath] = mockModule(warehousePath, {
-  sellAllFruits: async () => ({}),
+  sellAllFruits: async () => { state.sales++; },
 });
 require.cache[watchPath] = mockModule(watchPath, {
   inspectFriendLands: () => null,
@@ -82,6 +87,16 @@ require.cache[apiPath] = mockModule(apiPath, {
   checkCanOperateRemote: async () => { state.checks += 1; return { can_operate: true }; },
   handleFriendEnterError: () => ({ handled: false }),
 });
+
+const utils = require('../src/utils/utils');
+const stats = require('../src/services/stats');
+const originalLog = utils.log;
+const originalOperation = stats.recordOperation;
+utils.log = (tag, msg, meta) => {
+  if (meta?.mode === 'fast_lane' && meta.result === 'ok') state.successes.push({ msg, ...meta });
+};
+stats.recordOperation = (action, count) => state.operations.push([action, count]);
+test.after(() => { utils.log = originalLog; stats.recordOperation = originalOperation; });
 
 const DOGTAIL_FRUIT = 40516;      // 狗尾草果实
 const GOLDEN_DOGTAIL_FRUIT = 1040516; // 黄金·狗尾草果实
@@ -152,6 +167,54 @@ test('只有杂物/回包缺 items：不宣称偷到果实，只如实报处理�
   state.daily = [];
   record = await runFastLane(987654325, [ripeLand(8, UNKNOWN_PLANT)]);
   assert.equal(record.message, '快车道已处理 1 块地（推送直达，到手果实未确认）');
+});
+
+test('未确认的推送回包只记处理经过，不计成功、不卖果、不写采摘去重', async t => {
+  t.after(() => { state.replyLands = []; state.replyItems = []; });
+  const { fastLaneRipeLandIdsForTests: available } = await loadServices();
+  let host = 987654600;
+  const confirmed = { id: 2, plant: { id: DOGTAIL_PLANT, stealers: [state.actor] } };
+  const fruit = [{ id: DOGTAIL_FRUIT, count: 6 }];
+  for (const [items, rows] of [
+    [[], []],
+    [[{ id: SCRAP, count: 1 }], []],
+    [fruit, [{ ...confirmed, id: 9 }]],
+    [fruit, [{ id: 2, plant: { ...confirmed.plant, season: 2 } }]],
+    [fruit, [confirmed, { id: 2 }]],
+    [fruit, [{ id: 2, plant: { ...confirmed.plant, phases: [{ begin_time: 7 }] } }]],
+    [fruit, [{ id: 2, plant: { id: DOGTAIL_PLANT, stealable: false, stealers: [999] } }]],
+  ]) {
+    const lands = [ripeLand(2)];
+    const before = [state.operations.length, state.sales, state.successes.length];
+    state.replyLands = rows;
+    state.replyItems = items;
+    const event = await runFastLane(++host, lands);
+    assert.match(event.message, /到手果实未确认/);
+    assert.deepEqual([state.operations.length, state.sales, state.successes.length], before);
+    assert.deepEqual(available(lands, host, state.actor), [2]);
+  }
+});
+
+test('推送只认可已确认地块，多地只有果实时按数量记账且不标记任一地块', async t => {
+  t.after(() => { state.replyLands = []; state.replyItems = []; });
+  const { fastLaneRipeLandIdsForTests: available } = await loadServices();
+  const lands = [ripeLand(1), ripeLand(2)];
+  const start = state.sales;
+  state.replyItems = [];
+  // The compressed reply omits season but does provide the same first-phase timestamp.
+  state.replyLands = [{ id: 2, plant: { id: DOGTAIL_PLANT, phases: lands[1].plant.phases, stealers: [state.actor] } }];
+  const event = await runFastLane(987654620, lands);
+  assert.match(event.message, /已处理 1 块地/);
+  assert.deepEqual(state.operations.at(-1), ['steal', 1]);
+  assert.deepEqual(state.successes.at(-1).actions, ['偷1']);
+  assert.deepEqual(available(lands, 987654620, state.actor), [1]);
+  state.replyLands = [];
+  state.replyItems = [{ id: DOGTAIL_FRUIT, count: 7 }];
+  await runFastLane(987654621, lands);
+  assert.deepEqual(state.operations.at(-1), ['steal', 7]);
+  assert.match(state.successes.at(-1).msg, /7 个/);
+  assert.deepEqual(available(lands, 987654621, state.actor), [1, 2]);
+  assert.equal(state.sales, start + 2);
 });
 
 test('黑布林同时遵守好友禁采、到账去重和推送筛选，普通地块仍可采摘', async t => {

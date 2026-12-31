@@ -36,6 +36,7 @@ function networkFixture(env, axios, ...answers) {
     require(name) {
       if (['node:crypto', 'node:url', 'node:stream/consumers'].includes(name)) return require(name);
       if (name === 'axios') return axios;
+      if (name === './transient-read') return require('../src/services/wx-login/transient-read');
       assert.equal(name, 'node:net');
       return { isIP: require('node:net').isIP };
     },
@@ -445,5 +446,108 @@ test('missing, unsupported or invalid short nodes still require a fresh lookup a
     await f.targets('long', exchange);
     await assert.rejects(f.targets('short', exchange), failure('short', 'http_status', 403));
     assert.equal(f.calls.length, 2);
+  }
+});
+
+function addressFailure(...codes) {
+  const attempts = codes.map(code => Object.assign(new Error('simulated address'), { code }));
+  return Object.assign(new AggregateError(attempts, 'multiple addresses'), { code: codes[0] });
+}
+
+test('多地址节点查询可从首地址无路由和后续超时中恢复，直连和代理均只补读一次', async () => {
+  const transient = addressFailure('ENETUNREACH', 'ETIMEDOUT');
+  const interrupted = new TypeError('fetch failed', { cause: transient });
+  const direct = fixture(rejected(interrupted), () => ok(empty));
+  assert.equal((await direct.targets('long'))[0].port, 8080);
+  assert.equal(direct.calls.length, 2);
+  assert.notEqual(direct.calls[0].options.signal, direct.calls[1].options.signal);
+  let calls = 0;
+  const proxied = networkFixture({ HTTPS_PROXY: 'fixture-proxy' }, {
+    async get() {
+      if (++calls === 1) throw Object.assign(new Error('proxy transport', { cause: transient }), { code: transient.code });
+      return { status: 200, data: Readable.from([JSON.stringify(empty)]) };
+    },
+  });
+  assert.equal((await proxied.targets('short'))[0].port, 80);
+  assert.equal(calls, 2);
+  assert.equal(proxied.calls.length, 0);
+  const both = fixture(rejected(interrupted), rejected(interrupted));
+  await assert.rejects(both.targets('long'), failure('long', 'transient_network'));
+  assert.equal(both.calls.length, 2);
+  for (const f of [direct, proxied, both]) assert.equal(f.timers.size, 0);
+});
+
+test('多地址查询任一地址明确拒绝、证书失败或未知原因时均不补读', async () => {
+  for (const code of ['ECONNREFUSED', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'OTHER', undefined]) {
+    const group = addressFailure('ETIMEDOUT', code);
+    const f = fixture(rejected(new TypeError('fetch failed', { cause: group })), () => ok(empty));
+    await assert.rejects(f.targets('short'), failure('short', 'network'));
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('节点查询在取消后不补读，也不接受已失效请求的迟到结果', async () => {
+  for (const outcome of ['transient', 'ok']) {
+    let active = true;
+    const f = fixture(() => {
+      active = false;
+      if (outcome === 'transient') throw networkError('ETIMEDOUT');
+      return ok(empty);
+    }, () => ok(empty));
+    const exchange = { checkCurrent() { if (!active) throw new Error('cancelled'); } };
+    await assert.rejects(f.targets('long', exchange), /cancelled/);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('地址顺序不改变补读判定，代理与直连均尊重取消和明确拒绝', async () => {
+  for (const code of ['ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED', 'CERT_HAS_EXPIRED', 'ABORT_ERR']) {
+    for (const order of [[code, 'ETIMEDOUT'], ['ETIMEDOUT', code]]) {
+      const group = addressFailure(...order);
+      const retry = ['ENETUNREACH', 'EHOSTUNREACH'].includes(code);
+      let attempts = 0;
+      const proxied = networkFixture({ ALL_PROXY: 'fixture-proxy' }, {
+        async get() {
+          if (++attempts === 1) throw group;
+          return { status: 200, data: Readable.from([JSON.stringify(empty)]) };
+        },
+      });
+      const direct = fixture(rejected(new TypeError('fetch failed', { cause: group })), () => ok(empty));
+      for (const f of [proxied, direct]) {
+        if (retry) assert.equal((await f.targets('short'))[0].port, 80);
+        else await assert.rejects(f.targets('short'), failure('short', 'network'));
+        assert.equal(f.timers.size, 0);
+      }
+      assert.equal(attempts, retry ? 2 : 1);
+      assert.equal(direct.calls.length, attempts);
+      assert.equal(proxied.calls.length, 0);
+    }
+  }
+});
+
+test('节点查询超时和明确拒绝同时到达时，超时不能掩盖拒绝', async () => {
+  for (const error of [
+    new TypeError('fetch failed', { cause: addressFailure('ETIMEDOUT', 'ECONNREFUSED') }),
+    networkError('CERT_HAS_EXPIRED'),
+    Object.assign(new Error('proxy refused'), { code: 'ETIMEDOUT', response: { status: 407 } }),
+  ]) {
+    const f = fixture(() => { f.expire(); throw error; }, () => ok(empty));
+    await assert.rejects(f.targets('long'), failure('long', 'network'));
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.timers.size, 0);
+  }
+});
+
+test('取消和拒绝同时返回时，所有 HTTP 状态字段都阻止节点补读', async () => {
+  for (const field of ['response', 'status', 'statusCode', 'httpStatus']) {
+    for (const code of ['ERR_CANCELED', 'ABORT_ERR']) {
+      const error = Object.assign(new Error('fixture'), { code, [field]: field === 'response' ? { status: 407 } : 407 });
+      const f = fixture(() => { f.expire(); throw error; }, () => ok(empty));
+      await assert.rejects(f.targets('long'), failure('long', 'network'));
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.timers.size, 0);
+    }
   }
 });

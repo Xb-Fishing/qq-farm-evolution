@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import RestaurantHistory from '@/components/RestaurantHistory.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
-import { groups, localTime, useRestaurant, views } from '@/composables/useRestaurant'
+import { groups, localTime, staffRoles, useRestaurant, views } from '@/composables/useRestaurant'
 import { useAccountStore } from '@/stores/account'
 
 const account = useAccountStore()
@@ -34,7 +35,12 @@ const {
   canCheck,
   checkItem,
   checked,
-  moochPrompt,
+  consent,
+  staffValid,
+  tuitionValid,
+  needsStudyConsent,
+  needsHireConsent,
+  needsMoochConsent,
   reviewCheck,
   dirty,
   expired,
@@ -46,6 +52,7 @@ const {
 } = useRestaurant()
 
 const edit = ref(false)
+const showHistory = ref(false)
 const query = ref('')
 const actionable = ref(false)
 const friendName = ref('')
@@ -66,7 +73,7 @@ const emptyMessage = computed(() => {
   if (roster.value)
     return '本次没有可访问的好友。'
   if (state.value?.shopUnconfirmed) {
-    if (view.value === 'menu' || (view.value === 'events' && state.value.note))
+    if (view.value === 'menu' || view.value === 'staff' || (view.value === 'events' && state.value.note))
       return ''
     return `本次没有可显示的${views[view.value]}。`
   }
@@ -75,17 +82,44 @@ const emptyMessage = computed(() => {
 const actionCount = computed(() => entries.value.filter(row => row.action).length)
 const selectedAccount = computed(() => account.currentAccount?.name || '当前账号')
 const moochRisk = computed(() => `账号「${selectedAccount.value}」\n遇到守卫可能损失物品，损失种类和数量无法预知。每天最多自动偷吃一次，遇到守卫、损失或未确认结果后自动关闭此项。\n物品损失不受美食金币保底保护。`)
+const consentTitle = computed(() => {
+  if (needsStudyConsent.value)
+    return needsMoochConsent.value || needsHireConsent.value ? '确认托管风险和偷师学费？' : '允许付费偷师？'
+  if (needsHireConsent.value)
+    return needsMoochConsent.value ? '允许自动偷吃和雇佣？' : '允许自动雇佣？'
+  return '允许自动偷吃？'
+})
+const consentMessage = computed(() => {
+  const policy = consent.value
+  const intro = needsMoochConsent.value ? moochRisk.value : `账号「${selectedAccount.value}」`
+  if (!policy)
+    return intro
+  const study = needsStudyConsent.value
+    ? `\n每次偷师最多 ${policy.studyMaxCoins} 美食金币。派遣先预留，收回时按实际学费结算。自动付款仅限本账号托管派出的任务。手动派遣需付费时请手动收回，免费任务可按收回开关自动处理。`
+    : ''
+  const budget = `每日共用上限 ${policy.dailyCoins}，余额至少保留 ${policy.reserveCoins}。`
+  if (!needsHireConsent.value)
+    return study ? `${intro}${study}\n${budget}` : intro
+  const roles = staffRoles.map(([key, label]) => `${label} ${policy[key]} 人`).join('、')
+  const scope = policy.hireFriends ? '系统员工和允许互动的好友' : '仅系统员工'
+  const terms = `${roles}，每次雇佣 ${policy.hireHours} 小时。${scope}。\n首次缺人和到期后自动补岗，可能更换员工。每人最多 ${policy.hireMaxCoins} 美食金币。`
+  return study ? `${intro}\n${budget}\n${terms}${study}` : `${intro}\n${terms}\n${budget}`
+})
 const prompt = computed(() => {
   if (!quote.value)
     return ''
   const target = friend.value ? `，好友「${friendName.value}」` : ''
   const risk = quote.value.kind === 'mooch' ? '\n物品损失不受美食金币保底保护。' : ''
+  if (quote.value.tuitionMax)
+    return `${selectedAccount.value}${target}。\n${quote.value.detail}\n当前仅预留额度。若完成时需付费，请手动收回并确认学费。免费任务可按收回开关自动处理。`
   return `${selectedAccount.value}${target}。\n${quote.value.detail}\n本次消耗 ${quote.value.cost} 美食金币。${risk}`
 })
 const checkPrompt = computed(() => {
   const item = checkItem.value
   if (!item)
     return ''
+  if (item === automation.value?.tuitionItem)
+    return `${selectedAccount.value} · 北京时间 ${localTime(item.at)}\n确认已在小游戏处理这次偷师？将结束 ${item.cost} 美食金币的预留，关闭餐厅托管和付费偷师，今天暂停付费。不会提交结算或记入支出。`
   return `${selectedAccount.value} · 北京时间 ${localTime(item.at)}\n${item.label}\n已占用 ${item.cost} 美食金币额度。\n核对后会关闭餐厅总托管，不会重发操作或退还额度。冷却期仍生效，再次操作前请手动核实。\n如付费结果存疑，今天暂停所有付费操作。`
 })
 const statusLine = computed(() => {
@@ -98,8 +132,9 @@ const statusLine = computed(() => {
   return automation.value.nextAt ? `下次检查 ${localTime(automation.value.nextAt)}` : '托管已开启，暂未安排检查'
 })
 
-watch([accountId, online], () => {
+watch([accountId, online, () => account.currentAccount?.gid], () => {
   edit.value = false
+  showHistory.value = false
   friendName.value = ''
   query.value = ''
   actionable.value = false
@@ -168,7 +203,19 @@ function visit(gid: string, name: string) {
           </span>
           <span :class="edit ? 'i-carbon-chevron-up' : 'i-carbon-chevron-down'" aria-hidden="true" />
         </button>
+        <button
+          v-if="automation?.history" type="button" class="manage auto-row" :aria-expanded="showHistory"
+          aria-controls="restaurant-history" @click="showHistory = !showHistory"
+        >
+          <span class="flex flex-wrap items-center gap-2">
+            <span class="accent i-carbon-chart-bar text-lg" aria-hidden="true" />
+            <strong>经营记录</strong>
+            <span class="auto-muted">操作明细与近 7 天统计</span>
+          </span>
+          <span :class="showHistory ? 'i-carbon-chevron-up' : 'i-carbon-chevron-down'" aria-hidden="true" />
+        </button>
       </header>
+      <RestaurantHistory v-if="automation?.history && showHistory" :history="automation.history" :pending="automation.pending" />
 
       <div v-if="policyError" role="alert" class="auto-note is-cost auto-row">
         <span>{{ policyError }}</span>
@@ -177,11 +224,23 @@ function visit(gid: string, name: string) {
         </BaseButton>
       </div>
       <div v-if="checked" class="auto-note" role="status">
-        已核对「{{ checked }}」，餐厅总托管已关闭。额度未退还，冷却期仍生效。再次操作前请手动核实。
+        {{ checked }}
       </div>
       <p v-if="automation?.paymentBlocked" class="auto-note is-cost" role="status">
         付费结果存疑，今天已暂停所有付费操作，包括手动操作。
       </p>
+      <div v-if="automation?.tuitionHeld" class="auto-note auto-row" role="status">
+        <div>
+          <strong>偷师预留 {{ automation.tuitionHeld }} 美食金币</strong>
+          <p>预留额暂时不能用于其他操作。确认扣费后才计入支出。</p>
+        </div>
+        <button
+          v-if="automation.tuitionItem" type="button" class="auto-button"
+          :disabled="busy || !canCheck || !automation.tuitionItem.canCheck" @click="reviewCheck(automation.tuitionItem)"
+        >
+          已在游戏处理学费
+        </button>
+      </div>
       <div v-if="automation?.moochStop" class="auto-note is-cost" role="status">
         <strong>最近停用自动偷吃 · 北京时间 {{ localTime(automation.moochStop.at) }}</strong>
         <p>{{ automation.moochStop.message }}</p>
@@ -191,7 +250,7 @@ function visit(gid: string, name: string) {
           请在小游戏核对 {{ automation.pending }} 项操作
         </p>
         <p class="auto-caption mt-1">
-          免费换菜可在读取「菜品」时自动核对已上架的目标菜。扣费不明的操作仍需在小游戏确认。
+          免费换菜可在读取「菜品」时自动核对已上架的目标菜。开启总托管后会定期核对可确认的任务、活动和菜品，不重发原操作。扣费不明的操作仍需在小游戏确认。
         </p>
         <p class="auto-caption mt-1">
           {{ dirty ? '请先保存或放弃设置更改，再标记核对结果。' : '核对前请勿重复操作。标记后会关闭餐厅总托管，不重发操作，也不退还额度。' }}
@@ -204,6 +263,9 @@ function visit(gid: string, name: string) {
                 北京时间 {{ localTime(item.at) }} · 已占用 {{ item.cost }} 美食金币额度
               </p>
             </div>
+            <button v-if="item.view" type="button" class="auto-button" :disabled="!canCheck || busy" @click="load(item.view)">
+              重新核对{{ views[item.view] }}
+            </button>
             <button v-if="item.canCheck" type="button" class="auto-button" :disabled="!canCheck || busy" @click="reviewCheck(item)">
               标记已核对
             </button>
@@ -232,7 +294,7 @@ function visit(gid: string, name: string) {
             </section>
           </div>
           <p class="auto-muted">
-            好友互动遵循好友开关、黑名单和静默设置。偷师只派往确认免学费的餐厅。偷吃可能损失物品，不受美食金币保底保护。手动偷吃需逐次确认。
+            好友互动遵循好友开关、黑名单和静默设置。默认只偷师免学费的菜品。要自动派遣和收回，请同时开启两项。偷吃可能损失物品，不受美食金币保底保护。手动偷吃需逐次确认。
           </p>
           <div>
             <h3 class="auto-title mb-2">
@@ -249,6 +311,58 @@ function visit(gid: string, name: string) {
               请输入 0 到 1 亿之间的整数。
             </p>
           </div>
+          <section class="hire-settings" aria-label="员工补岗">
+            <BaseSwitch v-model="draft.hire" :disabled="busy || loadingPolicy" label="自动雇佣，补齐空岗" />
+            <p class="auto-muted">
+              按岗位目标补人，首次缺员和员工到期都生效。每轮最多雇一人，优先低价，同价优先系统员工。
+            </p>
+            <template v-if="draft.hire">
+              <div class="role-fields">
+                <BaseInput
+                  v-for="[key, label] in staffRoles" :key="key" v-model="draft[key]" type="number" :label="`${label}目标人数`"
+                  :min="0" :max="20" :step="1" :disabled="busy || loadingPolicy"
+                />
+              </div>
+              <div class="auto-fields">
+                <BaseInput v-model="draft.hireMaxCoins" label="每人最多花费美食金币" type="number" :min="0" :max="100000000" :step="1" :disabled="busy || loadingPolicy" />
+                <div>
+                  <p class="auto-caption mb-1">
+                    每次雇佣时长
+                  </p>
+                  <div class="hours" role="group" aria-label="雇佣时长">
+                    <button
+                      v-for="hours in [6, 12, 24]" :key="hours" class="filter" type="button"
+                      :disabled="busy || loadingPolicy" :aria-pressed="draft.hireHours === hours" @click="draft.hireHours = hours"
+                    >
+                      {{ hours }} 小时
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <BaseSwitch v-model="draft.hireFriends" :disabled="busy || loadingPolicy" label="允许雇佣好友" />
+              <p class="auto-caption">
+                默认仅雇系统员工。可雇好友受名单、黑名单和互动时段限制。自动雇佣受单笔上限和共用预算限制，0 表示只雇免费员工。
+              </p>
+              <p v-if="!staffValid" class="auto-note is-cost" role="alert">
+                每个岗位填 0 到 20 的整数，至少一项大于 0。每人花费上限填 0 到 1 亿的整数。
+              </p>
+            </template>
+          </section>
+          <section class="hire-settings" aria-label="偷师学费">
+            <BaseSwitch v-model="draft.studyTuition" label="允许付费偷师" :disabled="busy || loadingPolicy" />
+            <p class="auto-muted">
+              只使用美食金币。自动派遣需开启偷师和收回，派遣前核对余额并预留学费，完成后按实际费用结算。手动派遣需付费时请手动收回，免费任务可按收回开关自动处理。
+            </p>
+            <template v-if="draft.studyTuition">
+              <BaseInput v-model="draft.studyMaxCoins" label="每次偷师最多花费美食金币" type="number" :min="1" :max="100000000" :step="1" :disabled="busy || loadingPolicy" />
+              <p v-if="!tuitionValid" class="auto-note is-cost" role="alert">
+                请设置 1 到 1 亿之间的整数上限。
+              </p>
+              <p v-else-if="!draft.dailyCoins || !draft.recall || !draft.study" class="auto-caption">
+                付费托管需要每日预算大于 0，同时开启「偷师未学菜品」和「收回偷师」。
+              </p>
+            </template>
+          </section>
           <div v-if="automation.last" class="auto-note" :class="{ 'is-cost': !automation.last.confirmed }">
             <strong>最近操作 · {{ localTime(automation.last.at) }}</strong>
             <p>{{ automation.last.message }}</p>
@@ -326,7 +440,7 @@ function visit(gid: string, name: string) {
           <p v-if="state.shopUnconfirmed" class="auto-note mt-3" role="status">
             暂未确认开店状态。你仍可查看任务和活动，暂时不能领奖。请在小游戏里确认开店后刷新。
           </p>
-          <p v-else-if="view === 'menu'" class="mt-4">
+          <p v-else-if="view === 'menu' || view === 'staff'" class="mt-4">
             <span class="i-fas-coins mr-1.5 inline-block text-amber-500" aria-hidden="true" />
             可用美食金币 <strong>{{ state.coins ?? '暂未读到余额' }}</strong>
           </p>
@@ -392,9 +506,9 @@ function visit(gid: string, name: string) {
           @close="checkItem = undefined" @cancel="checkItem = undefined" @confirm="settings('check')"
         />
         <ConfirmModal
-          :show="moochPrompt" title="允许自动偷吃？" :message="moochRisk" :loading="saving"
+          :show="!!consent" :title="consentTitle" :message="consentMessage" :loading="saving"
           type="danger" confirm-text="接受风险并保存"
-          @close="moochPrompt = false" @cancel="moochPrompt = false" @confirm="settings('accept')"
+          @close="consent = undefined" @cancel="consent = undefined" @confirm="settings('accept')"
         />
       </Teleport>
     </template>
@@ -448,6 +562,32 @@ function visit(gid: string, name: string) {
   min-height: 3rem;
   text-align: left;
 }
+.manage + .manage {
+  margin-top: 0;
+}
+.restaurant .auto-savebar {
+  position: static;
+}
+.hire-settings {
+  display: grid;
+  gap: 0.65rem;
+  border-top: 1px solid var(--surface-border);
+  padding-top: 0.7rem;
+}
+.role-fields,
+.hours {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+.role-fields {
+  align-items: end;
+}
+.hours {
+  background: var(--surface-3);
+  border-radius: 0.75rem;
+  padding: 0.15rem;
+}
 .choices,
 .friend-list {
   display: grid;
@@ -474,7 +614,7 @@ function visit(gid: string, name: string) {
 }
 .sections {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   background: var(--surface-3);
   padding: 0.25rem;
   border-radius: 0.9rem;
@@ -556,6 +696,9 @@ function visit(gid: string, name: string) {
   }
 }
 @container restaurant (max-width: 32rem) {
+  .sections {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
   .metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

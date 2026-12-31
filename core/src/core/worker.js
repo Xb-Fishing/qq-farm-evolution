@@ -578,20 +578,23 @@ function canRunActivityAction(ws) {
         && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
 }
 
-// 餐厅复用统一唤醒，但独立判断到期。只有登录、热更、保存策略和巡查结束才读本地记录。
+// 餐厅复用统一唤醒，但独立判断到期。面板操作也可能新增或消除待核对记录。
 let restaurantWakeAt = Infinity;
 let restaurantGeneration = 0;
 const RESTAURANT_RETRY_MS = 5000;
 
-function refreshRestaurantSchedule(retry = false) {
+function refreshRestaurantSchedule(retry = false, invalidate = true) {
     const previous = restaurantWakeAt;
-    restaurantGeneration++;
+    if (invalidate) restaurantGeneration++;
     restaurantWakeAt = Infinity;
     if (isRunning && loginReady) {
         try {
             const at = require('../services/restaurant-service').getRestaurantNextAt();
             const now = Date.now();
             if (Number.isFinite(at)) restaurantWakeAt = retry && at <= now ? now + RESTAURANT_RETRY_MS : at;
+            // 面板请求遇到旧的到期时间时，保留正在等待的场景恢复和巡查退避。
+            if (!invalidate && restaurantWakeAt <= now && previous > now && previous <= now + RESTAURANT_RETRY_MS)
+                restaurantWakeAt = previous;
         } catch { /* 缺少餐厅模块时保留其余业务时钟。 */ }
     }
     if (previous > 0 && restaurantWakeAt > previous && getIdleProtectionUntil() === previous)
@@ -2266,10 +2269,16 @@ async function handleApiCall(msg) {
             case 'operateRestaurant':
             case 'getRestaurantAutomation':
             case 'setRestaurantAutomation':
-                result = await require('../services/restaurant-service')[method](...args);
-                if (method === 'setRestaurantAutomation' && result?.ok) {
-                    refreshRestaurantSchedule();
-                    if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                try {
+                    result = await require('../services/restaurant-service')[method](...args);
+                } finally {
+                    // 手动操作即使异常也可能已经落盘。只更新唤醒时间，避免冲突请求中断在途巡查。
+                    const saved = method === 'setRestaurantAutomation' && result?.ok === true;
+                    const reconciled = method === 'getRestaurantState' && result?.data?.pendingChanged === true;
+                    if (saved || reconciled || method === 'operateRestaurant') {
+                        refreshRestaurantSchedule(false, saved);
+                        if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                    }
                 }
                 break;
             case 'getRanchFriends':

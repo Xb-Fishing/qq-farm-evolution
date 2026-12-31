@@ -13,7 +13,7 @@ const MAX_EVENTS = 500;
 
 const accounts = new Map(); // accountId -> { date, events: [] }
 const automationCleanupDays = new Map();
-const AUTOMATION_CATEGORIES = new Set(['task', 'rewards', 'warehouse', 'fertilizer', 'land', 'shop', 'friend', 'activity', 'ranch', 'login']);
+const AUTOMATION_CATEGORIES = new Set(['task', 'rewards', 'warehouse', 'fertilizer', 'land', 'shop', 'friend', 'activity', 'ranch', 'restaurant', 'login']);
 
 function automationFile(accountId, day = todayKey()) {
   const id = String(accountId || 'default');
@@ -30,7 +30,7 @@ function validActionReceipt(receipt) {
 // actions without replacing each other's cached daily-event snapshots.
 function recordAutomationEvent(accountId, category, message, level = 'info', receipt) {
   if (!AUTOMATION_CATEGORIES.has(category)) return false;
-  if (receipt && !validActionReceipt(receipt)) return false;
+  if ((receipt || category === 'restaurant') && !validActionReceipt(receipt)) return false;
   const at = receipt ? receipt.at : Date.now();
   const operationDay = todayKeyAt(at);
   if (receipt) {

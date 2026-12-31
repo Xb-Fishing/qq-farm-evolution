@@ -8,10 +8,14 @@ const { writeOutcomeUncertain } = require('../runtime/session-codec');
 const { decimalOf } = require('./item-amounts');
 const tasks = require('./restaurant-tasks');
 const social = require('./restaurant-social');
+const history = require('./restaurant-history');
+const studyLedger = require('./restaurant-study-ledger');
+const staff = require('./restaurant-staff');
 const dishes = require('../gameConfig/RestaurantDishes.json');
-const { LANES, digest, eligible, reserve, settle, createLedger, policyValid, paymentBlocked, pendingMooch, reconcile } = require('./restaurant-ledger');
+const { LANES, digest, eligible, reserve, settle, createLedger, policyValid, paymentBlocked, pendingMooch, reconcile,
+  reviewView, needsHireConsent, needsTuitionConsent } = require('./restaurant-ledger');
 
-const views = { tasks, menu: require('./restaurant-menu'), events: require('./restaurant-events'), friends: social, study: social };
+const views = { tasks, menu: require('./restaurant-menu'), events: require('./restaurant-events'), friends: social, study: social, staff };
 const names = { 1034: '美食金币', 1035: '时钟', 1036: '厨神券', 1104: '餐厅经验' };
 const failure = message => Object.assign(new Error(message), { restaurantMessage: message });
 const stale = () => failure('餐厅状态或账号已变化，请刷新后再确认');
@@ -19,6 +23,7 @@ const decimal = n => /^[1-9]\d{0,18}$/.test(n) && BigInt(n) <= 92233720368547758
 const number = value => Number.isSafeInteger(Number(value)) && Number(value) >= 0 ? Number(value) : null;
 const QUOTE_MS = 90000;
 const TICK_MS = 60000;
+const REVIEW_MS = 10 * TICK_MS;
 
 function items(rows) {
   return (rows || []).filter(item => decimal(item?.id) && decimal(item?.count)).map(item => ({
@@ -71,6 +76,7 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
   const quotes = new Map();
   let busy = false;
   let generation;
+  let studyPreview;
   function identity() {
     const socket = network.getWs();
     const state = network.getUserState();
@@ -80,14 +86,17 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     if (!generation || generation.socket !== socket || generation.gid !== gid || generation.login !== login) {
       generation = { socket, gid, login, owner: digest(`${account}:${gid}`), id: crypto.randomUUID() };
       quotes.clear();
+      studyPreview = null;
     }
     return generation;
+  }
+  function currentAccount(who) {
+    try { return identity() === who; } catch { return false; }
   }
   function revision(who, data) { return digest(`${who.id}:${data.revision}`); }
   function nextAt() {
     const data = ledger.read(identity().owner);
-    if (!data.policy.enabled || !lanes(data).length) return Infinity;
-    return wall() + Math.max(0, data.nextAt - now());
+    return wall() + Math.max(0, scheduledAt(data) - now());
   }
   function automation(change) {
     const who = identity();
@@ -95,16 +104,34 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     const receiptId = ticket => digest([revision(who, data), ticket.key, ticket.at].join(':'));
     const canCheck = ticket => !busy && now() - ticket.at >= 60000;
     const pending = () => Object.values(data.receipts).filter(r => r.state === 'pending');
+    function reserved() {
+      const plan = data.studyPlan;
+      if (!plan?.limit || data.receipts.study?.state === 'pending') return;
+      return { key: `tuition:${plan.dispatch}`, at: plan.at, cost: plan.limit, action: 'study',
+        label: '已在小游戏处理偷师学费，停止自动结算', study: plan };
+    }
+    let checked;
     if (change !== undefined) {
       if (change?.revision !== revision(who, data)) throw stale();
       const consent = Object.hasOwn(change, 'acceptMoochRisk') && change.acceptMoochRisk === true;
-      if (Object.keys(change).length !== (consent ? 3 : 2)) throw stale();
+      const hireConsent = Object.hasOwn(change, 'acceptHireCost') && change.acceptHireCost === true;
+      const tuitionConsent = Object.hasOwn(change, 'acceptStudyCost') && change.acceptStudyCost === true;
+      if (Object.keys(change).length !== 2 + Number(consent) + Number(hireConsent) + Number(tuitionConsent)) throw stale();
       if (Object.hasOwn(change, 'checkedReceiptId')) {
-        const ticket = pending().find(t => receiptId(t) === change.checkedReceiptId);
-        if (consent || !ticket || !canCheck(ticket)) throw stale();
+        const plan = reserved();
+        const ticket = [...pending(), ...(plan ? [plan] : [])].find(t => receiptId(t) === change.checkedReceiptId);
+        if (consent || hireConsent || tuitionConsent || !ticket || !canCheck(ticket)) throw stale();
+        if (ticket === plan || ticket.tuitionMax || (ticket.study && (ticket.cost || ticket.costUnclear || data.studyPlan?.limit))) {
+          if (ticket.study?.dispatch) studyLedger.recordSettlement(data, ticket, now());
+          data.policy.studyTuition = false;
+          data.hold = true;
+        }
         if (ticket.key.startsWith('mooch:')) data.policy.mooch = false;
-        if (ticket.cost || ticket.costUnclear) data.hold = true;
+        if (ticket.cost || ticket.costUnclear || ticket.key.startsWith('hire:')) data.hold = true;
+        if (ticket.key.startsWith('hire:')) data.policy.hire = false;
         ticket.state = 'checked';
+        checked = ticket;
+        history.record(data, ticket, 'checked', now());
         ticket.until ||= now() + 30 * 60000;
         data.policy.enabled = false;
         data.last = { at: now(), confirmed: false, message: '已标记人工核对，餐厅托管已关闭，未重新发送。' };
@@ -112,6 +139,10 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
         if (!policyValid(change.policy)) throw failure('餐厅托管设置或美食金币限额无效');
         const authorize = change.policy.mooch && (!data.policy.mooch || (change.policy.enabled && !data.policy.enabled));
         if (consent !== authorize) throw failure('请单独确认自动偷吃可能损失物品的风险');
+        if (hireConsent !== needsHireConsent(data.policy, change.policy)) throw failure('请单独确认自动雇佣的岗位及预算');
+        if (tuitionConsent !== needsTuitionConsent(data.policy, change.policy)) throw failure('请确认偷师学费上限及结算方式');
+        if (tuitionConsent && data.receipts.study?.state === 'pending') throw failure('请先核对上次偷师结果');
+        if (hireConsent && pending().some(t => t.key.startsWith('hire:'))) throw failure('请先核对上次雇佣结果');
         if (authorize && pendingMooch(data)) throw failure('请先核对上次偷吃结果');
         if (authorize) delete data.moochStop;
         data.policy = { ...change.policy };
@@ -120,29 +151,46 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
       data.nextAt = data.policy.enabled && lanes(data).length ? now() + TICK_MS : 0;
       ledger.save(data);
       quotes.clear();
+      studyPreview = null;
+      if (checked) report(false, data.last.message, false, history.event(checked, 'checked', data.last.at));
     }
+    const plan = reserved();
+    const next = scheduledAt(data);
     return { revision: revision(who, data), policy: data.policy, spent: data.spent,
+      tuitionHeld: studyLedger.held(data),
+      tuitionItem: plan && { id: receiptId(plan), at: plan.at, label: plan.label, cost: plan.cost, canCheck: canCheck(plan) },
       pending: pending().length, paymentBlocked: paymentBlocked(data),
-      pendingItems: pending().map(r => ({ id: receiptId(r), label: r.label, cost: r.cost, at: r.at, canCheck: canCheck(r) })),
-      last: data.last, nextAt: data.nextAt, moochStop: data.moochStop };
+      pendingItems: pending().map(r => ({ id: receiptId(r), view: reviewView(r), label: r.label, cost: r.cost, at: r.at, canCheck: canCheck(r) })),
+      last: data.last, history: history.snapshot(data), nextAt: Number.isFinite(next) ? next : 0,
+      moochStop: data.moochStop };
   }
+  function enabled(data, view) { return LANES[view].some(key => data.policy[key]); }
   function lanes(data) {
-    return Object.keys(LANES).filter(view => LANES[view].some(key => data.policy[key]));
+    const checks = new Set(Object.values(data.receipts).map(reviewView));
+    return Object.keys(LANES).filter(view => enabled(data, view) || checks.has(view));
+  }
+  function dueAt(data, view) {
+    const at = data.reviewAt?.[view];
+    return !enabled(data, view) && Number.isSafeInteger(at) ? Math.min(at, now() + REVIEW_MS) : 0;
+  }
+  function scheduledAt(data) {
+    if (!data.policy.enabled) return Infinity;
+    return Math.max(data.nextAt, Math.min(...lanes(data).map(view => dueAt(data, view))));
   }
   function issueQuotes(who, data, ctx, result) {
     const actions = [];
     for (const [id, old] of quotes) if (old.expires <= wall() || old.view === ctx.view) quotes.delete(id);
     for (const action of result.actions) {
-      if (!eligible(data, ctx, action) || actions.length >= 500) {
+      if (actions.length >= 500 || !eligible(data, ctx, action)) {
         const row = result.rows.find(r => r.actionKey === action.key);
         if (row) { delete row.actionKey; row.status = '暂缓操作'; row.detail = '请核对最近回执、预算和当前进度。'; }
         continue;
       }
       const quoteId = crypto.randomUUID();
-      quotes.set(quoteId, { who, view: ctx.view, friend: ctx.friend, action, day: data.day,
+      quotes.set(quoteId, { who, view: ctx.view, friend: ctx.friend, action, day: data.day, coins: ctx.coins,
         revision: data.revision, expires: wall() + QUOTE_MS });
       const { key, label, detail, kind, cost, manualOnly } = action;
-      actions.push({ quoteId, key, label, detail, kind, cost, manualOnly });
+      actions.push({ quoteId, key, label, detail, kind, cost, manualOnly, tuitionMax: action.tuitionMax });
     }
     return { view: ctx.view, readAt: now(), friend: ctx.friend, profile: ctx.profile,
       coins: ctx.coins, rows: result.rows, note: result.note || '', actions };
@@ -150,7 +198,26 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
   function friends(who) {
     return roster().filter(f => decimal(f.gid) && f.gid !== who.gid);
   }
-  async function run({ view, friend, quote, automatic = false, ready }) {
+  // Keep the old numeric cursor for earlier ledgers. Roster updates can shift
+  // positions, so prefer the next host if still admitted in this login.
+  function nextFriend(data, view, list) {
+    const cursor = data.friends[view];
+    const index = Number.isSafeInteger(cursor) && cursor >= 0 ? cursor % list.length : 0;
+    const target = data.friends[`${view}Next`];
+    const matches = row => digest(`${data.owner}:${row.gid}`) === target;
+    if (!target || matches(list[index])) return index;
+    const saved = list.findIndex(matches);
+    return saved < 0 ? index : saved;
+  }
+  function positionFriend(data, view, list, host, advance) {
+    const index = list.findIndex(f => f.gid === host);
+    if (index < 0) return false;
+    const next = advance ? (index + 1) % list.length : index;
+    data.friends[view] = next;
+    data.friends[`${view}Next`] = digest(`${data.owner}:${list[next].gid}`);
+    return true;
+  }
+  async function run({ view, friend, quote, automatic = false, ready, reviewOnly = false, staffFriends = false }) {
     const handler = Object.hasOwn(views, view) && views[view];
     if (!handler || (friend && handler !== social)) throw stale();
     const who = identity();
@@ -162,15 +229,57 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     if (busy) throw failure('餐厅正在操作，请稍后再试');
     const data = ledger.read(who.owner);
     if (quote && (quote.who !== who || quote.revision !== data.revision || quote.day !== data.day || quote.expires <= wall())) throw stale();
+    function skip(record, reason) {
+      if (automatic && currentAccount(who) && record.revision === data.revision) {
+        history.check(record, view, reason, now());
+        ledger.save(record);
+      }
+      return { skipped: true };
+    }
     function guard() {
       if (identity() !== who || tasks.day(now()) !== data.day) throw stale();
       if ((ready && !ready()) || !admission({ automatic, view, friend })) throw failure('餐厅操作已暂停，请稍后再试');
       if (friend && !friends(who).some(f => f.gid === friend)) throw failure('请刷新好友名单并确认访问范围');
     }
+    // Count the scene login, GetRestaurant and two farm restoration attempts.
+    // A visit adds enter/view/write/leave. Home settlement only adds list/recall.
+    async function inScene(callback) {
+      const maxCalls = automatic && view === 'friends' ? 8 : 10;
+      const staffFriend = handler === staff && (automatic ? staffFriends : quote?.action.source === 2);
+      const options = { maxCalls, backgroundFriend: !!(friend || staffFriend) };
+      if (!automatic || (view !== 'study' && !staffFriend)) return network.withRestaurantScene(callback, options);
+      const atHome = () => {
+        // Paid settlement re-reads this dispatch and the wallet before paying.
+        const pay = !!(data.studyPlan?.limit && data.policy.studyTuition && data.policy.recall);
+        return network.withRestaurantScene(scope => callback(scope, true, pay), { ...options, maxCalls: pay ? 8 : 6 });
+      };
+      if (view === 'study' && (!data.policy.study || data.receipts.study?.state === 'pending' || data.studyPlan)) return atHome();
+      let started = false;
+      try {
+        return await network.withRestaurantScene(scope => {
+          started = true;
+          return callback(scope);
+        }, options);
+      } catch (error) {
+        // Only a proven local preflight refusal permits a smaller, home-only
+        // reservation. Never start another scene after a request was made.
+        if (started || (!staffFriend && !data.policy.recall) || error?.code !== 'RANCH_BUDGET_BUSY'
+          || error.sceneRecoveryRequired || error.outcome !== 'not_sent' || error.isLocalRequestRejection !== true
+          || writeOutcomeUncertain(error) || !classifyWriteFailure(error).unsent) throw error;
+        guard();
+        if (ledger.read(who.owner).revision !== data.revision) throw stale();
+        if (staffFriend) {
+          // This reservation excludes all player targets, even if a new roster arrives.
+          staffFriends = false;
+          return network.withRestaurantScene(callback, { ...options, backgroundFriend: false });
+        }
+        return atHome();
+      }
+    }
     guard();
     busy = true;
     try {
-      return await network.withRestaurantScene(async scope => {
+      return await inScene(async (scope, homeOnly = false, allowTuition = true) => {
         function assertCurrent() { scope.assertCurrent(); guard(); }
         async function rpc(service, method, req, reply, payload) {
           assertCurrent();
@@ -191,10 +300,10 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           // A scene login permits reading progress. It is not proof of shop ownership.
           quotes.clear();
           if (quote) throw stale();
-          if (automatic) return { skipped: true };
+          if (automatic) return skip(ledger.read(who.owner), 'paused');
           if (handler === social) throw failure('未确认开店，请在小游戏确认餐厅开业后再访问好友');
           const ctx = { rpc, assertCurrent, view, now, items, shopUnconfirmed: true };
-          const result = view === 'menu' ? { rows: [] } : await handler.read(ctx);
+          const result = handler === staff || view === 'menu' ? { rows: [] } : await handler.read(ctx);
           assertCurrent();
           if (ledger.read(who.owner).revision !== data.revision) throw stale();
           const rows = result.rows.map(row => {
@@ -206,18 +315,43 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           return { view, readAt: now(), profile: null, coins: null, shopUnconfirmed: true,
             rows, note: result.note || '', actions: [] };
         }
-        const coins = view === 'menu' ? balance(await rpc('gamepb.itempb.ItemService', 'GetBag',
-          'GetBagRequest', 'GetBagReply', { global_scene_id: 3 }), now()) : null;
+        // With two roster/price reads there is room for one wallet check
+        // before HireStaff, reserving both farm restoration attempts.
+        const deferBalance = handler === staff && !!(automatic || quote);
+        async function wallet() {
+          const coins = balance(await rpc('gamepb.itempb.ItemService', 'GetBag',
+            'GetBagRequest', 'GetBagReply', { global_scene_id: 3 }), now());
+          // A later observation supersedes every older study preview on this connection.
+          const affordable = a => Number.isSafeInteger(coins) && coins - a.tuitionMax >= data.policy.reserveCoins;
+          if (studyPreview && !affordable(studyPreview.action)) studyPreview = null;
+          for (const [id, prior] of quotes) {
+            if (prior.action.tuitionMax && !affordable(prior.action)) quotes.delete(id);
+          }
+          return coins;
+        }
+        const readWallet = view === 'menu' || (handler === staff && !deferBalance)
+          || (view === 'study' && data.policy.studyTuition && !automatic && !quote);
+        const coins = readWallet ? await wallet() : quote?.coins ?? null;
+        let staffScope;
         const ctx = { rpc, assertCurrent, view, friend, now, gid: who.gid, automatic, coins, profile, items,
+          deferBalance, allowTuition,
+          refreshStaffScope: () => {
+            staffScope = (!automatic || staffFriends) && new Set(friends(who).map(f => f.gid));
+          },
+          canHireFriend: gid => !!staffScope && staffScope.has(gid) && admission({ automatic, view, friend: gid }),
           dishName: id => dishes[id]?.name || `菜品 #${id}`, slots: restaurant.dish_slots,
           social: restaurant.social, trials: data.trials, trialCount: data.trialCount,
           friendName: friend && friends(who).find(f => f.gid === friend)?.name,
-          policy: { ...data.policy, remainingCoins: paymentBlocked(data) ? 0 : Math.max(0, data.policy.dailyCoins - data.spent) } };
+          policy: { ...data.policy, remainingCoins: paymentBlocked(data) ? 0 : Math.max(0, data.policy.dailyCoins - data.spent - studyLedger.held(data)) } };
         if (automatic && handler === social) {
+          if (homeOnly) ctx.policy.study = false;
           ctx.beforeVisit = () => {
-            if (ledger.read(who.owner).revision !== data.revision) throw stale();
+            const current = ledger.read(who.owner);
+            if (homeOnly || current.revision !== data.revision
+              || !positionFriend(current, view, friends(who), friend, true)) throw stale();
+            ledger.save(current);
           };
-          ctx.pendingStudy = data.receipts.study?.state === 'pending';
+          ctx.pendingStudy = data.receipts.study?.state === 'pending' || !!data.studyPlan;
         }
         if (automatic && view === 'study' && !ctx.pendingStudy) {
           // The current dispatch can belong to a different host than the patrol
@@ -236,49 +370,78 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
             return friend;
           };
         }
+        let preview;
         const work = async () => {
           const result = await handler.read(ctx);
           assertCurrent();
           const current = ledger.read(who.owner);
           if (current.revision !== data.revision) throw stale();
-          if (automatic && view === 'study' && result.activeHost && current.policy.recall) {
-            const index = friends(who).findIndex(f => f.gid === result.activeHost);
-            if (index >= 0) { current.friends.study = index; ledger.save(current); }
-          }
+          if (automatic && view === 'study' && result.activeHost && current.policy.recall
+            && positionFriend(current, view, friends(who), result.activeHost, false)) ledger.save(current);
           const pendingChanged = reconcile(current, ctx, result);
           if (pendingChanged) {
+            if (automatic) history.check(current, view, 'reconciled', now());
             ledger.save(current);
-            // Leave a purchase or recall for a separate verified turn.
-            if (automatic && (view === 'menu' || view === 'study')) return { skipped: true };
+            for (const { ticket, message, at } of ctx.reconciled)
+              report(false, message, automatic, history.event(ticket, 'reconciled', at));
+            // Leave any next action for a separate verified turn.
+            if (automatic) return { skipped: true };
           }
+          if (reviewOnly) return skip(current, 'reviewing');
           if (!quote && !automatic) {
             const snapshot = issueQuotes(who, current, ctx, result);
             if (pendingChanged) snapshot.pendingChanged = true;
             return snapshot;
           }
-          const action = result.actions.find(a => eligible(current, ctx, a)
-            && (automatic || isDeepStrictEqual(a, quote.action)));
+          const choices = automatic && view === 'study'
+            ? [...result.actions].sort((a, b) => (a.tuitionMax || 0) - (b.tuitionMax || 0)) : result.actions;
+          const action = choices.find(a => (!homeOnly || a.kind === 'recall')
+            && (automatic || isDeepStrictEqual(a, quote.action)) && eligible(current, ctx, a, deferBalance || view === 'study'));
           if (!action) {
-            if (automatic) return { skipped: true };
+            if (automatic) return skip(current, history.skipped(current, ctx, result));
             throw stale();
+          }
+          // A full study visit has no spare write after reading the wallet.
+          // Preview after leaving, then verify the same quote on a later visit.
+          if (automatic && action.tuitionMax) {
+            const prior = studyPreview;
+            studyPreview = null;
+            if (!prior || prior.who !== who || prior.friend !== friend || prior.day !== data.day
+              || prior.revision !== data.revision || prior.spent !== current.spent || prior.expires <= wall() || !isDeepStrictEqual(prior.action, action)) {
+              preview = action;
+              return { skipped: true };
+            }
+            ctx.coins = prior.coins;
           }
           let entry;
           let record;
           let replied = false;
           ctx.send = async (service, method, req, reply, payload) => {
             if (entry) throw stale();
-            if (action.cost) {
-              const fresh = await rpc('gamepb.itempb.ItemService', 'GetBag', 'GetBagRequest', 'GetBagReply', { global_scene_id: 3 });
-              ctx.coins = balance(fresh, now());
+            if (action.cost || action.kind === 'hire') {
+              ctx.coins = await wallet();
+              ctx.deferBalance = false;
+              if ((handler === staff || action.kind === 'recall') && (!Number.isSafeInteger(ctx.coins)
+                || ctx.coins - action.cost - (handler === staff ? studyLedger.held(data) : 0) < data.policy.reserveCoins))
+                throw Object.assign(failure('可用美食金币不足，请核对余额和保留额'), { code: 'RESTAURANT_WALLET_LOW' });
             }
+            if (handler === staff && action.source === 2) ctx.refreshStaffScope();
             const encoded = codec.encode(req, payload);
             assertCurrent();
             record = ledger.read(who.owner);
             if (record.revision !== data.revision || record.day !== data.day || (quote && quote.expires <= wall())
               || !eligible(record, ctx, action)) throw stale();
+            const idle = !lanes(record).length;
+            const firstCheck = !automatic && record.policy.enabled
+              && !Object.values(record.receipts).some(r => reviewView(r) === view);
             const reservation = reserve(record, ctx, action);
+            if (firstCheck && reviewView(reservation)) {
+              if (record.reviewAt) delete record.reviewAt[view];
+              if (idle || !record.nextAt || record.nextAt > now() + TICK_MS) record.nextAt = now() + TICK_MS;
+            }
             ledger.save(record);
             entry = reservation;
+            if (action.cost || action.kind === 'hire') studyPreview = null;
             const { body } = await network.sendMsgAsync(service, method, encoded, 2500);
             replied = true;
             if (identity() !== who) throw stale();
@@ -288,32 +451,49 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           let rejected = false;
           try { outcome = await handler.perform(ctx, action); }
           catch (error) {
+            if (!entry && automatic && error.code === 'RESTAURANT_WALLET_LOW') return skip(ledger.read(who.owner), 'wallet');
             if (!entry) throw error;
             // A contradictory or incomplete error cannot release a reservation.
-            if (!replied && !writeOutcomeUncertain(error)) {
-              const refusal = classifyWriteFailure(error);
-              rejected = !!(refusal.unsent || refusal.rejected);
-            }
-            outcome = { confirmed: false, message: rejected ? '本次操作未执行，请刷新后核对条件' : '操作结果待核对，暂不重复操作' };
+            const refusal = !replied && !writeOutcomeUncertain(error) ? classifyWriteFailure(error) : {};
+            rejected = !!(refusal.unsent || refusal.rejected);
+            outcome = { confirmed: false, unsent: refusal.unsent === true,
+              message: rejected ? '本次操作未执行，请刷新后核对条件' : '操作结果待核对，暂不重复操作' };
           }
           if (!entry) throw stale();
           // A stop or edit while the RPC was in flight must survive the receipt.
           record = ledger.read(who.owner);
-          const ticket = Object.values(record.receipts).find(r => r.key === entry.key && r.at === entry.at);
+          const ticket = Object.values(record.receipts).find(r => r.id === entry.id && r.key === entry.key && r.at === entry.at);
           if (!ticket || ticket.state !== 'pending') return { confirmed: false, message: '操作跨期，请在当前餐厅核对结果' };
+          if (handler === staff && outcome.rejected === true && !outcome.confirmed && !outcome.costUnclear) rejected = true;
+          if (action.kind === 'study' && outcome.confirmed && record.settledStudies[outcome.dispatch])
+            outcome = { confirmed: false, message: '派遣编号与已结算记录冲突，请在小游戏核对。' };
           settle(record, action, ticket, outcome, rejected, now());
-          if (outcome.confirmed && action.kind === 'study' && record.policy.recall && generation === who) {
-            const index = friends(who).findIndex(f => f.gid === friend);
-            if (index >= 0) record.friends.study = index;
-          }
+          if (automatic) history.check(record, view, ticket.state, now());
+          if (outcome.confirmed && generation === who && view === 'study' && record.policy.recall)
+            positionFriend(record, view, friends(who), friend, action.kind === 'recall');
           ledger.save(record);
           quotes.clear();
           const { confirmed, message, rewards } = outcome;
-          report(confirmed, message, automatic);
+          if (currentAccount(who)) report(confirmed, message, automatic,
+            history.event(ticket, confirmed ? 'ok' : rejected ? 'rejected' : 'pending', record.last.at));
           return { confirmed, message, rewards };
         };
-        return handler === social ? social.withFriend(ctx, work) : work();
-      }, { maxCalls: 10, backgroundFriend: !!friend });
+        if (handler !== social) return work();
+        const outcome = await social.withFriend(ctx, work);
+        if (preview) {
+          ctx.coins = await wallet();
+          assertCurrent();
+          const current = ledger.read(who.owner);
+          if (current.revision !== data.revision) throw stale();
+          if (eligible(current, ctx, preview) && positionFriend(current, view, friends(who), friend, false)) {
+            history.check(current, view, 'preview', now());
+            ledger.save(current);
+            studyPreview = { who, friend, action: preview, day: current.day, coins: ctx.coins, spent: current.spent,
+              revision: current.revision, expires: wall() + 8 * TICK_MS };
+          } else return skip(current, 'wallet');
+        }
+        return outcome;
+      });
     } finally { busy = false; }
   }
   function operate(id) {
@@ -327,19 +507,28 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     if (busy || (ready && !ready()) || !admission({ automatic: true })) return;
     const who = identity();
     let data = ledger.read(who.owner);
-    const available = lanes(data);
+    const available = lanes(data).filter(view => dueAt(data, view) <= now());
     if (!data.policy.enabled || !available.length || data.nextAt > now()) return;
     const view = available[data.cursor % available.length];
     data.cursor = (data.cursor + 1) % available.length;
     data.nextAt = now() + TICK_MS;
+    const reviewOnly = !enabled(data, view);
+    if (reviewOnly) data.reviewAt = { ...data.reviewAt, [view]: now() + REVIEW_MS };
     if (view === 'friends' && !data.policy.friendClean && (data.moochUsed || pendingMooch(data))) {
+      history.check(data, view, pendingMooch(data) ? 'pending' : 'mooch', now());
       ledger.save(data);
       return;
     }
     let friend;
-    if (views[view] === social) {
+    let staffFriends = view === 'staff' && data.policy.hireFriends && admission({ automatic: true, view, friend: true });
+    if (views[view] === social || staffFriends) {
+      if (!admission({ automatic: true, view, friend: true })) {
+        history.check(data, view, 'quiet', now());
+        ledger.save(data);
+        return;
+      }
       let list = friends(who);
-      if (!list.length && refreshRoster && admission({ automatic: true, view, friend: true })) {
+      if (!list.length && refreshRoster) {
         // Reserve this turn before yielding to the ordinary farm roster reader.
         ledger.save(data);
         busy = true;
@@ -348,27 +537,44 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
             || !admission({ automatic: true, view, friend: true }) || ledger.read(who.owner).revision !== data.revision) throw stale();
           return 2500;
         };
-        try { await refreshRoster(requestTimeout); } finally { busy = false; }
+        try { await refreshRoster(requestTimeout); }
+        catch (error) {
+          if (!staffFriends || !error?.isGovernedRejection || error.governedReason !== 'budget_friend'
+            || error.outcome !== 'not_sent' || error.sceneRecoveryRequired || writeOutcomeUncertain(error)) throw error;
+          staffFriends = false;
+        } finally { busy = false; }
         if (identity() !== who || (ready && !ready()) || !admission({ automatic: true, view, friend: true })) return;
         const current = ledger.read(who.owner);
         if (current.revision !== data.revision || current.day !== data.day) return;
         data = current;
         list = friends(who);
       }
-      if (list.length) {
+      if (view === 'staff') staffFriends = staffFriends && list.length > 0;
+      else if (list.length) {
         const ticket = data.receipts.study;
-        const index = view === 'study' && ticket?.state === 'pending'
-          ? list.findIndex(f => digest(f.gid) === ticket.study?.friend)
-          : (data.friends[view] || 0) % list.length;
-        if (index >= 0) {
-          friend = list[index].gid;
-          data.friends[view] = (index + 1) % list.length;
-        }
+        const host = ticket?.state === 'pending' ? ticket.study?.friend : data.studyPlan?.friend;
+        const index = view === 'study' && host
+          ? list.findIndex(f => digest(f.gid) === host)
+          : nextFriend(data, view, list);
+        if (index >= 0) friend = list[index].gid;
       }
     }
+    if (views[view] === social && !friend) history.check(data, view, 'roster', now());
     ledger.save(data);
     if (views[view] === social && !friend) return;
-    return run({ view, friend, automatic: true, ready });
+    try { return await run({ view, friend, automatic: true, ready, reviewOnly, staffFriends }); }
+    catch (error) {
+      // A failed check is diagnostic only. Preserve every reservation and any
+      // newer settings or transition, including a confirmed write before leave.
+      if (currentAccount(who) && error?.code !== 'RESTAURANT_LEDGER') {
+        const current = ledger.read(who.owner);
+        if (current.revision === data.revision && current.last?.at === data.last?.at) {
+          history.check(current, view, error?.code === 'RANCH_BUDGET_BUSY' ? 'budget' : 'paused', now());
+          ledger.save(current);
+        }
+      }
+      throw error;
+    }
   }
   return { state: (view, friend) => run({ view, friend }), operate, automation, tick, nextAt };
 }
@@ -397,8 +603,7 @@ function service() {
       return snapshot.gids.filter(id => Number.isSafeInteger(id) && !excluded.has(String(id)))
         .map(id => ({ gid: String(id), name: snapshot.names?.[id] || '好友' }));
     },
-    report: (ok, message, automatic) => log('餐厅', message, { module: 'restaurant',
-      event: automatic ? '餐厅托管' : '餐厅操作', result: ok ? 'ok' : 'pending' }),
+    report: (ok, message, automatic, detail) => log('餐厅', message, { module: 'restaurant', ...detail }),
   });
   return instance;
 }

@@ -221,12 +221,19 @@ function registerAdminProxyRoutes({ app, logger }) {
           // The browser uses Success. Generic request diagnostics use ok.
           return res.json({ ...data, ok: false });
         }
-        if (action === "jslogin" && wxStage === "node_discovery"
+        if (action === "jslogin" && (wxStage === "node_discovery" || wxStage === "code_exchange")
           && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
           && (httpStatus < 200 || httpStatus >= 300)) {
           const reason = httpStatus === 403 ? "upstream_http_refused" : "upstream_http_error";
           logger.warn?.("微信登录阶段未完成", {
             event: "wx_login_stage_failure", phase: action, reason, stage: wxStage, httpStatus,
+          });
+          return res.json(data);
+        }
+        if (action === "jslogin" && ["node_discovery", "long_link", "short_link", "manual_auth", "code_exchange"].includes(wxStage)
+          && ["network", "transient_network", "timeout", "unsupported_proxy", "invalid_json", "invalid_structure", "unconfirmed"].includes(data.wxFailure)) {
+          logger.warn?.("微信登录阶段未完成", {
+            event: "wx_login_stage_failure", phase: action, reason: data.wxFailure, stage: wxStage,
           });
           return res.json(data);
         }

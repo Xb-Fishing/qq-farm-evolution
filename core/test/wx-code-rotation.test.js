@@ -20,9 +20,9 @@ function fixture({ failSave = false, refreshError, refreshResult, scanCode, issu
     async poll() { return 'authorized'; }
     async confirm() { return { openid: stored.wxid }; }
     async fetchUserInfo() { return {}; }
-    async issueCode({ loginBuffer }) {
+    async issueCode({ loginBuffer }, appId, isCurrent) {
       calls.buffers.push(loginBuffer);
-      if (issueCode) return issueCode(loginBuffer);
+      if (issueCode) return issueCode(loginBuffer, isCurrent);
       if (loginBuffer === 'scan-buffer') return scanCode();
       if (loginBuffer === 'old-buffer') throw new Error('ManualAuth rejected');
       if (failNewCode) throw new Error('socket read timeout');
@@ -209,7 +209,8 @@ function assertDiscoveryFailure(f, result, diagnostic) {
     assert.equal(result.Message, diagnostic.failure === 'unsupported_proxy'
       ? '微信登录节点查询需要 HTTP 或 HTTPS 代理，请检查服务的代理设置'
       : '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试');
-    assert.equal(Object.hasOwn(result, 'wxStage'), false);
+    assert.equal(result.wxStage, 'node_discovery');
+    assert.equal(result.wxFailure, diagnostic.failure);
     assert.equal(Object.hasOwn(result, 'httpStatus'), false);
   } else {
     assert.equal(result.Message, diagnostic.httpStatus === 403
@@ -299,4 +300,71 @@ test('已轮换的账号凭据在后续发现超时后仍保留，下次换 Code
   assert.equal((await f.run()).Data.code, 'fixture-code');
   assert.equal(f.calls.refresh, 1);
   assert.deepEqual(f.calls.buffers, ['old-buffer', 'new-buffer', 'new-buffer']);
+});
+
+test('扫码、手动和自动取码共用同一意图的在途请求，取消后不再继续连接或保存', async () => {
+  for (const intentKey of ['browser-scan', 'manual', 'auto']) {
+    let guard;
+    let finish;
+    let began;
+    let current = true;
+    const reached = new Promise(resolve => { began = resolve; });
+    const f = fixture({ issueCode: (_, isCurrent) => {
+      guard = isCurrent;
+      began();
+      return new Promise(resolve => { finish = resolve; });
+    } });
+    const owner = 'fixture-owner';
+    const options = { intentKey };
+    if (intentKey === 'browser-scan') {
+      options.owner = owner;
+      options.sessionId = (await f.adapter.getQRCode(owner)).Data.Uuid;
+      await f.adapter.checkQR(options.sessionId, owner);
+    } else {
+      options.guard = () => current;
+      options.accountId = f.read().id;
+    }
+    const requests = Array.from({ length: 8 }, () => f.adapter.getFarmCode(f.read().wxid, options));
+    await reached;
+    assert.equal(f.calls.buffers.length, 1);
+    assert.equal(guard(), true);
+    if (options.sessionId) assert.equal(f.adapter.cancelWxSession(options.sessionId, owner), true);
+    else current = false;
+    assert.equal(guard(), false);
+    finish('late-code');
+    const results = await Promise.all(requests);
+    assert.ok(results.every(result => result.superseded && !result.Success && !result.Data));
+    assert.equal(f.calls.refresh, 0);
+    assert.deepEqual(f.calls.saves, []);
+  }
+});
+
+test('取码连接异常不触发凭据刷新，续期后中断仍保留已落盘的凭据', async () => {
+  for (const [wxStage, wxFailure, status] of [
+    ['long_link', 'timeout'], ['short_link', 'network'], ['manual_auth', 'unconfirmed'],
+    ['code_exchange', 'unconfirmed'], ['code_exchange', 'http_status', 403], ['code_exchange', 'http_status', 503],
+    ['long_link', 'fixture-private-reason', 40188],
+  ]) {
+    for (const rotate of [false, true]) {
+      const f = fixture({ issueCode: buffer => {
+        if (rotate && buffer === 'old-buffer') throw new Error('ManualAuth rejected');
+        throw Object.assign(new Error('ManualAuth rejected: fixture-private-address code=40188'), {
+          wxStage, wxFailure, httpStatus: status, refreshtoken: 'fixture-private-refresh',
+        });
+      } });
+      const result = await f.run();
+      assert.equal(result.Success, false);
+      assert.equal(result.definitive, false);
+      assert.equal(result.wxStage, wxStage);
+      assert.equal(result.wxFailure, status === 40188 ? 'unknown' : wxFailure);
+      assert.equal(result.httpStatus, status === 40188 ? undefined : status);
+      assert.equal(f.definitive(result.Message), false);
+      assert.equal(f.calls.logs.length, 1);
+      assert.equal(f.calls.logs[0][1].refreshStageCompleted, rotate);
+      assert.doesNotMatch(JSON.stringify([result, f.calls.logs]), /fixture-private|40188|ManualAuth/);
+      assert.equal(f.calls.refresh, Number(rotate));
+      assert.equal(f.calls.buffers.length, rotate ? 2 : 1);
+      assert.equal(f.read().loginBuffer, rotate ? 'new-buffer' : 'old-buffer');
+    }
+  }
 });

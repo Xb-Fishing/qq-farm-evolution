@@ -144,6 +144,7 @@ function load(name, deps, fetch) {
 
 function fixture(fetch, createSession = session) {
   const { WxLoginService } = load('wx-login/service', {
+    './transient-read': require('../src/services/wx-login/transient-read'),
     './qr-registration': {}, './native-protocol': {}, './qr-poll': require('../src/services/wx-login/qr-poll'),
   }, fetch);
   const logs = [];
@@ -476,4 +477,144 @@ test('兑换中途销毁扫码会话，迟到的登录缓冲不能写回', async
   assert.equal(active.loginBuffer, undefined);
   assert.equal(active.refreshtoken, undefined);
   assert.equal(active.cookies.size, 0);
+});
+
+function connectError(...codes) {
+  const attempts = codes.map(code => Object.assign(new Error('simulated address'), { code }));
+  return Object.assign(new AggregateError(attempts, 'multiple addresses'), { code: codes[0] });
+}
+
+test('扫码注册首次建连中断可恢复，迟到的旧连接事件不能启动或停止新会话', async () => {
+  const sockets = [];
+  const pings = [];
+  const pending = registerQrSession({
+    connect() {
+      const socket = new EventEmitter();
+      socket.terminate = () => { socket.readyState = 3; socket.emit('close'); };
+      socket.ping = () => pings.push(socket);
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  const result = pending.catch(error => error);
+  sockets[0].emit('error', connectError('ENETUNREACH', 'ETIMEDOUT'));
+  assert.equal(sockets.length, 2);
+  const [old, current] = sockets;
+  assert.equal(old.readyState, 3);
+  old.emit('open');
+  old.emit('pong');
+  old.emit('error', networkError());
+  old.emit('close');
+  assert.equal(pings.length, 0);
+  current.readyState = 1;
+  current.emit('open');
+  current.emit('pong');
+  const registration = await result;
+  try {
+    assert.equal(registration.active(), true);
+    const checked = registration.check();
+    current.emit('pong');
+    await checked;
+    assert.deepEqual(pings, [current, current]);
+  } finally {
+    registration.release();
+  }
+  assert.equal(current.readyState, 3);
+});
+
+test('已发注册、连接被拒或两次建连中断时均停止扫码，不重发注册', async () => {
+  for (const mode of ['sent', 'refused', 'exhausted']) {
+    let count = 0;
+    let pings = 0;
+    const connect = () => {
+      count++;
+      const socket = new EventEmitter();
+      socket.terminate = () => socket.emit('close');
+      socket.ping = () => pings++;
+      queueMicrotask(() => {
+        if (mode === 'sent') socket.emit('open');
+        socket.emit('error', mode === 'refused' ? connectError('ETIMEDOUT', 'ECONNREFUSED') : networkError());
+      });
+      return socket;
+    };
+    await assert.rejects(registerQrSession({ connect }), { wxStage: 'qr_registration' });
+    assert.equal(pings, Number(mode === 'sent'));
+    assert.equal(count, mode === 'exhausted' ? 2 : 1);
+  }
+});
+
+test('多地址扫码查询按阶段限次补读，遇到混合拒绝、轮询、回调或续期时不自动重放', async () => {
+  const transient = new TypeError('fetch failed', { cause: connectError('ENETUNREACH', 'ETIMEDOUT') });
+  let reads = 0;
+  const retry = fixture(async () => {
+    if (++reads === 1) throw transient;
+    if (reads === 2) return new Response('/connect/qrcode/fixture"');
+    if (reads === 3) throw networkError('UND_ERR_HEADERS_TIMEOUT');
+    return new Response('image');
+  });
+  assert.equal((await retry.service.requestQrImage('a'.repeat(32))).qr.toString(), 'image');
+  assert.equal(reads, 4);
+  let attempts = 0;
+  const denied = fixture(async () => {
+    attempts++;
+    throw new TypeError('fetch failed', { cause: connectError('ETIMEDOUT', 'CERT_HAS_EXPIRED') });
+  });
+  await assert.rejects(denied.service.requestQrImage('a'.repeat(32)), { wxStage: 'qr_page' });
+  assert.equal(attempts, 1);
+  const { service } = fixture(async () => { attempts++; throw transient; });
+  await assert.rejects(service.poll({ uuid: 'id', cookies: new Map() }), { wxStage: 'qr_poll' });
+  await assert.rejects(service.confirm(session()), { wxStage: 'oauth_callback' });
+  await assert.rejects(service.refreshLoginBuffer({ openid: 'id', refreshtoken: 'fixture', cookies: new Map() }),
+    { wxStage: 'refresh_token' });
+  assert.equal(attempts, 4);
+});
+
+test('扫码注册补连后仍受原超时限制，失效连接的迟到通知不会再发送注册', async () => {
+  const sockets = [];
+  let pings = 0;
+  const pending = registerQrSession({
+    timeoutMs: 10,
+    connect() {
+      const socket = new EventEmitter();
+      socket.terminate = () => { socket.readyState = 3; socket.emit('close'); };
+      socket.ping = () => pings++;
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  sockets[0].emit('error', networkError('ECONNRESET'));
+  await assert.rejects(pending, { wxStage: 'qr_registration' });
+  assert.equal(sockets.length, 2);
+  for (const socket of sockets) {
+    assert.equal(socket.readyState, 3);
+    socket.emit('open');
+    socket.emit('pong');
+    socket.emit('error', networkError());
+  }
+  assert.equal(pings, 0);
+});
+
+test('扫码缓冲只提供人工继续，地址排序不影响判断，混合正文错误不允许继续', async () => {
+  const unreachable = ['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL'];
+  for (const other of [...unreachable, 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+    'ERR_STREAM_PREMATURE_CLOSE', 'ECONNREFUSED', 'CERT_HAS_EXPIRED', 'ABORT_ERR']) {
+    for (const order of [[other, 'ETIMEDOUT'], ['ETIMEDOUT', other]]) {
+      let calls = 0;
+      const { adapter } = fixture(async () => {
+        if (++calls === 1) return interrupted(302);
+        if (calls === 2) throw new TypeError('fetch failed', { cause: connectError(...order) });
+        return bufferOk();
+      });
+      const id = (await adapter.getQRCode('owner')).Data.Uuid;
+      const first = await adapter.checkQR(id, 'owner');
+      const manual = unreachable.includes(other);
+      assert.equal(first.Success, false);
+      assert.equal(Boolean(first.resumeForMs), manual);
+      assert.equal(first.definitive, !manual);
+      assert.equal(calls, 2);
+      assert.equal((await adapter.checkQR(id, 'owner')).Success, manual);
+      assert.equal(calls, manual ? 3 : 2);
+      adapter.cancelWxSession(id, 'owner');
+    }
+  }
 });

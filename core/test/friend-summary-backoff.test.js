@@ -160,7 +160,10 @@ function makeHarness(t, options = {}) {
     getCanGetHelpExp: () => true, getHelpAutoDisabledByLimit: () => false, updateOperationLimits: () => {},
     getRemainingTimes: () => state.canOperate ? 99 : 0, getBadRemainingTimes: () => 99,
     canGetExpByCandidates: () => true, setCanGetHelpExp: () => {},
-    helpWater: async (gid, ids) => { state.watering = { gid, ids }; },
+    helpWater: async (gid, ids) => {
+      state.watering = { gid, ids };
+      return { land: ids.map(id => ({ id, plant: { id: 1, dry_num: 0 } })) };
+    },
     stealHarvest: async (gid, lands) => {
       state.harvests.push({ gid, lands: [...lands], at: clock.now });
       if (state.stealHandler) return state.stealHandler(gid, lands);
@@ -1064,7 +1067,7 @@ test('a full warehouse stops the priority batch without a per-plot retry, then r
   assert.equal(result.stealSettled, false);
   assert.equal(result.retryNeeded, false);
   assert.equal(h.tally.steal, 0);
-  h.state.stealHandler = () => ({});
+  h.state.stealHandler = (_, ids) => ({ land: ids.map(id => ({ id, plant: { id: 1, stealable: false } })) });
   h.clock.now += 119999;
   const held = await h.read(81002, false);
   assert.equal(held.entered, false);
@@ -1129,6 +1132,7 @@ test('a confirmed capacity refusal in a mixed visit still allows enabled waterin
   const h = capacityHarness(t);
   h.state.automation.friend_help = true;
   Object.assign(h.state.analyzer, { needWater: [5], needBug: [], needWeed: [] });
+  h.lands.push(...[5, 6].map(id => ({ id, plant: { id: 1, dry_num: 1 } })));
   h.state.enterGate = { promise: Promise.resolve({ lands: h.lands }) };
   const visit = () => h.visit.visitFriend({ gid: 81001, name: '合成好友' }, h.tally, 80001, 'synthetic-budget-account');
   const result = await visit();

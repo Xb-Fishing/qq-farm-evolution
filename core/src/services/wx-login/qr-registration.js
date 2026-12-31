@@ -2,6 +2,7 @@
 
 const { randomBytes } = require('node:crypto');
 const WebSocket = require('ws');
+const { isTransientReadFailure } = require('./transient-read');
 
 const SESSION_REGISTRY = 'wss://yybadaccessuse.3g.qq.com/pcyyb/subscribe';
 
@@ -48,29 +49,44 @@ function registerQrSession({ connect = url => new WebSocket(url, {
       };
       try { socket.ping(frame); } catch { release(); }
     });
-    try {
-      socket = connect(SESSION_REGISTRY);
-      socket.on('error', release);
-      socket.once('close', release);
-      socket.once('open', () => {
-        if (released) return;
-        try {
-          sent = true;
-          socket.ping(frame);
-        } catch {
-          release();
-        }
-      });
-      socket.on('pong', () => {
-        if (released || !sent) return release();
-        if (ready) return pending?.(true);
-        clearTimeout(timer);
-        ready = true;
-        resolve({ guid, release, active, check });
-      });
-    } catch {
-      release();
+    function begin(mayRetry) {
+      try {
+        const current = connect(SESSION_REGISTRY);
+        socket = current;
+        current.on('error', error => {
+          if (released || current !== socket) return;
+          // Before open, no GUID has been sent. Never repeat a registration
+          // ping, even if its acknowledgement was lost. Keep the same deadline.
+          if (!mayRetry || sent || !isTransientReadFailure(error)) return release();
+          socket = null;
+          try {
+            if (current.readyState !== WebSocket.CLOSED) current.terminate();
+          } catch { return release(); }
+          begin(false);
+        });
+        current.once('close', () => { if (current === socket) release(); });
+        current.once('open', () => {
+          if (released || current !== socket) return;
+          try {
+            sent = true;
+            current.ping(frame);
+          } catch {
+            release();
+          }
+        });
+        current.on('pong', () => {
+          if (released || current !== socket) return;
+          if (!sent) return release();
+          if (ready) return pending?.(true);
+          clearTimeout(timer);
+          ready = true;
+          resolve({ guid, release, active, check });
+        });
+      } catch {
+        release();
+      }
     }
+    begin(true);
   });
 }
 

@@ -264,13 +264,28 @@ async function withSelfEchoTicket(op, gid, landIds, rpc, current) {
   }
 }
 
-/**
- * Help water a friend's lands.
- * If `checkExpLimit` is true, sleeps 200ms after the call and checks if exp increased
- * to determine if the help exp limit is reached.
- */
-async function helpWater(gid, landIds, checkExpLimit = false, current) {
-  const expBefore = toNum((getUserState() || {}).exp);
+function beginHelp(checkExpLimit) {
+  if (!checkExpLimit) return;
+  checkDailyReset();
+  return { date: lastResetDate, exp: toNum((getUserState() || {}).exp) };
+}
+
+// Server limits are authoritative even for a partial receipt. No experience
+// change alone says nothing about a failed, stale or unconfirmed operation.
+async function finishHelp(reply, before, current, confirmed) {
+  if (current && !current()) throw new Error('好友操作账号或连接已变化');
+  updateOperationLimits(reply.operation_limits);
+  if (before && confirmed?.(reply)) {
+    await sleep(200);
+    if (current && !current()) throw new Error('好友操作账号或连接已变化');
+    checkDailyReset();
+    if (before.date === lastResetDate && toNum((getUserState() || {}).exp) <= before.exp) autoDisableHelpByExpLimit();
+  }
+  return reply;
+}
+
+async function helpWater(gid, landIds, checkExpLimit = false, current, confirmed) {
+  const before = beginHelp(checkExpLimit);
   const payload = types.WaterLandRequest.encode(
     types.WaterLandRequest.create({
       land_ids: landIds,
@@ -285,23 +300,14 @@ async function helpWater(gid, landIds, checkExpLimit = false, current) {
     );
     return types.WaterLandReply.decode(body);
   }, current);
-  if (current && !current()) throw new Error('好友操作账号或连接已变化');
-  updateOperationLimits(reply.operation_limits);
-
-  if (checkExpLimit) {
-    await sleep(200);
-    const expAfter = toNum((getUserState() || {}).exp);
-    if (expAfter <= expBefore) autoDisableHelpByExpLimit();
-  }
-
-  return reply;
+  return finishHelp(reply, before, current, confirmed);
 }
 
 /**
  * Help weed a friend's lands.
  */
-async function helpWeed(gid, landIds, checkExpLimit = false, current) {
-  const expBefore = toNum((getUserState() || {}).exp);
+async function helpWeed(gid, landIds, checkExpLimit = false, current, confirmed) {
+  const before = beginHelp(checkExpLimit);
   const payload = types.WeedOutRequest.encode(
     types.WeedOutRequest.create({
       land_ids: landIds,
@@ -316,23 +322,14 @@ async function helpWeed(gid, landIds, checkExpLimit = false, current) {
     );
     return types.WeedOutReply.decode(body);
   }, current);
-  if (current && !current()) throw new Error('好友操作账号或连接已变化');
-  updateOperationLimits(reply.operation_limits);
-
-  if (checkExpLimit) {
-    await sleep(200);
-    const expAfter = toNum((getUserState() || {}).exp);
-    if (expAfter <= expBefore) autoDisableHelpByExpLimit();
-  }
-
-  return reply;
+  return finishHelp(reply, before, current, confirmed);
 }
 
 /**
  * Help insecticide a friend's lands.
  */
-async function helpInsecticide(gid, landIds, checkExpLimit = false, current) {
-  const expBefore = toNum((getUserState() || {}).exp);
+async function helpInsecticide(gid, landIds, checkExpLimit = false, current, confirmed) {
+  const before = beginHelp(checkExpLimit);
   const payload = types.InsecticideRequest.encode(
     types.InsecticideRequest.create({
       land_ids: landIds,
@@ -347,16 +344,7 @@ async function helpInsecticide(gid, landIds, checkExpLimit = false, current) {
     );
     return types.InsecticideReply.decode(body);
   }, current);
-  if (current && !current()) throw new Error('好友操作账号或连接已变化');
-  updateOperationLimits(reply.operation_limits);
-
-  if (checkExpLimit) {
-    await sleep(200);
-    const expAfter = toNum((getUserState() || {}).exp);
-    if (expAfter <= expBefore) autoDisableHelpByExpLimit();
-  }
-
-  return reply;
+  return finishHelp(reply, before, current, confirmed);
 }
 
 /**

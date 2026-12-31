@@ -30,7 +30,7 @@ let root;
 function lookup(name) {
   if (!root) {
     const source = [base, require('./restaurant-menu').schema, require('./restaurant-events').schema,
-      require('./restaurant-social').schema].join('\n');
+      require('./restaurant-social').schema, require('./restaurant-staff').schema].join('\n');
     const parsed = protobuf.parse(source, { keepCase: true }).root;
     parsed.loadSync(path.join(__dirname, '../proto/taskpb.proto'), { keepCase: true });
     root = parsed.resolveAll();

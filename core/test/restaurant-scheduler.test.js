@@ -294,3 +294,114 @@ test('实际服务按本机时间唤醒，读取任务后重新安排下次巡�
   assert.deepEqual(f.taskRequest, [8, 3]);
   assert.equal(f.next(), f.now + 60000);
 });
+
+test('只开总托管时，手动操作的空回执从统一时钟唤醒核对，核实进度后不重发', async t => {
+  const { createRestaurantService } = require('../src/services/restaurant-service');
+  const { encode } = require('../src/services/restaurant-codec');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'restaurant-review-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f = fixture();
+  let claimed = false;
+  let taskId = 7;
+  const bot = createRestaurantService({
+    account: 'clock', now: () => f.now, wall: () => f.now, file: () => path.join(dir, 'policy.json'),
+    network: {
+      getWs: () => f.socket, getUserState: () => ({ gid: '101' }), isConnected: () => true,
+      withRestaurantScene: run => run({ assertCurrent() {} }),
+      async sendMsgAsync(_service, method) {
+        f.calls.push(method);
+        if (method === 'GetRestaurant') return { body: encode('GetRestaurantReply', { restaurant: { profile: { level: 1 } } }) };
+        if (method === 'TaskInfo') return { body: encode('TaskInfoReply', { task_info: { daily_tasks: [
+          { id: taskId, task_type: 8, progress: 1, total_progress: 1, is_unlocked: true, is_claimed: claimed },
+        ] } }) };
+        if (method === 'ClaimTaskReward') return { body: Buffer.alloc(0) };
+        throw new Error('unexpected request');
+      },
+    },
+  });
+  const current = bot.automation();
+  bot.automation({ revision: current.revision, policy: { ...current.policy, enabled: true } });
+  f.service.getRestaurantNextAt = bot.nextAt;
+  f.service.runRestaurantAutomation = bot.tick;
+  f.service.operateRestaurant = async id => ({ ok: true, data: await bot.operate(id) });
+  await f.ctx.onLoginReady();
+  assert.equal(f.next(), f.farm);
+  const quote = (await bot.state('tasks')).actions[0];
+  await f.ctx.handleApiCall({ id: 2, method: 'operateRestaurant', args: [quote.quoteId] });
+  assert.equal(f.responses.at(-1).result.data.confirmed, false);
+  assert.equal(bot.automation().pending, 1);
+  assert.equal(f.next(), f.now + 60000);
+  assert.equal(f.next(), bot.nextAt());
+  claimed = true;
+  await f.fire();
+  assert.equal(bot.automation().pending, 0);
+  assert.deepEqual(f.calls, ['GetRestaurant', 'TaskInfo', 'GetRestaurant', 'TaskInfo', 'ClaimTaskReward', 'GetRestaurant', 'TaskInfo']);
+  assert.equal(f.next(), f.farm);
+  assert.equal(f.timers.has('restaurant_tick'), false);
+
+  // 上一次核对成功后的间隔不适用于另一项手动领取。
+  f.now += 1000;
+  taskId++;
+  claimed = false;
+  const another = (await bot.state('tasks')).actions[0];
+  await f.ctx.handleApiCall({ id: 3, method: 'operateRestaurant', args: [another.quoteId] });
+  assert.equal(bot.automation().pending, 1);
+  assert.equal(f.next(), f.now + 60000);
+  claimed = true;
+  await f.fire();
+  assert.equal(bot.automation().pending, 0);
+  assert.equal(f.calls.filter(method => method === 'ClaimTaskReward').length, 2);
+});
+
+test('操作异常或尚待恢复场景也重新读取核对时间，场景恢复前只退避', async () => {
+  for (const outcome of ['recovery', 'failure', 'throw']) {
+    const f = fixture();
+    f.protected = true;
+    await f.ctx.onLoginReady();
+    f.service.operateRestaurant = () => {
+      f.due = f.now + 60000;
+      f.scene.recoveryRequired = true;
+      if (outcome === 'throw') throw new Error('fixture');
+      return outcome === 'failure' ? { ok: false } : { ok: true, data: { confirmed: false, sceneRecoveryRequired: true } };
+    };
+    await f.ctx.handleApiCall({ id: 2, method: 'operateRestaurant', args: [] });
+    assert.equal(f.next(), f.due, outcome);
+    await f.fire();
+    assert.deepEqual(f.calls, []);
+    const retryAt = f.next();
+    assert.equal(retryAt, f.now + 5000);
+    f.service.operateRestaurant = () => ({ ok: false });
+    await f.ctx.handleApiCall({ id: 3, method: 'operateRestaurant', args: ['stale'] });
+    assert.equal(f.next(), retryAt);
+    f.scene.recoveryRequired = false;
+    await f.fire();
+    assert.deepEqual(f.calls, ['restaurant']);
+  }
+});
+
+test('普通查看不刷新时钟，已核对最后一项恢复原长睡，操作冲突不取消在途巡查', async () => {
+  const f = fixture();
+  f.protected = true;
+  f.due = f.now + 60000;
+  await f.ctx.onLoginReady();
+  f.service.getRestaurantState = changed => ({ ok: true, data: { pendingChanged: changed } });
+  const reads = f.reads;
+  await f.ctx.handleApiCall({ id: 2, method: 'getRestaurantState', args: [false] });
+  assert.equal(f.reads, reads);
+  assert.equal(f.idle, f.due);
+  f.due = Infinity;
+  await f.ctx.handleApiCall({ id: 3, method: 'getRestaurantState', args: [true] });
+  assert.equal(f.next(), f.farm);
+  assert.equal(f.idle, f.farm);
+  f.service.operateRestaurant = () => ({ ok: false });
+  let active;
+  f.service.runRestaurantAutomation = async ready => {
+    await f.ctx.handleApiCall({ id: 4, method: 'operateRestaurant', args: [] });
+    active = ready();
+    f.due = Infinity;
+  };
+  await f.save(f.now + 60000);
+  await f.fire();
+  assert.equal(active, true);
+  assert.equal(f.next(), f.farm);
+});

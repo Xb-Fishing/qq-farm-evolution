@@ -24,7 +24,9 @@ const { cropStamp, alreadyHarvested, rememberHarvest } = require('./friend-harve
 const { getPlantByIdOrSeedId, isSeedItem } = require('../config/gameConfig');
 const { PlantPhase } = require('../config/config');
 const { getCurrentPhase } = require('./plant-phase');
-const { getPlantBlacklist, getFriendBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
+const { getPlantBlacklist, getFriendBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs,
+  getFriendQuietHours, getWirePauseRemainMs } = require('../models/store');
+const { parsePauseUntilMs } = require('../utils/pause-until');
 const { getUserState, getWs, isConnected } = require('../utils/network');
 const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay, sleep } = require('../utils/utils');
 const {
@@ -66,6 +68,8 @@ const {
 const crypto = require('node:crypto');
 const { strictServerBusinessError, strictBudgetRejection } = require('./operation-error-meta');
 const { HARVEST_CAPACITY_RETRY_MS, isHarvestCapacityRejection } = require('./harvest-capacity');
+// ItemInfo 中带 icon_steal 的好友采摘动作。10004 是放虫，不能用于判断采摘资格。
+const FRIEND_HARVEST_OPERATION_ID = 10008;
 const visitDiagnosticSalt = crypto.randomBytes(32);
 const visitDiagnosticWindows = new Map();
 // The optional query and the subsequent write have separate server replies.
@@ -143,40 +147,136 @@ function nextStealVisitAt(observed, delayed) {
   return observed > Date.now() ? Math.min(observed, delayed) : delayed;
 }
 
+// 同一地块只能确认一次。不同作物、相互矛盾的重复行和只有地号的回包均不作凭据。
+function receiptLands(entered, reply, ids, resolved) {
+  const targets = new Set(ids);
+  const matches = new Map();
+  for (const land of reply?.land || []) {
+    const id = toNum(land?.id);
+    if (!targets.has(id) || matches.get(id) === null) continue;
+    const before = entered.get(id)?.plant;
+    const after = land?.plant;
+    // 精简回包可能省略季次。仅比较双方都提供的字段，保留换茬检查。
+    const beforeStart = toNum(before?.phases?.[0]?.begin_time);
+    const afterStart = toNum(after?.phases?.[0]?.begin_time);
+    const sameCrop = before && after && (!toNum(after.id) || toNum(after.id) === toNum(before.id))
+      && (!toNum(after.season) || !toNum(before.season) || toNum(before.season) === toNum(after.season))
+      && (!beforeStart || !afterStart || beforeStart === afterStart);
+    matches.set(id, sameCrop && resolved(after) ? land : null);
+  }
+  return [...matches.values()].filter(Boolean);
+}
+
+function confirmedHarvestIds(entered, reply, ids, actor, host, quantity) {
+  const land = receiptLands(entered, reply, ids, plant => (
+    plant.stealers?.length
+      ? plant.stealers.some(id => String(id) === String(actor))
+      : plant.stealable === false && Object.hasOwn(plant, 'stealable')
+  ));
+  // 只有单地且完全没有地块行时，才能用已收到的果实数量确认该地。
+  const count = rememberHarvest({ land }, ids, [...entered.values()], actor, host, reply?.land?.length ? 0 : quantity);
+  if (!count) return [];
+  return land.length ? land.map(row => toNum(row.id)) : ids;
+}
+
+const helpResolved = {
+  water: plant => toNum(plant.dry_num) === 0,
+  weed: plant => plant.weed_owners?.length === 0,
+  bug: plant => plant.insect_owners?.length === 0,
+};
+
+// Bind a visit to the socket and account that read the plots. A switch change
+// prevents the next send; it cannot cancel an already completed operation.
+function bindVisit(gid, myGid, accountId, guard = () => true) {
+  const owner = harvestOwner();
+  const socket = getWs?.();
+  const account = String(getUserState()?.accountId || '');
+  const active = String(process.env.FARM_ACCOUNT_ID || account);
+  const sequence = captureGovernedWarnSeq();
+  const current = () => owner === harvestOwner() && socket === getWs?.()
+    && account === String(getUserState()?.accountId || '')
+    && (!owner || (isConnected?.() !== false && String(myGid) === String(getUserState().gid)
+      && (!accountId || String(accountId) === active)));
+  const allowed = key => !!owner && current() && guard() && sequence === captureGovernedWarnSeq()
+    && String(gid) !== String(myGid)
+    && isAutomationOn('friend', active) && isAutomationOn(key, active)
+    && !getFriendBlacklist(active).includes(toNum(gid))
+    // Normal patrols finish the current visit at the daily quiet boundary.
+    // Explicit pauses and idle protection must still stop any subsequent send.
+    && !(parsePauseUntilMs(getFriendQuietHours?.(active)?.pauseUntil) > Date.now())
+    && !(getWirePauseRemainMs?.(active) > 0);
+  return { current, allowed };
+}
+
+async function helpVisitBatch(entered, ids, action, write, onDeferred) {
+  let count = 0;
+  const help = async targets => {
+    const resolved = reply => receiptLands(entered, reply, targets,
+      plant => toNum(plant.id) > 0 && helpResolved[action](plant)).length;
+    const reply = await write(targets, resolved);
+    count += resolved(reply);
+  };
+  await runBatchWithFallback([...new Set(ids)], help, help, onDeferred);
+  return count;
+}
+
+function helpAllowed(session, opt, checkExpLimit) {
+  return session.allowed('friend_help') && (!checkExpLimit
+    || (canGetExpByCandidates(opt.id) && getCanGetHelpExp()));
+}
+
+function helpAutomatically(session, gid, entered, opt, checkExpLimit, onDeferred) {
+  return helpVisitBatch(entered, opt.list, opt.key, async (ids, confirmed) => {
+    if (!helpAllowed(session, opt, checkExpLimit)) throw new Error('当前帮助条件已变化');
+    const reply = await opt.fn(gid, ids, checkExpLimit, session.current, confirmed);
+    if (!session.current()) throw new Error('好友操作账号或连接已变化');
+    return reply;
+  }, onDeferred);
+}
+
 // A non-business failure can mean an already-sent write has an unknown result.
 // Stop this visit and keep its due evidence for a new land read, not a replay.
-async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, linked) {
-  const result = { stolen: 0, confirmed: 0, stolenQty: 0, stolenItems: [], stolenNames: [], interrupted: false };
+async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, session, linked) {
+  const entered = new Map(lands.map(land => [toNum(land.id), land]));
+  const result = { stolen: 0, stolenQty: 0, stolenItems: [], stolenNames: [], interrupted: false };
   const collect = (reply, ids) => {
     const got = sumHarvestItemCount(reply);
-    result.confirmed += rememberHarvest(reply, ids, lands, myGid, gid, got.total);
-    result.stolen += ids.length; result.stolenQty += got.total;
+    const confirmed = confirmedHarvestIds(entered, reply, ids, myGid, gid, got.total);
+    if (!confirmed.length) return;
+    result.stolen += confirmed.length;
+    result.stolenQty += got.total || 0;
     if (got.detail) result.stolenItems.push(got.detail);
-    for (const landId of ids) {
+    for (const landId of confirmed) {
       const info = analysis.stealableInfo.find(row => row.landId === landId);
       if (info) result.stolenNames.push(info.name);
     }
   };
-  const attempt = ids => collectFromFriend(gid, ids, { all: false, linkedHarvestGuard: linked?.wireGuard });
+  const allowed = () => session.allowed('friend_steal') && (!linked || linked.current());
+  const attempt = ids => collectFromFriend(gid, ids, {
+    all: false, linkedHarvestGuard: linked?.wireGuard, current: session.current,
+  });
+  if (!allowed()) return result;
   try {
     const reply = await attempt(targetLands);
-    if (reply === capacityStop) return result;
+    if (!session.current() || reply === capacityStop) return result;
     collect(reply, targetLands);
   }
   catch (error) {
+    if (!session.current()) return result;
     if (!strictServerBusinessError(error)) {
       result.interrupted = true;
       noteVisitFailure(trace, 'batch', targetLands.length, error);
     } else if (targetLands.length > 1 && isPriorityGid(gid)) {
       let finalError = error;
       for (const landId of targetLands) {
-        if (linked && !linked.current()) break;
+        if (!allowed()) break;
         try {
           const reply = await attempt([landId]);
-          if (reply === capacityStop) return result;
+          if (!session.current() || reply === capacityStop) return result;
           collect(reply, [landId]);
         }
         catch (singleError) {
+          if (!session.current()) return result;
           if (!strictServerBusinessError(singleError)) {
             result.interrupted = true;
             finalError = singleError;
@@ -326,34 +426,14 @@ async function doFriendOperation(gid, opType) {
 
     let okCount = 0;
     const entered = new Map(lands.map(land => [toNum(land.id), land]));
-    // 同一地块只能确认一次。不同作物、相互矛盾的重复行和只有地号的回包均不作凭据。
-    function receiptLands(reply, ids, resolved) {
-      const targets = new Set(ids);
-      const matches = new Map();
-      for (const land of reply?.land || []) {
-        const id = toNum(land?.id);
-        if (!targets.has(id) || matches.get(id) === null) continue;
-        const before = entered.get(id)?.plant;
-        const after = land?.plant;
-        const beforeStamp = cropStamp(before);
-        const afterStamp = cropStamp(after);
-        const sameCrop = before && after && (!toNum(after.id) || toNum(after.id) === toNum(before.id))
-          && (!toNum(after.season) || !toNum(before.season) || toNum(before.season) === toNum(after.season))
-          && (!beforeStamp || !afterStamp || beforeStamp === afterStamp);
-        matches.set(id, sameCrop && resolved(after) ? land : null);
-      }
-      return [...matches.values()].filter(Boolean);
-    }
 
-    async function manualHelp(ids, write, resolved) {
-      let count = 0;
-      const help = async targets => {
+    async function manualHelp(ids, write) {
+      const count = await helpVisitBatch(entered, ids, opType, async targets => {
         if (!current()) throw new Error(stale.message);
         const reply = await write(numericGid, targets, false, current);
         if (!current()) throw new Error(stale.message);
-        count += receiptLands(reply, targets, plant => toNum(plant.id) > 0 && resolved(plant)).length;
-      };
-      await runBatchWithFallback([...new Set(ids)], help, help);
+        return reply;
+      });
       if (!current()) throw new Error(stale.message);
       return count;
     }
@@ -364,7 +444,7 @@ async function doFriendOperation(gid, opType) {
         return { ok: true, opType, count: 0, message: '没有可偷取土地' };
       }
 
-      const canOp = await checkPermission(0x2714); // 10004
+      const canOp = await checkPermission(FRIEND_HARVEST_OPERATION_ID);
       if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
       const stealCount = canOp.canStealNum > 0
@@ -381,15 +461,9 @@ async function doFriendOperation(gid, opType) {
         if (reply === capacityStop) { full = true; return capacityStop; }
         if (!current()) return;
         const quantity = sumHarvestItemCount(reply).total;
-        const land = receiptLands(reply, ids, plant => (
-          (plant.stealable === false && Object.hasOwn(plant, 'stealable'))
-          || plant.stealers?.some(id => String(id) === String(userState.gid))
-        ));
-        // 只有单地且完全没有地块行时，才能用已收到的果实数量确认该地。
-        const confirmed = rememberHarvest({ land }, ids, [...entered.values()], userState.gid, numericGid,
-          reply?.land?.length ? 0 : quantity);
-        if (!confirmed) return;
-        okCount += confirmed;
+        const confirmed = confirmedHarvestIds(entered, reply, ids, userState.gid, numericGid, quantity);
+        if (!confirmed.length) return;
+        okCount += confirmed.length;
         stolenQty += quantity || 0;
         // 手动采摘确认拿到果实才结束本轮仓满暂停，不清掉较新的拒绝。
         if (quantity > 0 && previous && previous === harvestHold && previous.owner === owner) harvestHold = null;
@@ -416,7 +490,7 @@ async function doFriendOperation(gid, opType) {
 
       return {
         ok: true, opType, count: okCount,
-        message: full ? '已采摘 ' + okCount + ' 块，仓库已满，剩余地块未继续采摘' : stolenQty > 0
+        message: full ? `已采摘 ${okCount} 块，仓库已满，剩余地块未继续采摘` : stolenQty > 0
           ? `偷取完成 ${stolenQty} 个（${okCount} 块）`
           : `偷取完成 ${okCount} 块`,
       };
@@ -431,7 +505,7 @@ async function doFriendOperation(gid, opType) {
       const canOp = await checkPermission(0x2717); // 10007
       if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
-      okCount = await manualHelp(analysis.needWater, helpWater, plant => toNum(plant.dry_num) === 0);
+      okCount = await manualHelp(analysis.needWater, helpWater);
 
       reportPrecheckOutcome(canOp, '浇水', analysis.needWater.length, okCount);
       if (okCount === 0) return missingReceipt('浇水', canOp);
@@ -448,7 +522,7 @@ async function doFriendOperation(gid, opType) {
       const canOp = await checkPermission(0x2715); // 10005
       if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
-      okCount = await manualHelp(analysis.needWeed, helpWeed, plant => plant.weed_owners?.length === 0);
+      okCount = await manualHelp(analysis.needWeed, helpWeed);
 
       reportPrecheckOutcome(canOp, '除草', analysis.needWeed.length, okCount);
       if (okCount === 0) return missingReceipt('除草', canOp);
@@ -465,7 +539,7 @@ async function doFriendOperation(gid, opType) {
       const canOp = await checkPermission(0x2716); // 10006
       if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
-      okCount = await manualHelp(analysis.needBug, helpInsecticide, plant => plant.insect_owners?.length === 0);
+      okCount = await manualHelp(analysis.needBug, helpInsecticide);
 
       reportPrecheckOutcome(canOp, '除虫', analysis.needBug.length, okCount);
       if (okCount === 0) return missingReceipt('除虫', canOp);
@@ -497,7 +571,7 @@ async function doFriendOperation(gid, opType) {
             current,
             onReceipt(id, reply) {
               if (!current()) return;
-              const rows = receiptLands(reply, [id], plant => toNum(plant.id) > 0
+              const rows = receiptLands(entered, reply, [id], plant => toNum(plant.id) > 0
                 && plant[field]?.some(value => String(value) === String(userState.gid)));
               if (rows.length) confirmed.add(id);
             },
@@ -581,16 +655,18 @@ async function doFriendOperation(gid, opType) {
  */
 async function visitFriend(friend, tally, myGid, accountId, { onlyBad = false, guard = () => true } = {}) {
   const { gid, name } = friend;
-  if (!guard()) return { acted: false, entered: false };
+  const session = bindVisit(gid, myGid, accountId, guard);
+  if (!session.current() || !guard()) return { acted: false, entered: false };
   const govWarnSeq = captureGovernedWarnSeq();
   let enterReply;
 
   // Enter friend's farm
   const wlAttempt = noteWatchlistEnter(gid);
   try {
-    enterReply = await enterFriendFarm(gid);
+    enterReply = await enterFriendFarm(gid, session.current);
     settleWatchlistEnter(wlAttempt);
   } catch (err) {
+    if (!session.current()) return { acted: false, entered: false };
     settleWatchlistEnter(wlAttempt, err);
     const handled = handleFriendEnterError(gid, name, err);
     if (handled.handled) {
@@ -610,14 +686,15 @@ async function visitFriend(friend, tally, myGid, accountId, { onlyBad = false, g
   }
 
   try {
-    if (!guard()) return { acted: false, entered: true };
-    return await handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply });
+    if (!session.current() || !guard()) return { acted: false, entered: true };
+    return await handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad,
+      guard: () => session.allowed('friend_bad'), enterReply, session });
   } finally {
-    await leaveFriendFarm(gid);
+    if (session.current()) await leaveFriendFarm(gid);
   }
 }
 
-async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply }) {
+async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply, session }) {
   const diagnosticTrace = visitTrace(gid);
   let stopVisit = false;
   // 好友实时在场信号（2026-09-22 调研，外部参考仓库逆向 field 6/17）：进门
@@ -648,19 +725,21 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
   const actionLogs = [];
 
   // ---- Steal first (highest priority vs water/weed/bug) ----
-  const stealEnabled = !onlyBad && !!isAutomationOn('friend_steal');
+  const stealEnabled = !onlyBad && session.allowed('friend_steal');
   let stealSettled = stealEnabled && !analysis.stealable.length;
   if (stealEnabled && analysis.stealable.length > 0 && !capacityRetryAt()) {
-    const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
+    const canOp = await checkCanOperateRemote(gid, FRIEND_HARVEST_OPERATION_ID);
+    if (!session.current()) return { acted: false, entered: true };
     if (canOp.deferred === true) { stopVisit = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate) {
       const stealCount = canOp.canStealNum > 0
         ? canOp.canStealNum
         : analysis.stealable.length;
-      const targetLands = analysis.stealable.slice(0, stealCount);
-      const { stolen, confirmed, stolenQty, stolenItems, stolenNames, interrupted } =
-        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, lands, myGid);
-      stealSettled = confirmed === analysis.stealable.length;
+      const targetLands = [...new Set(analysis.stealable.slice(0, stealCount))];
+      const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
+        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, lands, myGid, session);
+      if (!session.current()) return { acted: false, entered: true };
+      stealSettled = stolen === analysis.stealable.length;
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stopVisit = true;
       if (stolen > 0) {
@@ -682,7 +761,7 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
   }
 
   // ---- Help (weed / bug / water) ----
-  const helpEnabled = !onlyBad && !!isAutomationOn('friend_help');
+  const helpEnabled = !onlyBad && session.allowed('friend_help');
   const expLimitEnabled = !!isAutomationOn('friend_help_exp_limit');
 
   if (!onlyBad && !expLimitEnabled) setCanGetHelpExp(true);
@@ -690,10 +769,10 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
   if (helpEnabled && !stopVisit) {
     // Skip help if exp limit is reached and we haven't been overridden
     if (!expLimitEnabled || getCanGetHelpExp()) {
+      const entered = new Map(lands.map(land => [toNum(land.id), land]));
       const helpOptions = [
         {
           id: 0x2715,             // 10005 = weed
-          expIds: [0x2715, 0x2713], // [10005, 10003]
           list: analysis.needWeed,
           fn: helpWeed,
           key: 'weed',
@@ -702,7 +781,6 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
         },
         {
           id: 0x2716,             // 10006 = bug
-          expIds: [0x2716, 0x2712], // [10006, 10002]
           list: analysis.needBug,
           fn: helpInsecticide,
           key: 'bug',
@@ -711,7 +789,6 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
         },
         {
           id: 0x2717,             // 10007 = water
-          expIds: [0x2717, 0x2711], // [10007, 10001]
           list: analysis.needWater,
           fn: helpWater,
           key: 'water',
@@ -721,19 +798,13 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
       ];
 
       for (const opt of helpOptions) {
-        const canGetExp = !expLimitEnabled ||
-          (canGetExpByCandidates(opt.expIds) && getCanGetHelpExp());
-
-        if (opt.list.length > 0 && canGetExp) {
+        if (opt.list.length > 0 && helpAllowed(session, opt, expLimitEnabled)) {
           const canOp = await checkCanOperateRemote(gid, opt.id);
+          if (!session.current()) return { acted: false, entered: true };
           if (canOp.deferred === true) { stopVisit = true; noteVisitFailure(diagnosticTrace, 'precheck', opt.list.length, null); break; }
           if (canOp.canOperate) {
-            const okCount = await runBatchWithFallback(
-              opt.list,
-              ids => opt.fn(gid, ids, expLimitEnabled),
-              id => opt.fn(gid, id, expLimitEnabled),
-              () => { stopVisit = true; }
-            );
+            const okCount = await helpAutomatically(session, gid, entered, opt, expLimitEnabled, () => { stopVisit = true; });
+            if (!session.current()) return { acted: false, entered: true };
             reportPrecheckOutcome(canOp, opt.action, opt.list.length, okCount);
             if (okCount > 0) {
               actionLogs.push(`${opt.name}${okCount}`);
@@ -747,6 +818,8 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
       }
     }
   }
+
+  if (!session.current()) return { acted: false, entered: true };
 
   // ---- Bad (put weeds & insects) ----
   const badEnabled = isAutomationOn('friend_bad');
@@ -974,18 +1047,26 @@ async function fastLaneSteal(gid, lands) {
         return !ticket.cancelled && recent.get(landId) === ticket && allowed.has(landId);
       });
       if (!targets.length) return;
-      const reply = await collectFromFriend(id, targets, { all: false });
+      const reply = await collectFromFriend(id, targets, { all: false, current });
       if (!current() || reply === capacityStop) return;
       const got = sumHarvestItemCount(reply);
-      rememberHarvest(reply, targets, lands, actor, id, got.total);
-      const qty = got.total || targets.length;
-      recordOperation('steal', qty);
-      log('好友', `[重点] 快车道偷菜成功：${targets.length} 块（推送直达，未进门）`, {
+      const entered = new Map(lands.map(land => [toNum(land?.id), land]));
+      const confirmed = confirmedHarvestIds(entered, reply, targets, actor, id, got.total);
+      // 多地仅返果实时只能确认总数。若回包带地块但都不匹配，不能用果实覆盖冲突。
+      const itemsOnly = !reply?.land?.length && got.total > 0;
+      if (!confirmed.length && !itemsOnly) {
+        recordEvent(accountId, 'info', 'steal', fastLaneDailyText(null, targets, lands));
+        return;
+      }
+      const quantity = got.total || confirmed.length;
+      const amount = got.total ? `${quantity} 个` : `${quantity} 块`;
+      recordOperation('steal', quantity);
+      log('好友', `[重点] 快车道偷菜成功：${amount}（推送直达，未进门）`, {
         module: 'friend', event: '偷好友菜', friendGid: id, priority: true,
-        actions: [`偷${targets.length}`], mode: 'fast_lane', result: 'ok',
+        actions: [`偷${confirmed.length || amount}`], mode: 'fast_lane', result: 'ok',
         ...(got.detail ? { stealItems: got.detail } : {}),
       });
-      recordEvent(accountId, 'info', 'steal', fastLaneDailyText(got, targets, lands));
+      recordEvent(accountId, 'info', 'steal', fastLaneDailyText(got, confirmed.length ? confirmed : targets, lands));
       if (eligible()) void sellAllFruits().catch(() => {});
     } catch { /* 已被主人收走等预期失败，静默 */ }
   });
@@ -1005,6 +1086,8 @@ async function maybeLurkLeave(gid) {
 
 async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}) {
   const { gid, name } = friend;
+  const session = bindVisit(gid, myGid, accountId);
+  if (!session.current()) return { acted: false, entered: false };
   const diagnosticTrace = visitTrace(gid);
   const govWarnSeq = captureGovernedWarnSeq();
   const preEnter = options && options.preEnter && Number(options.preEnter.gid) === Number(gid)
@@ -1033,10 +1116,11 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     enterOutcome = 'real';
     enterEpoch = wlAttempt ? wlAttempt.epoch : 0;
     try {
-      enterReply = await enterFriendFarm(gid);
+      enterReply = await enterFriendFarm(gid, session.current);
       settleWatchlistEnter(wlAttempt);
     } catch (err) {
       enterOutcome = 'failed';
+      if (!session.current()) return { acted: false, entered: false, enterOutcome, enterEpoch };
       settleWatchlistEnter(wlAttempt, err);
       const handled = handleFriendEnterError(gid, name, err);
       if (handled.handled) {
@@ -1056,6 +1140,7 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     }
   }
 
+  if (!session.current()) return { acted: false, entered: true, enterOutcome, enterEpoch };
   // 好友实时在场信号（同 visitFriend）：统一走 noteEnterPresence。
   // 2026-09-26 验收修复：空地块早退之前记录，所有进门路径不漏。
   try {
@@ -1099,17 +1184,19 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
 
   // Steal
   let stealSettled = false;
-  if (analysis.stealable.length > 0 && !capacityRetryAt() && (!linked || linked.current())) {
-    const canOp = await checkCanOperateRemote(gid, 0x2714, linked ? { requireConfirmation: true } : undefined); // 10004
+  if (analysis.stealable.length > 0 && !capacityRetryAt() && session.allowed('friend_steal') && (!linked || linked.current())) {
+    const canOp = await checkCanOperateRemote(gid, FRIEND_HARVEST_OPERATION_ID, linked ? { requireConfirmation: true } : undefined);
+    if (!session.current()) return { acted: false, entered: true, enterOutcome, enterEpoch };
     if (canOp.deferred === true) { stealAttemptFailed = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate && (!linked || linked.current())) {
       const stealCount = canOp.canStealNum > 0
         ? canOp.canStealNum
         : analysis.stealable.length;
-      const targetLands = analysis.stealable.slice(0, stealCount);
-      const { stolen, confirmed, stolenQty, stolenItems, stolenNames, interrupted } =
-        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, lands, myGid, linked);
-      stealSettled = !linked && confirmed === analysis.stealable.length;
+      const targetLands = [...new Set(analysis.stealable.slice(0, stealCount))];
+      const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
+        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, lands, myGid, session, linked);
+      if (!session.current()) return { acted: false, entered: true, enterOutcome, enterEpoch };
+      stealSettled = !linked && stolen === analysis.stealable.length;
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stealAttemptFailed = true;
       if (stolen > 0) {
@@ -1169,6 +1256,8 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
 async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimit = false, expLimitMode = false) {
   if (isAutomationOn('friend_steal') && stealIsDue()) return { acted: false, entered: false };
   const { gid, name } = friend;
+  const session = bindVisit(gid, myGid, accountId);
+  if (!session.current()) return { acted: false, entered: false };
   let stopVisit = false;
   const govWarnSeq = captureGovernedWarnSeq();
   const expLimitEnabled = !!isAutomationOn('friend_help_exp_limit');
@@ -1184,9 +1273,10 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
   let enterReply;
   const wlAttempt = noteWatchlistEnter(gid);
   try {
-    enterReply = await enterFriendFarm(gid);
+    enterReply = await enterFriendFarm(gid, session.current);
     settleWatchlistEnter(wlAttempt);
   } catch (err) {
+    if (!session.current()) return { acted: false, entered: false };
     settleWatchlistEnter(wlAttempt, err);
     const handled = handleFriendEnterError(gid, name, err);
     if (handled.handled) {
@@ -1205,6 +1295,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
     return { acted: false, entered: false };
   }
 
+  if (!session.current()) return { acted: false, entered: true };
   // 缓存只用于选人。换狗或缺少当次进场证据时，按普通好友的经验限制处理。
   const hasGuardDog = toNum(enterReply.__briefDogInfo?.dogId) === 90021;
 
@@ -1232,10 +1323,10 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
   const analysis = analyzeFriendLands(lands, myGid, name, { hostGid: gid });
   const actionLogs = [];
 
+  const entered = new Map(lands.map(land => [toNum(land.id), land]));
   const helpOptions = [
     {
       id: 0x2715,             // 10005 = weed
-      expIds: [0x2715, 0x2713], // [10005, 10003]
       list: analysis.needWeed,
       fn: helpWeed,
       key: 'weed',
@@ -1244,7 +1335,6 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
     },
     {
       id: 0x2716,             // 10006 = bug
-      expIds: [0x2716, 0x2712], // [10006, 10002]
       list: analysis.needBug,
       fn: helpInsecticide,
       key: 'bug',
@@ -1253,7 +1343,6 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
     },
     {
       id: 0x2717,             // 10007 = water
-      expIds: [0x2717, 0x2711], // [10007, 10001]
       list: analysis.needWater,
       fn: helpWater,
       key: 'water',
@@ -1263,21 +1352,14 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
   ];
 
   for (const opt of helpOptions) {
-    const canGetExp = !checkExpLimit ||
-      hasGuardDog ||
-      (canGetExpByCandidates(opt.expIds) && getCanGetHelpExp());
-
-    if (opt.list.length > 0 && canGetExp) {
+    const useExpCheck = !hasGuardDog && checkExpLimit;
+    if (opt.list.length > 0 && helpAllowed(session, opt, useExpCheck)) {
       const canOp = await checkCanOperateRemote(gid, opt.id);
+      if (!session.current()) return { acted: false, entered: true };
       if (canOp.deferred === true) { stopVisit = true; break; }
       if (canOp.canOperate) {
-        const useExpCheck = hasGuardDog ? false : checkExpLimit;
-        const okCount = await runBatchWithFallback(
-          opt.list,
-          ids => opt.fn(gid, ids, useExpCheck),
-          id => opt.fn(gid, id, useExpCheck),
-          () => { stopVisit = true; }
-        );
+        const okCount = await helpAutomatically(session, gid, entered, opt, useExpCheck, () => { stopVisit = true; });
+        if (!session.current()) return { acted: false, entered: true };
         reportPrecheckOutcome(canOp, opt.action, opt.list.length, okCount);
         if (okCount > 0) {
           actionLogs.push(`${opt.name}${okCount}`);
@@ -1300,6 +1382,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
     }
   }
 
+  if (!session.current()) return { acted: false, entered: true };
   if (actionLogs.length > 0) {
     log('好友', `${name}: ${actionLogs.join('/')}`, {
       module: 'friend',

@@ -14,7 +14,7 @@ message MenuOverview { repeated MenuEntry recipes = 3; }
 message MenuEntry { int64 id = 1; MenuRecipe value = 2; }
 message MenuRecipe {
   int64 dish_id = 1;
-  int32 recipe_state = 2;
+  optional int32 recipe_state = 2;
   int64 proficiency = 5;
   MenuTimer research_progress = 6;
   MenuProgress trial_progress = 7;

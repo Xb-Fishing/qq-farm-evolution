@@ -45,6 +45,7 @@ function fixture(t, options = {}) {
     const flags = { pause: false, own: false, stealDue: false, stealImminent: false,
         slowdown: false, budgetDenied: false, returnRemain: 0, autoBadRunning: false, ...options };
     let gids = [9];
+    let socket = {};
     // 显式依赖 seam：生产函数体惰性 require 的 friend-auto-bad 只在此注入，
     // 其他任何 require 都是测试装配错误，必须当场暴露。
     const autoBadModule = { isAutoBadRunning: () => flags.autoBadRunning };
@@ -62,7 +63,7 @@ function fixture(t, options = {}) {
         ...watch, ...clocks, ...governedWarnings, toNum, getServerTimeSec, toLong: Number,
         getWatchlistFriendGids: () => gids,
         getFriendQuietHours: () => ({ watchlistWakeBeforeMinutes: 122 }),
-        getUserState: () => ({ gid: 1 }), getFriendBlacklist: () => [],
+        getUserState: () => ({ gid: 1 }), getWs: () => socket, getFriendBlacklist: () => [],
         isConnected: () => true, isAutomationOn: () => true,
         getPauseRemainMs: () => flags.pause ? 1000 : 0,
         ownHarvestIsImminent: () => flags.own,
@@ -106,6 +107,7 @@ function fixture(t, options = {}) {
             assert.equal(service, 'gamepb.visitpb.VisitService');
             assert.equal(method, 'Enter');
             assert.equal(payload.host_gid, 9);
+            if (flags.reconnect) socket = {};
             if (flags.budgetDenied) throw new Error('budget denied');
             const lands = flags.returnRemain > 0 ? [{ id: 1, plant: { id: 100,
                 phases: [{ begin_time: Math.floor(time / 1000) + flags.returnRemain / 1000 }] } }] : [];
@@ -130,6 +132,7 @@ function fixture(t, options = {}) {
     Object.assign(context, require('../src/services/harvest-capacity'), { harvestHold: null });
     vm.runInContext([sourceReadState(), ...functions,
         sourceFunction(visits, 'harvestOwner'), sourceFunction(visits, 'capacityRetryAt'),
+        sourceFunction(visits, 'bindVisit'),
         sourceFunction(visits, 'captureGovernedWarnSeq'), sourceFunction(visits, 'wireGovernedEnterWarn'),
         sourceFunction(api, 'enterFriendFarm'),
         sourceFunction(visits, 'nextStealVisitAt'), sourceFunction(visits, 'visitTrace'), sourceFunction(visits, 'visitFriendForSteal')].join('\n'), context);
@@ -242,6 +245,8 @@ test('watchlist visit marks watchlistVisitInFlight for the whole enter (isFriend
 test('first successful window discovery reports its actual next mode with only anonymous health fields', async t => {
     const f = fixture(t, { returnRemain: 3600_000, slowdown: true });
     await f.tick();
+    assert.equal(f.transport.length, 1);
+    assert.equal(f.leaves(), 1);
     const rows = f.health();
     assert.equal(rows.length, 1);
     assert.equal(rows[0].mode, 'baseline');
@@ -273,9 +278,20 @@ test('ripened-during-visit re-arms PREARM and keeps window cadence instead of id
     assert.ok(watch.getNextWatchDueAt(f.time()) <= f.time() + 5000);
 });
 
+test('reconnecting during Enter discards the old reply without issuing Leave on the new connection', async t => {
+    const f = fixture(t, { returnRemain: 5000, reconnect: true });
+    await f.tick();
+    assert.equal(f.transport.length, 1);
+    assert.equal(f.leaves(), 0);
+    assert.equal(f.context.watchlistVisitInFlight, false);
+    assert.equal(watch.getWatchStateForTests(9, f.time()), null);
+});
+
 test('truly-empty friend farm still falls back to idle cadence', async t => {
     const f = fixture(t, { returnRemain: 0 });
     await f.tick();
+    assert.equal(f.transport.length, 1);
+    assert.equal(f.leaves(), 1);
     assert.equal(watch.getWatchStateForTests(9, f.time()), null, '无作物不应布防');
     const health = f.health().pop();
     assert.ok(health.nextDelayMs >= 300_000, '无作物保持 6-8 分钟慢档');

@@ -9,6 +9,7 @@ export const views = {
   events: '活动',
   friends: '好友',
   study: '偷师',
+  staff: '员工',
 }
 
 type View = keyof typeof views
@@ -30,6 +31,7 @@ interface Action {
   kind: string
   cost: number
   manualOnly?: boolean
+  tuitionMax?: number
 }
 interface Snapshot {
   view: View
@@ -60,8 +62,46 @@ export const groups = [
 ] as const
 
 type Switch = (typeof groups)[number]['options'][number][0]
-export type Policy = Record<Switch | 'enabled', boolean> & { dailyCoins: number, reserveCoins: number }
+export const staffRoles = [['hireCook', '厨师'], ['hireServer', '服务员'], ['hireGuard', '安保']] as const
+export type Policy = Record<Switch | 'enabled' | 'hire' | 'hireFriends', boolean> & {
+  dailyCoins: number
+  reserveCoins: number
+  hireCook: number
+  hireServer: number
+  hireGuard: number
+  hireMaxCoins: number
+  hireHours: number
+  studyTuition: boolean
+  studyMaxCoins: number
+}
+interface Entry {
+  day: string
+  action: string
+  label: string
+  automatic: boolean
+  paid: string
+  coins: string
+  xp: string
+}
+interface Summary extends Entry {
+  confirmed: number
+  checked: number
+  reconciled: number
+  rejected: number
+}
+interface Log extends Entry {
+  at: number
+  updatedAt: number
+  status: 'confirmed' | 'reconciled' | 'rejected' | 'pending' | 'checked' | 'expired'
+}
+export interface RestaurantHistory {
+  day: string
+  entries: Summary[]
+  recent: Log[]
+  checks?: { view: View, label: string, at: number, message: string }[]
+}
 interface PendingItem {
+  view?: 'tasks' | 'menu' | 'events'
   id: string
   at: number
   label: string
@@ -74,6 +114,9 @@ interface Automation {
   spent: number
   pending: number
   pendingItems?: PendingItem[]
+  history?: RestaurantHistory
+  tuitionHeld?: number
+  tuitionItem?: PendingItem
   paymentBlocked?: boolean
   moochStop?: { at: number, message: string }
   last?: { message: string, at: number, confirmed: boolean }
@@ -82,12 +125,23 @@ interface Automation {
 
 const quoteLifetime = 90_000
 const switches = groups.flatMap(group => group.options.map(([key]) => key))
-const fields: (keyof Policy)[] = ['enabled', ...switches, 'dailyCoins', 'reserveCoins']
+const staffKeys = staffRoles.map(([key]) => key)
+const authorizationFields: (keyof Policy)[] = ['hire', 'hireFriends', ...staffKeys, 'hireHours', 'hireMaxCoins', 'dailyCoins', 'reserveCoins']
+const fields: (keyof Policy)[] = ['enabled', ...switches, ...authorizationFields, 'studyTuition', 'studyMaxCoins']
 const samePolicy = (policy: Policy, other?: Policy) => fields.every(key => other?.[key] === policy[key])
 const validCoins = (n: number) => Number.isInteger(n) && n >= 0 && n <= 100_000_000
 const validBudget = (p: Policy) => validCoins(p.dailyCoins) && validCoins(p.reserveCoins)
+function validStaff(p: Policy) {
+  return typeof p.hire === 'boolean' && typeof p.hireFriends === 'boolean'
+    && validCoins(p.hireMaxCoins) && [6, 12, 24].includes(p.hireHours)
+    && staffKeys.every(key => Number.isInteger(p[key]) && p[key] >= 0 && p[key] <= 20)
+    && (!p.hire || staffKeys.some(key => p[key] > 0))
+}
+function validTuition(p: Policy) {
+  return typeof p.studyTuition === 'boolean' && validCoins(p.studyMaxCoins) && (!p.studyTuition || p.studyMaxCoins > 0)
+}
 function validPolicy(p?: Policy): p is Policy {
-  return !!p && validBudget(p) && typeof p.enabled === 'boolean'
+  return !!p && validBudget(p) && validStaff(p) && validTuition(p) && typeof p.enabled === 'boolean'
     && switches.every(key => typeof p[key] === 'boolean') && Object.keys(p).length === fields.length
 }
 function validRows(rows: Row[]) {
@@ -99,7 +153,7 @@ function validShopSnapshot(snapshot: Snapshot) {
     return false
   if (snapshot.shopUnconfirmed === true) {
     return snapshot.profile === null && !snapshot.actions.length
-      && (snapshot.view === 'tasks' || snapshot.view === 'events' || (snapshot.view === 'menu' && !snapshot.rows.length))
+      && (snapshot.view === 'tasks' || snapshot.view === 'events' || ((snapshot.view === 'menu' || snapshot.view === 'staff') && !snapshot.rows.length))
   }
   return (snapshot.shopUnconfirmed === undefined || snapshot.shopUnconfirmed === false)
     && !!snapshot.profile && Number.isSafeInteger(snapshot.profile.level) && snapshot.profile.level > 0
@@ -110,6 +164,7 @@ function validPending(items?: PendingItem[]) {
     return true
   return Array.isArray(items) && items.every(item => typeof item?.id === 'string' && item.id.length > 0
     && typeof item.label === 'string' && item.label.trim() && Number.isSafeInteger(item.cost) && item.cost >= 0 && Number.isSafeInteger(item.at)
+    && (item.view === undefined || (!item.cost && ['menu', 'tasks', 'events'].includes(item.view)))
     && typeof item.canCheck === 'boolean') && new Set(items.map(item => item.id)).size === items.length
 }
 
@@ -156,10 +211,25 @@ export function useRestaurant() {
   const state = ref<Snapshot>()
   const automation = ref<Automation>()
   const draft = ref<Policy>()
+  watch(() => draft.value?.hire, (enabled) => {
+    const policy = draft.value
+    if (enabled || !policy)
+      return
+    for (const key of staffKeys) {
+      if (!Number.isInteger(policy[key]) || policy[key] < 0 || policy[key] > 20)
+        policy[key] = 0
+    }
+    if (!validCoins(policy.hireMaxCoins))
+      policy.hireMaxCoins = 0
+  })
+  watch(() => draft.value?.studyTuition, (enabled) => {
+    if (!enabled && draft.value && !validCoins(draft.value.studyMaxCoins))
+      draft.value.studyMaxCoins = 0
+  })
   const quote = ref<Action>()
   const checkItem = ref<PendingItem>()
   const checked = ref('')
-  const moochPrompt = ref(false)
+  const consent = ref<Policy>()
   const receipt = ref<Receipt>()
   const swapReceipt = ref<'pending' | 'reread'>()
   const loading = ref(false)
@@ -175,21 +245,37 @@ export function useRestaurant() {
     return !!policy && !samePolicy(policy, draft.value)
   })
   const budgetValid = computed(() => !!draft.value && validBudget(draft.value))
-  const busy = computed(() => posting.value || saving.value || !!quote.value || !!checkItem.value || moochPrompt.value)
+  const staffValid = computed(() => !!draft.value && validStaff(draft.value))
+  const tuitionValid = computed(() => !!draft.value && validTuition(draft.value))
+  const busy = computed(() => posting.value || saving.value || !!quote.value || !!checkItem.value || !!consent.value)
   const policyReady = computed(() => online.value && !quote.value && !posting.value && !saving.value && !policyError.value && !loadingPolicy.value)
-  const canCheck = computed(() => policyReady.value && !moochPrompt.value && !loading.value && !dirty.value)
-  const canSave = computed(() => policyReady.value && !checkItem.value && dirty.value && budgetValid.value)
+  const canCheck = computed(() => policyReady.value && !consent.value && !loading.value && !dirty.value)
+  const canSave = computed(() => policyReady.value && !checkItem.value && dirty.value && budgetValid.value && staffValid.value && tuitionValid.value)
   const needsMoochConsent = computed(() => {
     const previous = automation.value?.policy
     return !!draft.value?.mooch && (!previous?.mooch || (draft.value.enabled && !previous.enabled))
   })
+  const needsHireConsent = computed(() => {
+    const previous = automation.value?.policy
+    const next = draft.value
+    return !!next?.hire && (!previous || (next.enabled && !previous.enabled)
+      || authorizationFields.some(key => previous[key] !== next[key]))
+  })
+  const needsStudyConsent = computed(() => {
+    const previous = automation.value?.policy
+    const next = draft.value
+    return !!next?.studyTuition && (!previous?.studyTuition || (next.enabled && !previous.enabled)
+      || (next.study && !previous.study) || (next.recall && !previous.recall) || next.dailyCoins !== previous.dailyCoins
+      || next.reserveCoins !== previous.reserveCoins || next.studyMaxCoins !== previous.studyMaxCoins)
+  })
+  const needsConsent = computed(() => needsMoochConsent.value || needsHireConsent.value || needsStudyConsent.value)
   const actions = computed(() => {
     const available = new Map<string, Action>()
     if (!state.value || expired.value || state.value.sceneRecoveryRequired || (visitors.value && !friend.value))
       return available
     const ids = new Set<string>()
     for (const action of state.value.actions) {
-      if (automation.value?.paymentBlocked && action?.cost)
+      if (automation.value?.paymentBlocked && (action?.cost || action?.tuitionMax || action?.kind === 'hire'))
         continue
       if (!action?.key || !action.quoteId || !action.label || !action.detail || !validCoins(action.cost)
         || typeof action.quoteId !== 'string' || typeof action.label !== 'string' || typeof action.detail !== 'string') {
@@ -260,7 +346,8 @@ export function useRestaurant() {
       const menu = next === 'menu' && !payload.shopUnconfirmed
       if (menu && swapReceipt.value === 'pending')
         swapReceipt.value = 'reread'
-      if (payload.pendingChanged === true || (menu && (automation.value?.pending || loadingPolicy.value || swapReceipt.value)))
+      const reviewed = automation.value?.pendingItems?.some(item => item.view === next)
+      if (payload.pendingChanged === true || reviewed || (menu && (automation.value?.pending || loadingPolicy.value || swapReceipt.value)))
         void settings()
       if (payload.actions?.length && !payload.sceneRecoveryRequired) {
         // Start at dispatch so slow responses cannot extend the server quote.
@@ -278,27 +365,32 @@ export function useRestaurant() {
     }
   }
 
+  function currentItem(item: PendingItem) {
+    return item === automation.value?.tuitionItem || automation.value?.pendingItems?.includes(item)
+  }
+
   function reviewCheck(item: PendingItem) {
-    if (!busy.value && canCheck.value && item.canCheck && automation.value?.pendingItems?.includes(item))
+    if (!busy.value && canCheck.value && item.canCheck && currentItem(item))
       checkItem.value = item
   }
 
   async function settings(mode: 'read' | 'reload' | 'save' | 'check' | 'accept' = 'read') {
     const item = mode === 'check' ? checkItem.value : undefined
+    const releasing = !!item && item === automation.value?.tuitionItem
     const save = mode === 'save' || mode === 'accept'
     if (mode === 'accept') {
-      if (!moochPrompt.value || !needsMoochConsent.value || !canSave.value)
+      if (!consent.value || !samePolicy(consent.value, draft.value) || !needsConsent.value || !canSave.value)
         return
     }
     else if (mode === 'check') {
-      if (!canCheck.value || !item?.canCheck || !automation.value?.pendingItems?.includes(item))
+      if (!canCheck.value || !item?.canCheck || !currentItem(item))
         return
     }
     else if (!online.value || busy.value || (mode === 'save' && !canSave.value)) {
       return
     }
-    if (mode === 'save' && needsMoochConsent.value) {
-      moochPrompt.value = true
+    if (mode === 'save' && needsConsent.value && draft.value) {
+      consent.value = { ...draft.value }
       return
     }
     const seq = ++policies
@@ -319,7 +411,12 @@ export function useRestaurant() {
     try {
       const body = item
         ? { checkedReceiptId: item.id }
-        : { policy: { ...draft.value }, ...(mode === 'accept' && { acceptMoochRisk: true }) }
+        : {
+            policy: { ...draft.value },
+            ...(mode === 'accept' && needsMoochConsent.value && { acceptMoochRisk: true }),
+            ...(mode === 'accept' && needsHireConsent.value && { acceptHireCost: true }),
+            ...(mode === 'accept' && needsStudyConsent.value && { acceptStudyCost: true }),
+          }
       const { data } = saving.value
         ? await api.post(path, { revision: automation.value!.revision, ...body }, request(id))
         : await api.get(path, request(id))
@@ -327,8 +424,10 @@ export function useRestaurant() {
         return
       const next: Automation = data?.data
       if (!data?.ok || !next?.revision || typeof next.revision !== 'string' || !validPolicy(next.policy)
-        || !validPending(next.pendingItems) || (save && !samePolicy(next.policy, draft.value))
-        || (item && (next.policy.enabled || next.pendingItems?.some(entry => entry.id === item.id)))) {
+        || !validPending(next.pendingItems) || (next.tuitionItem !== undefined && !validPending([next.tuitionItem]))
+        || (releasing && (next.tuitionHeld || next.policy.studyTuition || !next.paymentBlocked))
+        || (save && !samePolicy(next.policy, draft.value))
+        || (item && (next.policy.enabled || next.tuitionItem?.id === item.id || next.pendingItems?.some(entry => entry.id === item.id)))) {
         policyError.value = message(data?.error, fallback)
         return
       }
@@ -344,10 +443,18 @@ export function useRestaurant() {
       }
       automation.value = next
       saved.value = save
-      if (item)
-        checked.value = item.label
-      else if (next.policy.enabled)
+      if (item) {
+        // Keep unresolved receipts and recovery warnings. Earlier confirmed
+        // payments belong in history, not beside a new manual acknowledgement.
+        if (receipt.value?.confirmed && !receipt.value.sceneRecoveryRequired)
+          receipt.value = undefined
+        checked.value = releasing
+          ? '学费预留已结束，未提交结算或记入支出。餐厅托管和付费偷师已关闭，今天暂停付费。'
+          : `已核对「${item.label}」，餐厅总托管已关闭。额度未退还，冷却期仍生效。再次操作前请手动核实。`
+      }
+      else if (next.policy.enabled) {
         checked.value = ''
+      }
     }
     catch (error) {
       if (seq === policies)
@@ -357,7 +464,7 @@ export function useRestaurant() {
       if (seq === policies) {
         loadingPolicy.value = saving.value = false
         checkItem.value = undefined
-        moochPrompt.value = false
+        consent.value = undefined
       }
     }
     if (seq === policies && (saved.value || item))
@@ -390,6 +497,7 @@ export function useRestaurant() {
       return
     }
     const owner = epoch
+    checked.value = ''
     posting.value = true
     clearTimeout(timer)
     const unknown = '操作结果未确认，请刷新并核对游戏记录。'
@@ -436,7 +544,7 @@ export function useRestaurant() {
     readError.value = policyError.value = friend.value = checked.value = ''
     swapReceipt.value = undefined
     receipt.value = automation.value = draft.value = checkItem.value = undefined
-    moochPrompt.value = false
+    consent.value = undefined
     view.value = 'tasks'
   }
   watch([accountId, online, () => account.currentAccount?.gid], () => {
@@ -472,7 +580,12 @@ export function useRestaurant() {
     canCheck,
     checkItem,
     checked,
-    moochPrompt,
+    consent,
+    staffValid,
+    tuitionValid,
+    needsStudyConsent,
+    needsHireConsent,
+    needsMoochConsent,
     reviewCheck,
     dirty,
     expired,

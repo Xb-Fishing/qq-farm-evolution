@@ -9,7 +9,8 @@ const automation = () => ({
   revision: 'a1', spent: 0, pending: 0, nextAt: 0,
   policy: { enabled: false, tasks: false, active: false, clean: false, opening: false, pass: false,
     reunion: false, restock: false, research: false, replace: false, friendClean: false, mooch: false, study: false,
-    recall: false, dailyCoins: 0, reserveCoins: 0 },
+    recall: false, dailyCoins: 0, reserveCoins: 0, hire: false, hireFriends: false, hireMaxCoins: 0,
+    hireCook: 0, hireServer: 0, hireGuard: 0, hireHours: 6, studyTuition: false, studyMaxCoins: 0 },
 });
 const quoteId = 'c446d253-0683-4248-ac51-9c5d545e8def';
 function panel(view = 'tasks', name = '测试餐厅') {
@@ -581,4 +582,166 @@ test('手动换菜后区分原始回执和当前库存，不影响另一笔仍�
   assert.match(p.text(), /暂停所有付费操作.*另一笔补货.*上次换菜的原始回执未确认.*当前槽位/s);
   assert.doesNotMatch(p.text(), /操作未确认|操作已确认/);
   assert.equal(p.api.calls.post.length, 1);
+});
+
+async function expand(page, title) {
+  const toggle = h.buttonsOf(page.root).find(el => h.textOf(el).includes(title));
+  assert.ok(toggle, title);
+  h.click(toggle);
+  await h.flush();
+}
+
+test('补岗需输入目标并单独授权，包含好友和自动偷吃时逐项告知，取消不发请求', async t => {
+  const p = mount(t);
+  await h.flush();
+  p.api.setPost((_url, body) => ok({ ...automation(), revision: `revision-${p.api.calls.post.length}`, policy: body.policy }));
+  await expand(p, '托管与预算');
+  await setSwitch(p, '开启餐厅托管', true);
+  await setSwitch(p, '自动雇佣', true);
+  assert.equal(p.button('保存设置').props.disabled, true);
+  const input = async (index, value) => {
+    const fields = h.findAll(p.root, el => el.tag === 'input' && el.props.type === 'number');
+    fields[index].props.onInput({ target: { value: String(value) } });
+    await h.flush();
+  };
+  await input(0, 100);
+  await input(1, 15);
+  await input(2, 21);
+  assert.equal(p.button('保存设置').props.disabled, true);
+  await input(2, 2);
+  await input(5, 12);
+  await p.click('保存设置');
+  assert.match(p.text(), /允许自动雇佣.*一号.*厨师 2.*6 小时.*仅系统员工.*12.*100.*15/s);
+  await p.click('取消');
+  assert.equal(p.api.calls.post.length, 0);
+  await setSwitch(p, '允许雇佣好友', true);
+  await setSwitch(p, '自动偷吃', true);
+  await p.click('保存设置');
+  assert.match(p.text(), /允许自动偷吃和雇佣.*物品损失.*好友.*12/s);
+  await p.click('接受风险并保存');
+  const [post] = p.api.calls.post;
+  assert.equal(post.body.acceptMoochRisk, true);
+  assert.equal(post.body.acceptHireCost, true);
+  assert.equal(post.body.policy.hireFriends, true);
+  assert.equal(post.body.policy.hireCook, 2);
+  assert.equal(p.api.calls.post.length, 1);
+  await input(5, 13);
+  await p.click('保存设置');
+  assert.match(p.text(), /允许自动雇佣.*13/s);
+  assert.doesNotMatch(p.text(), /允许自动偷吃/);
+  p.account.currentAccount.gid = '202';
+  await h.flush();
+  assert.equal(p.button('接受风险并保存'), undefined);
+  assert.equal(p.api.calls.post.length, 1);
+});
+
+test('雇佣确认展示员工与工资，只提交当前账号的报价编号，未开店不提供入口', async t => {
+  const p = mount(t, { read: ({ view }) => {
+    const data = panel(view);
+    if (view === 'staff') {
+      data.coins = 77;
+      Object.assign(data.actions[0], { label: '雇佣', kind: 'hire', cost: 4, detail: '雇佣系统员工担任厨师，6 小时，薪资 4 美食金币。' });
+      data.rows[0].label = '厨师';
+    }
+    return ok(data);
+  } });
+  await h.flush();
+  await p.click('员工');
+  assert.match(p.text(), /可用美食金币.*77/s);
+  assert.match(p.text(), /厨师/);
+  await p.click('雇佣 · 4 美食金币');
+  assert.match(p.text(), /一号.*厨师.*6 小时.*4 美食金币/s);
+  p.api.setPost(() => ok({ confirmed: true, message: '雇佣成功' }));
+  await p.click('确认执行');
+  assert.deepEqual(p.api.calls.post, [{ url: '/api/restaurant/operate', accountId: 'a', body: { quoteId } }]);
+  p.setRead(() => ok(preview('staff')));
+  await p.click('刷新');
+  assert.match(p.text(), /暂未确认开店/);
+  assert.doesNotMatch(p.text(), /仅可操作|可用美食金币|数据不完整/);
+});
+
+test('直接核对免费换菜只读菜品，已核对的记录不冒充回执收入，切号移除旧统计', async t => {
+  const current = pending();
+  current.pendingItems[0].view = 'menu';
+  current.pendingItems[0].cost = 0;
+  const p = mount(t, { rules: () => ok(current) });
+  await h.flush();
+  const a = { day: '2026-12-30', action: 'hire', label: '雇佣员工', automatic: true, paid: '18', coins: '0', xp: '0',
+    confirmed: 1, checked: 0, rejected: 0, reconciled: 0 };
+  const b = { ...a, label: '换菜', action: 'replace', confirmed: 0, paid: '0', reconciled: 1, automatic: false };
+  const older = { ...a, day: '2026-12-29', paid: '16', coins: '5' };
+  const history = { day: a.day, entries: [a, b, older], recent: [
+    { ...b, at: Date.now(), updatedAt: Date.now(), status: 'reconciled' },
+    { ...a, at: Date.now(), updatedAt: Date.now(), status: 'confirmed' },
+  ] };
+  p.setRules(() => ok({ ...automation(), history }));
+  p.setRead(({ view }) => ok({ ...panel(view), pendingChanged: true }));
+  await p.click('重新核对菜品');
+  assert.equal(p.reads.at(-1).view, 'menu');
+  assert.equal(p.api.calls.post.length, 0);
+  assert.doesNotMatch(p.text(), /项待核对/);
+  await expand(p, '经营记录');
+  assert.match(p.text(), /确认支出.*18.*雇佣员工.*已核对/s);
+  await p.click('近 7 天');
+  assert.match(p.text(), /确认支出.*34/s);
+  await p.click('仅手动');
+  assert.doesNotMatch(p.text(), /雇佣员工/);
+  assert.match(p.text(), /换菜.*已核对/s);
+  p.setRules(() => ok(automation()));
+  p.account.currentAccount.gid = '202';
+  await h.flush();
+  assert.doesNotMatch(p.text(), /确认支出|经营记录.*已核对/s);
+});
+
+test('付费偷师默认关闭，单独确认限额，取消不交，下次提高日预算重新确认', async t => {
+  const p = mount(t);
+  await h.flush();
+  p.api.setPost((_url, body) => ok({ ...automation(), revision: `revision-${p.api.calls.post.length}`, policy: body.policy }));
+  await expand(p, '托管与预算');
+  await setSwitch(p, '允许付费偷师', true);
+  assert.equal(p.button('保存设置').props.disabled, true);
+  const set = async (index, value) => {
+    const fields = h.findAll(p.root, el => el.tag === 'input' && el.props.type === 'number');
+    fields[index].props.onInput({ target: { value: String(value) } });
+    await h.flush();
+  };
+  await set(0, 1900);
+  await set(1, 200);
+  await set(2, 800);
+  await p.click('保存设置');
+  assert.match(p.text(), /允许付费偷师.*一号.*最多 800 美食金币.*收回.*1900.*保留 200/s);
+  await p.click('取消');
+  assert.equal(p.api.calls.post.length, 0);
+  await p.click('保存设置');
+  await p.click('接受风险并保存');
+  assert.deepEqual(p.api.calls.post[0].body, {
+    revision: 'a1', acceptStudyCost: true,
+    policy: { ...automation().policy, dailyCoins: 1900, reserveCoins: 200, studyTuition: true, studyMaxCoins: 800 },
+  });
+  await set(0, 2000);
+  await p.click('保存设置');
+  assert.match(p.text(), /允许付费偷师.*2000/s);
+  p.account.currentAccount.gid = '900';
+  await h.flush();
+  assert.equal(p.button('接受风险并保存'), undefined);
+  assert.equal(p.api.calls.post.length, 1);
+});
+
+test('派遣额度只在人工确认后解除，不能把预留记成支出或自动结算', async t => {
+  const policy = { ...automation(), tuitionHeld: 500,
+    tuitionItem: { at: Date.now() - 120000, id: 'opaque', label: '游戏内处理学费', cost: 500, canCheck: true } };
+  const p = mount(t, { rules: () => ok(policy) });
+  await h.flush();
+  assert.match(p.text(), /偷师预留 500 美食金币/);
+  await p.click('已在游戏处理学费');
+  assert.match(p.text(), /结束 500 美食金币的预留.*今天暂停付费/s);
+  await p.click('取消');
+  assert.equal(p.api.calls.post.length, 0);
+  p.api.setPost(() => ok({ ...automation(), revision: 'a2', paymentBlocked: true }));
+  await p.click('已在游戏处理学费');
+  await p.click('已在小游戏核对');
+  assert.deepEqual(p.api.calls.post, [{ url: '/api/restaurant/automation', accountId: 'a',
+    body: { revision: 'a1', checkedReceiptId: 'opaque' } }]);
+  assert.match(p.text(), /预留已结束.*未提交结算或记入支出/);
+  assert.doesNotMatch(p.text(), /偷师预留 500 美食金币|额度未退还/);
 });

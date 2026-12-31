@@ -2,7 +2,7 @@
 
 const { getAuthorizedAccountId, capturePanelAccess } = require('./admin-activity-route-helpers');
 
-const allowed = ['tasks', 'menu', 'events', 'friends', 'study'];
+const allowed = ['tasks', 'menu', 'events', 'friends', 'study', 'staff'];
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const invalid = res => res.status(400).json({ ok: false, error: '餐厅请求无效，请刷新后再试' });
 
@@ -38,7 +38,9 @@ function registerAdminRestaurantRoutes(context) {
   route('get', 'automation', () => ['getRestaurantAutomation']);
   route('post', 'automation', ({ body }) => typeof body?.revision === 'string'
     && (body.policy || (typeof body.checkedReceiptId === 'string' && /^[a-f0-9]{64}$/.test(body.checkedReceiptId)))
-    && Object.keys(body).length === (body.policy && body.acceptMoochRisk === true ? 3 : 2)
+    && Object.keys(body).length === 2 + (body.policy && body.acceptMoochRisk === true ? 1 : 0)
+      + (body.policy && body.acceptHireCost === true ? 1 : 0)
+      + (body.policy && body.acceptStudyCost === true ? 1 : 0)
     && ['setRestaurantAutomation', body]);
 }
 
