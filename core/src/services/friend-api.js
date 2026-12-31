@@ -676,7 +676,7 @@ async function fetchQqFriendsByKnownGids(obs = null) {
     try {
       obs?.noteTry();
       const reply = await readGameFriendsBatch(types, sendMsgAsync, batch, { timeout });
-      const rows = scan ? reply.filter(row => batch.includes(toNum(row.gid))) : reply;
+      const rows = scan || obs?.rosterOnly ? reply.filter(row => batch.includes(toNum(row.gid))) : reply;
       allFriends.push(...rows);
       // Only membership survives a turn. Relative maturity times and current
       // availability must be consumed once, at their original observation.
@@ -940,10 +940,11 @@ function getRosterSnapshot() {
  * 回调异常不影响业务。
  * 自动调度传入 paged 后，每次只消费一段新摘要；手动读取会要求整表。
  */
-async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout, { paged = false, syncQQ = false, isCurrent } = {}) {
+async function getAllFriends(_forceRefresh = false, observer = null, requestTimeout, { paged = false, syncQQ = false, isCurrent, rosterOnly = false } = {}) {
   const reqSeq = ++rosterReqSeq; // 本请求序号；仅成功出口可发布快照
   const obs = createFriendReadObservation(requestTimeout, paged);
   obs.state.reqSeq = reqSeq;
+  obs.rosterOnly = rosterOnly;
   obs.restaurantOrigin = restaurantOrigin();
   let ok = false;
   try {
@@ -1007,7 +1008,10 @@ async function getAllFriendsObserved(reqSeq, obs) {
   const isQQ = CONFIG.platform === 'qq';
 
   if (isQQ) {
-    await syncKnownFriendGidsFromRecentVisitorsOnce(obs);
+    // Restaurant refreshes may verify existing friends, never discover new ones.
+    if (obs.rosterOnly) {
+      if (!getEffectiveKnownQqFriendGids().length) { obs.markPartial(); return buildFriendReply([]); }
+    } else await syncKnownFriendGidsFromRecentVisitorsOnce(obs);
 
     if (obs.generation !== farmScanGeneration) { obs.markPartial(); return buildFriendReply([]); }
     // Try new API first
@@ -1015,6 +1019,11 @@ async function getAllFriendsObserved(reqSeq, obs) {
     obs.requestTimeout?.();
     if (obs.generation !== farmScanGeneration) { obs.markPartial(); return buildFriendReply([]); }
     const { members, sharded, governedRejection, partial } = obs.state;
+    if (obs.rosterOnly) {
+      if (members) recordRosterReply(members, obs.state.membersSeq, obs.restaurantOrigin);
+      else if (!partial) recordRosterReply(knownFriends, reqSeq, obs.restaurantOrigin);
+      return buildFriendReply(knownFriends);
+    }
     if (members?.length) recordRosterReply(members, obs.state.membersSeq, obs.restaurantOrigin);
     if (knownFriends.length || governedRejection || (sharded && !members) || members?.length) {
       syncKnownFriendGidsFromFriends(knownFriends);
@@ -1173,7 +1182,7 @@ async function briefGetBasicInfo(gid) {
   return types.BasicInfo.decode(body);
 }
 
-async function enterFriendFarm(gid) {
+async function enterFriendFarm(gid, current) {
   const payload = types.VisitEnterRequest.encode(
     types.VisitEnterRequest.create({ host_gid: toLong(gid), reason: 2 })
   ).finish();
@@ -1182,6 +1191,7 @@ async function enterFriendFarm(gid) {
     'Enter',
     payload
   );
+  if (current && !current()) throw new Error('好友操作账号或连接已变化');
   const reply = types.VisitEnterReply.decode(body);
   // Manual visits and automated visits observe the same server response. Consume its edge once.
   try {

@@ -8,8 +8,15 @@ const path = require('node:path');
 const { accountStamp, wxAccountsStamp, validEnvelope } = require('./wx-restart-handoff');
 
 const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const check = (ok, reason = 'portable_accounts_changed') => {
-    if (!ok) throw new Error(reason);
+// Only local checks can supply a diagnostic. Never use a thrown message,
+// account field or upstream code as a log label.
+const blockers = new WeakMap();
+const changed = 'portable_accounts_changed';
+const check = (ok, reason = changed, blocker) => {
+    if (ok) return;
+    const error = new Error(reason);
+    if (blocker) blockers.set(error, blocker);
+    throw error;
 };
 // Thread reconnects already use their own saved Code. Retain only a digest of
 // the actual QQ start message. The account record might have been edited later.
@@ -34,7 +41,7 @@ function identity(request) {
     check(Number.isSafeInteger(request?.oldPid) && request.oldPid > 0
         && typeof request.oldStartTicks === 'string' && /^[a-z0-9-]{16,128}$/i.test(request.oldStartTicks)
         && typeof request.nonce === 'string' && /^[a-z0-9-]{16,128}$/i.test(request.nonce)
-        && typeof request.targetCommit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.targetCommit));
+        && typeof request.targetCommit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(request.targetCommit), changed, 'request');
     const { oldPid, oldStartTicks, nonce, targetCommit } = request;
     return { oldPid, oldStartTicks, nonce, targetCommit };
 }
@@ -52,7 +59,7 @@ function snapshot(ctx, live, stops) {
     const expected = [];
     for (const a of accounts) {
         const id = String(a.id || '');
-        check(id && !list.has(id));
+        check(id && !list.has(id), changed, 'roster');
         list.set(id, a);
         const enabled = store.isAccountAutoLogin(a);
         const wx = a.platform === 'wx';
@@ -65,22 +72,28 @@ function snapshot(ctx, live, stops) {
             const available = qq
                 ? stopped || (typeof a.code === 'string' && a.code.trim() && /^[1-9]\d*$/.test(String(a.gid)))
                 : wx && (stopped || (a.wxid && a.loginBuffer)) && !ctx.reminder.getScanCheckpoint(id);
-            check(available && a.credentialGeneration && a.sessionGeneration, 'portable_accounts_unsupported');
-            check(!autoCodeRefresh.getRecovery(id) && !dataProvider.hasCodeRefresh(id)
-                && autoCodeRefresh.isCredentialBlocked(id) === rescan);
+            check(available && a.credentialGeneration && a.sessionGeneration, 'portable_accounts_unsupported', 'account_unsupported');
+            check(!autoCodeRefresh.getRecovery(id), changed, 'recovery');
+            check(!dataProvider.hasCodeRefresh(id), changed, 'refresh');
+            check(autoCodeRefresh.isCredentialBlocked(id) === rescan, changed, 'rescan_state');
         }
         const worker = workers[id];
         if (!enabled || rescan || stopped) {
-            check(!worker && (!live || dataProvider.canCleanStoppedAccount(id) === true));
+            check(!worker && (!live || dataProvider.canCleanStoppedAccount(id) === true), changed,
+                !enabled ? 'paused_busy' : rescan ? 'rescan_busy' : 'stopped_busy');
         } else if (live) {
-            check(worker && !worker.stopping && !worker.wsError && !worker.process?.persistentSession
-                && worker.credentialGeneration === a.credentialGeneration && worker.sessionGeneration === a.sessionGeneration);
-            check(worker.status?.connection?.connected === true, pending);
+            check(worker, changed, 'worker_missing');
+            check(!worker.stopping, changed, 'worker_stopping');
+            check(!worker.wsError, changed, 'worker_error');
+            check(!worker.process?.persistentSession, changed, 'persistent_session');
+            check(worker.credentialGeneration === a.credentialGeneration && worker.sessionGeneration === a.sessionGeneration,
+                changed, 'generation_changed');
+            check(worker.status?.connection?.connected === true, pending, 'connection_pending');
             if (qq) {
                 const profile = worker.status.status;
                 check(dispatches.get(worker.process) === fingerprint(a.code)
                     && profile?.platform === 'qq' && String(profile.gid) === String(a.gid)
-                    && (!a.openId || a.openId === profile.openId));
+                    && (!a.openId || a.openId === profile.openId), changed, 'profile_mismatch');
             }
         }
         expected.push({ id, state, ...(stopped && { stopKey: stops.get(id) }),
@@ -89,7 +102,7 @@ function snapshot(ctx, live, stops) {
             qq ? [String(a.gid), a.openId, a.qq, a.uin, a.httpApiEnabled, a.httpApiUrl] : null,
             state === 'wx' ? null : accountStamp(a, store.isAccountAutoLogin)]) });
     }
-    check(Object.keys(workers).every(id => list.has(id)));
+    check(Object.keys(workers).every(id => list.has(id)), changed, 'worker_roster');
     expected.sort((a, b) => a.id.localeCompare(b.id));
     return { accounts, list, expected };
 }
@@ -98,16 +111,17 @@ function checkPacket(ctx, packet, live, stops) {
     const { accounts, list, expected } = snapshot(ctx, live, stops);
     const enabled = ctx.store.isAccountAutoLogin;
     check(fingerprint(expected) === fingerprint(packet.expected)
-        && wxAccountsStamp(accounts, enabled) === packet.accountsStamp);
+        && wxAccountsStamp(accounts, enabled) === packet.accountsStamp, changed, 'snapshot_changed');
     const online = new Set(expected.filter(a => a.state === 'wx').map(a => a.id));
     const codes = new Set();
     for (const item of packet.accounts) {
         const a = list.get(item.accountId);
         check(online.delete(item.accountId) && accountStamp(a, enabled) === item.accountStamp
-            && typeof item.code === 'string' && item.code.trim() && item.code !== a.code && !codes.has(item.code));
+            && typeof item.code === 'string' && item.code.trim() && item.code !== a.code && !codes.has(item.code),
+            changed, 'handoff_entry');
         codes.add(item.code);
     }
-    check(online.size === 0);
+    check(online.size === 0, changed, 'handoff_incomplete');
 }
 
 function createPortableAccounts({ pid = process.pid, head = readHead, now = Date.now } = {}) {
@@ -174,24 +188,24 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
 
     async function validate(packet) {
         check(ready && issued && issued.digest === fingerprint(packet)
-            && validEnvelope(packet, issued.source, now()));
+            && validEnvelope(packet, issued.source, now()), changed, 'envelope');
         checkPacket(ctx, packet, true, stops);
-        check(await ctx.wxRestart.validateWxRestart(packet));
-        check(ready && issued && issued.digest === fingerprint(packet) && now() < packet.expiresAt);
+        check(await ctx.wxRestart.validateWxRestart(packet), changed, 'restart_validation');
+        check(ready && issued && issued.digest === fingerprint(packet) && now() < packet.expiresAt, changed, 'handoff_stale');
         checkPacket(ctx, packet, true, stops);
         return true;
     }
 
     async function prepare(request) {
-        check(ready && !preparing && ctx.runtimeMode === 'thread', 'portable_accounts_unsupported');
+        check(ready && !preparing && ctx.runtimeMode === 'thread', 'portable_accounts_unsupported', 'runtime');
         const source = identity(request);
-        check(source.oldPid === pid);
+        check(source.oldPid === pid, changed, 'source_identity');
         preparing = true;
         issued = null;
         try {
             const { expected } = snapshot(ctx, true, stops);
             const result = await ctx.wxRestart.prepareWxRestart({ ...source, guard: () => ready });
-            check(result.ok, 'portable_accounts_unavailable');
+            check(result.ok, 'portable_accounts_unavailable', 'restart_preparation');
             const packet = { ...result.handoff, expected };
             packet.checksum = fingerprint(packet);
             issued = { source, digest: fingerprint(packet) };
@@ -299,4 +313,4 @@ function createPortableAccounts({ pid = process.pid, head = readHead, now = Date
     return { attach, prepare, validate, seed, verify, markRollback, stoppedForRollback, trackThread };
 }
 
-module.exports = { ...createPortableAccounts(), createPortableAccounts };
+module.exports = { ...createPortableAccounts(), createPortableAccounts, handoffBlocker: error => blockers.get(error) };

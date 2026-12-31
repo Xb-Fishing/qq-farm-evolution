@@ -250,11 +250,12 @@ function getHelpAutoDisabledByLimit() {
  * 逐地块返回状态确认，失败/超时立即撤销。不改 RPC 次序/参数；空回包
  * land 在 confirmWrite 内部视为无证据撤销，不会抑制任何后续推送。
  */
-async function withSelfEchoTicket(op, gid, landIds, rpc) {
+async function withSelfEchoTicket(op, gid, landIds, rpc, current) {
   const selfEcho = require('./friend-self-echo');
   const ticket = selfEcho.registerPendingWrite(op, gid, landIds);
   try {
     const reply = await rpc();
+    if (current && !current()) throw new Error('好友操作账号或连接已变化');
     selfEcho.confirmWrite(ticket, reply && reply.land);
     return reply;
   } catch (err) {
@@ -268,7 +269,7 @@ async function withSelfEchoTicket(op, gid, landIds, rpc) {
  * If `checkExpLimit` is true, sleeps 200ms after the call and checks if exp increased
  * to determine if the help exp limit is reached.
  */
-async function helpWater(gid, landIds, checkExpLimit = false) {
+async function helpWater(gid, landIds, checkExpLimit = false, current) {
   const expBefore = toNum((getUserState() || {}).exp);
   const payload = types.WaterLandRequest.encode(
     types.WaterLandRequest.create({
@@ -283,7 +284,8 @@ async function helpWater(gid, landIds, checkExpLimit = false) {
       payload
     );
     return types.WaterLandReply.decode(body);
-  });
+  }, current);
+  if (current && !current()) throw new Error('好友操作账号或连接已变化');
   updateOperationLimits(reply.operation_limits);
 
   if (checkExpLimit) {
@@ -298,7 +300,7 @@ async function helpWater(gid, landIds, checkExpLimit = false) {
 /**
  * Help weed a friend's lands.
  */
-async function helpWeed(gid, landIds, checkExpLimit = false) {
+async function helpWeed(gid, landIds, checkExpLimit = false, current) {
   const expBefore = toNum((getUserState() || {}).exp);
   const payload = types.WeedOutRequest.encode(
     types.WeedOutRequest.create({
@@ -313,7 +315,8 @@ async function helpWeed(gid, landIds, checkExpLimit = false) {
       payload
     );
     return types.WeedOutReply.decode(body);
-  });
+  }, current);
+  if (current && !current()) throw new Error('好友操作账号或连接已变化');
   updateOperationLimits(reply.operation_limits);
 
   if (checkExpLimit) {
@@ -328,7 +331,7 @@ async function helpWeed(gid, landIds, checkExpLimit = false) {
 /**
  * Help insecticide a friend's lands.
  */
-async function helpInsecticide(gid, landIds, checkExpLimit = false) {
+async function helpInsecticide(gid, landIds, checkExpLimit = false, current) {
   const expBefore = toNum((getUserState() || {}).exp);
   const payload = types.InsecticideRequest.encode(
     types.InsecticideRequest.create({
@@ -343,7 +346,8 @@ async function helpInsecticide(gid, landIds, checkExpLimit = false) {
       payload
     );
     return types.InsecticideReply.decode(body);
-  });
+  }, current);
+  if (current && !current()) throw new Error('好友操作账号或连接已变化');
   updateOperationLimits(reply.operation_limits);
 
   if (checkExpLimit) {
@@ -358,7 +362,7 @@ async function helpInsecticide(gid, landIds, checkExpLimit = false) {
 /**
  * Steal harvest from a friend's lands (bulk or single).
  */
-async function stealHarvest(gid, landIds, { all = true, linkedHarvestGuard } = {}) {
+async function stealHarvest(gid, landIds, { all = true, linkedHarvestGuard, current } = {}) {
   // 好友 Harvest 的批量失败→逐地回退是成熟竞速常态。所有入口（定时偷菜、
   // 重点盯梢、帮助/捣乱顺带偷、手动偷）都在唯一 API 层续上短竞速窗口，
   // 避免上层遗漏导致成熟竞争的预期业务失败累计进异常降速阈值。
@@ -377,7 +381,8 @@ async function stealHarvest(gid, landIds, { all = true, linkedHarvestGuard } = {
       payload, undefined, linkedHarvestGuard ? { linkedHarvestGuard } : undefined
     );
     return types.HarvestReply.decode(body);
-  });
+  }, current);
+  if (current && !current()) throw new Error('好友操作账号或连接已变化');
   updateOperationLimits(reply.operation_limits);
   return reply;
 }
@@ -485,7 +490,7 @@ async function putPlantItems(gid, landIds, RequestType, ReplyType, rpcMethod) {
  * Detailed version of putPlantItems that returns failure details.
  * Returns: { ok: number, failed: [{landId, reason}] }
  */
-async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMethod, guard) {
+async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMethod, guard, manual) {
   let ok = 0;
   const failed = [];
   const ids = Array.isArray(landIds) ? landIds : [];
@@ -497,6 +502,7 @@ async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMe
   checkDailyReset();
   const date = lastResetDate;
   for (const [index, landId] of ids.entries()) {
+    if (manual && !manual.current()) break;
     checkDailyReset();
     if (date !== lastResetDate || !canContinue()) break;
     const usedBefore = getBadOperationUsedCount();
@@ -515,7 +521,8 @@ async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMe
           payload
         );
         return ReplyType.decode(body);
-      });
+      }, manual?.current);
+      if (manual && !manual.current()) break;
       // Count a confirmed write even if this reply omits the shared counter.
       // A reply that already includes it must never be counted twice.
       checkDailyReset();
@@ -526,7 +533,9 @@ async function putPlantItemsDetailed(gid, landIds, RequestType, ReplyType, rpcMe
         if (operationId === PUT_BUG_OPERATION_ID && bug) bug.dayTimes = Math.max(bug.dayTimes, bugBefore + 1);
       }
       ok++;
+      manual?.onReceipt(landId, reply);
     } catch (err) {
+      if (manual && !manual.current()) break;
       const msg = (err && err.message) ? err.message : '未知错误';
       failed.push({
         landId,
@@ -565,12 +574,12 @@ async function putWeeds(gid, landIds) {
   return ok;
 }
 
-async function putInsectsDetailed(gid, landIds, guard) {
-  return putPlantItemsDetailed(gid, landIds, types.PutInsectsRequest, types.PutInsectsReply, 'PutInsects', guard);
+async function putInsectsDetailed(gid, landIds, guard, manual) {
+  return putPlantItemsDetailed(gid, landIds, types.PutInsectsRequest, types.PutInsectsReply, 'PutInsects', guard, manual);
 }
 
-async function putWeedsDetailed(gid, landIds, guard) {
-  return putPlantItemsDetailed(gid, landIds, types.PutWeedsRequest, types.PutWeedsReply, 'PutWeeds', guard);
+async function putWeedsDetailed(gid, landIds, guard, manual) {
+  return putPlantItemsDetailed(gid, landIds, types.PutWeedsRequest, types.PutWeedsReply, 'PutWeeds', guard, manual);
 }
 
 // ===== Exports =====

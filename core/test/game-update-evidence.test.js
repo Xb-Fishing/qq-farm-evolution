@@ -21,7 +21,7 @@ function load(file, mocks, extra = {}) {
     Buffer, structuredClone, process: { env: { FARM_ACCOUNT_ID: 'synthetic-update' } }, console, ...extra };
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), context, { filename: file }); return { service: module.exports, context };
 }
-function evidenceHarness() {
+function evidenceHarness(disk = fs) {
   const dir = dataDir(); const calls = []; let now = 1800000000000; let connected = true; let conn = {};
   const rows = {
     announcements: { fetchedAt: now, announcements: [{ id: '71001', title: '合成公告', content: '合成正文', detailLoaded: true }] },
@@ -31,7 +31,7 @@ function evidenceHarness() {
   };
   const net = { isConnected: () => connected, getWs: () => conn };
   const file = path.resolve(__dirname, '../src/services/game-update-evidence.js');
-  const h = load(file, { '../utils/network': net, '../config/runtime-paths': { getDataDir: () => dir } });
+  const h = load(file, { 'node:fs': disk, '../utils/network': net, '../config/runtime-paths': { getDataDir: () => dir } });
   const deps = { now: () => now, ...net, getConnection: net.getWs };
   for (const name of Object.keys(rows)) deps[name] = async () => { calls.push(name); return rows[name]; };
   return { ...h, dir, calls, rows, deps, read: () => h.service.collectGameUpdateEvidence({ deps }), advance: n => { now += n; },
@@ -44,6 +44,121 @@ test('bounded collector coalesces six known readers, persists only sanitized fac
   const file = path.join(h.dir, 'game-update-evidence', fs.readdirSync(path.join(h.dir, 'game-update-evidence'))[0]);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   await h.read(); assert.equal(h.calls.length, 6); h.disconnect(); await assert.rejects(h.read()); assert.equal(h.calls.length, 6);
+});
+test('task and mall history reproduces the existing hashes with only public IDs and no extra reads', async () => {
+  const h = evidenceHarness(); const dir = path.join(h.dir, 'game-update-history');
+  const Long = require('long'); const large = '9223372036854775807';
+  const task = h.rows.tasks.task_info;
+  task.daily_tasks = [{ id: 2, progress: 7 }, { id: '10' }, { id: 2 }];
+  task.tasks = [{ id: Long.fromString(large), desc: 'private-fixture', accountId: 88888 }];
+  task.actives = [{ type: 2, rewards: [{ point_id: 7, status: 2 }, { point_id: 12 }] }, { type: 1, rewards: [] }];
+  h.rows.mall = [{ goods_id: Long.fromInt(8), price: 123, name: 'private-fixture', is_free: true, enabled: true },
+    { goods_id: '19', is_owned: true }, { goods_id: 8 }];
+  const before = JSON.stringify(h.rows);
+  const [first, joined] = await Promise.all([h.read(), h.read()]);
+  assert.deepEqual(h.calls, ['announcements', 'emails', 'solarCalendar', 'tasks', 'illustrated', 'mall']);
+  assert.equal(JSON.stringify(h.rows), before);
+  const expected = { tasks: [['10', '2'], ['9101'], [large], [[2, ['12', '7']], [1, []]]], mall: ['19', '8'] };
+  const history = name => fs.readdirSync(dir).filter(file => file.startsWith(`${name}-`));
+  const files = {};
+  for (const [name, facts] of Object.entries(expected)) {
+    const body = JSON.stringify(facts);
+    const hash = crypto.createHash('sha256').update(body).digest('hex');
+    assert.equal(first.sources[name].factsHash, hash);
+    assert.deepEqual(history(name), [`${name}-${hash}.json`]);
+    files[name] = path.join(dir, history(name)[0]);
+    assert.equal(fs.readFileSync(files[name], 'utf8'), body);
+    assert.equal(fs.statSync(files[name]).mode & 0o777, 0o600);
+  }
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.doesNotMatch(JSON.stringify([first, joined, await h.read()]), /private-fixture|9223372036854775807|game-update-history|(?:tasks|mall)-[0-9a-f]{64}/);
+  assert.equal(h.calls.length, 6);
+  task.daily_tasks[0].progress++; task.actives[0].rewards[0].status = 1;
+  h.rows.mall[0].enabled = false; h.rows.mall.reverse(); h.advance(60001);
+  const progress = await h.read();
+  assert.equal(progress.semanticHash, first.semanticHash);
+  assert.equal(progress.sources.tasks.activeClaimable, 0); assert.equal(progress.sources.mall.free, 0);
+  for (const name of Object.keys(expected)) assert.equal(history(name).length, 1);
+  task.actives[0].rewards[0].point_id = 9; h.rows.mall[1].goods_id = 20; h.advance(60001);
+  const changed = await h.read();
+  for (const name of Object.keys(expected)) {
+    assert.notEqual(first.sources[name].factsHash, changed.sources[name].factsHash);
+    assert.equal(history(name).length, 2);
+    assert.equal(fs.readFileSync(files[name], 'utf8'), JSON.stringify(expected[name]));
+  }
+});
+test('malformed rows do not become empty catalogs or block unrelated sources', async () => {
+  for (const bad of [undefined, null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '01', '1e2', '9223372036854775808', 'private-fixture', [1]]) {
+    const h = evidenceHarness();
+    h.rows.tasks.task_info.tasks = [{ id: 1 }, { id: bad }];
+    h.rows.mall = [{ goods_id: bad }];
+    const result = await h.read();
+    assert.equal(result.sources.tasks.status, 'error'); assert.equal(result.sources.mall.status, 'error');
+    assert.equal(result.sources.illustrated.status, 'ok'); assert.equal(result.factsComplete, false);
+    assert.equal(fs.readdirSync(path.join(h.dir, 'game-update-history')).some(file => /^(?:tasks|mall)-/.test(file)), false);
+  }
+  for (const active of [{ type: '1e2', rewards: [] }, { type: 2147483648, rewards: [] }, { type: 1, rewards: [{}] }]) {
+    const h = evidenceHarness(); h.rows.tasks.task_info.actives = [active];
+    const result = await h.read();
+    assert.equal(result.sources.tasks.status, 'error'); assert.equal(result.sources.mall.status, 'ok');
+    assert.equal(fs.readFileSync(path.join(h.dir, 'game-update-history', `mall-${result.sources.mall.factsHash}.json`), 'utf8'), '[]');
+  }
+});
+test('unavailable or corrupt catalog archives preserve valid observations and never follow links', async () => {
+  let link; let opened = false;
+  const h = evidenceHarness({
+    ...fs,
+    lstatSync: file => file === link ? { isSymbolicLink: () => true } : fs.lstatSync(file),
+    readFileSync(file, encoding) {
+      if (file === link) opened = true;
+      return fs.readFileSync(file, encoding);
+    },
+  });
+  h.rows.mall = [{ goods_id: 77 }];
+  const first = await h.read(); const dir = path.join(h.dir, 'game-update-history');
+  const file = name => path.join(dir, `${name}-${first.sources[name].factsHash}.json`);
+  fs.writeFileSync(file('tasks'), '[]');
+  link = file('mall');
+  h.advance(60001); const next = await h.read();
+  assert.equal(next.factsComplete, true); assert.equal(next.semanticHash, first.semanticHash);
+  for (const name of ['tasks', 'mall']) {
+    assert.equal(next.sources[name].historyUnavailable, true); assert.equal(next.sources[name].status, 'ok');
+  }
+  assert.equal(fs.readFileSync(file('tasks'), 'utf8'), '[]');
+  assert.equal(opened, false);
+  assert.equal(fs.readdirSync(dir).some(name => name.endsWith('.tmp')), false);
+  assert.doesNotMatch(JSON.stringify(next), /game-update-history/);
+});
+test('catalog write failures clean temporary files and a later read can supply the same proof', async () => {
+  let fail = true;
+  const h = evidenceHarness({
+    ...fs,
+    renameSync(from, to) {
+      if (fail && path.basename(to).startsWith('tasks-')) throw new Error('synthetic-disk-error');
+      fs.renameSync(from, to);
+    },
+  });
+  const first = await h.read(); const dir = path.join(h.dir, 'game-update-history');
+  assert.equal(first.sources.tasks.historyUnavailable, true);
+  assert.equal(first.sources.mall.status, 'ok'); assert.equal(first.factsComplete, true);
+  assert.equal(fs.readdirSync(dir).some(f => f.endsWith('.tmp') || f.startsWith('tasks-')), false);
+  assert.ok(fs.existsSync(path.join(dir, `mall-${first.sources.mall.factsHash}.json`)));
+  assert.doesNotMatch(JSON.stringify(first), /synthetic-disk-error|game-update-history/);
+  fail = false; h.advance(60001);
+  const next = await h.read();
+  assert.equal(next.semanticHash, first.semanticHash); assert.equal(next.sources.tasks.historyUnavailable, undefined);
+  assert.ok(fs.existsSync(path.join(dir, `tasks-${first.sources.tasks.factsHash}.json`)));
+});
+test('an oversized otherwise valid catalog is omitted without changing facts or other histories', async () => {
+  const h = evidenceHarness();
+  const many = Array.from({ length: 4000 }, (_, i) => ({ id: String(9000000000000000000n + BigInt(i)) }));
+  h.rows.tasks.task_info = { daily_tasks: many, growth_tasks: many, tasks: many };
+  const result = await h.read();
+  assert.equal(result.sources.tasks.status, 'ok'); assert.equal(result.sources.tasks.historyUnavailable, true);
+  assert.equal(result.sources.tasks.main, 4000);
+  const files = fs.readdirSync(path.join(h.dir, 'game-update-history'));
+  assert.equal(files.some(name => name.startsWith('tasks-')), false);
+  assert.equal(files.some(name => name.startsWith('mall-')), true);
 });
 test('login scene numbers stay in the local snapshot, outside API responses, caches and update detection', async () => {
   const h = evidenceHarness();
@@ -71,6 +186,7 @@ test('login observation cannot mix a replacement connection or block ordinary ev
   };
   await assert.rejects(h.read(), /连接已变更/);
   assert.equal(fs.existsSync(path.join(h.dir, 'game-update-evidence')), false);
+  assert.equal(fs.readdirSync(path.join(h.dir, 'game-update-history')).some(file => /^(?:tasks|mall)-/.test(file)), false);
   h.deps.getUserState = () => { throw new Error('private'); };
   const value = await h.read();
   assert.equal(value.factsComplete, true);

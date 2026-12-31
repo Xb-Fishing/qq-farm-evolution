@@ -1543,9 +1543,12 @@ async function refreshFriendRipeSchedule(options = {}) {
   // 非强制刷新与 checkFriends 共享同一读取门；force 保持显式单次尝试
   // 语义（不被 blockedUntil 挡），真实结果仍按同一合同结算。
   if (!force && isSummaryReadBlocked(now)) return false;
+  if (options.rosterOnly && (inFriendQuietHours() || getBreakerState().active)) return false;
 
   const roundSeq = friendReadLifecycleSeq;
   const placeholderOwner = { seq: roundSeq, phase: 'summary' };
+  // Only this exact callback may recheck priority inside its own summary.
+  if (options.rosterOnly) placeholderOwner.rosterReader = options.requestTimeout;
   let summaryObservation = null;
   let summaryReadPending = false;
   checkingPlaceholder = placeholderOwner;
@@ -1555,12 +1558,15 @@ async function refreshFriendRipeSchedule(options = {}) {
     const allFriendsReply = await getAllFriends(force, (observation) => {
       summaryObservation = observation;
       settleSummaryReadGate(roundSeq, observation);
-    }, undefined, { paged: true });
+    }, options.rosterOnly ? options.requestTimeout : undefined, { paged: true, rosterOnly: options.rosterOnly === true });
     summaryReadPending = false;
     if (roundSeq !== friendReadLifecycleSeq) {
       // 迟到旧代响应：不写新代状态（既有结构保持原语义，由调用方另行刷新）
       return false;
     }
+    // Restaurant patrols only need the verified roster already published
+    // by getAllFriends. Leave harvest timers and interaction history alone.
+    if (options.rosterOnly) return true;
     const summaryPartial = !!(summaryObservation && summaryObservation.partial);
     const rawFriends = extractReplyFriends(allFriendsReply);
     lastRipeRefreshAt = Date.now();
@@ -2088,7 +2094,9 @@ module.exports = {
   syncFriendsFromGids,
   getNextStealMatureInMs,
   getNextStealDueAtMs,
-  getNextFarmSummaryWakeAt, isFarmSummaryReadActive: () => checkingPlaceholder?.phase === 'summary',
+  getNextFarmSummaryWakeAt,
+  isFarmSummaryReadActive: reader => checkingPlaceholder?.phase === 'summary'
+    && (typeof reader !== 'function' || checkingPlaceholder.rosterReader !== reader),
   hasPartialFriendStealTimes: summarySchedule.partial,
   getNextWatchlistStealDueAtMs,
   getWatchlistRipeSnapshots,

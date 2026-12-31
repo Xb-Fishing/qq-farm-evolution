@@ -16,7 +16,7 @@ const ownAudit = require('./ranch-own-operation-review');
 const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
-const { classifyWriteFailure } = require('./operation-error-meta');
+const { classifyWriteFailure, strictBudgetRejection } = require('./operation-error-meta');
 const { writeOutcomeUncertain } = require('../runtime/session-codec');
 const policyTools = require('./ranch-policy');
 const { createHusbandryQueue } = require('./ranch-husbandry');
@@ -75,6 +75,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
   let harvest;
   let quietAt;
   let displayRetryAt = 0;
+  let salePause;
   let canFollow;
   let automaticRevision = 0;
   function markAutomaticChange() {
@@ -1250,7 +1251,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       throw error('RANCH_STATE_CHANGED', '牧场礼包已切换日期，请刷新后重试');
     return null;
   }
-  async function execute(id, markOperationNotSent, activeScene) {
+  async function execute(id, markOperationNotSent, activeScene, onSaleRefusal) {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw error('RANCH_INVALID_ARGUMENT', '确认记录无效');
     let data = read(); let quote = data.quotes.find(row => row.id === id);
     const replay = checkQuote(data, quote, id);
@@ -1408,10 +1409,13 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
             && failure.code == null
             && failure.isSessionAuthorityRejection !== true
             && network.isConnected() && network.getWs() && quote.origin === origin();
-          const local = canFailure || buying ? !operationAttempted || canFailure?.unsent || buyFailure?.unsent || legacyBuyBudgetRefusal
+          const selling = plan.productSale && quote.autoRevision !== undefined;
+          const local = selling ? !operationAttempted || (!writeOutcomeUncertain(failure) && classifyWriteFailure(failure).unsent)
+            : canFailure || buying ? !operationAttempted || canFailure?.unsent || buyFailure?.unsent || legacyBuyBudgetRefusal
             : expiredBeforeDispatch || failure.isLocalRequestRejection === true || failure.isGovernedRejection === true
               || (plan.upgradeTarget || shineAction || orderKey ? !operationAttempted
                 : /^SESSION_(?:CONFIG_CHANGED|EPOCH_RETIRED|CONNECTION_CHANGED|BINDING_REVOKED)$/.test(failure.code || ''));
+          if (selling && local) onSaleRefusal?.(failure, operationAttempted ? 'dispatch' : 'execute');
           const refusal = shineAction && classifyWriteFailure(failure).rejected;
           const rejected = operationAttempted && (canFailure ? canFailure.rejected : shineAction ? !!refusal
             : buyRefused || plan.upgradeTarget && failure.isServerBusinessError === true);
@@ -2070,6 +2074,33 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       save(data);
     } catch { /* The saved regular schedule can continue. */ }
   }
+  // Only the selected batch is deferred. Never persist its identity, delay a
+  // different slot, or reuse a quote when the next ordinary turn becomes due.
+  function saleBatch(candidate, state) {
+    const items = new Map(candidate.inventory.map(row => [row.uid, row]));
+    const batch = model.automaticSaleItems(candidate, state.policy.eggSale).map(({ uid, count }) => {
+      const { id, sellPrices } = items.get(uid);
+      const prices = sellPrices.map(price => [price.id, price.count])
+        .sort(([a, countA], [b, countB]) => a.localeCompare(b) || countA.localeCompare(countB));
+      return [uid, id, count, prices];
+    });
+    batch.sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify([origin(), state.revision, state.day, batch]);
+  }
+  function saleRefusal(batch, failure, failureStage) {
+    if (!batch || writeOutcomeUncertain(failure) || failure.isServerBusinessError || failure.business || failure.serverErrorCode != null) return;
+    const budget = strictBudgetRejection(failure);
+    const reason = budget?.reason || (Object.hasOwn(AUTO_SCAN_REASONS, failure.code) && AUTO_SCAN_REASONS[failure.code])
+      || (AUTOMATION_NOT_SENT.has(failure.code) ? failure.code.slice(6).toLowerCase() : 'local');
+    if (budget || reason === 'request_budget' || reason === 'farm_priority') {
+      const at = wallNow();
+      const windowEnd = at + require('./request-governor').WINDOW_MS + 1;
+      const retryAt = budget && Number.isSafeInteger(failure.governedRetryAt) && failure.governedRetryAt > at
+        ? Math.min(failure.governedRetryAt, windowEnd) : reason === 'farm_priority' ? at + 10000 : windowEnd;
+      salePause = { batch, until: retryAt };
+    }
+    return { failureStage, reason };
+  }
   async function performAutomatic(selected, revision, slot, target, markOperationNotSent, activeScene, quiet = false) {
     const config = policyTools.SLOTS[slot];
     const context = { action: selected.action, label: config?.upgrade || config?.cans ? undefined : automaticLabel(config),
@@ -2079,7 +2110,9 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
       const quote = await prepare(selected.action, selected.input, revision, slot, activeScene, quiet);
       quoteId = quote.id;
       context.requested = quote.count;
-      const result = await execute(quoteId, markOperationNotSent, activeScene);
+      const result = await execute(quoteId, markOperationNotSent, activeScene, (failure, stage) => {
+        context.saleRefusal = saleRefusal(selected.saleBatch, failure, stage);
+      });
       logAutomationResult(context, result);
       return result;
     } catch (failure) {
@@ -2093,6 +2126,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
         if (last && last.id === quoteId) recorded = visibleOperation(last);
       } catch { /* Use the preflight disposition if the ledger cannot be read. */ }
       const notSent = AUTOMATION_NOT_SENT.has(failure.code) || failure.isGovernedRejection === true || failure.isLocalRequestRejection === true;
+      if (notSent && !recorded) context.saleRefusal = saleRefusal(selected.saleBatch, failure, quoteId ? 'execute' : 'prepare');
       logAutomationResult(context, recorded, notSent ? 'not_sent' : 'error');
       throw failure;
     }
@@ -2337,7 +2371,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
     if (!state.policy.enabled || !['farm', 'help', 'steal'].includes(lane)) return { skipped: true };
     autoRunning = true;
     let viewedSlot;
-    let attemptingAction = false;
+    let attemptingAction;
     try {
       const { SLOTS } = policyTools;
       if (lane !== 'farm') {
@@ -2424,6 +2458,11 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
           candidate = { ...snapshot, inventory: snapshot.inventory.filter(item => !heldUids.has(item.uid)) };
         }
         const { selected, reason } = policyTools.inspectAction(state.policy, candidate, slot, fresh.usage);
+        if (selected && SLOTS[slot].key === 'sellProducts') {
+          selected.saleBatch = saleBatch(candidate, fresh);
+          if (salePause?.batch === selected.saleBatch && salePause.until > wallNow()) continue;
+          salePause = undefined;
+        }
         if (selected?.action === 'claimTasks')
           selected.input = { taskIds: candidate.tasks.filter(task => task.canClaim).slice(0, 50).map(task => task.id) };
         husbandry.attempted(slot, now());
@@ -2439,7 +2478,7 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
           latest.automation.nextUpgrade = targets[(index + 1) % targets.length].facilityId;
           save(latest);
         }
-        attemptingAction = true;
+        attemptingAction = selected.action;
         const result = await performAutomatic(selected, state.revision, slot, automationTarget(selected, snapshot), markOperationNotSent);
         if (checkingGift && result.outcome === 'not_sent') gifts.notSent();
         if (selected.action === 'claimShineGift' && result.outcome === 'confirmed' && !result.sceneRecoveryRequired)
@@ -2477,7 +2516,8 @@ function createRanchService({ network, file, readFarmBag, now = Date.now, quoteN
           if (viewedSlot.key === 'mallGift') gifts.reset();
           if (viewedSlot.key === 'shineGifts') displayRetryAt = now() + 8000;
           const latest = read();
-          if (latest.automation?.revision === state.revision) {
+          const pausedSale = attemptingAction === 'sell' && viewedSlot.key === 'sellProducts' && salePause?.until > wallNow();
+          if (!pausedSale && latest.automation?.revision === state.revision) {
             latest.automation.cursor = policyTools.SLOTS.indexOf(viewedSlot);
             save(latest);
           }

@@ -253,6 +253,16 @@ message ShareRewardSummary {
 }
 message ActivityBodyShareReward { ShareRewardSummary summary = 1; }
 
+// Projection of ActivityBodyTask for this edition of 新手红包. No claim fields.
+message ActivityTaskProgress {
+    message Task {
+        int64 task_id = 1;
+        int64 progress = 2;
+        int64 target = 3;
+    }
+    repeated Task tasks = 1;
+}
+
 message ActivityNode {
     ActivityInfo activity = 1;
     repeated ActivityNode children = 2;
@@ -264,6 +274,8 @@ message ActivityNode {
     QixiGiftInfo qixi_gift = 113;
     ActivityBodyWishSign wish_sign = 119;
     ActivityBodyShareReward share_reward = 120;
+    // Decode only the expected task activity. Other scenes also use this slot.
+    repeated bytes task_bodies = 124;
 }
 
 message ListReply {

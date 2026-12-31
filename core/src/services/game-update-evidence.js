@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const Long = require('long');
 const { gameDateKey } = require('../config/game-date');
 const { solarCatalog } = require('./activity-catalog-facts');
 const network = require('../utils/network');
@@ -36,19 +37,36 @@ function archiveAnnouncement(row) {
   const facts = { source: 'official-game-bulletin', id: String(row.id), title: String(row.title || ''),
     content: String(row.content || ''), imageUrl: String(row.imageUrl || ''),
     beginTime: String(row.beginTime || ''), endTime: String(row.endTime || '') };
-  if (Buffer.byteLength(JSON.stringify(facts)) > 256 * 1024) throw new Error('公告正文超过留证上限');
-  const fingerprint = digest(facts); const root = getDataDir();
+  return archiveHistory('announcement', facts, digest(facts));
+}
+function archiveHistory(kind, facts, fingerprint) {
+  const body = JSON.stringify(facts);
+  if (Buffer.byteLength(body) > 256 * 1024) throw new Error('历史记录超过留证上限');
+  const root = getDataDir();
   const dir = safeTarget(root, path.join(root, 'game-update-history'));
-  const name = `announcement-${fingerprint}.json`; const file = safeTarget(root, path.join(dir, name));
+  const name = `${kind}-${fingerprint}.json`; const file = safeTarget(root, path.join(dir, name));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (fs.existsSync(file)) {
-    if (fs.statSync(file).size > 256 * 1024 || digest(JSON.parse(fs.readFileSync(file, 'utf8'))) !== fingerprint) throw new Error('历史公告校验失败');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024 || digest(JSON.parse(fs.readFileSync(file, 'utf8'))) !== fingerprint)
+      throw new Error('历史记录校验失败');
     return name;
   }
   const temporary = safeTarget(root, path.join(dir, `${crypto.randomUUID()}.tmp`));
-  try { fs.writeFileSync(temporary, JSON.stringify(facts), { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, file); }
+  try { fs.writeFileSync(temporary, body, { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, file); }
   finally { fs.rmSync(temporary, { force: true }); }
   return name;
+}
+// 协议编号为正 int64，活跃类型为 int32。保留原来的十进制字符串和字典序，拒绝有损转换。
+function catalogId(value, max = 9223372036854775807n) {
+  if (typeof value !== 'string' && !Number.isSafeInteger(value) && !Long.isLong(value)) throw new Error('目录编号无效');
+  const text = String(value);
+  if (!/^[1-9]\d{0,18}$/.test(text) || BigInt(text) > max) throw new Error('目录编号越界');
+  return text;
+}
+function catalogIds(rows = [], key = 'id') {
+  if (!Array.isArray(rows) || rows.length > 4000) throw new Error('目录列表不完整');
+  return [...new Set(Array.from(rows, row => catalogId(row?.[key])))].sort();
 }
 const ids = (list, key = 'id') => {
   if (!Array.isArray(list) || list.length > 4000) throw new Error('状态列表不完整');
@@ -186,21 +204,25 @@ async function collectGameUpdateEvidence(options = {}) {
         eventClaimable, seasonClaimable, claimable: eventClaimable + seasonClaimable,
         factsHash: digest(solarCatalog(raw)), state: raw };
     });
+    // 仅暂存参与指纹计算的公开编号，连接复核后再落盘，不把目录或文件路径放入返回值。
+    const catalogs = {};
     await record('tasks', raw => {
       const info = raw?.task_info;
-      if (!info) throw new Error('任务状态缺失');
-      const daily = ids(info.daily_tasks || []); const growth = ids(info.growth_tasks || []); const main = ids(info.tasks || []);
+      if (!info || typeof info !== 'object' || Array.isArray(info)) throw new Error('任务状态缺失');
+      const daily = catalogIds(info.daily_tasks); const growth = catalogIds(info.growth_tasks); const main = catalogIds(info.tasks);
       const all = [...(info.daily_tasks || []), ...(info.growth_tasks || []), ...(info.tasks || [])];
       const taskClaimable = all.filter(row => row.is_unlocked === true && row.is_claimed !== true
         && Number(row.total_progress) > 0 && Number(row.progress) >= Number(row.total_progress)).length;
-      const actives = info.actives || [];
+      const { actives = [] } = info;
       if (!Array.isArray(actives) || actives.length > 100) throw new Error('活跃奖励状态不完整');
       const activeClaimable = actives.reduce((total, active) => {
         if (!Array.isArray(active.rewards) || active.rewards.length > 100) throw new Error('活跃奖励状态不完整');
         return total + active.rewards.filter(row => row.status === 2).length;
       }, 0);
+      catalogs.tasks = [daily, growth, main, Array.from(actives, active =>
+        [Number(catalogId(active.type, 2147483647n)), catalogIds(active.rewards, 'point_id')])];
       return { daily: daily.length, growth: growth.length, main: main.length,
-        factsHash: digest([daily, growth, main, actives.map(active => [Number(active.type), ids(active.rewards, 'point_id')])]),
+        factsHash: digest(catalogs.tasks),
         taskClaimable, activeClaimable, claimable: taskClaimable + activeClaimable };
     });
     await record('illustrated', raw => {
@@ -209,11 +231,19 @@ async function collectGameUpdateEvidence(options = {}) {
       const levelClaimable = raw.has_level_reward === true ? 1 : 0;
       return { count: itemIds.length, itemClaimable, levelClaimable, claimable: itemClaimable + levelClaimable, factsHash: digest(itemIds) };
     });
-    await record('mall', raw => ({ count: ids(raw, 'goods_id').length,
-      free: raw.filter(row => row.is_free === true && row.enabled === true).length, factsHash: digest(ids(raw, 'goods_id')) }));
+    await record('mall', raw => {
+      catalogs.mall = catalogIds(raw, 'goods_id');
+      return { count: catalogs.mall.length, free: raw.filter(row => row.is_free === true && row.enabled === true).length,
+        factsHash: digest(catalogs.mall) };
+    });
     // 先取宿主的登录快照再核对连接，防止读取期间发生重连。
     const loginScene = readLoginScene(deps.getUserState);
     if (!valid()) throw new Error('连接已变更，结果已丢弃');
+    for (const [name, facts] of Object.entries(catalogs)) {
+      const source = value.sources[name];
+      if (source.status !== 'ok') continue;
+      try { archiveHistory(name, facts, source.factsHash); } catch { source.historyUnavailable = true; }
+    }
     value.status = Object.values(value.sources).every(row => row.status === 'ok') ? 'partial_coverage' : 'partial';
     value.semanticHash = buildSemanticFingerprint(value);
     // 只有全部已审入口成功时才给变化检测提供有效指纹，失败不制造版本事件。

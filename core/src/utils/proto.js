@@ -225,6 +225,7 @@ async function performLoad() {
     resolved.ActivityQingmeiSellResult = newRoot.lookupType('gamepb.activitypb.QingmeiSellResult');
     resolved.ActivityQingmeiClaimResult = newRoot.lookupType('gamepb.activitypb.QingmeiClaimResult');
     resolved.ActivityActivityInfo = newRoot.lookupType('gamepb.activitypb.ActivityInfo');
+    resolved.ActivityTaskProgress = newRoot.lookupType('gamepb.activitypb.ActivityTaskProgress');
     resolved.ActivityListRequest = newRoot.lookupType('gamepb.activitypb.ListRequest');
     resolved.ActivityListReply = newRoot.lookupType('gamepb.activitypb.ListReply');
     resolved.ActivityStarRecordInfo = newRoot.lookupType('gamepb.activitypb.StarRecordInfo');

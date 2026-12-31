@@ -49,7 +49,9 @@ function selectKnownActivityReviewRoots(activities, knownIds, nowSeconds = Math.
         && (!startTime || startTime <= nowSeconds)
         && !activityEnded(item, nowSeconds);
     })
-    .sort((a, b) => Number(b?.enabled) - Number(a?.enabled) || activitySeconds(b?.endTime) - activitySeconds(a?.endTime))
+    // List 已能识别年度报告入口，优先为其他活动保留详情名额。
+    .sort((a, b) => Number(a.id === activity.ANNUAL_REPORT_GROUP_ACTIVITY_ID) - Number(b.id === activity.ANNUAL_REPORT_GROUP_ACTIVITY_ID)
+      || Number(b?.enabled) - Number(a?.enabled) || activitySeconds(b?.endTime) - activitySeconds(a?.endTime))
     .slice(0, 4);
 }
 
@@ -189,6 +191,12 @@ function registerAdminActivityUpdateRoutes({ app, provider, requireAdminToken })
     // 每个子节点逐个请求，也不会改变任何活动状态。
     const reviewRoots = selectKnownActivityReviewRoots(activities, knownIds);
     for (const item of reviewRoots) await readGroup(item, 'known-active');
+    const annual = activities.find(item => item?.id === activity.ANNUAL_REPORT_GROUP_ACTIVITY_ID && item.parentId === 0);
+    if (annual?.visible && !requestedRoots.has(annual.id) && !activityEnded(annual)
+      && activitySeconds(annual.startTime) <= Date.now() / 1000) {
+      // 即使没有额外 GetGroup 名额，本次 List 的入口和规则变化也必须可见。
+      groups.push({ ...annual, reviewKind: 'list-only', children: activities.filter(item => item?.parentId === annual.id) });
+    }
     // 每轮既有低频活动扫描只补一次 Bag，报告保留匿名识别缺口。
     // Worker 内同一份 Bag 同时生成详情和种子列表，避免跨回包数量漂移。
     let seedRecognition = { available: false, issues: [] };

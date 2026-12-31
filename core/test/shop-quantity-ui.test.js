@@ -9,8 +9,14 @@ function setup(kind = 'shop', options = {}) {
   const p = pinia.createPinia(); pinia.setActivePinia(p);
   const api = apiMock(); const toasts = []; const account = vue.ref('synthetic-a');
   const wallet = { gold: '100000', coupon: '100000', diamond: '100000', goldBean: '100000', level: 240 };
-  const useAccountStore = pinia.defineStore('account', () => ({ currentAccountId: account, currentAccount: vue.ref({ name: '示例账号', running: true }) }));
-  const useStatusStore = pinia.defineStore('status', () => ({ status: vue.ref({ status: wallet }), loading: vue.ref(false), error: vue.ref(''), realtimeConnected: vue.ref(true), currentStatusReady: vue.ref(true), fetchStatus: async () => {}, clearAccountScopedData() {} }));
+  const running = vue.ref(options.running ?? true);
+  const connected = vue.ref(options.connected ?? true);
+  const owner = vue.ref(options.owner);
+  const statusReads = [];
+  const useAccountStore = pinia.defineStore('account', () => ({ currentAccountId: account,
+    currentAccount: vue.computed(() => ({ id: account.value, name: '示例账号', running: running.value })) }));
+  const useStatusStore = pinia.defineStore('status', () => ({ status: vue.computed(() => ({ status: wallet, connection: { connected: connected.value } })), loading: vue.ref(false), error: vue.ref(''), realtimeConnected: vue.ref(true), currentStatusReady: vue.computed(() => !!account.value && (owner.value ?? account.value) === account.value),
+    fetchStatus: async id => { statusReads.push(id); }, clearAccountScopedData() {} }));
   const ordinary = { id: 7, name: '示例种子', itemId: 20001, price: 5, priceDec: '5', itemCountDec: '2', quoteKnown: true, quoteFingerprint: 'a'.repeat(64), shopKind: 'seed', currencyId: 1001, requiredLevel: 1, unlocked: true, limitCountDec: '8', boughtNumDec: '1', seedLevel: 1 };
   const goods = { goodsId: 1006, name: '示例狗粮礼包', zone: 'packages', price: { amountDec: '33' }, items: [{ id: 90004, name: '1天狗粮', countDec: '1' }], quoteFingerprint: 'b'.repeat(64), isFree: false, enabled: true, currencyName: '点券', currencyBalance: '1000', balanceKnown: true, canBuy: true, catalogRestricted: null, limit: { present: false } };
   const bag = { items: [{ id: 40001, name: '示例果实', itemType: 6, price: 3, priceDec: '3', priceId: 1001, priceUnit: '金币', count: 7, countDec: '7', sellable: true, saleQuoteFingerprint: 'c'.repeat(64) }], originalItems: [{ id: 40001, uidDec: '9007199254740993', countDec: '4' }, { id: 40001, uidDec: '9007199254740994', countDec: '3' }] };
@@ -41,7 +47,7 @@ function setup(kind = 'shop', options = {}) {
     if (spec === '@/stores/account') return { useAccountStore };
     if (spec === '@/stores/status') return { useStatusStore };
     if (spec === '@/stores/toast') return { useToastStore: () => ({ success: value => toasts.push(['success', value]), error: value => toasts.push(['error', value]), warning: value => toasts.push(['warning', value]) }) };
-    if (spec === '@vueuse/core') return { useIntervalFn: () => ({ pause() {}, resume() {} }) };
+    if (spec === '@vueuse/core') return { useStorage: (_, initial) => vue.ref(initial), useIntervalFn: () => ({ pause() {}, resume() {} }) };
     if (spec.startsWith('@/')) {
       const target = path.join(h.WEB, 'src', spec.slice(2));
       if (cache.has(target)) return cache.get(target);
@@ -51,13 +57,233 @@ function setup(kind = 'shop', options = {}) {
     return undefined;
   }
   const component = compileSfcModule(path.join(h.WEB, 'src', kind === 'shop' ? 'views/Shop.vue' : 'components/BagPanel.vue'), resolve);
-  const root = makeNode('root'); roots.push(root); render(vue.h(component), root);
-  return { root, api, state, toasts, account: vue.toRef(useAccountStore(p), 'currentAccountId'),
+  const root = makeNode('root'); roots.push(root);
+  const banner = options.banner && resolve('@/components/shop/MysteryMerchantBanner.vue').default;
+  render(banner ? vue.h(vue.Fragment, [vue.h(banner), vue.h(component)]) : vue.h(component), root);
+  return { root, api, state, toasts, running, connected, owner, statusReads, account: vue.toRef(useAccountStore(p), 'currentAccountId'),
     shop: kind === 'shop' ? resolve('@/stores/shop').useShopStore(p) : null, bagStore: kind === 'bag' ? resolve('@/stores/bag').useBagStore(p) : null };
 }
 const button = (root, text) => buttonsOf(root).find(node => textOf(node).trim() === text);
 const quantity = root => findAll(root, node => node.props['aria-label'] === '数量')[0];
 test.after(() => { while (roots.length) render(null, roots.pop()); for (const [file, fingerprint] of before) assert.deepEqual(h.fingerprintOf(file), fingerprint); });
+const shopReads = f => f.api.calls.get.filter(row => row.url.startsWith('/api/shop/')).map(row => row.url.slice(10)).sort();
+const allShops = ['decoration', 'mall', 'mystery', 'pet', 'seed'];
+
+async function openMystery(action = 'buy') {
+  const f = setup('shop', { query: { tab: 'mystery' } });
+  await flush();
+  const offer = { active: true, purchased: false, npcId: 10, itemId: 17, itemType: 1, itemName: '报价甲',
+    itemCount: 2, currencyId: 1001, currencyName: '金币', price: 5, originalPrice: 10, discount: 50,
+    startTime: 1, endTime: Math.floor(Date.now() / 1000) + 300 };
+  f.api.setGet(async () => ({ data: { ok: true, data: { ...offer } } }));
+  await f.shop.fetchMysteryShop(f.account.value);
+  await flush();
+  click(button(f.root, action === 'buy' ? '购买后商人将离开' : '请离'));
+  await flush();
+  const confirm = button(f.root, '确定');
+  assert.ok(confirm);
+  return { ...f, offer, confirm };
+}
+
+test('mystery confirmation cannot follow a replacement, stale price, failed read or inactive merchant', async () => {
+  for (const change of [{ npcId: 20, price: 100 }, { price: 6 }, { currencyId: 1002 }, { itemCount: 9 },
+    { active: false }, { purchased: true }, { endTime: 1 }, { itemId: 18 }]) {
+    const f = await openMystery();
+    Object.assign(f.shop.mysteryOffer, change);
+    click(f.confirm);
+    await flush();
+    assert.equal(f.api.calls.post.length, 0, JSON.stringify(change));
+    assert.equal(button(f.root, '确定'), undefined);
+  }
+  const f = await openMystery('abandon');
+  const gate = deferred();
+  f.api.setGet(() => gate.promise);
+  const reading = f.shop.fetchMysteryShop(f.account.value);
+  click(f.confirm);
+  await flush();
+  assert.equal(button(f.root, '确定'), undefined);
+  assert.equal(button(f.root, '请离'), undefined);
+  gate.resolve({ data: { ok: false, error: '读取失败' } });
+  await reading;
+  await flush();
+  assert.equal(button(f.root, '请离'), undefined);
+  assert.equal(f.api.calls.post.length, 0);
+});
+
+test('mystery actions pin the original account and quote, send once and require the expected receipt', async () => {
+  for (const [action, receipt, confirmed] of [
+    ['buy', { purchased: true, reward: { itemId: 17, count: 2 } }, true],
+    ['buy', { purchased: false, reward: { itemId: 17, count: 2 } }, false],
+    ['buy', { purchased: true, reward: { itemId: 99, count: 2 } }, false],
+    ['buy', { purchased: true, reward: { itemId: 17, count: 0 } }, false],
+    ['abandon', { abandoned: true }, true], ['abandon', {}, false],
+  ]) {
+    const f = await openMystery(action);
+    f.api.setPost(async () => ({ data: { ok: true, data: receipt } }));
+    click(f.confirm); click(f.confirm); await flush();
+    assert.equal(f.api.calls.post.length, 1);
+    const post = f.api.calls.post[0];
+    assert.equal(post.url, `/api/shop/mystery/${action}`);
+    assert.equal(post.accountId, 'synthetic-a');
+    assert.equal(post.body.accountId, post.accountId);
+    for (const key of ['npcId', 'itemId', 'itemType', 'itemCount', 'currencyId', 'price', 'originalPrice', 'discount', 'startTime', 'endTime'])
+      assert.equal(post.body[key], f.offer[key]);
+    assert.deepEqual(f.toasts.map(row => row[0]), [confirmed ? 'success' : 'error']);
+    assert.equal(button(f.root, '确定'), undefined);
+  }
+});
+
+test('a sent mystery action reports the original item across a reprice, but never across a reconnect', async () => {
+  for (const reconnect of [false, true]) {
+    const f = await openMystery();
+    const gate = deferred();
+    f.api.setPost(() => gate.promise);
+    click(f.confirm); await flush();
+    if (reconnect) {
+      f.connected.value = false;
+      f.connected.value = true;
+    }
+    else {
+      f.shop.mysteryOffer = { ...f.offer, npcId: 20, itemName: '报价乙', price: 100 };
+    }
+    gate.resolve({ data: { ok: true, data: { purchased: true, reward: { itemId: 17, count: 2 } } } });
+    await flush();
+    assert.equal(f.api.calls.post.length, 1);
+    if (reconnect) assert.equal(f.toasts.length, 0);
+    else assert.match(f.toasts[0][1], /报价甲.*5 金币/);
+  }
+});
+
+test('shop waits for its own running, connected account and shares the first mystery read with the banner', async () => {
+  const f = setup('shop', { banner: true, running: false, owner: 'synthetic-a', query: { tab: 'mystery' } });
+  await flush();
+  assert.deepEqual(shopReads(f), []);
+  f.connected.value = false;
+  f.running.value = true;
+  await flush();
+  click(button(f.root, '刷新')); await flush();
+  assert.deepEqual(shopReads(f), []);
+  assert.deepEqual(f.statusReads, ['synthetic-a']);
+  f.owner.value = 'synthetic-b';
+  f.connected.value = true;
+  await flush();
+  assert.deepEqual(shopReads(f), []);
+  f.owner.value = 'synthetic-a';
+  await flush();
+  assert.deepEqual(shopReads(f), allShops);
+  f.api.calls.get.length = 0;
+  f.account.value = 'synthetic-b';
+  await flush();
+  assert.deepEqual(shopReads(f), []);
+  assert.equal(f.shop.seeds.length, 0);
+  f.owner.value = 'synthetic-b';
+  await flush();
+  assert.deepEqual(shopReads(f), allShops);
+  assert.ok(f.api.calls.get.every(row => row.accountId === 'synthetic-b'));
+  assert.equal(f.api.calls.post.length, 0);
+});
+
+test('ready shop mount loads once, explicit refresh reloads and a disconnect invalidates old reads and confirmation', async () => {
+  const f = setup('shop', { banner: true });
+  await flush();
+  assert.deepEqual(shopReads(f), allShops);
+  f.api.calls.get.length = 0;
+  click(button(f.root, '刷新')); await flush();
+  assert.deepEqual(shopReads(f), allShops);
+  click(button(f.root, '选择购买数量')); await flush();
+  assert.ok(quantity(f.root));
+  const stale = deferred();
+  f.api.setGet(() => stale.promise);
+  const first = f.shop.fetchSeeds('synthetic-a');
+  f.connected.value = false;
+  await flush();
+  assert.equal(quantity(f.root), undefined);
+  assert.equal(f.shop.seeds.length, 0);
+  f.api.calls.get.length = 0;
+  f.api.setGet(async url => ({ data: { ok: true, data: url === '/api/shop/seed' ? [f.state.ordinary] : [] } }));
+  f.connected.value = true;
+  await flush();
+  assert.deepEqual(shopReads(f), allShops);
+  stale.resolve({ data: { ok: true, data: [{ ...f.state.ordinary, name: '失效报价' }] } });
+  await first; await flush();
+  assert.equal(f.shop.seeds[0].name, '示例种子');
+  f.api.calls.get.length = 0;
+  f.connected.value = false;
+  f.connected.value = true;
+  await flush();
+  assert.deepEqual(shopReads(f), allShops);
+  assert.equal(f.api.calls.post.length, 0);
+});
+
+test('offline rare shop stays idle and recovery preserves the unsaved policy', async () => {
+  const f = rareShop({ connected: false });
+  await flush();
+  assert.deepEqual(shopReads(f), []);
+  f.connected.value = true;
+  await flush();
+  assert.deepEqual(shopReads(f), ['rare']);
+  f.amount('金币').props['onUpdate:modelValue'](8888);
+  await flush();
+  f.connected.value = false;
+  await flush();
+  f.connected.value = true;
+  await flush();
+  assert.deepEqual(shopReads(f), ['rare', 'rare']);
+  assert.equal(Number(f.amount('金币').value), 8888);
+  assert.equal(f.api.calls.post.length, 0);
+  await f.press('种子商店');
+  assert.match(textOf(f.root), /示例种子/);
+});
+
+test('offline mall waits for a connection for month cards but still exposes the static recharge guide', async () => {
+  const f = setup('shop', { connected: false, query: { tab: 'mall' } });
+  await flush();
+  click(button(f.root, '月卡')); await flush();
+  assert.deepEqual(shopReads(f), []);
+  f.connected.value = true;
+  await flush();
+  assert.deepEqual(shopReads(f), [...allShops, 'mall/monthcard'].sort());
+  assert.match(textOf(f.root), /持有与到期状态以游戏内/);
+  f.connected.value = false;
+  await flush();
+  f.api.calls.get.length = 0;
+  click(button(f.root, '充值')); await flush();
+  assert.deepEqual(shopReads(f), ['mall/recharge']);
+  assert.match(textOf(f.root), /首充资格以游戏内状态为准/);
+  assert.equal(f.api.calls.post.length, 0);
+});
+
+test('leaving the shop invalidates delayed page reads and keeps the shared banner quote', async () => {
+  const gate = deferred();
+  const f = setup('shop', { getGate: gate });
+  await flush();
+  assert.equal(f.shop.loading, true);
+  render(null, f.root);
+  gate.resolve();
+  await flush();
+  assert.equal(f.shop.loading, false);
+  assert.deepEqual(f.shop.seeds, []);
+  assert.deepEqual(f.shop.mallGoods, []);
+  assert.equal(f.shop.mysteryOfferAccountId, 'synthetic-a');
+});
+
+test('rare shop rereads once after a delayed response across a reconnect without resubmitting', async () => {
+  const f = rareShop();
+  await flush();
+  const old = deferred();
+  const fresh = { ...f.rare, revision: 'two', policy: { ...f.rare.policy, budget: { ...f.rare.policy.budget, 1001: 6000 } } };
+  let reads = 0;
+  f.api.setGet(async () => ++reads === 1 ? old.promise : { data: { ok: true, data: fresh } });
+  await f.press('刷新');
+  f.connected.value = false;
+  f.connected.value = true;
+  old.resolve({ data: { ok: true, data: f.rare } });
+  await flush();
+  assert.equal(reads, 2);
+  assert.equal(Number(f.amount('金币').value), 6000);
+  assert.equal(f.api.calls.post.length, 0);
+});
+
 test('actual Shop/store provides quantities for every mall good, local maximum/cancel are zero request, and confirmation writes once', async () => {
   const f = setup(); await flush(); click(button(f.root, '道具商店')); await flush(); click(button(f.root, '礼包')); await flush();
   click(button(f.root, '选择购买数量')); await flush(); const reads = f.api.calls.get.length;
@@ -225,14 +451,14 @@ test('过期琼酿商城深链保持普通商城可用，旧期报价不再显�
   assert.equal(f.api.calls.post.length, 0);
 });
 
-function rareShop() {
+function rareShop(options = {}) {
   const rare = {
     policy: { enabled: true, smart: false, seedIds: [20017], perSlot: 2, budget: { 1001: 12900, 1004: 0, 1014: 0 } },
     revision: 'one', selected: [{ id: 20017, name: '草莓种子' }],
     now: Date.now(), day: '2026-06-01', spent: { 1001: 0, 1004: 0, 1014: 0 },
     shop: { ends: Math.floor(Date.now() / 1000) + 600, slots: [] },
   };
-  const f = setup('shop', { rare, query: { tab: 'rare' } });
+  const f = setup('shop', { ...options, rare, query: { tab: 'rare' } });
   const amount = name => findAll(f.root, n => n.props['aria-label'] === `${name}每日预算`)[0];
   const field = name => findAll(f.root, n => n.tag === 'label' && textOf(n).trim() === name)[0];
   const submit = async () => {

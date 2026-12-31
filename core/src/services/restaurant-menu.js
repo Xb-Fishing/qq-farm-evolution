@@ -74,12 +74,12 @@ function slotsOf(slots) {
     for (const slot of group) {
       const id = integer(slot?.slot_id);
       counts.set(id, (counts.get(id) || 0) + 1);
-      if (slot?.unlocked !== true) continue;
-      const capacity = integer(slot.capacity);
-      const dishId = integer(slot.dish_id === undefined ? 0 : slot.dish_id);
-      const dish = dishes[dishId];
+      const dishId = integer(slot?.dish_id === undefined ? 0 : slot.dish_id);
       if (dishId && occupied.has(dishId)) repeated.add(dishId);
       occupied.add(dishId);
+      if (slot?.unlocked !== true) continue;
+      const capacity = integer(slot.capacity);
+      const dish = dishes[dishId];
       // Non-optional proto3 counts default to zero only within a complete,
       // unlocked slot. A missing slot or capacity never represents empty stock.
       const stock = integer(slot.remaining === undefined ? 0 : slot.remaining);
@@ -118,8 +118,9 @@ function add(rows, actions, row, action) {
 
 function menuRows(ctx, recipes, rows, actions) {
   const { slots, occupied } = slotsOf(ctx.slots);
-  const mastered = (recipes || []).filter(r => r.dish && r.recipe_state === 2
-    && r.dish.level <= ctx.profile.level && !occupied.has(r.id))
+  const known = (recipes || []).filter(r => r.dish && r.recipe_state === 2 && r.dish.level <= ctx.profile.level);
+  const installed = [];
+  const mastered = known.filter(r => !occupied.has(r.id))
     .sort((a, b) => b.dish.level - a.dish.level || a.id - b.id);
   const targets = upgrades(slots, mastered);
   const budget = available(ctx);
@@ -130,6 +131,7 @@ function menuRows(ctx, recipes, rows, actions) {
       rows.push({ label, detail: '菜品或库存信息不完整，暂不操作。' });
       continue;
     }
+    if (dish && known.some(r => r.id === dishId)) installed.push({ id, type, capacity, dishId });
     const best = targets.get(id);
     // Do not strand an automatic replacement without enough money to serve it.
     const next = ctx.automatic && best && best.dish.cost > budget ? null : best;
@@ -163,6 +165,7 @@ function menuRows(ctx, recipes, rows, actions) {
     }
     rows.push(row);
   }
+  return installed;
 }
 
 // A local ceiling limits automatic trials even when a recipe never matches.
@@ -242,12 +245,12 @@ async function read(ctx) {
   ctx.assertCurrent();
   const recipes = recipesOf(reply);
   if (!natural(ctx.profile.level) || !ctx.profile.level) return { rows, actions, note: '本次未读到餐厅等级。' };
-  menuRows(ctx, recipes, rows, actions);
+  const installed = menuRows(ctx, recipes, rows, actions);
   if (recipes) researchRows(ctx, recipes, rows, actions);
   const note = recipes
     ? `已掌握 ${recipes.filter(r => r.recipe_state === 2).length} 道菜。托管在库存不高于两成时补货，换菜会等旧菜售罄。`
     : '本次没有读到完整菜谱，暂不换菜或研发。';
-  return { rows, actions, note };
+  return { rows, actions, note, installed };
 }
 
 function costMatches(costs, expected) {

@@ -43,6 +43,31 @@ function limits(payload) {
   return { tiers: tasks[0], perTier: tasks[1], cooldownDays: delay[0], activeDaily: active[0], bonusDaily: bonus[0] };
 }
 
+function progressOf(current, target) {
+  return Number.isSafeInteger(current) && current >= 0 && Number.isSafeInteger(target) && target > 0
+    ? { current, target } : null;
+}
+
+// List and GetGroup share the ActivityNode.124 task layout. Match this edition
+// before decoding and keep task status, rewards and descriptions off the panel.
+function attachPacketProgress(groups, list) {
+  const { NEW_PLAYER_PACKET_GROUP_ACTIVITY_ID: root, NEW_PLAYER_PACKET_ACTIVITY_ID: child } = activityIds;
+  if (!reunionOpen() || matchPair(list, root, child, 30, '新手红包') !== 'listed') return;
+  const group = groups?.find(node => Number(node?.activity?.id) === root);
+  const bodies = group?.children?.find(node => Number(node?.activity?.id) === child)?.task_bodies;
+  if (bodies?.length !== 1) return;
+  try {
+    const { tasks } = require('../utils/proto').types.ActivityTaskProgress.decode(bodies[0]);
+    if (tasks.length !== 1 || !/^[1-9]\d*$/.test(tasks[0].task_id)) return;
+    // Proto3 supplies a zero on the prototype even when the field was absent.
+    if (!Object.hasOwn(tasks[0], 'progress')) return;
+    const progress = progressOf(Number(tasks[0].progress), Number(tasks[0].target));
+    if (progress) list.find(item => item.id === child).details.packetProgress = progress;
+  } catch {
+    // An unreadable task must not hide this or other activity entries.
+  }
+}
+
 async function readReunionEvents(provider, accountId) {
   if (!reunionOpen()) return { active: false };
   const list = await provider.getActivityDiscoveryList(accountId);
@@ -55,7 +80,9 @@ async function readReunionEvents(provider, accountId) {
   const reunion = matchPair(list, root, child, 34, '餐厅相聚');
   const packet = matchPair(list, packetRoot, packetChild, 30, '新手红包');
   const rules = reunion === 'listed' ? limits(list.find(item => item.id === child).payload) : null;
-  return { active: true, readAt, reunion, packet, rules };
+  const task = packet === 'listed' && list.find(item => item.id === packetChild).details?.packetProgress;
+  const packetProgress = progressOf(task?.current, task?.target);
+  return { active: true, readAt, reunion, packet, rules, ...(packetProgress && { packetProgress }) };
 }
 
-module.exports = { activityIds, reunionOpen, readReunionEvents };
+module.exports = { activityIds, reunionOpen, readReunionEvents, attachPacketProgress };

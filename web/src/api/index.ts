@@ -13,6 +13,36 @@ declare module 'axios' {
 
 const tokenRef = useStorage('admin_token', '')
 const accountIdRef = useStorage('current_account_id', '')
+// Only keep the local session generation for the lifetime of each Axios request.
+const requestSessions = new WeakMap<object, number>()
+
+// A request may start before Pinia is ready. A mismatched or removed
+// credential is never a startup request and cannot expire a later login.
+let resolvePanelSession: ((token: string) => symbol | undefined) | undefined
+const requestOwners = new WeakMap<object, symbol | null>()
+
+export function bindPanelSession(resolve: (token: string) => symbol | undefined) {
+  resolvePanelSession = resolve
+}
+
+function panelOwner(token: string) {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('admin_token') !== token)
+      return null
+  }
+  catch {
+    return null
+  }
+  return resolvePanelSession ? resolvePanelSession(token) ?? null : undefined
+}
+
+function ownsPanelSession(config: object, sent: string) {
+  if (!sent || sent !== tokenRef.value)
+    return false
+  const started = requestOwners.get(config)
+  const current = panelOwner(sent)
+  return current !== null && (started === undefined || started === current)
+}
 
 const api = axios.create({
   baseURL: '/',
@@ -38,11 +68,14 @@ function showNetworkToast(message: string) {
 }
 
 api.interceptors.request.use((config) => {
-  const feedbackTrace = currentFeedbackTrace()
+  const token = tokenRef.value
+  const feedbackTrace = currentFeedbackTrace(token, session => requestSessions.set(config, session))
   if (feedbackTrace)
     config.headers['x-feedback-id'] = feedbackTrace
-  const token = tokenRef.value
   if (token) {
+    const owner = panelOwner(token)
+    if (owner !== undefined)
+      requestOwners.set(config, owner)
     config.headers['x-admin-token'] = token
   }
   const accountId = accountIdRef.value
@@ -67,6 +100,12 @@ api.interceptors.response.use((response) => {
 
   const consumerFeedback = error.config?.errorFeedback === 'consumer'
   const operation = requestOperation(error.config?.method, error.config?.url)
+  // A request can outlive the click window or finish after another interaction.
+  const session = requestSessions.get(error.config)
+  const headers = error.config?.headers
+  const sent = headers?.get?.('x-admin-token') ?? headers?.['x-admin-token'] ?? ''
+  const sentTrace = headers?.get?.('x-feedback-id') ?? headers?.['x-feedback-id']
+  const trace = typeof sentTrace === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(sentTrace) ? sentTrace : ''
   if (error.response) {
     const backendError = String(error.response.data?.error || error.response.data?.message || '')
       .replace(/[\r\n]+/g, ' ')
@@ -74,11 +113,9 @@ api.interceptors.response.use((response) => {
       .slice(0, 300)
     if (error.response.status === 401) {
       // A response from the previous panel session must not sign out its successor.
-      const headers = error.config?.headers
-      const sent = headers?.get?.('x-admin-token') ?? headers?.['x-admin-token'] ?? ''
       // An expired game QR code or an upstream 401 belongs to its own request.
       const ended = error.response.data?.code === 'ADMIN_SESSION_INVALID'
-      if (!ended || !sent || sent !== tokenRef.value || error.config?.url === '/api/logout')
+      if (!ended || error.config?.url === '/api/logout' || !ownsPanelSession(error.config, sent))
         return Promise.reject(error)
       if (!window.location.pathname.includes('/login')) {
         tokenRef.value = ''
@@ -90,7 +127,8 @@ api.interceptors.response.use((response) => {
       }
     }
     else if (error.response.status >= 500) {
-      recordClientFailure('http_error', { operation, failurePhase: 'http_response' })
+      if (sent && sent === tokenRef.value)
+        recordClientFailure('http_error', { operation, trace, session, failurePhase: 'http_response' })
       if (backendError === '账号未运行' || backendError === 'API Timeout' || backendError === 'Request Timeout') {
         return Promise.reject(error)
       }
@@ -103,7 +141,8 @@ api.interceptors.response.use((response) => {
     }
   }
   else if (error.request) {
-    recordClientFailure(error.code === 'ECONNABORTED' ? 'request_timeout' : 'network_error', { operation, failurePhase: 'transport' })
+    if (sent && sent === tokenRef.value)
+      recordClientFailure(error.code === 'ECONNABORTED' ? 'request_timeout' : 'network_error', { operation, trace, session, failurePhase: 'transport' })
     if (consumerFeedback)
       return Promise.reject(error)
     if (error.code === 'ECONNABORTED') {

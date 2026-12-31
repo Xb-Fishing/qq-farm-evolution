@@ -18,9 +18,18 @@ const names = new Map([
     [2170, '雪乡头像框'], [401014, '雪乡铭牌'], [501001, '雪乡信纸'],
     [101628, '雪乡种子礼包'], [1055, '星尘'], [1056, '祈愿券'], [80002, '化肥(4小时)'], [5013, '珍品催化剂'],
 ]);
-const starDustOffers = new Map([
-    [411, 200000], [412, 610314], [413, 204014], [414, 2170], [415, 401014], [416, 501001],
+// Prices and currency verified in this season's shop. 410 costs diamonds.
+const offers = new Map([
+    [411, [200000, 388]], [412, [610314, 38]], [413, [204014, 28]], [414, [2170, 18]],
+    [415, [401014, 18]], [416, [501001, 18]], [417, [101628, 1]],
 ]);
+
+const offerIds = Object.freeze([...offers.keys()]);
+function offerFor(id) {
+    const v = offers.get(id);
+    return v && { itemId: v[0], price: v[1] };
+}
+
 const thresholds = new Set([5, 20, 50, 80]);
 const positive = value => Number.isSafeInteger(value) && value > 0;
 
@@ -58,8 +67,9 @@ function exchangeQuote(row) {
     const item = itemOf(row);
     if (!item || !positive(row.id) || !positive(row.price) || !positive(row.currencyId)) return null;
     const currency = row.currencyId === 1055 ? '星尘' : row.currencyId === 1004 ? '钻石' : '未确认币种';
+    const offer = offerFor(row.id);
     return { id: row.id, ...item, price: row.price, currency,
-        starDustQuote: row.currencyId === 1055 && starDustOffers.get(row.id) === item.itemId,
+        starDustQuote: row.currencyId === 1055 && item.count === 1 && offer?.itemId === item.itemId && row.price === offer.price,
         mainPeriodOnly: row.id === 410 && item.itemId === 1056 && row.currencyId === 1004 };
 }
 
@@ -153,7 +163,7 @@ function snowyItemName(id) {
 }
 
 module.exports = {
-    snowyItemName, mainEndsAt, exchangeEndsAt, startsAt,
+    snowyItemName, mainEndsAt, exchangeEndsAt, startsAt, offerIds, offerFor,
     getSnowyWishSummary, snowyWishPhase, readSnowyWish,
     SNOWY_WISH_GROUP_ID, SNOWY_WISH_DRAW_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID, SNOWY_WISH_DROP_ID,
     SNOWY_WISH_ACTIVITY_IDS,

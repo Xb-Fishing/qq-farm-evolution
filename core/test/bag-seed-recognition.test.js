@@ -521,7 +521,7 @@ test('真实仓库胶囊恢复旧乱序重复签名并保留已报告集合', t 
   assert.deepEqual(issues, [{ type: 'bag_unclassified', level: 'warn' }]);
 });
 
-test('乌云使坏瓶、星尘和祈愿券在背包中合并分堆且仅展示', async () => {
+test('乌云使坏瓶、厨神券、星尘和祈愿券在背包中合并分堆且仅展示', async () => {
   const utilsPath = require.resolve('../src/utils/utils');
   const networkPath = require.resolve('../src/utils/network');
   const protoPath = require.resolve('../src/utils/proto');
@@ -534,6 +534,8 @@ test('乌云使坏瓶、星尘和祈愿券在背包中合并分堆且仅展示',
       items: [
         { id: 5006, count: 2 },
         { id: 5006, count: 3 },
+        { id: 1036, count: 6, uid: 19 },
+        { id: 1036, count: 4, uid: 20 },
         { id: 1055, count: 12, uid: 21 },
         { id: 1055, count: 8, uid: 22 },
         { id: 1056, count: 2, uid: 23 },
@@ -566,7 +568,7 @@ test('乌云使坏瓶、星尘和祈愿券在背包中合并分堆且仅展示',
   });
   delete require.cache[warehousePath];
   try {
-    const { getBagDetail, invalidatePanelBagCache, getBagSeedsFromItems: getSeeds, useItem, sellItems } =
+    const { getBagDetail, invalidatePanelBagCache, getBagSeedsFromItems: getSeeds, useItem, batchUseItems, sellItems } =
       require('../src/services/warehouse');
     const detail = await getBagDetail();
     const entry = detail.items.find(item => item.id === 5006);
@@ -585,7 +587,7 @@ test('乌云使坏瓶、星尘和祈愿券在背包中合并分堆且仅展示',
     assert.equal(logs.filter(l => l.meta && l.meta.event === 'bag_unclassified_item').length, 0);
 
     for (const [id, name, stacks, count] of [
-      [1055, '星尘', [12, 8], 20], [1056, '祈愿券', [2, 5], 7],
+      [1036, '厨神券', [6, 4], 10], [1055, '星尘', [12, 8], 20], [1056, '祈愿券', [2, 5], 7],
     ]) {
       const entries = detail.items.filter(item => item.id === id);
       assert.equal(entries.length, 1);
@@ -603,6 +605,7 @@ test('乌云使坏瓶、星尘和祈愿券在背包中合并分堆且仅展示',
       assert.ok(!getPlantBySeedId(id));
       assert.ok(!detail.seedRecognition.issues.some(issue => issue.itemId === id));
       await assert.rejects(useItem(id), { code: 'BAG_ITEM_CATALOG_ONLY' });
+      await assert.rejects(batchUseItems([{ itemId: id }]), { code: 'BAG_ITEM_CATALOG_ONLY' });
       await assert.rejects(sellItems([{ id, count: 1 }]), { code: 'BAG_ITEM_CATALOG_ONLY' });
     }
     assert.deepEqual(getSeeds(bagReply.item_bag.items).map(seed => seed.seedId), [21625]);

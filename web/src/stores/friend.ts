@@ -633,16 +633,18 @@ export const useFriendStore = defineStore('friend', () => {
     }
   }
 
-  async function fetchFriendLands(accountId: string, friendId: string) {
+  async function fetchFriendLands(accountId: string, friendId: string, afterWrite = false) {
     if (!accountId || !friendId)
       return
     const requestedId = String(accountId)
+    const epoch = accountEpoch
     friendLandsLoading.value[friendId] = true
     try {
       const res = await api.get(`/api/friend/${friendId}/lands`, {
+        errorFeedback: afterWrite ? 'consumer' : 'global',
         headers: { 'x-account-id': accountId },
       })
-      if (!isCurrentAccount(requestedId))
+      if (epoch !== accountEpoch || !isCurrentAccount(requestedId))
         return
       if (res.data.ok) {
         const lands = res.data.data.lands || []
@@ -652,27 +654,46 @@ export const useFriendStore = defineStore('friend', () => {
       }
     }
     finally {
-      friendLandsLoading.value[friendId] = false
+      if (epoch === accountEpoch && isCurrentAccount(requestedId))
+        friendLandsLoading.value[friendId] = false
     }
   }
 
   async function operate(accountId: string, friendId: string, opType: string) {
     if (!accountId || !friendId)
       return { ok: false, message: '参数无效' }
+    const epoch = accountEpoch
+    const current = () => epoch === accountEpoch && isCurrentAccount(accountId)
+    const stale = { ok: false, stale: true }
+    if (!current())
+      return stale
+    const unconfirmed = { ok: false, message: '操作结果未确认，请核对好友土地' }
+    let result
     try {
       const res = await api.post(`/api/friend/${friendId}/op`, { opType }, {
+        errorFeedback: 'consumer',
         headers: { 'x-account-id': accountId },
       })
-      const result = res.data?.data || res.data || {}
-      await fetchFriends(accountId)
-      if (friendLands.value[friendId]) {
-        await fetchFriendLands(accountId, friendId)
-      }
-      return result
+      const receipt = res.data?.data
+      result = res.data?.ok === true && typeof receipt?.ok === 'boolean' ? receipt : unconfirmed
     }
     catch (e: any) {
-      return { ok: false, message: e?.response?.data?.error || e?.message || '操作失败' }
+      if (!current())
+        return stale
+      const status = e?.response?.status
+      const reason = e?.response?.data?.error
+      return status >= 400 && status < 500 && reason ? { ok: false, message: reason } : unconfirmed
     }
+    if (!current())
+      return stale
+    // 刷新失败不能覆盖操作回执，换号后也不能再为旧账号读取土地。
+    try {
+      await fetchFriends(accountId)
+      if (current() && friendLands.value[friendId])
+        await fetchFriendLands(accountId, friendId, true)
+    }
+    catch { /* 保留已返回的操作结果 */ }
+    return current() ? result : stale
   }
 
   // A write supersedes any pending read. Follow-up reads cannot replace its receipt.

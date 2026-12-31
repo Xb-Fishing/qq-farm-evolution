@@ -30,33 +30,217 @@ function fixture(outcomes = [], flags = {}) {
   install('../src/utils/utils', utils);
   install('../src/config/config', { PlantPhase: { MATURE: 4 } });
   install('../src/models/store', { getPlantBlacklist: () => [], isAutomationOn: key => (key === 'friend_steal' && flags.steal !== false) || flags.help && key === 'friend_help' || flags.bad && key === 'friend_bad', getPauseRemainMs: () => 0 });
-  install('../src/utils/network', { getUserState: () => ({ gid: 7 }) });
+  let socket = {};
+  const actor = { gid: 7, accountId: 'synthetic-owner' };
+  const switchAt = phase => {
+    if (flags.switchAt !== phase) return;
+    if (flags.kind === 'gid') actor.gid++;
+    if (flags.kind === 'account') actor.accountId = 'next-owner';
+    if (flags.kind === 'socket') socket = {};
+  };
+  install('../src/utils/network', { getUserState: () => actor, getWs: () => socket });
   install('../src/services/governed-warn-aggregation', { getGovernedRejectionInfo: () => null, getGovernedWarnLifecycleSeq: () => 1, noteGovernedWarn: () => ({ handled: false }) });
   install('../src/utils/behavior', { stealIsDue: () => false });
   install('../src/services/stats', { recordOperation: (...x) => records.push(x) });
   install('../src/services/daily-events', { recordEvent() {} });
   install('../src/services/warehouse', { sellAllFruits: async () => calls.push('sell') });
   install('../src/services/friend-api', {
-    enterFriendFarm: async () => { entered++; calls.push('enter'); return { lands: lands.map(id => ({ id, plant: { id: 40001, stealable: true, phases: [{ phase: 4 }], steal_num: 3 } })) }; },
+    enterFriendFarm: async () => { entered++; calls.push('enter'); switchAt('enter'); return { lands: lands.map(id => ({ id, plant: { id: 40001, stealable: true, phases: [{ phase: 4 }], steal_num: 3 } })) }; },
     leaveFriendFarm: async () => calls.push('leave'), checkCanOperateRemote: async (_gid, op) => {
-      calls.push('precheck');
+      calls.push('precheck'); switchAt('precheck');
       if (flags.precheck) return flags.precheck(op);
       return flags.deferred ? { canOperate: false, canStealNum: 0, deferred: true } : { canOperate: true, canStealNum: 0 }; }, handleFriendEnterError: () => ({ handled: false }),
   });
   install('../src/services/fertilizer-watch', { inspectFriendLands: () => ({ ripeAt: 0 }), unwatchFriend() {}, isPriorityGid: () => flags.priority !== false });
   install('../src/services/friend-activity', { noteEnterPresence: () => ({ onlineEdge: false }) });
   install('../src/services/farm-land-analyzer', { getCurrentPhase: () => ({ phase: 4 }) });
-  install('../src/services/friend-land-analyzer', { analyzeFriendLands: () => ({ stealable: [...lands], stealableInfo: lands.map(landId => ({ landId, name: 'synthetic crop' })), needWeed: [31], needBug: [32], needWater: [33], canPutBug: flags.noBadTargets ? [] : [34], canPutWeed: flags.noBadTargets ? [] : [35] }) });
-  const write = async (_gid, ids) => { calls.push([...ids]); const value = outcomes.shift(); if (value instanceof Error) throw value; if (value?.then) return value; return value || { qty: ids.length * 2 }; };
+  install('../src/services/friend-land-analyzer', { analyzeFriendLands: () => ({ stealable: [...lands], stealableInfo: lands.map(landId => ({ landId, name: 'synthetic crop' })), needWeed: flags.helpTargets || [31], needBug: flags.helpTargets || [32], needWater: flags.helpTargets || [33], canPutBug: flags.noBadTargets ? [] : [34], canPutWeed: flags.noBadTargets ? [] : [35] }) });
+  const write = async (_gid, ids) => { calls.push([...ids]); switchAt('write'); const value = outcomes.shift(); if (value instanceof Error) throw value; if (value?.then) return value; return value || { qty: ids.length * 2 }; };
+  const help = async () => {
+    calls.push('help'); switchAt('write');
+    if (flags.helpError) throw flags.helpError;
+    return flags.helpReply;
+  };
+  const place = field => async (_gid, ids, _guard, manual) => {
+    calls.push('bad'); switchAt('write');
+    for (const id of ids) {
+      const land = flags.badOwner ? [{ id, plant: { id: 40001, [field]: [flags.badOwner] } }] : [];
+      manual?.onReceipt(id, { land });
+    }
+    return { ok: ids.length };
+  };
   install('../src/services/friend-operation-limits', { stealHarvest: write, sumHarvestItemCount: r => ({ total: r.qty, detail: 'synthetic crop' }), getCanGetHelpExp: () => true, setCanGetHelpExp() {}, canGetExpByCandidates: () => true,
-    helpWeed: async () => { calls.push('help'); if (flags.helpError) throw flags.helpError; }, helpWater: async () => { calls.push('help'); }, helpInsecticide: async () => { calls.push('help'); }, getBadRemainingTimes: () => flags.sharedRemaining ?? 20, getRemainingTimes: () => flags.itemRemaining ?? 20, BAD_DAILY_LIMIT: 20,
-    putInsectsDetailed: async () => { calls.push('bad'); return { ok: 1 }; }, putWeedsDetailed: async () => { calls.push('bad'); return { ok: 1 }; } });
+    helpWeed: help, helpWater: help, helpInsecticide: help, getBadRemainingTimes: () => flags.sharedRemaining ?? 20, getRemainingTimes: () => flags.itemRemaining ?? 20, BAD_DAILY_LIMIT: 20,
+    putInsectsDetailed: place('insect_owners'), putWeedsDetailed: place('weed_owners') });
   const source = require.resolve('../src/services/friend-visit'); saved.set(source, require.cache[source]); delete require.cache[source]; const service = require(source);
   const tally = { steal: 0, weed: 0, bug: 0, water: 0, putBug: 0, putWeed: 0 };
   return { service, tally, calls, records, logs, setLands: ids => { lands = ids; }, get entered() { return entered; },
     run: mode => service[mode]({ gid: 42, name: 'synthetic friend' }, tally, 7, 'synthetic-owner'),
     restore() { for (const [file, previous] of saved) { if (previous) require.cache[file] = previous; else delete require.cache[file]; } } };
 }
+test('manual eligibility refusals report zero operations without a success status', async () => {
+  for (const action of ['steal', 'water', 'weed', 'bug']) {
+    for (const deferred of [true, false]) {
+      const h = fixture([], { precheck: () => ({ canOperate: false, canStealNum: 0, deferred }) });
+      try {
+        const result = await h.service.doFriendOperation(42, action);
+        assert.equal(result.ok, false);
+        assert.equal(result.count, 0);
+        assert.match(result.message, deferred ? /资格查询暂缓/ : /资格查询未通过/);
+        assert.deepEqual(h.calls, ['enter', 'precheck', 'leave']);
+        assert.deepEqual(h.records, []);
+      } finally { h.restore(); }
+    }
+  }
+});
+
+test('手动好友操作已获资格，写入未确认时不报成功、不重复单地请求', async () => {
+  for (const action of ['steal', 'water', 'weed', 'bug']) {
+    for (const error of [biz(1), transport('timeout'), transport('budget')]) {
+      const h = fixture([error], { helpError: error });
+      try {
+        h.setLands([11]);
+        const result = await h.service.doFriendOperation(42, action);
+        assert.equal(result.ok, false);
+        assert.equal(result.count, 0);
+        assert.match(result.message, /未取得成功回执|未确认/);
+        assert.deepEqual(h.calls, ['enter', 'precheck', action === 'steal' ? [11] : 'help', 'leave']);
+        assert.deepEqual(h.records, []);
+      } finally { h.restore(); }
+    }
+  }
+});
+
+test('手动采摘保留多地拆分、部分成功和无目标分支', async () => {
+  const h = fixture([biz(1), { qty: 3 }, transport('timeout')]);
+  try {
+    const result = await h.service.doFriendOperation(42, 'steal');
+    assert.equal(result.ok, true);
+    assert.equal(result.count, 1);
+    assert.deepEqual(h.calls, ['enter', 'precheck', [11, 12, 13], [11], [12], 'sell', 'leave']);
+    assert.deepEqual(h.records, [['steal', 3]]);
+    h.calls.length = 0;
+    h.setLands([]);
+    const empty = await h.service.doFriendOperation(42, 'steal');
+    assert.equal(empty.ok, true);
+    assert.equal(empty.count, 0);
+    assert.deepEqual(h.calls, ['enter', 'leave']);
+  } finally { h.restore(); }
+});
+
+test('捣乱资格拒绝、暂缓和次数耗尽均不报成功，空目标正常退出', async () => {
+  for (const [flags, expected] of [
+    [{ precheck: () => ({ canOperate: false }) }, /资格查询未通过/],
+    [{ deferred: true }, /资格查询暂缓/],
+    [{ sharedRemaining: 0 }, /次数/],
+    [{ noBadTargets: true }, /没有可捣乱土地/],
+  ]) {
+    const h = fixture([], flags);
+    try {
+      const result = await h.service.doFriendOperation(42, 'bad');
+      assert.equal(result.ok, !!flags.noBadTargets);
+      assert.deepEqual([result.count, result.bugCount, result.weedCount], [0, 0, 0]);
+      assert.match(result.message, expected);
+      assert.equal(h.calls.includes('bad'), false);
+      assert.equal(h.calls.at(-1), 'leave');
+      assert.deepEqual(h.records, []);
+    } finally { h.restore(); }
+  }
+});
+
+test('手动采摘只按当前地块回执计数，空回包不出售，单地保留果实数量确认', async () => {
+  const taken = id => ({ id, plant: { id: 40001, stealable: false } });
+  const unchanged = { id: 11, plant: { id: 40001, stealable: true } };
+  for (const [ids, reply, count, quantity] of [
+    [[11], {}, 0],
+    [[11], { land: [taken(99)] }, 0],
+    [[11], { land: [{ id: 11 }] }, 0],
+    [[11], { land: [{ id: 11, plant: { id: 40001 } }] }, 0],
+    [[11], { land: [unchanged] }, 0],
+    [[11], { land: [unchanged], qty: 5 }, 0],
+    [[11], { land: [taken(99)], qty: 5 }, 0],
+    [[11], { land: [{ id: 11, plant: { id: 40002, stealable: false } }] }, 0],
+    [[11], { land: [taken(11), unchanged] }, 0],
+    [[11], { land: [taken(11)] }, 1],
+    [[11], { land: [{ id: 11, plant: { id: 40001, stealers: [7] } }] }, 1],
+    [[11], { qty: 5 }, 1, 5],
+    [[11, 12, 13], { qty: 5 }, 0],
+    [[11, 12, 13], { land: [taken(11), taken(11), taken(99)] }, 1],
+    [[11, 12, 13], { land: [taken(12), taken(13)] }, 2],
+  ]) {
+    const h = fixture([reply]);
+    try {
+      h.setLands(ids);
+      const result = await h.service.doFriendOperation(42, 'steal');
+      assert.equal(result.ok, count > 0);
+      assert.equal(result.count, count);
+      if (!count) assert.match(result.message, /未取得成功回执/);
+      assert.deepEqual(h.calls, ['enter', 'precheck', ids, ...(count ? ['sell'] : []), 'leave']);
+      assert.deepEqual(h.records, count ? [['steal', quantity || count]] : []);
+    } finally { h.restore(); }
+  }
+});
+
+test('手动帮忙仅按本轮目标地对应状态确认，不把解决另一种问题计入结果', async () => {
+  for (const [action, record, field, before, after] of [
+    ['water', 'helpWater', 'dry_num', 1, 0],
+    ['weed', 'helpWeed', 'weed_owners', [5], []],
+    ['bug', 'helpBug', 'insect_owners', [6], []],
+  ]) {
+    const row = (id, value, plantId = 40001) => ({ id, plant: { id: plantId, [field]: value } });
+    for (const [land, count] of [
+      [[], 0], [[row(99, after)], 0], [[{ id: 11 }], 0], [[row(11, before)], 0],
+      [[row(11, after, 40002)], 0], [[row(11, after), row(11, before)], 0],
+      [[row(11, after), row(11, after), row(12, before), row(99, after)], 1],
+      [[row(11, after), row(12, after)], 2],
+    ]) {
+      const h = fixture([], { helpTargets: [11, 12, 13], helpReply: { land } });
+      try {
+        const result = await h.service.doFriendOperation(42, action);
+        assert.equal(result.ok, count > 0);
+        assert.equal(result.count, count);
+        if (!count) assert.match(result.message, /未取得成功回执/);
+        assert.deepEqual(h.calls, ['enter', 'precheck', 'help', 'leave']);
+        assert.deepEqual(h.records, count ? [[record, count]] : []);
+      } finally { h.restore(); }
+    }
+  }
+});
+
+test('手动放虫草只认目标地的本人记录，未确认不计收益', async () => {
+  for (const [owner, expected] of [[null, false], [99, false], [7, true]]) {
+    const h = fixture([], { badOwner: owner });
+    try {
+      h.setLands([34, 35]);
+      const result = await h.service.doFriendOperation(42, 'bad');
+      assert.equal(result.ok, expected);
+      assert.equal(result.count, expected ? 2 : 0);
+      assert.deepEqual(h.calls, ['enter', 'precheck', 'bad', 'precheck', 'bad', 'leave']);
+      assert.deepEqual(h.records, expected ? [['bug', 1], ['weed', 1]] : []);
+    } finally { h.restore(); }
+  }
+});
+
+test('手动好友操作进门、预检或写入时换号或换连接，停止推进且不在新连接离场', async () => {
+  for (const kind of ['gid', 'account', 'socket']) {
+    for (const phase of ['enter', 'precheck', 'write']) {
+      for (const action of ['steal', 'water', 'weed', 'bug', 'bad']) {
+        const h = fixture([], { switchAt: phase, kind, badOwner: 7 });
+        try {
+          h.setLands([11]);
+          const result = await h.service.doFriendOperation(42, action);
+          assert.equal(result.ok, false);
+          assert.equal(result.count, 0);
+          assert.match(result.message, /账号|连接/);
+          const write = action === 'steal' ? [11] : action === 'bad' ? 'bad' : 'help';
+          assert.deepEqual(h.calls, ['enter', ...(phase === 'enter' ? [] : ['precheck']), ...(phase === 'write' ? [write] : [])]);
+          assert.deepEqual(h.records, []);
+        } finally { h.restore(); }
+      }
+    }
+  }
+});
+
 test('inconclusive prechecks keep successful writes, actual denials and timeouts distinct', async () => {
   const queried = [];
   const h = fixture([], { help: true, precheck(op) {

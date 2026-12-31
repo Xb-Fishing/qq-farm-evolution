@@ -112,13 +112,15 @@ function rollbackStops() {
 
 async function shutdown(switchOver = false) {
     if (switchOver === true) {
+        let stage = 'stop_validate';
         try {
             const accounts = require('./portable-accounts');
             if (!pending || !await accounts.validate(pending)) throw new Error('stale');
+            stage = 'stop_record';
             saveStoppedAccounts(accounts.stoppedForRollback(pending));
-        } catch {
+        } catch (error) {
             pending = null;
-            reply('rejected');
+            rejectHandoff(stage, error);
             return;
         }
     }
@@ -132,18 +134,30 @@ function reply(kind, values = {}) {
     if (!process.connected || !session) throw new Error('update_manager_disconnected');
     process.send({ ...values, instance: session.instance, kind });
 }
+function rejectHandoff(stage, error) {
+    reply('rejected');
+    // Keep the IPC reply stable even with an older supervisor or a closed stderr.
+    try {
+        const blocker = require('./portable-accounts').handoffBlocker(error) || 'unknown';
+        fs.writeSync(2, `[panel-update] child_rejected stage=${stage} blocker=${blocker}\n`);
+    } catch { /* Diagnostics cannot change the rejection. */ }
+}
 async function prepare(expected) {
     if (prepared) return;
     prepared = true;
+    let stage = 'prepare_identity';
     try {
         const handles = require('./portable-accounts');
         if (expected.oldPid !== process.pid || expected.oldStartTicks !== session.instance) throw new Error('identity');
+        stage = 'prepare';
         const handoff = await handles.prepare(expected);
+        stage = 'prepare_validate';
         if (!await handles.validate(handoff)) throw new Error('changed');
         pending = handoff;
+        stage = 'prepare_reply';
         reply('prepared', { handoff });
-    } catch {
-        reply('rejected');
+    } catch (error) {
+        rejectHandoff(stage, error);
     } finally { prepared = false; }
 }
 async function beforeStart(detach) {

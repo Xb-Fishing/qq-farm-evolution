@@ -3,6 +3,8 @@
 const crypto = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const codec = require('./restaurant-codec');
+const { classifyWriteFailure } = require('./operation-error-meta');
+const { writeOutcomeUncertain } = require('../runtime/session-codec');
 const { decimalOf } = require('./item-amounts');
 const tasks = require('./restaurant-tasks');
 const social = require('./restaurant-social');
@@ -64,7 +66,7 @@ function messageOf(error) {
 
 // One instance per account worker. Quotes never survive a socket change or worker replacement.
 function createRestaurantService({ network, account, file, now, wall = Date.now, admission = () => true,
-  roster = () => [], report = () => {} }) {
+  roster = () => [], refreshRoster, report = () => {} }) {
   const ledger = createLedger(file, now);
   const quotes = new Map();
   let busy = false;
@@ -211,6 +213,29 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           social: restaurant.social, trials: data.trials, trialCount: data.trialCount,
           friendName: friend && friends(who).find(f => f.gid === friend)?.name,
           policy: { ...data.policy, remainingCoins: paymentBlocked(data) ? 0 : Math.max(0, data.policy.dailyCoins - data.spent) } };
+        if (automatic && handler === social) {
+          ctx.beforeVisit = () => {
+            if (ledger.read(who.owner).revision !== data.revision) throw stale();
+          };
+          ctx.pendingStudy = data.receipts.study?.state === 'pending';
+        }
+        if (automatic && view === 'study' && !ctx.pendingStudy) {
+          // The current dispatch can belong to a different host than the patrol
+          // cursor. Rebind before any visit, never from a manual quote.
+          ctx.selectStudyHost = matches => {
+            assertCurrent();
+            const list = friends(who);
+            const index = list.findIndex(f => f.gid === friend);
+            if (index < 0) throw stale();
+            const next = [...list.slice(index + 1), ...list.slice(0, index)].find(f => matches(f.gid));
+            if (!next) return;
+            friend = next.gid;
+            ctx.friend = friend;
+            ctx.friendName = next.name;
+            assertCurrent();
+            return friend;
+          };
+        }
         const work = async () => {
           const result = await handler.read(ctx);
           assertCurrent();
@@ -220,8 +245,17 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
             const index = friends(who).findIndex(f => f.gid === result.activeHost);
             if (index >= 0) { current.friends.study = index; ledger.save(current); }
           }
-          if (reconcile(current, ctx, result)) ledger.save(current);
-          if (!quote && !automatic) return issueQuotes(who, current, ctx, result);
+          const pendingChanged = reconcile(current, ctx, result);
+          if (pendingChanged) {
+            ledger.save(current);
+            // Leave a purchase or recall for a separate verified turn.
+            if (automatic && (view === 'menu' || view === 'study')) return { skipped: true };
+          }
+          if (!quote && !automatic) {
+            const snapshot = issueQuotes(who, current, ctx, result);
+            if (pendingChanged) snapshot.pendingChanged = true;
+            return snapshot;
+          }
           const action = result.actions.find(a => eligible(current, ctx, a)
             && (automatic || isDeepStrictEqual(a, quote.action)));
           if (!action) {
@@ -255,8 +289,11 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           try { outcome = await handler.perform(ctx, action); }
           catch (error) {
             if (!entry) throw error;
-            rejected = !replied && error.outcome !== 'unknown' && (error.isLocalRequestRejection === true
-              || error.isServerBusinessError === true || error.outcome === 'not_sent');
+            // A contradictory or incomplete error cannot release a reservation.
+            if (!replied && !writeOutcomeUncertain(error)) {
+              const refusal = classifyWriteFailure(error);
+              rejected = !!(refusal.unsent || refusal.rejected);
+            }
             outcome = { confirmed: false, message: rejected ? '本次操作未执行，请刷新后核对条件' : '操作结果待核对，暂不重复操作' };
           }
           if (!entry) throw stale();
@@ -289,24 +326,48 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
   async function tick(ready) {
     if (busy || (ready && !ready()) || !admission({ automatic: true })) return;
     const who = identity();
-    const data = ledger.read(who.owner);
+    let data = ledger.read(who.owner);
     const available = lanes(data);
     if (!data.policy.enabled || !available.length || data.nextAt > now()) return;
     const view = available[data.cursor % available.length];
     data.cursor = (data.cursor + 1) % available.length;
     data.nextAt = now() + TICK_MS;
+    if (view === 'friends' && !data.policy.friendClean && (data.moochUsed || pendingMooch(data))) {
+      ledger.save(data);
+      return;
+    }
     let friend;
     if (views[view] === social) {
-      const list = friends(who);
+      let list = friends(who);
+      if (!list.length && refreshRoster && admission({ automatic: true, view, friend: true })) {
+        // Reserve this turn before yielding to the ordinary farm roster reader.
+        ledger.save(data);
+        busy = true;
+        const requestTimeout = () => {
+          if (identity() !== who || tasks.day(now()) !== data.day || (ready && !ready(requestTimeout))
+            || !admission({ automatic: true, view, friend: true }) || ledger.read(who.owner).revision !== data.revision) throw stale();
+          return 2500;
+        };
+        try { await refreshRoster(requestTimeout); } finally { busy = false; }
+        if (identity() !== who || (ready && !ready()) || !admission({ automatic: true, view, friend: true })) return;
+        const current = ledger.read(who.owner);
+        if (current.revision !== data.revision || current.day !== data.day) return;
+        data = current;
+        list = friends(who);
+      }
       if (list.length) {
-        const index = (data.friends[view] || 0) % list.length;
-        friend = list[index].gid;
-        data.friends[view] = (index + 1) % list.length;
+        const ticket = data.receipts.study;
+        const index = view === 'study' && ticket?.state === 'pending'
+          ? list.findIndex(f => digest(f.gid) === ticket.study?.friend)
+          : (data.friends[view] || 0) % list.length;
+        if (index >= 0) {
+          friend = list[index].gid;
+          data.friends[view] = (index + 1) % list.length;
+        }
       }
     }
     ledger.save(data);
     if (views[view] === social && !friend) return;
-    if (view === 'friends' && !data.policy.friendClean && (data.moochUsed || pendingMooch(data))) return;
     return run({ view, friend, automatic: true, ready });
   }
   return { state: (view, friend) => run({ view, friend }), operate, automation, tick, nextAt };
@@ -324,6 +385,11 @@ function service() {
     file: owner => require('../config/runtime-paths').getDataFile(`restaurant-${owner}.json`),
     admission: ({ automatic, friend }) => store.getPauseRemainMs(account) <= 0
       && (!friend || (!friends.inFriendQuietHours() && (!automatic || store.getAutomation(account).friend === true))),
+    refreshRoster(requestTimeout) {
+      // An empty or fully excluded current roster is authoritative.
+      if (!friends.getRestaurantRosterSnapshot())
+        return require('./friend-orchestrator').refreshFriendRipeSchedule({ rosterOnly: true, requestTimeout });
+    },
     roster() {
       const snapshot = friends.getRestaurantRosterSnapshot();
       if (!snapshot || Date.now() - snapshot.at > 15 * 60000 || snapshot.at > Date.now()) return [];

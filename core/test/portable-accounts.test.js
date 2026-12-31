@@ -130,6 +130,70 @@ test('unknown connections, unsupported accounts, pending recovery and paused liv
     }
 });
 
+test('handoff diagnostics identify the failed check without changing rejection or disclosing account data', async () => {
+    const { EventEmitter } = require('node:events');
+    const file = require.resolve('../src/runtime/portable-update-client');
+    const load = require('node:vm').compileFunction(require('node:fs').readFileSync(file, 'utf8'),
+        ['module', 'require', '__dirname', 'process'], { filename: file });
+    const foreign = () => { throw Object.assign(new Error('untrusted\nsecond line'), { blocker: 'recovery' }); };
+    for (const [stage, blocker] of [
+        ['prepare', 'worker_missing'], ['prepare', 'rescan_busy'], ['prepare', 'recovery'],
+        ['prepare', 'connection_pending'], ['prepare', 'unknown'], ['prepare_validate', 'worker_stopping'],
+        ['stop_validate', 'generation_changed'], ['stop_record', 'unknown'], ['closed', 'unknown'],
+    ]) {
+        const f = fixture();
+        const messages = [];
+        const output = [];
+        let detached = false;
+        const proc = Object.assign(new EventEmitter(), { pid: source.oldPid, connected: true, argv: [],
+            env: { FARM_PANEL_CHILD: '1' }, send: msg => messages.push(msg) });
+        const mod = {};
+        load(mod, name => {
+            if (name === './portable-accounts') return { ...require('../src/runtime/portable-accounts'), ...f.current };
+            if (name === 'node:child_process') return { execFileSync: () => source.targetCommit };
+            if (name === 'node:fs') return { writeSync(fd, line) {
+                if (stage === 'closed') foreign();
+                output.push([fd, line]);
+            } };
+            return require(name);
+        }, require('node:path').dirname(file), proc);
+        const client = mod.exports;
+        const instance = source.oldStartTicks;
+        const send = (kind, fields) => proc.emit('message', { kind, instance, ...fields });
+        client.launch('fixture');
+        send('boot');
+        await client.beforeStart(() => { detached = true; });
+        client.listening({ listening: true, address: () => ({ port: 1 }) });
+        await client.ready();
+        send('accepted');
+        if (blocker === 'worker_missing') delete f.old.workers['1'];
+        else if (blocker === 'rescan_busy') f.old.workers['2'] = worker(f.accounts[1]);
+        else if (blocker === 'recovery') f.accounts[0].recovering = true;
+        else if (blocker === 'connection_pending') f.old.workers['1'].status = null;
+        else if (stage === 'prepare_validate') {
+            const { validate } = f.current;
+            f.current.validate = packet => {
+                f.old.workers['1'].stopping = true;
+                return validate(packet);
+            };
+        } else if (stage === 'stop_record') f.current.stoppedForRollback = foreign;
+        else if (blocker === 'unknown') f.old.store.getAccounts = foreign;
+        send('prepare', { expected: source });
+        await new Promise(resolve => setImmediate(resolve));
+        if (stage.startsWith('stop_')) {
+            assert.equal(messages.at(-1).kind, 'prepared');
+            assert.deepEqual(output, []);
+            if (stage === 'stop_validate') f.old.workers['1'].sessionGeneration = 'changed';
+            send('stop', { switchOver: true });
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        assert.equal(detached, false);
+        assert.equal(client.available(), true);
+        assert.deepEqual(messages.at(-1), { kind: 'rejected', instance });
+        assert.deepEqual(output, stage === 'closed' ? [] : [[2, `[panel-update] child_rejected stage=${stage} blocker=${blocker}\n`]]);
+    }
+});
+
 test('target requires a live envelope, an independently supplied source identity, exact Git HEAD and unchanged packet', async () => {
     const { current, target, clock, make } = fixture();
     const packet = await current.prepare(source);

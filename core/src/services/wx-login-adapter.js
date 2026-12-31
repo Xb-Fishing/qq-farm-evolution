@@ -83,13 +83,17 @@ function logCredentialFailure(message, error) {
     }
     logger.warn(message, detail);
 }
+const credentialFailures = new Set(['timeout', 'aborted', 'network', 'body_timeout', 'body_read_failed', 'invalid_json', 'invalid_structure']);
 function credentialFailureDiagnostic(error) {
     const source = asRecord(error);
     const stage = ['oauth_callback', 'refresh_token', 'login_buffer', 'issue_code'].includes(source.wxStage)
         ? source.wxStage : 'unknown';
     const httpStatus = Number.isInteger(source.httpStatus) ? source.httpStatus : null;
-    return { stage, httpStatus, upstreamStatus: Number.isInteger(source.wxCode) ? source.wxCode : httpStatus,
-        refreshStageCompleted: source.tokenRefreshSucceeded === true };
+    const upstreamStatus = Number.isInteger(source.wxCode) ? source.wxCode : httpStatus;
+    const detail = { stage, httpStatus, upstreamStatus, refreshStageCompleted: source.tokenRefreshSucceeded === true };
+    if (refusedStages.has(stage) && httpStatus === null && (upstreamStatus === null || upstreamStatus === 0))
+        detail.failure = credentialFailures.has(source.wxFailure) ? source.wxFailure : 'unknown';
+    return detail;
 }
 const discoveryFailures = new Set(['timeout', 'transient_network', 'network', 'http_status', 'invalid_json', 'invalid_structure', 'unsupported_proxy']);
 function nodeDiscoveryDiagnostic(error) {

@@ -192,10 +192,21 @@ test('受保护的今日动态路由只投影当期活动配置，缺项独立�
   assert.ok(summary, '当期活动配置应随今日动态返回');
   assert.equal(summary.readAt, report.online.scannedAt);
   assert.deepEqual(summary.exchangeQuotes.map(row => [row.price, row.currency, row.starDustQuote]), [
-    [388, '星尘', true], [1, '星尘', false], [3, '钻石', false], [5, '未确认币种', false],
+    [388, '星尘', true], [1, '星尘', true], [3, '钻石', false], [5, '未确认币种', false],
   ]);
   assert.deepEqual(summary.shareMilestones.map(tier => tier.threshold), [5, 20, 50, 80]);
   assert.equal(summary.shareMilestones[2].rewards[0].name, '物品 #101627');
+  const bundle = report.online.groups[0].children[0].details.exchangeShop.items[1];
+  for (const change of [{ itemId: 101627 }, { currencyId: 1004 }, { price: 9 }, { itemCount: 99 }]) {
+    const altered = wishReport();
+    const offer = { ...bundle, ...change };
+    altered.online.groups[0].children[0].details.exchangeShop.items[1] = offer;
+    save(altered);
+    const quote = (await read()).exchangeQuotes[1];
+    assert.equal(quote.starDustQuote, false);
+    assert.equal(quote.price, offer.price);
+    assert.equal(quote.count, offer.itemCount);
+  }
   assert.doesNotMatch(JSON.stringify(summary), /SECRET|currentScore|owned|accountName|"raw"|"state"|"status"/);
 
   const children = report.online.groups[0].children;
@@ -308,7 +319,7 @@ test('真实今日动态沿用刷新，跨主期和兑换截止只更新显示',
     assert.match(textOf(page.root), /4 品及以上作物.*三种冰雕之一.*产量变为 4 倍/s);
     assert.match(textOf(page.root), /已达标但尚未领取的福气值奖励由游戏邮件补发/);
     assert.match(textOf(page.root), /388 星尘/);
-    assert.match(textOf(page.root), /其他条目的兑换规则待确认.*3 钻石/s);
+    assert.match(textOf(page.root), /雪乡种子礼包 × 1 · 1 星尘.*其他条目的兑换规则待确认.*3 钻石/s);
     assert.equal(readCount(), 1);
     await wake(wishMainEnd);
     assert.match(textOf(page.root), /兑换延长期/);

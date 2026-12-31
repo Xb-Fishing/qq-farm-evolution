@@ -72,7 +72,15 @@ onBeforeUnmount(() => {
         </article>
         <article>
           <h3>新手红包</h3>
-          <p v-if="current.packet === 'listed'">本期列表已显示新手红包。列表未提供个人领取状态，红包资格和领取结果请在小游戏的「新手红包」中查看。</p>
+          <template v-if="current.packet === 'listed'">
+            <p v-if="current.packetProgress">
+              <strong>红包任务进度 {{ current.packetProgress.current }} / {{ current.packetProgress.target }}</strong>
+            </p>
+            <p v-else>
+              本期列表已显示新手红包，本次未读到完整的任务进度。
+            </p>
+            <p>红包资格和领取结果请在小游戏的「新手红包」中查看。</p>
+          </template>
           <p v-else-if="current.packet === 'absent'">本次列表未显示新手红包。</p>
           <p v-else>本次未读到完整的新手红包入口。</p>
           <template v-if="current.rules">

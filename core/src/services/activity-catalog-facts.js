@@ -25,7 +25,11 @@ function activityCatalog(groups) {
       share: share ? { dailyReward: share.dailyReward, firstShareReward: share.firstShareReward,
         milestones: (share.milestones || []).map(tier => [tier.id, tier.threshold, items(tier.rewards)]).sort((a, b) => a[0] - b[0]) } : null,
       fund: (details.growthFund?.tiers || []).map(tier => [tier.tierId, items(tier.reward)]).sort((a, b) => a[0] - b[0]),
-      shop: (details.exchangeShop?.items || []).map(item => [item.id, item.name, items(item.rewards), items(item.costs), item.purchaseLimit]).sort((a, b) => a[0] - b[0]),
+      // Discovery flattens the offer. Its exchangeLimit is derived from personal status.
+      shop: details.exchangeShop?.amountsVerified === false ? null : (details.exchangeShop?.items || []).map(item => [
+        item.id, item.name, items(item.rewards), items(item.costs), item.purchaseLimit,
+        item.itemId, item.itemCount, item.currencyId, item.price,
+      ]).sort((a, b) => a[0] - b[0]),
       children: (row.children || []).map(visit).sort((a, b) => a.id - b.id),
     });
   };

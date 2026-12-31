@@ -1,7 +1,9 @@
 import { createPinia } from 'pinia'
-import { createApp } from 'vue'
+import { computed, createApp } from 'vue'
+import { bindPanelSession } from '@/api'
 import { useAppStore } from '@/stores/app'
 import { useToastStore } from '@/stores/toast'
+import { useUserStore } from '@/stores/user'
 import { installDailyFeedback, recordClientFailure } from '@/utils/daily-feedback'
 import { applyThemeToDocument, resolveInitialTheme } from '@/utils/theme'
 import App from './App.vue'
@@ -14,6 +16,10 @@ const app = createApp(App)
 const pinia = createPinia()
 
 app.use(pinia)
+const user = useUserStore()
+const panelSession = computed(() => user.token ? Symbol('panel session') : undefined)
+const resolvePanelSession = (token: string) => token === user.token ? panelSession.value : undefined
+bindPanelSession(resolvePanelSession)
 app.use(router)
 
 // Resolve the first frame before mount to avoid a flash of the wrong palette.
@@ -54,5 +60,5 @@ window.onerror = (message, _source, _lineno, _colno, error) => {
 const appStore = useAppStore()
 appStore.fetchTheme()
 
-installDailyFeedback()
+installDailyFeedback(resolvePanelSession)
 app.mount('#app')

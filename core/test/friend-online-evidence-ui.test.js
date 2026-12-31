@@ -679,6 +679,86 @@ function watchlistPageHarness({ running = false, connected = true, platform = 'q
     };
 }
 
+test('好友操作结果按当前账号展示，捣乱异步回执不误报，不刷新已切换账号', async () => {
+    for (const action of ['steal', 'bad']) {
+        for (const mode of ['denied', 'success', 'switch', 'switch-back', 'unmount', 'lost', 'empty-envelope', 'timeout']) {
+            const response = deferred();
+            const writes = [];
+            const h = watchlistPageHarness({ api: {
+                get: async () => ({ data: { ok: true, data: [] } }),
+                post(url, body, config) { writes.push([url, body.opType, config.headers['x-account-id'], config.errorFeedback]); return response.promise; },
+            } });
+            try {
+                const page = h.app._instance.subTree.component.setupState;
+                await page.handleOp('42', action, { stopPropagation() {} });
+                const done = page.onConfirm();
+                assert.deepEqual(writes, [['/api/friend/42/op', action, 'account-a', 'consumer']]);
+                if (action === 'bad') {
+                    await vue.nextTick();
+                    assert.equal(page.confirmLoading, false);
+                    assert.deepEqual(h.toasts.map(t => t.kind), ['info']);
+                }
+                h.toasts.length = 0;
+                if (mode.startsWith('switch')) h.account.currentAccountId = 'account-b';
+                if (mode === 'switch-back') h.account.currentAccountId = 'account-a';
+                if (mode === 'unmount') h.app.unmount();
+                await vue.nextTick();
+                h.urls.length = 0;
+                if (mode === 'lost') response.reject(new Error('synthetic timeout'));
+                else if (mode === 'timeout') response.reject({ response: { status: 504, data: { error: 'API Timeout' } } });
+                else if (mode === 'empty-envelope') response.resolve({ data: { ok: true } });
+                else response.resolve({ data: { ok: true, data: { ok: mode === 'success', message: 'synthetic receipt' } } });
+                await done;
+                await new Promise(resolve => setImmediate(resolve));
+                if (mode.startsWith('switch') || mode === 'unmount') {
+                    assert.deepEqual(h.toasts, []);
+                    if (mode.startsWith('switch')) assert.equal(h.urls.includes('/api/friends'), false);
+                } else {
+                    assert.deepEqual(h.toasts.map(t => t.kind), [mode === 'success' ? 'success' : 'error']);
+                    if (['lost', 'timeout', 'empty-envelope'].includes(mode)) assert.match(h.toasts[0].message, /未确认/);
+                    else assert.equal(h.toasts[0].message, 'synthetic receipt');
+                }
+                assert.equal(writes.length, 1);
+            } finally {
+                if (mode !== 'unmount') h.app.unmount();
+            }
+        }
+    }
+});
+
+
+test('写后刷新失败保留原操作回执，切回原账号不覆盖新地块和加载状态', async () => {
+    for (const mode of ['refresh-error', 'switch-before-lands', 'switch-after-lands']) {
+        const h = watchlistStoreHarness();
+        h.store.friendLands['42'] = [];
+        const pending = h.store.operate('account-a', '42', 'steal');
+        const receipt = { ok: true, count: 1, message: 'synthetic receipt' };
+        h.calls.posts[0].resolve({ data: { ok: true, data: receipt } });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(h.calls.gets[0].url, '/api/friends');
+        if (mode === 'switch-before-lands') h.store.clearFriendData();
+        h.calls.gets[0].resolve({ data: { ok: true, data: [] } });
+        await new Promise(resolve => setImmediate(resolve));
+        if (mode === 'switch-before-lands') {
+            assert.equal(h.calls.gets.length, 1);
+            assert.equal((await pending).stale, true);
+        } else if (mode === 'refresh-error') {
+            h.calls.gets[1].reject(new Error('synthetic refresh error'));
+            assert.deepEqual(await pending, receipt);
+        } else {
+            assert.equal(h.calls.gets[1].url, '/api/friend/42/lands');
+            h.store.clearFriendData();
+            h.store.friendLands['42'] = [{ id: 7 }];
+            h.store.friendLandsLoading['42'] = true;
+            h.calls.gets[1].resolve({ data: { ok: true, data: { lands: [{ id: 1 }] } } });
+            assert.equal((await pending).stale, true);
+            assert.deepEqual(h.store.friendLands['42'], [{ id: 7 }]);
+            assert.equal(h.store.friendLandsLoading['42'], true);
+        }
+        assert.equal(h.calls.posts.length, 1);
+    }
+});
+
 test('page: stopped account loads watchlist management without friends read; empty layout renders', async () => {
     const h = watchlistPageHarness({ running: false });
     // loadData 内部可能先 await fetchStatus 再发读取：冲刷微任务后再断言

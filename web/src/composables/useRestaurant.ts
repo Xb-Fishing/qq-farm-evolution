@@ -36,6 +36,7 @@ interface Snapshot {
   readAt: number
   sceneRecoveryRequired: boolean
   shopUnconfirmed?: boolean
+  pendingChanged?: boolean
   profile?: { name: string, level: number, exp: number, orders: number, stock: number | null, sellOutAt: number } | null
   coins: number | null
   rows: Row[]
@@ -160,6 +161,7 @@ export function useRestaurant() {
   const checked = ref('')
   const moochPrompt = ref(false)
   const receipt = ref<Receipt>()
+  const swapReceipt = ref<'pending' | 'reread'>()
   const loading = ref(false)
   const posting = ref(false)
   const loadingPolicy = ref(false)
@@ -253,6 +255,13 @@ export function useRestaurant() {
         return
       }
       state.value = roster ? { ...payload, rows: [], actions: [] } : payload
+      // The automatic check may have finished before this snapshot, or a
+      // previous tab may have discarded the reply that cleared the receipt.
+      const menu = next === 'menu' && !payload.shopUnconfirmed
+      if (menu && swapReceipt.value === 'pending')
+        swapReceipt.value = 'reread'
+      if (payload.pendingChanged === true || (menu && (automation.value?.pending || loadingPolicy.value || swapReceipt.value)))
+        void settings()
       if (payload.actions?.length && !payload.sceneRecoveryRequired) {
         // Start at dispatch so slow responses cannot extend the server quote.
         expiresAt = started + quoteLifetime
@@ -405,6 +414,9 @@ export function useRestaurant() {
     }
     if (owner !== epoch)
       return
+    swapReceipt.value = selected.kind === 'replace' && selected.cost === 0 && receipt.value?.confirmed === false
+      ? 'pending'
+      : undefined
     void settings()
     if (receipt.value?.confirmed && !receipt.value.sceneRecoveryRequired) {
       // Refresh the roster only. A read of a selected friend enters their scene.
@@ -422,6 +434,7 @@ export function useRestaurant() {
     clearSnapshot()
     loading.value = loadingPolicy.value = saving.value = posting.value = saved.value = false
     readError.value = policyError.value = friend.value = checked.value = ''
+    swapReceipt.value = undefined
     receipt.value = automation.value = draft.value = checkItem.value = undefined
     moochPrompt.value = false
     view.value = 'tasks'
@@ -444,6 +457,7 @@ export function useRestaurant() {
     draft,
     quote,
     receipt,
+    swapReceipt,
     entries,
     busy,
     loading,

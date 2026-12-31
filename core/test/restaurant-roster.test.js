@@ -207,3 +207,18 @@ test('QQ 读取中标记无效的好友，迟到回包不能重新授权访问',
   await f.read();
   assert.deepEqual(f.restaurant().gids, [72]);
 });
+
+test('餐厅借读 QQ 名单只确认已知好友，拒绝额外成员，不扩展名单或回退全量同步', async t => {
+  const known = [71, 72];
+  const f = await fixture(t, { known });
+  const refresh = () => f.api.getAllFriends(false, null, () => 2500, { paged: true, rosterOnly: true });
+  f.answer = batch => rows(...batch, 73);
+  await refresh();
+  assert.deepEqual(f.restaurant().gids, [71, 72]);
+  f.answer = () => [];
+  await refresh();
+  assert.deepEqual(f.restaurant().gids, []);
+  known.length = 0;
+  await refresh();
+  assert.deepEqual(f.calls, ['GetGameFriends', 'GetGameFriends']);
+});

@@ -274,8 +274,10 @@ async function read(ctx) {
       if (node.invite_gift) inviteRows(node.invite_gift, add);
     } else {
       if (node.task) {
-        const origin = kind === 'opening' ? Math.max(window.start, number(ctx.profile?.createdAt) || 0) : window.start;
-        const missingStart = kind === 'opening' && ctx.shopUnconfirmed;
+        // A shop level alone cannot establish its opening day.
+        const created = number(ctx.profile?.createdAt);
+        const missingStart = kind === 'opening' && (ctx.shopUnconfirmed || !created || created > now);
+        const origin = kind === 'opening' ? Math.max(window.start, created) : window.start;
         taskRows(node.task, add, missingStart ? null : day(now) - day(origin) + 1);
       }
       if (kind === 'pass' && node.growth_fund) passRows(node.growth_fund, add);

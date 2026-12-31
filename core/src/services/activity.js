@@ -92,6 +92,7 @@ const { toNum } = require('../utils/utils');
 const { getItemImageById, getItemById, registerRuntimeItem } = require('../config/gameConfig');
 const { createModuleLogger } = require('./logger');
 const { getBag, getBagItems } = require('./bag-reader');
+const { attachPacketProgress } = require('./reunion-events');
 const { SNOWY_WISH_GROUP_ID, SNOWY_WISH_EXCHANGE_ID, SNOWY_WISH_SHARE_ID } = require('./snowy-wish-summary');
 
 const activityLogger = createModuleLogger('activity');
@@ -473,7 +474,9 @@ function flattenDiscoveryActivities(nodes, output = []) {
 
 async function getActivityDiscoveryList() {
   const reply = await listActivityGroups();
-  return flattenDiscoveryActivities(reply?.groups).sort((a, b) => b.id - a.id);
+  const activities = flattenDiscoveryActivities(reply?.groups);
+  attachPacketProgress(reply?.groups, activities);
+  return activities.sort((a, b) => b.id - a.id);
 }
 
 async function getActivityGroupSnapshot(activityId, uid = '', options = {}) {
@@ -481,6 +484,7 @@ async function getActivityGroupSnapshot(activityId, uid = '', options = {}) {
   // 明确业务响应不触发普通异常降速，网络超时/断线仍照常计入。
   const reply = await getActivityGroup(activityId, uid, { discoveryProbe: true });
   const snapshot = normalizeDiscoveryActivity(reply?.group);
+  if (snapshot.id === Number(activityId)) attachPacketProgress([reply?.group], [snapshot, ...snapshot.children]);
   const fallbackDetails = {};
   const randomShop = scanRandomShopInfoFromRawBody(reply?.__rawBody);
   const exchangeShop = scanExchangeShopInfoFromRawBody(reply?.__rawBody, snapshot.id === INVITE_GIFTS_ACTIVITY_ID);
@@ -3478,6 +3482,7 @@ module.exports = {
   BEAR_ACTIVITY_ID: 2026090100, BEAR_PLAY_ACTIVITY_ID: 2026090101,
   BEAR_RECORD_ACTIVITY_ID: 2026090102, BEAR_SHOP_ACTIVITY_ID: 2026090103,
   ...require('./reunion-events').activityIds,
+  ...require('./annual-report').activityIds,
   BEAR_SEEDS_ACTIVITY_ID: 2026090102,
   WISH_ACTIVITY_ID: 2026092400, WISH_SIGN_ACTIVITY_ID: 2026092401,
   HAPPY_SHARE_ACTIVITY_ID: 2026092500, HAPPY_SHARE_PLAY_ACTIVITY_ID: 2026092501,

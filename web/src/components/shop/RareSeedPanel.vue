@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
 import { useGamePanel } from '@/composables/useGamePanel'
+import { useShopStore } from '@/stores/shop'
 import { formatDuration } from '@/utils/duration'
 
 type Currency = 1001 | 1014 | 1004
@@ -40,6 +41,8 @@ interface Panel {
   notice?: string
 }
 const props = defineProps<{ accountId: string }>()
+const shop = useShopStore()
+const ready = computed(() => !!props.accountId && props.accountId === shop.readyAccountId)
 const { data, busy, error, message, request } = useGamePanel<Panel>(props.accountId, '/api/shop/rare')
 const currencies = [{ id: 1001, name: '金币' }, { id: 1014, name: '穗华' }, { id: 1004, name: '钻石' }] as const
 const outcomes: Record<string, string> = { confirmed: '本轮已购', observed: '库存已减少', reserved: '正在核对', retired: '已停止重复购买', rejected: '本轮已跳过' }
@@ -121,11 +124,21 @@ function apply(value: Panel) {
   editingRevision.value = value.revision
   savedDraft.value = edited.value
 }
+let generation = 0
+function isCurrent(started: number) {
+  if (started === generation)
+    return true
+  // 旧请求结束前已重连时补读一次，只重读商品，不重放写操作。
+  if (ready.value)
+    void refresh()
+  return false
+}
 async function refresh() {
-  if (busy.value || confirming.value)
+  if (!ready.value || busy.value || confirming.value)
     return
+  const started = generation
   const value = await request()
-  if (!value)
+  if (!isCurrent(started) || !value)
     return
   if (!validPanel(value) || (value.shop && (!Array.isArray(value.shop.slots) || !Number.isFinite(value.now)))) {
     error.value = '未读取到完整的稀有种子设置，请重新刷新'
@@ -185,11 +198,12 @@ async function save() {
   await persist(policy, policy.enabled && diamonds.value)
 }
 async function persist(policy: Policy, allowDiamonds: boolean) {
-  if (busy.value || !data.value)
+  if (!ready.value || busy.value || !data.value)
     return
+  const started = generation
   const revision = data.value.revision
   const result = await request('/policy', { revision, policy, allowDiamonds })
-  if (!result)
+  if (!isCurrent(started) || !result)
     return
   if (!validPanel(result) || result.revision === revision || !sameLimits(result.policy, policy)
     || result.policy.seedIds.join(',') !== policy.seedIds.join(',')) {
@@ -203,12 +217,21 @@ async function persist(policy: Policy, allowDiamonds: boolean) {
   if (!error.value && data.value?.revision === result.revision)
     message.value = policy.enabled ? '已保存，下一轮检查时按预算购买' : '设置已保存，自动购买已关闭'
 }
+watch(ready, (online) => {
+  generation++
+  if (online) {
+    void refresh()
+  }
+  else {
+    confirming.value = false
+    data.value = null
+  }
+}, { immediate: true, flush: 'sync' })
 onMounted(() => {
-  void refresh()
   timer = setInterval(() => {
     clock.value = Date.now()
     const due = remaining.value === 0 || data.value?.policy.enabled
-    if (!busy.value && !confirming.value && due && document.visibilityState === 'visible'
+    if (ready.value && !busy.value && !confirming.value && due && document.visibilityState === 'visible'
       && clock.value - Math.max(lastRead.value, syncAt.value) >= (remaining.value === 0 ? 30000 : 60000)) {
       lastRead.value = clock.value
       void refresh()
@@ -220,7 +243,7 @@ defineExpose({ refresh, busy })
 </script>
 
 <template>
-  <section aria-label="稀有种子" class="auto-surface auto-stack">
+  <section v-if="ready" aria-label="稀有种子" class="auto-surface auto-stack">
     <div class="rare-banner flex flex-wrap items-center justify-between gap-4 rounded-2xl p-5 text-white">
       <div>
         <div class="flex flex-wrap items-center gap-2">

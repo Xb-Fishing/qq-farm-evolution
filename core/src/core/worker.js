@@ -601,11 +601,11 @@ function refreshRestaurantSchedule(retry = false) {
 async function onRestaurantTimer() {
     const generation = restaurantGeneration;
     const ws = getWs();
-    const restaurantReady = () => {
+    const restaurantReady = (rosterReader) => {
         if (generation !== restaurantGeneration || !unifiedSchedulerRunning || !canRunRanchAutomation()
             || !ws || ws !== getWs() || ws.readyState !== 1 || getIdleProtectionUntil()
             || ownHarvestStrikeRunning || farmTaskRunning || stealTaskRunning || helpTaskRunning
-            || harvestSellRunning || isFarmSummaryReadActive() || ranchScheduler.isRunning() || snowyWishBusy)
+            || harvestSellRunning || isFarmSummaryReadActive(rosterReader) || ranchScheduler.isRunning() || snowyWishBusy)
             return false;
         const auto = getAutomation();
         const now = Date.now();
@@ -1906,6 +1906,7 @@ async function handleApiCall(msg) {
 
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
+        || method === 'buyMysteryShopGoods' || method === 'abandonMysteryShop'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
         || ['getSnowyWishPanel', 'setSnowyWishPolicy', 'runSnowyWishAction'].includes(method)
         || ['getRestaurantState', 'operateRestaurant', 'getRestaurantAutomation', 'setRestaurantAutomation'].includes(method)
@@ -2236,13 +2237,13 @@ async function handleApiCall(msg) {
                 break;
             }
             case 'buyMysteryShopGoods': {
-                const { buyMysteryShopGoods } = require('../services/mystery-shop');
-                result = await buyMysteryShopGoods(args[0]);
+                const { confirmMysteryShop } = require('../services/mystery-shop');
+                result = await confirmMysteryShop('buy', args[0], args[1]);
                 break;
             }
             case 'abandonMysteryShop': {
-                const { abandonMysteryShop } = require('../services/mystery-shop');
-                result = await abandonMysteryShop();
+                const { confirmMysteryShop } = require('../services/mystery-shop');
+                result = await confirmMysteryShop('abandon', args[0], args[1]);
                 break;
             }
             case 'getActivityDiscoveryList': {

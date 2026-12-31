@@ -19,6 +19,7 @@ const {
   draft,
   quote,
   receipt,
+  swapReceipt,
   entries,
   busy,
   loading,
@@ -190,6 +191,9 @@ function visit(gid: string, name: string) {
           请在小游戏核对 {{ automation.pending }} 项操作
         </p>
         <p class="auto-caption mt-1">
+          免费换菜可在读取「菜品」时自动核对已上架的目标菜。扣费不明的操作仍需在小游戏确认。
+        </p>
+        <p class="auto-caption mt-1">
           {{ dirty ? '请先保存或放弃设置更改，再标记核对结果。' : '核对前请勿重复操作。标记后会关闭餐厅总托管，不重发操作，也不退还额度。' }}
         </p>
         <ul v-if="automation.pendingItems?.length" class="rows">
@@ -274,8 +278,14 @@ function visit(gid: string, name: string) {
           </button>
         </nav>
         <div v-if="receipt" class="auto-note mt-3" :class="{ 'is-cost': !receipt.confirmed }" role="status">
-          <strong>{{ receipt.confirmed ? '操作已确认' : '操作未确认' }}</strong>
-          <p>{{ receipt.message }}</p>
+          <template v-if="swapReceipt === 'reread'">
+            <strong>上次换菜的原始回执未确认</strong>
+            <p>已重新读取菜品，请以当前槽位和最新核对记录为准。</p>
+          </template>
+          <template v-else>
+            <strong>{{ receipt.confirmed ? '操作已确认' : '操作未确认' }}</strong>
+            <p>{{ receipt.message }}</p>
+          </template>
           <span v-for="(item, i) in receipt.rewards" :key="i" class="mr-3">{{ item.name }} × {{ item.count }}</span>
           <p v-if="!receipt.confirmed && !state && !loading">
             操作不会自动重发，请刷新状态后核对。

@@ -3,7 +3,7 @@
 const protobuf = require('protobufjs');
 const { getResourcePath } = require('../config/runtime-paths');
 const {
-    snowyWishPhase, startsAt, mainEndsAt, exchangeEndsAt,
+    snowyWishPhase, startsAt, mainEndsAt, exchangeEndsAt, offerIds, offerFor,
     SNOWY_WISH_GROUP_ID: groupId, SNOWY_WISH_EXCHANGE_ID: shopId, SNOWY_WISH_SHARE_ID: shareId,
     SNOWY_WISH_DRAW_ID: wishId, SNOWY_WISH_DROP_ID: dropId,
 } = require('./snowy-wish-summary');
@@ -16,16 +16,6 @@ const commands = {
     exchange: [shopId, 1], draw: [wishId, 106], share: [shareId, 70],
     milestones: [shareId, 71], resolve: [shareId, 73], daily: [shareId, 74],
 };
-// Prices and currency verified in this season's shop. 410 costs diamonds.
-const offers = new Map([
-    [411, [200000, 388]], [412, [610314, 38]], [413, [204014, 28]], [414, [2170, 18]],
-    [415, [401014, 18]], [416, [501001, 18]], [417, [101628, 1]],
-]);
-
-function offerFor(id) {
-    const v = offers.get(id);
-    return v && { itemId: v[0], price: v[1] };
-}
 
 function encode(name, value) {
     const type = root.lookupType(`farm.snow.${name}`);
@@ -91,7 +81,8 @@ function matching(nodes, id, type, ...ends) {
 
 function shopView({ offers: rows }) {
     const shop = [];
-    for (const [id, [itemId, price]] of offers) {
+    for (const id of offerIds) {
+        const { itemId, price } = offerFor(id);
         const matches = rows.filter(row => amount(row.id) === id);
         if (matches.length !== 1) continue;
         const row = matches[0];
@@ -223,7 +214,7 @@ function parameters(method, input) {
     const fields = (...keys) => Object.keys(input).length === keys.length && keys.every(key => Object.hasOwn(input, key));
     if (method === 'daily' || method === 'milestones') return fields() ? {} : null;
     if (method === 'draw' && fields('count') && [1, 10].includes(input.count)) return { count: input.count };
-    if (method === 'exchange' && fields('id', 'count') && offers.has(input.id) && input.count === 1)
+    if (method === 'exchange' && fields('id', 'count') && offerFor(input.id) && input.count === 1)
         return { id: input.id, count: 1 };
     if (method === 'share' && fields('itemId', 'uid') && Number.isSafeInteger(input.itemId)
         && input.itemId > 0 && validUid(input.uid)) return { itemId: input.itemId, uid: input.uid };

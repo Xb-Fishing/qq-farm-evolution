@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { day } = require('./restaurant-tasks');
+const dishes = require('../gameConfig/RestaurantDishes.json');
 
 const LANES = {
   tasks: ['tasks', 'active', 'clean'], events: ['opening', 'pass', 'reunion'],
@@ -100,6 +101,7 @@ function reserve(data, ctx, action) {
   const at = ctx.now();
   const label = [action.label, ctx.friendName, action.detail].filter(Boolean).join(' · ').slice(0, 190);
   const entry = { key: action.key, state: 'pending', at, until: 0, cost: action.cost, label };
+  if (action.kind === 'replace') entry.replace = { type: action.type, capacity: action.capacity };
   if (action.phase === 'trial') data.trialCount++;
   if (action.kind === 'mooch' && ctx.automatic) data.moochUsed = true;
   // Keep a stable target for reconciliation without storing any friend's raw GID.
@@ -148,6 +150,19 @@ function settle(data, action, entry, result, rejected, at) {
   data.last = { at, confirmed: result.confirmed === true, message: result.message };
 }
 
+// Older receipts only have a key. Match the full transition and rule out
+// contradictory slot metadata when available. This proves the current menu,
+// not which request put the dish there.
+function matchesReplacement(ticket, slot, at) {
+  if (ticket?.state !== 'pending' || ticket.cost !== 0 || ticket.costUnclear
+    || ticket.at <= 0 || ticket.at > at || ticket.until !== 0) return false;
+  if (Object.hasOwn(ticket, 'replace') && (ticket.replace?.type !== slot.type
+    || ticket.replace.capacity !== slot.capacity)) return false;
+  const previous = Number(ticket.key.split(':')[2]);
+  if (ticket.key !== `replace:${slot.id}:${previous}:${slot.dishId}`) return false;
+  return previous === 0 || (dishes[previous]?.type === slot.type && dishes[previous].level < dishes[slot.dishId].level);
+}
+
 // A read can prove that the target is gone or already claimed. It cannot
 // establish a price, so pending charges always require a separate user check.
 function reconcile(data, ctx, result) {
@@ -162,6 +177,13 @@ function reconcile(data, ctx, result) {
   }
   for (const key of result.claimed || [])
     complete(data.receipts[key], '已从餐厅进度确认奖励已领取', 30 * 86400000);
+  if (ctx.view === 'menu' && !ctx.friend) {
+    for (const slot of result.installed || []) {
+      const pending = data.receipts[`slot:${slot.id}`];
+      if (matchesReplacement(pending, slot, at))
+        complete(pending, `已核对第 ${slot.id} 槽当前已上架${dishes[slot.dishId].name}，未重发换菜。`, 30 * 86400000);
+    }
+  }
   if (ctx.view === 'tasks' || ctx.view === 'friends') {
     const ticket = data.receipts[ctx.friend ? `friendClean:${digest(ctx.friend)}` : 'clean'];
     const available = ctx.friend ? result.trash : ctx.social?.trashes?.map(row => row.trash_id);

@@ -186,15 +186,15 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
     assert.deepEqual(Object.keys(rows[0]).sort(), ['auto_sell', 'catalogOnly', 'id', 'image', 'name', 'type']);
   }
   // Bag display and transaction boundaries for these additions are covered by bag-seed-recognition.test.js.
-  const snowyWishItems = new Map([[1055, '星尘'], [1056, '祈愿券']]);
-  for (const [id, name] of snowyWishItems) {
+  const displayCurrencies = new Map([[1036, '厨神券'], [1055, '星尘'], [1056, '祈愿券']]);
+  for (const [id, name] of displayCurrencies) {
     const rows = items.filter(row => row.id === id);
     assert.equal(rows.length, 1);
     assert.equal(rows[0].name, name);
     assert.equal(rows[0].catalogOnly, true);
     assert.deepEqual(Object.keys(rows[0]).sort(), ['catalogOnly', 'evidence', 'id', 'name']);
   }
-  const originalItems = items.filter(x => !seasonalCatalog.has(x.id) && !snowyWishItems.has(x.id) && !displayItems.has(x.id)
+  const originalItems = items.filter(x => !seasonalCatalog.has(x.id) && !displayCurrencies.has(x.id) && !displayItems.has(x.id)
     && ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
     && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id) && !ranchInventoryItems.has(x.id)
     && !futureCalendarSeeds.has(x.id) && !winterFruits.has(x.id) && !sweetPotatoItems.has(x.id))

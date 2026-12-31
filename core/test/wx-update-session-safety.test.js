@@ -77,6 +77,84 @@ test('rotated tokens are durable before a pending buffer HTTP request; buffer re
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('微信保活分辨中断和响应错误，只记录固定类别，保留已滚动的凭据', async t => {
+  const interrupted = code => Object.assign(new Error('private-socket'), { code });
+  const brokenBody = code => ({ status: 200, arrayBuffer: async () => { throw interrupted(code); } });
+  let attempt;
+  t.mock.method(globalThis, 'fetch', () => attempt());
+  for (const stage of ['refresh_token', 'login_buffer']) {
+    const rotated = stage === 'login_buffer';
+    for (const [expected, fail] of [
+      ['timeout', () => { throw new TypeError('private-address', { cause: interrupted('UND_ERR_CONNECT_TIMEOUT') }); }],
+      ['aborted', () => { throw new DOMException('private-message', 'AbortError'); }],
+      ['network', () => { throw interrupted('ECONNRESET'); }],
+      ['body_timeout', () => brokenBody('UND_ERR_BODY_TIMEOUT')],
+      ['body_read_failed', () => brokenBody('UND_ERR_SOCKET')],
+      ['invalid_json', () => new Response('private-malformed')],
+      ['invalid_structure', () => Response.json({ code: 0 })],
+      ['invalid_structure', () => Response.json({ code: 'private-code' })],
+      ['unknown', () => { throw interrupted('private-code'); }],
+    ]) {
+      const fixture = adapterFixture();
+      let calls = 0;
+      const crypto = require('node:crypto');
+      const sample = { access_token: crypto.randomUUID(), refresh_token: crypto.randomUUID() };
+      attempt = () => ++calls === 1 && rotated
+        ? Response.json({ code: 0, user_info: sample })
+        : fail();
+      const result = await fixture.run();
+      assert.equal(calls, rotated ? 2 : 1);
+      assert.equal(result.Success, false);
+      assert.equal(result.definitive, false);
+      assert.equal(fixture.read().refreshtoken, rotated ? sample.refresh_token : 'old-refresh');
+      assert.equal(fixture.read().loginBuffer, 'old-buffer');
+      assert.equal(fixture.read().wxCredentialLastSuccessAt, 100);
+      assert.equal(fixture.logs.length, 1);
+      const detail = fixture.logs[0];
+      assert.equal(detail.stage, stage);
+      assert.equal(detail.failure, expected);
+      assert.equal(detail.httpStatus, null);
+      assert.equal(detail.refreshStageCompleted, rotated);
+      const visible = JSON.stringify([fixture.logs, result]);
+      for (const value of Object.values(sample)) assert.equal(visible.includes(value), false);
+      assert.doesNotMatch(visible, /private-|old-buffer/);
+    }
+  }
+});
+
+test('微信授权回调中断只发一次，诊断不包含原始异常或一次性授权', async t => {
+  const service = new WxLoginService();
+  const session = { guid: 'a'.repeat(32), oauthCode: 'private-one-use', cookies: new Map() };
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    throw Object.assign(new Error('private-error'), { code: 'ECONNRESET' });
+  });
+  await assert.rejects(service.confirm(session), error => error.wxStage === 'oauth_callback'
+    && error.wxFailure === 'network' && !/private-/.test(error.message + JSON.stringify(error)));
+  await assert.rejects(service.confirm(session));
+  assert.equal(calls, 1);
+});
+
+test('被拒的 HTTP 或业务响应优先，未识别的诊断值不能写入日志', async () => {
+  for (const fields of [{ httpStatus: 403 }, { wxCode: -101 }, {}]) {
+    class Failed {
+      async refreshLoginBuffer() {
+        throw Object.assign(new Error('unavailable'), {
+          wxStage: 'login_buffer', wxFailure: 'private-message', ...fields,
+        });
+      }
+    }
+    const fixture = adapterFixture({ Service: Failed });
+    await fixture.run();
+    const detail = fixture.logs[0];
+    assert.equal(detail.httpStatus, fields.httpStatus ?? null);
+    assert.equal(detail.upstreamStatus, fields.wxCode ?? fields.httpStatus ?? null);
+    assert.equal(detail.failure, detail.upstreamStatus === null ? 'unknown' : undefined);
+    assert.doesNotMatch(JSON.stringify(detail), /private-message/);
+  }
+});
+
 test('pending WeChat keepalive rechecks the platform after getting the account lock', async () => {
   const originalFetch = globalThis.fetch;
   const fixture = adapterFixture();

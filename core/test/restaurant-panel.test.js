@@ -524,3 +524,61 @@ test('停用提示来自当前账号，切号关闭待确认的偷吃授权，�
   await h.flush();
   assert.deepEqual(p.api.calls.post, []);
 });
+
+test('免费换菜读回后刷新待核对项，保留未保存预算和付费冻结，整个过程没有提交操作', async t => {
+  const before = pending();
+  before.pendingItems[1].label = '换菜到第三槽';
+  const p = mount(t, { rules: () => ok(before) });
+  await h.flush();
+  assert.match(p.text(), /免费换菜.*菜品.*核对.*换菜到第三槽/s);
+  h.click(h.buttonsOf(p.root).find(el => h.textOf(el).includes('托管与预算')));
+  await h.flush();
+  const budget = h.findAll(p.root, el => el.tag === 'input' && el.props.type === 'number')[0];
+  budget.props.onInput({ target: { value: '42' } });
+  await h.flush();
+  p.setRules(() => ok({ ...before, pending: 1, pendingItems: before.pendingItems.slice(0, 1) }));
+  p.setRead(() => ok({ ...panel('menu'), pendingChanged: true }));
+  await p.click('菜品');
+  assert.match(p.text(), /未保存.*暂停所有付费操作.*小游戏核对 1 项.*开始研发/s);
+  assert.doesNotMatch(p.text(), /换菜到第三槽/);
+  assert.equal(p.api.calls.post.length, 0);
+});
+
+test('后台先核对或之前的响应因切页丢失，重新打开菜品后旧记录不再可点', async t => {
+  const p = mount(t, { rules: () => ok(pending()) });
+  await h.flush();
+  const slow = h.deferred();
+  p.setRead(() => slow.promise);
+  await p.click('菜品');
+  p.setRead(() => ok(panel()));
+  await p.click('任务');
+  slow.resolve(ok({ ...panel('menu'), pendingChanged: true }));
+  await h.flush();
+  p.setRules(() => ok(automation()));
+  p.setRead(() => ok(panel('menu')));
+  await p.click('菜品');
+  assert.doesNotMatch(p.text(), /小游戏核对 2 项/);
+  assert.equal(p.button('标记已核对'), undefined);
+  assert.equal(p.api.calls.post.length, 0);
+});
+
+test('手动换菜后区分原始回执和当前库存，不影响另一笔仍待核对的补货', async t => {
+  const p = mount(t, { read: () => ok(panel()) });
+  await h.flush();
+  const menu = panel('menu');
+  menu.actions[0] = { ...menu.actions[0], kind: 'replace', label: '换菜', detail: '免费上架' };
+  p.setRead(() => ok(menu));
+  await p.click('菜品');
+  await p.click('换菜');
+  p.api.setPost(() => ok({ confirmed: false, message: '原请求结果未知' }));
+  await p.click('确认执行');
+  assert.match(p.text(), /操作未确认.*原请求结果未知/);
+  const other = pending();
+  other.pendingItems = [{ ...other.pendingItems[0], label: '另一笔补货' }];
+  p.setRules(() => ok({ ...other, pending: 1 }));
+  p.setRead(() => ok({ ...panel('menu'), actions: [] }));
+  await p.click('刷新');
+  assert.match(p.text(), /暂停所有付费操作.*另一笔补货.*上次换菜的原始回执未确认.*当前槽位/s);
+  assert.doesNotMatch(p.text(), /操作未确认|操作已确认/);
+  assert.equal(p.api.calls.post.length, 1);
+});

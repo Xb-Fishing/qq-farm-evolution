@@ -17,17 +17,34 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let sending = false
 let installed = false
 let lastErrorAt = 0
+let sessionFor: ((token: string) => symbol | undefined) | undefined
+let owner: symbol | undefined
+let generation = 0
 function page() {
   const name = window.location.pathname.split('/')[1] || 'dashboard'
   return pageNames.has(name) ? name : 'other'
 }
 function readSessionToken() {
+  let token = ''
+  let next: symbol | undefined
   try {
-    return localStorage.getItem('admin_token') || ''
+    token = localStorage.getItem('admin_token') || ''
+    if (token)
+      next = sessionFor?.(token)
   }
-  catch {
-    return ''
+  catch { /* Discard pending events if the session cannot be verified. */ }
+  if (next !== owner) {
+    owner = next
+    generation++
+    queue = []
+    trace = ''
+    traceAt = 0
+    lastErrorAt = 0
+    clearTimeout(timer)
+    timer = undefined
+    sending = false
   }
+  return next ? token : ''
 }
 function scheduleFlush() {
   if (timer)
@@ -38,36 +55,36 @@ function scheduleFlush() {
   }, 1500)
 }
 function enqueue(event: FeedbackEvent) {
-  if (!readSessionToken())
-    return
   if (queue.length >= 200)
     queue.shift()
   queue.push(event)
   scheduleFlush()
 }
-export function currentFeedbackTrace() {
-  // A short-lived interaction window includes its immediate refresh requests.
+export function currentFeedbackTrace(token?: string, bind?: (session: number) => void) {
+  const active = readSessionToken()
+  if (!active || (bind && token !== active))
+    return ''
+  // Bind even background requests, which may have no recent click.
+  bind?.(generation)
   return Date.now() - traceAt <= 5000 ? trace : ''
 }
-export function recordClientFailure(category: 'vue_error' | 'unhandled_rejection' | 'script_error' | 'network_error' | 'request_timeout' | 'http_error', detail?: { operation: string, failurePhase: 'transport' | 'http_response' }) {
-  if (Date.now() - lastErrorAt < 500)
+export function recordClientFailure(category: 'vue_error' | 'unhandled_rejection' | 'script_error' | 'network_error' | 'request_timeout' | 'http_error', detail?: { operation: string, trace: string, session: number | undefined, failurePhase: 'transport' | 'http_response' }) {
+  if (!readSessionToken() || (detail && detail.session !== generation) || Date.now() - lastErrorAt < 500)
     return
   lastErrorAt = Date.now()
-  enqueue({ kind: 'client_error', category, page: page(), trace: currentFeedbackTrace(), operation: detail?.operation, failurePhase: detail?.failurePhase })
+  enqueue({ kind: 'client_error', category, page: page(), trace: detail ? detail.trace : currentFeedbackTrace(), operation: detail?.operation, failurePhase: detail?.failurePhase })
 }
 export async function flushFeedback() {
-  if (sending || !queue.length)
-    return
   const token = readSessionToken()
-  if (!token) {
-    queue = []
+  if (!token || sending || !queue.length)
     return
-  }
+  const started = generation
   sending = true
   const batch = queue.splice(0, 50)
   const abort = new AbortController()
   const timeout = setTimeout(() => abort.abort(), 5000)
   let delivered = false
+  let retry = false
   try {
     // Use fetch directly so telemetry never recursively records or retries API failures.
     const response = await fetch('/api/diagnostics/feedback', {
@@ -78,27 +95,32 @@ export async function flushFeedback() {
       keepalive: true,
     })
     delivered = response.ok
-    if (!response.ok && response.status !== 401 && response.status !== 429)
-      queue = [...batch, ...queue].slice(-200)
+    retry = !response.ok && response.status !== 401 && response.status !== 429
   }
-  catch { queue = [...batch, ...queue].slice(-200) }
+  catch { retry = true }
   finally {
     clearTimeout(timeout)
-    sending = false
+    if (started === generation)
+      sending = false
   }
-  if (delivered && queue.length)
+  if (!readSessionToken() || started !== generation)
+    return
+  if (retry)
+    queue = [...batch, ...queue].slice(-200)
+  else if (delivered && queue.length)
     scheduleFlush()
   // A later click/online event retries retained feedback; no failure retry loop.
 }
-export function installDailyFeedback() {
+export function installDailyFeedback(resolveSession: (token: string) => symbol | undefined) {
   if (installed)
     return
   installed = true
+  sessionFor = resolveSession
   const captureClick = (event: MouseEvent) => {
     if (!(event.target instanceof Element))
       return
     const element = event.target.closest('button,a,input,select,[role="button"],[role="tab"]')
-    if (!element || element.hasAttribute('disabled'))
+    if (!element || element.hasAttribute('disabled') || !readSessionToken())
       return
     const bytes = new Uint8Array(16)
     crypto.getRandomValues(bytes)

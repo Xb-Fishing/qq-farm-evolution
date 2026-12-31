@@ -4,7 +4,7 @@ const path = require('node:path');
 const { readUpdateDigest, recordUpdateDigest } = require('./game-update-digest');
 const { getDataFile } = require('../config/runtime-paths');
 const { scanActivityUpdates } = require('./activity-update-scanner');
-const { activityEnded, activitySeconds, indexActivityWindows } = require('./activity-window');
+const { activityEnded, activityReviewEndSeconds, indexActivityWindows } = require('./activity-window');
 const { activityCatalog } = require('./activity-catalog-facts');
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
@@ -91,8 +91,8 @@ function readSavedDigest() {
   catch { return { unreviewed: [], incomplete: true, errorClass: 'invalid_update_digest' }; }
 }
 
-function persistUpdateDigest(scanned) {
-  try { return recordUpdateDigest(path.dirname(DIGEST_FILE), scanned, computeReportDigest(scanned)); }
+function persistUpdateDigest(scanned, previous) {
+  try { return recordUpdateDigest(path.dirname(DIGEST_FILE), scanned, computeReportDigest(scanned), previous); }
   catch (error) {
     console.warn(`[活动更新] 保存更新指纹失败: ${error.message}`);
     return null;
@@ -126,7 +126,7 @@ function nextKnownEndTimeMs(value, nowMs = Date.now()) {
   for (const item of activities) {
     const id = Number(item?.id);
     if (!id || (known.size > 0 && !known.has(id))) continue;
-    const end = activitySeconds(item?.endTime);
+    const end = activityReviewEndSeconds(item);
     if (!end) continue;
     const endMs = end * 1000;
     if (endMs <= nowMs) continue; // 结算边界：已过期交给常规扫描
@@ -275,7 +275,7 @@ async function runActivityUpdateScan(options = {}) {
       if (generation !== monitorGeneration) throw Object.assign(new Error('活动更新扫描已取消'), { code: 'SCAN_CANCELLED' });
       report = analyzeReport(scanned, previous, online);
       const shouldPersistDigest = report.status !== 'unavailable' || hasIndependentUpdateFacts(report.online?.gameUpdateEvidence);
-      if (shouldPersistDigest && !persistUpdateDigest(report)) report.digestPersistenceFailed = true;
+      if (shouldPersistDigest && !persistUpdateDigest(report, previous)) report.digestPersistenceFailed = true;
       writeSavedReport(report);
       if (monitorActive) {
         armEndTimeReview(report);

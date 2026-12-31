@@ -168,6 +168,81 @@ test('仅授权在线账号可读，合并并发请求。失权、重连、到�
   assert.deepEqual((await last).state, { active: false });
 });
 
+test('新手红包只显示本期同组的任务进度，列表与详情走相同解码，不转发任务正文或领取状态', async t => {
+  const { loadProto, types } = require('../src/utils/proto');
+  await loadProto();
+  t.mock.method(Date, 'now', () => start);
+  const { Writer } = require('protobufjs/minimal');
+  const infoType = types.ActivityListReply.root.lookupType('gamepb.activitypb.ActivityInfo');
+  function header(item) {
+    return infoType.encode(infoType.fromObject({
+      ...item, parent_id: item.parentId, start_time: item.startTime, end_time: item.endTime,
+    })).finish();
+  }
+  function task(progress, target = 8, id = 987654321) {
+    const row = Writer.create().uint32(8).int64(id);
+    if (progress !== undefined) row.uint32(16).int64(progress);
+    return row.uint32(24).int64(target).uint32(32).int32(2).uint32(50).string('never-forward').finish();
+  }
+  // Independent wire fixture: ActivityNode.124 -> tasks.1 -> id, progress, target.
+  function record(...rows) {
+    const out = Writer.create();
+    for (const row of rows) out.uint32(10).bytes(row);
+    return out.finish();
+  }
+  function wire(records, changes = {}) {
+    const [, , root, child] = events();
+    const entry = Writer.create().uint32(10).bytes(header({ ...child, ...changes }));
+    for (const bytes of records) entry.uint32(124 * 8 + 2).bytes(bytes);
+    const group = Writer.create().uint32(10).bytes(header(root)).uint32(18).bytes(entry.finish());
+    return Writer.create().uint32(10).bytes(group.finish()).finish();
+  }
+  const calls = [];
+  let body = wire([record(task(3))]);
+  t.mock.method(require('../src/utils/network'), 'sendMsgAsync', async (service, method) => {
+    assert.equal(service, 'gamepb.activitypb.ActivityService');
+    calls.push(method);
+    return { body };
+  });
+  const modulePath = require.resolve('../src/services/activity');
+  const previous = require.cache[modulePath];
+  delete require.cache[modulePath];
+  let activity;
+  try { activity = require(modulePath); }
+  finally {
+    if (previous) require.cache[modulePath] = previous;
+    else delete require.cache[modulePath];
+  }
+  const fx = fixture();
+  fx.list = async id => id === 'a' ? activity.getActivityDiscoveryList() : events();
+  const first = await fx.read();
+  assert.deepEqual(first.state.packetProgress, { current: 3, target: 8 });
+  assert.equal((await fx.read('b')).state.packetProgress, undefined);
+  const group = await activity.getActivityGroupSnapshot(2026123100);
+  assert.deepEqual(group.children[0].details.packetProgress, first.state.packetProgress);
+  assert.doesNotMatch(JSON.stringify([first, group]), /never-forward|987654321|task_bodies|claimable/);
+  const mismatched = await activity.getActivityGroupSnapshot(2026122900);
+  assert.equal(mismatched.children[0].details.packetProgress, undefined);
+  assert.deepEqual(calls, ['List', 'GetGroup', 'GetGroup']);
+  body = wire([record(task(0))]);
+  fx.scope = 'reconnected';
+  assert.deepEqual((await fx.read()).state.packetProgress, { current: 0, target: 8 });
+  let seq = 0;
+  for (body of [
+    wire([]), wire([record(task(undefined))]), wire([record(task(-1))]), wire([record(task(1, 0))]),
+    wire([record(task(1, 2, 0))]), wire([record(task(1, '9007199254740993'))]),
+    wire([record(task(1), task(2))]), wire([record(task(1)), record(task(2))]),
+    wire([Buffer.from([10, 127])]), wire([record(task(2))], { type: 34 }),
+    wire([record(task(2))], { parentId: 2026122900 }), wire([record(task(2))], { startTime: start / 1000 - 1 }),
+  ]) {
+    fx.scope = `next-${++seq}`;
+    const result = await fx.read();
+    assert.equal(result.ok, true);
+    assert.equal(result.state.packetProgress, undefined);
+  }
+  assert.deepEqual(calls.slice(3), Array.from({ length: seq + 1 }, () => 'List'));
+});
+
 test('实装活动页按需读取、展示分档与好友入口。切号、错误、过期不显示旧结果', async t => {
   let now = end - 50;
   t.mock.method(Date, 'now', () => now);
@@ -179,7 +254,7 @@ test('实装活动页按需读取、展示分档与好友入口。切号、错�
     return 0;
   });
   const api = h.apiMock();
-  const reply = { active: true, readAt: now, reunion: 'listed', packet: 'listed', rules: info };
+  const reply = { active: true, readAt: now, reunion: 'listed', packet: 'listed', rules: info, packetProgress: { current: 0, target: 8 } };
   let result = () => ({ data: { ok: true, state: reply } });
   api.setGet(async url => url === path ? result() : { data: { ok: true, activity: h.snapshot() } });
   const page = h.mountActivityPage(api);
@@ -200,6 +275,8 @@ test('实装活动页按需读取、展示分档与好友入口。切号、错�
     assert.match(text(), /活跃玩家每天最多 10 次.*新手和回归玩家每天最多 15 次/s);
     assert.match(text(), /30 天/);
     assert.match(text(), /红包资格和领取结果/);
+    assert.match(text(), /红包任务进度 0 \/ 8/);
+    assert.doesNotMatch(text(), /可领红包|已领取红包/);
     assert.equal(h.findAll(page.root, n => n.tag === 'a' && n.props.href === '/friends').length, 1);
     const gate = h.deferred();
     result = () => gate.promise;
@@ -209,13 +286,18 @@ test('实装活动页按需读取、展示分档与好友入口。切号、错�
     await h.flush();
     gate.resolve({ data: { ok: true, state: reply } });
     await h.flush();
-    assert.doesNotMatch(text(), /3 档|红包资格和领取结果/);
-    result = () => ({ data: { ok: true, state: { ...reply, rules: null, packet: 'absent' } } });
+    assert.doesNotMatch(text(), /3 档|红包资格和领取结果|红包任务进度/);
+    result = () => ({ data: { ok: true, state: { ...reply, rules: null, packet: 'absent', packetProgress: undefined } } });
     h.click(button());
     await h.flush();
     assert.equal(readCalls().at(-1).accountId, 'acc-2');
     assert.match(text(), /本次列表未显示新手红包/);
     assert.doesNotMatch(text(), /3 档|每天最多 15 次/);
+    result = () => ({ data: { ok: true, state: { ...reply, packetProgress: undefined } } });
+    h.click(button());
+    await h.flush();
+    assert.match(text(), /本次未读到完整的任务进度/);
+    assert.doesNotMatch(text(), /红包任务进度/);
     result = () => ({ data: { ok: false, error: 'never-forward' } });
     h.click(button());
     await h.flush();
@@ -226,12 +308,16 @@ test('实装活动页按需读取、展示分档与好友入口。切号、错�
       { ...reply, rules: { ...info, perTier: -1 } },
       { ...reply, reunion: 'absent' },
       { ...reply, packet: 'claimed' },
+      { ...reply, packet: 'absent' },
+      { ...reply, packetProgress: { current: -1, target: 8 } },
+      { ...reply, packetProgress: { current: '0', target: 8 } },
+      { ...reply, packetProgress: { current: 1, target: 0 } },
     ]) {
       result = () => ({ data: { ok: true, state: broken } });
       h.click(button());
       await h.flush();
       assert.match(text(), /活动列表读取失败/);
-      assert.doesNotMatch(text(), /3 档|红包资格和领取结果/);
+      assert.doesNotMatch(text(), /3 档|红包资格和领取结果|红包任务进度/);
     }
     result = () => ({ data: { ok: true, state: reply } });
     h.click(button());

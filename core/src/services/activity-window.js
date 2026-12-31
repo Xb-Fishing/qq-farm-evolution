@@ -1,3 +1,5 @@
+const snow = require('./snowy-wish-summary');
+
 // List 有时仍列出刚结束的活动，且子节点可能先于根节点出现。
 function activitySeconds(value) {
   const time = Number(value);
@@ -5,8 +7,18 @@ function activitySeconds(value) {
   return time > 1e12 ? Math.floor(time / 1000) : time;
 }
 
-function activityEnded(item, nowSeconds = Math.floor(Date.now() / 1000)) {
+// 只读复查与雪乡面板共用截止时间，保留 List 标记的最后一秒。
+function activityReviewEndSeconds(item) {
   const end = activitySeconds(item?.endTime);
+  const id = Number(item?.id);
+  const until = (end + 1) * 1000;
+  if (until === snow.mainEndsAt && (id === snow.SNOWY_WISH_DROP_ID || id === snow.SNOWY_WISH_SHARE_ID)) return end + 1;
+  if (until === snow.exchangeEndsAt && id !== snow.SNOWY_WISH_DROP_ID && snow.SNOWY_WISH_ACTIVITY_IDS.includes(id)) return end + 1;
+  return end;
+}
+
+function activityEnded(item, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const end = activityReviewEndSeconds(item);
   return end > 0 && end <= nowSeconds;
 }
 
@@ -34,4 +46,4 @@ function branchEnded(item, byId, nowSeconds) {
   return false;
 }
 
-module.exports = { activityEnded, activitySeconds, branchEnded, indexActivityWindows };
+module.exports = { activityEnded, activitySeconds, activityReviewEndSeconds, branchEnded, indexActivityWindows };

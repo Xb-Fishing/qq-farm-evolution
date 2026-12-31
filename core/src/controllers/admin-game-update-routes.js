@@ -3,6 +3,7 @@ const { getUpdateCatalog: readLocalUpdateCatalog } = require('../services/update
 const { travelPanelError } = require('../services/operation-error-meta');
 const { createActivityReadCache } = require('./activity-read-cache');
 const { getActivityUpdateState } = require('../services/activity-update-monitor');
+const { annualReportOpen, readAnnualReport } = require('../services/annual-report');
 const { reunionOpen, readReunionEvents } = require('../services/reunion-events');
 const { getSnowyWishSummary, snowyWishPhase, readSnowyWish } = require('../services/snowy-wish-summary');
 
@@ -139,6 +140,7 @@ function registerAdminGameUpdateRoutes(context) {
   }
 
   const guardedPanels = [
+    { path: '/api/activity/annual-report', kind: 'annual', offline: '暂时无法读取年度报告入口' },
     { path: '/api/activity/reunion-events', kind: 'reunion', offline: '暂时无法读取活动列表' },
     { path: '/api/activity/snowy-wish', kind: 'snowy-wish', offline: '暂时无法读取雪乡进度' },
     { path: '/api/activity/snowy-wish/panel', method: 'getSnowyWishPanel', field: 'data', offline: '暂时无法读取雪乡进度' },
@@ -177,7 +179,7 @@ function registerAdminGameUpdateRoutes(context) {
         if (wish && writing && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)))
           return res.status(400).json({ ok: false, error: '雪乡操作参数无效，请刷新' });
         if (kind) {
-          const closed = () => kind === 'reunion' && !reunionOpen();
+          const closed = () => (kind === 'reunion' && !reunionOpen()) || (kind === 'annual' && !annualReportOpen());
           if (closed()) return res.json({ ok: true, state: { active: false } });
           if (wishPhase === '') return res.json({ ok: true, state: { available: false } });
           read = connection.reads.get(cacheKind);
@@ -186,6 +188,7 @@ function registerAdminGameUpdateRoutes(context) {
             connection.reads.set(cacheKind, read);
           }
           const load = checkAccess => {
+            if (kind === 'annual') return readAnnualReport(provider, accountId);
             if (kind === 'reunion') return readReunionEvents(provider, accountId);
             if (wishPhase) return readSnowyWish(provider, accountId, wishPhase, checkAccess);
             return provider[method](accountId);
@@ -216,7 +219,7 @@ function registerAdminGameUpdateRoutes(context) {
         return res.json({ ok: true, [field]: result });
       } catch (error) {
         if (rejectChanged(error === panelChanged)) return;
-        if (kind === 'reunion') return res.status(502).json({ ok: false, error: '活动列表读取失败' });
+        if (kind === 'reunion' || kind === 'annual') return res.status(502).json({ ok: false, error: '活动列表读取失败' });
         if (wish) {
           const busy = error?.code === 'SEASON_WISH_SNOWY_BUSY';
           if (error?.business === true && (busy || error.code === 'SEASON_WISH_SNOWY_REFUSED')

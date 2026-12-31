@@ -3,6 +3,7 @@ import type { WishPhase } from '@/utils/snowy-wish'
 import { storeToRefs } from 'pinia'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import ActivityHeader from '@/components/activity/ActivityHeader.vue'
+import AnnualReport from '@/components/activity/AnnualReport.vue'
 import FestivalSignInPanel from '@/components/activity/FestivalSignInPanel.vue'
 import GameUpdatePanel from '@/components/activity/GameUpdatePanel.vue'
 import PetTravelPanel from '@/components/activity/PetTravelPanel.vue'
@@ -42,6 +43,7 @@ watch(currentAccountId, () => activityStore.clearActivityData(), { flush: 'sync'
         <a href="#pet-travel"><span class="i-fas-paw mr-1.5 text-amber-600" />宠物游历</a>
         <a href="#festival-sign-in">节日签到与节令日历</a>
       </nav>
+      <AnnualReport :key="`annual-${currentAccountId}`" :account-id="String(currentAccountId)" />
       <ReunionEvents :key="`reunion-${currentAccountId}`" :account-id="String(currentAccountId)" />
       <SnowyWishPanel
         v-if="snowPhase" ref="snowPanel" :key="`snow-${currentAccountId}-${snowPhase}`"

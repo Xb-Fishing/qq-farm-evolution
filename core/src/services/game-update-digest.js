@@ -70,7 +70,7 @@ function writeUpdateDigest(dataDir, value) {
   return value;
 }
 
-function recordUpdateDigest(dataDir, scanned, reportDigest) {
+function recordUpdateDigest(dataDir, scanned, reportDigest, priorReport) {
   const previous = readUpdateDigest(dataDir);
   const value = { ...(previous || {}), version: 2, updatedAt: scanned.scannedAt, digest: reportDigest,
     unreviewed: [...(previous?.unreviewed || [])], sourceHashes: { ...(previous?.sourceHashes || {}) },
@@ -124,10 +124,22 @@ function recordUpdateDigest(dataDir, scanned, reportDigest) {
   }
   // Only successful group reads replace the previous catalog. A failed read
   // must not look like removal of every reward.
+  const completeGroup = group => group && !group.error && group.details?.exchangeShop?.amountsVerified !== false
+    && (group.children == null || (Array.isArray(group.children) && group.children.every(completeGroup)));
   if (scanned.online?.available === true && Array.isArray(scanned.online.groups)
-      && !scanned.online.groups.some(group => group?.error)
+      && scanned.online.groups.every(completeGroup)
       && (scanned.online.groups.length > 0 || value.sourceHashes.activities)) {
+    // Earlier scans kept the decoded price in the report, but not in the
+    // comparison. Reuse only the exact previous scan and its old digest.
+    if (!value.pricedCatalog && previous?.sourceHashes.activities && previous.updatedAt === priorReport?.scannedAt
+        && priorReport?.online?.available === true && Array.isArray(priorReport.online.groups)
+        && priorReport.online.groups.every(completeGroup)) {
+      const prior = activityCatalog(priorReport.online.groups);
+      const legacy = group => ({ ...group, shop: group.shop.map(row => row.slice(0, 5)), children: group.children.map(legacy) });
+      if (hash(prior.map(legacy)) === previous.sourceHashes.activities) value.sourceHashes.activities = hash(prior);
+    }
     observe('activities', hash(activityCatalog(scanned.online.groups)));
+    value.pricedCatalog = true;
   }
   return writeUpdateDigest(dataDir, value);
 }

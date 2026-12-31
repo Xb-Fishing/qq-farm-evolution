@@ -1098,6 +1098,141 @@ function saleStack(uid, itemId, count, extra = {}) {
   return { uid, id: itemId, count: String(count), show: { sells: [{ id: '1002', count: '5' }] }, ...extra };
 }
 
+test('自动出售产物遇到场景预算不足时相同批次只预检一次，窗口后用新报价恢复', async t => {
+  const logs = ranchLogs(t);
+  for (const [step, stage] of [[1, 'prepare'], [2, 'execute']]) {
+    const f = fixture();
+    f.wallNow = f.time;
+    f.realScene = true;
+    f.products.push(saleStack('101', '1060002', 3), saleStack('102', '1060003', 2));
+    await setOnlyAutomation(f, { sellProducts: true });
+    let reads = 0;
+    f.onRead = method => { if (method === 'TaskInfo' && ++reads === step) f.sceneWindowCount = 67; };
+    const blocked = await f.service.automate();
+    assert.equal(blocked.code, 'RANCH_BUDGET_BUSY');
+    const action = () => logs.filter(row => row.meta.event === 'ranch_automation_action');
+    const last = action().at(-1);
+    const before = action().length;
+    f.sceneWindowCount = 0;
+    f.products.reverse();
+    for (let turn = 0; turn < 5; turn++) {
+      f.advance(8000);
+      assert.equal((await f.service.automate()).data.skipped, true);
+    }
+    assert.equal(f.calls.includes('Sell'), false);
+    assert.equal(action().length, before);
+    assert.equal(last.meta.result, 'not_sent');
+    assert.equal(last.meta.failureStage, stage);
+    assert.equal(last.meta.reason, 'request_budget');
+    assert.equal(f.scene.snapshot().scene, 1);
+    const previous = JSON.parse(fs.readFileSync(f.file, 'utf8')).quotes.at(-1);
+    f.advance(20001);
+    const result = await f.service.automate();
+    assert.equal(result.data.outcome, 'confirmed');
+    assert.notEqual(result.data.id, previous?.id);
+    assert.equal(f.writes, 1);
+    assert.equal(action().at(-1).meta.reason, undefined);
+    assert.equal(action().at(-1).meta.failureStage, undefined);
+  }
+});
+
+test('自动出售产物只冷却相同目标，其他动作和新批次仍可继续', async () => {
+  for (const change of ['inventory', 'price', 'owner', 'socket', 'policy', 'harvest']) {
+    const f = fixture();
+    f.wallNow = f.time;
+    f.products.push(saleStack('101', '1060002', 3));
+    await setOnlyAutomation(f, { sellProducts: true, harvest: change === 'harvest' });
+    let reads = 0;
+    f.onRead = method => {
+      if (method === 'GetBag' && ++reads === 2)
+        throw Object.assign(new Error('private'), { isGovernedRejection: true, governedReason: 'budget_total' });
+    };
+    assert.equal((await f.service.automate()).deferred, true);
+    if (change === 'inventory') f.products[0].uid = '111';
+    if (change === 'price') f.products[0].show.sells[0].count = '9';
+    if (change === 'owner') f.reconnect(88);
+    if (change === 'socket') f.reconnect();
+    if (change === 'policy') await setOnlyAutomation(f, { sellProducts: true });
+    const next = (await f.service.automate()).data;
+    assert.equal(next.action, change === 'harvest' ? 'harvest' : 'sell', change);
+    assert.equal(next.outcome, 'confirmed');
+    assert.equal(f.writes, 1);
+  }
+});
+
+test('自动出售冷却不受产物与币种展示顺序影响，真实改价重新评估', async () => {
+  const f = fixture();
+  f.wallNow = f.time;
+  const item = saleStack('101', '1060002', 3);
+  item.show.sells.push({ id: '1003', count: '6' });
+  f.products.push(item, saleStack('102', '1060003', 4));
+  await setOnlyAutomation(f, { sellProducts: true });
+  f.onRead = method => {
+    if (method === 'Sell') throw Object.assign(new Error('private'), { isGovernedRejection: true, governedReason: 'budget_total' });
+  };
+  assert.equal((await f.service.automate()).data.outcome, 'not_sent');
+  f.onRead = undefined;
+  item.show.sells.reverse();
+  f.products.reverse();
+  await f.service.automate();
+  assert.equal(f.calls.filter(call => call === 'Sell').length, 1);
+  assert.equal(f.writes, 0);
+  item.show.sells[0].count = '7';
+  assert.equal((await f.service.automate()).data.outcome, 'confirmed');
+  assert.equal(f.writes, 1);
+});
+
+test('自动出售产物只记录白名单阶段与原因，遵守方法预算恢复时间', async t => {
+  const logs = ranchLogs(t);
+  const f = fixture();
+  f.wallNow = f.time;
+  f.products.push(saleStack('101', '1060002', 3));
+  await setOnlyAutomation(f, { sellProducts: true });
+  f.onRead = method => {
+    if (method === 'Sell') throw Object.assign(new Error('private'), { isGovernedRejection: true,
+      governedReason: 'budget_method', governedRetryAt: f.time() + 37000, ranchStage: 'private' });
+  };
+  assert.equal((await f.service.automate()).data.outcome, 'not_sent');
+  const { meta } = logs.find(row => row.meta.event === 'ranch_automation_action');
+  assert.equal(meta.failureStage, 'dispatch');
+  assert.equal(meta.reason, 'budget_method');
+  assert.doesNotMatch(JSON.stringify(logs), /private/);
+  f.onRead = undefined;
+  f.advance(36999);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  f.advance(1);
+  assert.equal((await f.service.automate()).data.outcome, 'confirmed');
+  assert.equal(f.writes, 1);
+});
+
+test('自动出售产物区分农场优先与预算，矛盾的发送标记保留待核账', async t => {
+  const logs = ranchLogs(t);
+  const f = fixture();
+  f.wallNow = f.time;
+  f.products.push(saleStack('101', '1060002', 3));
+  await setOnlyAutomation(f, { sellProducts: true });
+  let reads = 0;
+  f.onRead = method => {
+    if (method === 'GetBag' && ++reads === 3)
+      throw Object.assign(new Error('private'), { code: 'RANCH_FARM_PRIORITY', isLocalRequestRejection: true, outcome: 'not_sent' });
+    if (method === 'Sell') throw Object.assign(new Error('private'), { unknown: true, isGovernedRejection: true, governedReason: 'budget_total' });
+  };
+  assert.equal((await f.service.automate()).code, 'RANCH_FARM_PRIORITY');
+  const actions = () => logs.filter(row => row.meta.event === 'ranch_automation_action');
+  assert.equal(actions()[0].meta.reason, 'farm_priority');
+  assert.equal(actions()[0].meta.failureStage, 'execute');
+  f.advance(8000);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  f.advance(2000);
+  assert.equal((await f.service.automate()).data.outcome, 'unknown');
+  assert.equal(actions()[1].meta.reason, undefined);
+  assert.equal(actions()[1].meta.failureStage, undefined);
+  f.advance(60001);
+  await f.service.automate();
+  assert.equal(f.calls.filter(method => method === 'Sell').length, 1);
+  assert.doesNotMatch(JSON.stringify(logs), /private/);
+});
+
 test('upgrade imports a legacy payout before the next preview evicts the oldest quote', async () => {
   const f = fixture();
   f.products.push(saleStack('101', '1060001', 3, { show: { sells: [{ id: '1008', count: '5' }] } }));

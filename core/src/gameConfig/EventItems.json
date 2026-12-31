@@ -671,6 +671,7 @@
   {"id": 70110003, "name": "小铜锅", "auto_sell": false},
   {"id": 70110004, "name": "麻将", "auto_sell": false},
   {"id": 70110008, "name": "火把", "auto_sell": false},
+  {"id": 1036, "name": "厨神券", "catalogOnly": true, "evidence": "餐厅物品目录中的 1036 对应厨神券，背包沿用餐厅的显示名称。"},
   {"id": 1050, "name": "邀友活动兑换券", "type": 19, "image": "/activity/event-icons/1050.svg", "auto_sell": false, "catalogOnly": true},
   {"id": 1055, "name": "星尘", "catalogOnly": true, "evidence": "当期雪乡围炉公开玩法规则列明星尘，已核实兑换商品 411–417 使用星尘支付。"},
   {"id": 1056, "name": "祈愿券", "catalogOnly": true, "evidence": "当期雪乡围炉公开玩法规则列明祈愿券，已核实兑换商品 410 发放祈愿券。"},

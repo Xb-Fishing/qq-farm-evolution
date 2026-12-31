@@ -362,11 +362,18 @@ test('雪乡围炉五项已登记，跨主期与兑换期仍只读可用活动�
   assert.deepEqual(partialDigest.unreviewed, reported.unreviewed);
   h.state.group = getGroup;
 
+  t.mock.timers.setTime((mainEnd + 1) * 1000 - 1);
+  const last = await scan();
+  const lastDigest = h.digest();
+  assert.equal(h.monitor.getActivityUpdateState().nextEndTimeReviewAt, (mainEnd + 1) * 1000);
+  assert.deepEqual(last.endedActivityIds, []);
+  assert.deepEqual(takeGroupCalls(), [snowyGroup, otherGroup]);
+
   t.mock.timers.setTime(Date.parse('2027-01-11T00:00:00+08:00'));
   h.state.list = () => { throw new Error(privateFixture); };
   assertUnavailable(await scan(), '活动列表读取失败');
   assert.deepEqual(h.calls.splice(0), failedScanCalls);
-  assert.deepEqual(h.digest(), partialDigest);
+  assert.deepEqual(h.digest(), lastDigest);
 
   h.state.list = () => activities;
   const exchange = await scan();
@@ -374,6 +381,11 @@ test('雪乡围炉五项已登记，跨主期与兑换期仍只读可用活动�
   assert.deepEqual(exchange.unknownActivityIds, [newChild, otherRoot]);
   assert.deepEqual(takeGroupCalls(), [snowyGroup, otherGroup]);
 
+  assert.equal(h.monitor.getActivityUpdateState().nextEndTimeReviewAt, (exchangeEnd + 1) * 1000);
+  const { activityEnded } = require('../src/services/activity-window');
+  assert.equal(activityEnded({ id: root, endTime: exchangeEnd }, exchangeEnd), false);
+  assert.equal(activityEnded({ id: newChild, endTime: exchangeEnd }, exchangeEnd), true);
+  assert.equal(activityEnded({ id: root, endTime: exchangeEnd + 10 }, exchangeEnd + 10), true);
   t.mock.timers.setTime(Date.parse('2027-01-14T00:00:00+08:00'));
   const ended = await scan();
   assert.deepEqual(ended.unknownActivityIds, [otherRoot]);
@@ -486,4 +498,25 @@ test('legacy pause text is recognized while failed mailboxes and malformed List 
   assert.equal(noEvidence.report.online.festivalCalendar.available, false);
   assert.deepEqual(h.calls, failedScanCalls);
   assert.equal(fs.readFileSync(h.digestFile, 'utf8'), previous);
+});
+
+test('the activity monitor coalesces previously seen facts when a catalog alternates', async t => {
+  setup(t);
+  const monitor = require(monitorModule);
+  let key = '1';
+  const onlineScanner = async () => {
+    const row = { status: 'ok', factsHash: hash(key) };
+    return { available: true, activities: [], unknownActivityIds: [], groups: [],
+      gameUpdateEvidence: { sources: {
+        announcements: { status: 'ok', listComplete: true, entries: [{ id: '1', titleHash: hash(key) }] },
+        emails: { boxes: { 1: row, 2: row } }, solarCalendar: row, tasks: row, illustrated: row, mall: row,
+      } } };
+  };
+  monitor.startActivityUpdateMonitor({ onlineScanner });
+  for (let i = 0; i < 286; i++) {
+    key = i % 2 ? '1' : '2';
+    assert.ok(!(await monitor.runActivityUpdateScan()).digestPersistenceFailed);
+  }
+  assert.equal(monitor.readSavedDigest().unreviewed.length, 14);
+  monitor.stopActivityUpdateMonitor();
 });

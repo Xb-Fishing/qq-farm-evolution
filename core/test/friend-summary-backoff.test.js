@@ -781,7 +781,10 @@ test('actual visit retryNeeded retains original 90-second evidence and future la
   assert.equal(stateOf(h).actionCache[0].stealableSince, first.stealableSince);
   h.clock.now += 1000; await h.orchestrator.checkFriends({ onlySteal: true });
   assert.equal(stateOf(h).actionCache[0].stealableSince, first.stealableSince, 'retry failure never renews grace');
-  assert.equal(h.state.harvests.length, 4, 'each attempt preserves failed batch and per-land fallback');
+  assert.equal(h.state.visits.length, 2, 'each new attempt starts with a fresh visit');
+  assert.equal(h.state.attempts.filter(row => row.method === 'CheckCanOperate').length, 2);
+  assert.deepEqual(h.state.harvests.map(row => row.lands), [[1], [1]], 'never split a rejected single plot into itself');
+  assert.deepEqual(h.state.harvests.map(row => row.at), h.state.visits.map(row => row.at));
   const future = deferred(); future.resolve({ lands: [{ id: 1, plant: { id: 100, phases: [{ begin_time: sec - 10 }, { begin_time: sec + 600 }] } }] });
   h.state.enterGate = future; h.state.analyzer = null;
   await h.orchestrator.checkFriends({ onlySteal: true });
@@ -1102,9 +1105,15 @@ test('manual harvest reports full storage and a later manual fruit receipt relea
   h.state.stealHandler = () => ({});
   await h.read();
   assert.equal(h.state.harvests.length, 1);
+  const unconfirmed = await h.visit.doFriendOperation(81001, 'steal');
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.count, 0);
+  await h.read();
+  assert.equal(h.state.harvests.length, 2, 'unconfirmed batch cannot release the warehouse hold');
+  h.state.stealHandler = () => ({ land: h.lands.map(({ id }) => ({ id, plant: { id: 1, stealable: false } })) });
   assert.equal((await h.visit.doFriendOperation(81001, 'steal')).count, 3);
   await h.read();
-  assert.equal(h.state.harvests.length, 3);
+  assert.equal(h.state.harvests.length, 4);
 });
 
 test('a timeout with the same message cannot become a full warehouse conclusion', async t => {
@@ -1145,4 +1154,30 @@ test('warehouse cooldown never upgrades expired summary evidence into a new matu
   assert.deepEqual(schedule.collectTargets(opts), []);
   assert.equal(schedule.nearest(now + 120000), 0);
   assert.deepEqual(schedule.collectTargets({ ...opts, now: now + 120000 }), []);
+});
+
+test('餐厅借读仅识别同一轮的读取回调，未指定或其他调用者仍受摘要占位保护', async t => {
+  const h = makeHarness(t);
+  const slow = deferred();
+  const own = () => 2500;
+  const other = () => 2500;
+  h.state.summaryHandler = () => slow.promise;
+  const run = h.orchestrator.refreshFriendRipeSchedule({ rosterOnly: true, requestTimeout: own });
+  await flush();
+  const busy = h.orchestrator.isFarmSummaryReadActive;
+  assert.equal(busy(), true);
+  assert.equal(busy(other), true);
+  assert.equal(busy(own), false);
+  slow.resolve({ game_friends: [] });
+  await run;
+  assert.equal(busy(), false);
+  const next = deferred();
+  h.state.summaryHandler = () => next.promise;
+  const ordinary = h.orchestrator.refreshFriendRipeSchedule({ force: true });
+  await flush();
+  assert.equal(busy(), true);
+  assert.equal(busy(own), true);
+  next.resolve({ game_friends: [] });
+  await ordinary;
+  assert.equal(busy(), false);
 });

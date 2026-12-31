@@ -101,13 +101,24 @@ async function prepareStudy(ctx, session) {
   }
   session.records = records;
   session.active = records.filter(r => r.state !== 3);
-  if (session.active.length) return;
+  if (session.active.length) {
+    const [record] = session.active;
+    if (ctx.automatic && ctx.policy?.recall && session.active.length === 1 && !record.host_type
+      && session.host !== String(record.host_gid)) {
+      session.host = ctx.selectStudyHost?.(gid => gid === String(record.host_gid)) || session.host;
+    }
+    return;
+  }
+  if (ctx.pendingStudy) {
+    session.note = '先核对上次派遣记录。';
+    return;
+  }
   if (ctx.automatic && !ctx.policy?.study) {
     session.note = '当前没有待收回的偷师任务。';
     return;
   }
   let latest = 0;
-  let repeated = false;
+  const recent = new Set();
   for (const record of records) {
     const start = amount(record.start_at);
     const stamp = start < 1e11 ? start * 1000 : start;
@@ -115,10 +126,12 @@ async function prepareStudy(ctx, session) {
       session.note = '上次派遣时间未确认，已暂停偷师。';
       return;
     }
-    if (stamp > latest) { latest = stamp; repeated = false; }
-    if (stamp === latest && String(record.host_gid) === session.host) repeated = true;
+    if (stamp > latest) { latest = stamp; recent.clear(); }
+    if (stamp === latest) recent.add(String(record.host_gid));
   }
-  if (repeated) {
+  if (ctx.automatic && recent.has(session.host))
+    session.host = ctx.selectStudyHost?.(gid => !recent.has(gid)) || session.host;
+  if (recent.has(session.host)) {
     session.note = '不能连续两次在同一家餐厅偷师，请选择其他好友。';
     return;
   }
@@ -141,7 +154,7 @@ async function withFriend(ctx, fn) {
     || positive(owner) !== owner || !owner || host === owner) fail('请先选择一位好友');
   const session = { host, owner, view, offers: new Map() };
   sessions.set(ctx, session);
-  const target = { host_gid: host, global_scene_id: 3 };
+  let target;
   let result;
   let leaveFailed = false;
   try {
@@ -151,6 +164,8 @@ async function withFriend(ctx, fn) {
       if (!session.recipes) return await fn();
     }
     current(ctx);
+    ctx.beforeVisit?.();
+    target = { host_gid: session.host, global_scene_id: 3 };
     const entered = await ctx.rpc(VISIT, 'EnterScene', 'VisitEnter', 'VisitEntered', { ...target, reason: 2 });
     if (entered?.global_scene_id !== 3) fail('未确认进入好友餐厅');
     session.entered = true;
@@ -185,7 +200,10 @@ function offer(session, out, row, kind, label, fields, execute) {
   if (kind === 'study') action.studyDish = fields[0];
   if (kind === 'recall') { action.studyDish = fields[1]; action.dispatch = fields[0]; }
   session.offers.set(key, { action: Object.freeze(action), execute });
-  out.actions.push(action);
+  // The account-wide daily attempt is bounded by the ledger. A fresh pile
+  // of trash on every visit must not indefinitely displace that one attempt.
+  if (kind === 'mooch' && session.allowMooch) out.actions.unshift(action);
+  else out.actions.push(action);
   row.actionKey = key;
 }
 

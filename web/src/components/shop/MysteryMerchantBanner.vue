@@ -5,18 +5,15 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAccountStore } from '@/stores/account'
 import { useShopStore } from '@/stores/shop'
-import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
 
 const accountStore = useAccountStore()
 const shopStore = useShopStore()
-const statusStore = useStatusStore()
 const toast = useToastStore()
 const router = useRouter()
 
-const { currentAccountId, currentAccount } = storeToRefs(accountStore)
-const { status, currentStatusReady } = storeToRefs(statusStore)
-const { mysteryOffer, mysteryOfferAccountId, mysteryLoading, mysteryError } = storeToRefs(shopStore)
+const { currentAccountId } = storeToRefs(accountStore)
+const { readyAccountId, mysteryOffer, mysteryOfferAccountId, mysteryLoading, mysteryError } = storeToRefs(shopStore)
 
 const MYSTERY_OFFER_REFRESH_INTERVAL = 3 * 60 * 60 * 1000
 const now = ref(Date.now())
@@ -28,12 +25,6 @@ function getTimestampMs(timestamp?: number) {
     return 0
   return value > 10_000_000_000 ? value : value * 1000
 }
-
-const readyAccountId = computed(() => (
-  currentAccount.value?.running && currentStatusReady.value && status.value?.connection?.connected
-    ? String(currentAccountId.value || '')
-    : ''
-))
 
 const offerEndMs = computed(() => getTimestampMs(mysteryOffer.value?.endTime))
 
@@ -93,7 +84,7 @@ watch(
     offerRefresh.pause()
     if (accountId) {
       offerRefresh.resume()
-      void shopStore.fetchMysteryShop(accountId)
+      void shopStore.fetchMysteryShop(accountId, { initial: true })
     }
   },
   { immediate: true, flush: 'sync' },

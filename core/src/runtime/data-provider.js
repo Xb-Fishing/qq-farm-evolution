@@ -81,6 +81,11 @@ function createDataProvider(deps) {
     const FRIEND_TIMEOUT = { _timeoutMs: 180000 };       // 3分钟
     const SYNC_TIMEOUT = { _timeoutMs: 180000 };          // 3分钟
     const DOG_INFO_TIMEOUT = { _timeoutMs: 600000 };     // 10分钟
+    function submitMysteryAction(ref, method, quote) {
+        // 与 Worker 管理器默认的 10 秒预算一致，迟到的核价不得再触发写入。
+        const timeout = 10000;
+        return callWorkerApi(resolveAccountId(ref), method, quote, Date.now() + timeout, { _timeoutMs: timeout });
+    }
     const panelWorkerIds = new WeakMap();
     let panelWorkerSequence = 0;
 
@@ -298,8 +303,8 @@ function createDataProvider(deps) {
         getMonthCardPanel: (ref) => callWorkerApi(resolveAccountId(ref), 'getMonthCardPanel'),
         buyMallGoods: (ref, order) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', order),
         getMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'getMysteryShop'),
-        buyMysteryShopGoods: (ref, npcId) => callWorkerApi(resolveAccountId(ref), 'buyMysteryShopGoods', npcId),
-        abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),
+        buyMysteryShopGoods: (ref, quote) => submitMysteryAction(ref, 'buyMysteryShopGoods', quote),
+        abandonMysteryShop: (ref, quote) => submitMysteryAction(ref, 'abandonMysteryShop', quote),
 
         getRanchFriends: ref => callWorkerApi(resolveAccountId(ref), 'getRanchFriends', { _timeoutMs: 60000 }),
         getRanchFriend: (ref, host, lookup = false) => callWorkerApi(resolveAccountId(ref), 'getRanchFriend', host, lookup, { _timeoutMs: 25000 }),

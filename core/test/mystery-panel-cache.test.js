@@ -20,6 +20,7 @@ process.env.FARM_DATA_DIR = DATA_DIR;
 
 const { createScheduler } = require('../src/services/scheduler');
 const { createWorkerManager } = require('../src/runtime/worker-manager');
+const { createDataProvider } = require('../src/runtime/data-provider');
 const { registerAdminMysteryShopRoutes } = require('../src/controllers/admin-mystery-shop-routes');
 
 const workerSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'core', 'worker.js'), 'utf8');
@@ -42,6 +43,15 @@ function fakeClock(start = Date.now()) {
 // 合成身份：npc/item 均为测试专用 ID，不使用本机真实账号数据
 const NPC_ID = 710001;
 const ITEM_ID = 60001;
+
+function confirmedQuote() {
+  return { npcId: NPC_ID, itemId: ITEM_ID, itemType: 1, itemCount: 2,
+    currencyId: 1001, price: 500, originalPrice: 1000, discount: 50, startTime: 1000, endTime: 0 };
+}
+
+function confirmation() {
+  return { accountId: 'acct-1', ...confirmedQuote() };
+}
 
 function activeOffer() {
   return {
@@ -81,7 +91,8 @@ function makeType() {
  * transport.server 模拟服务端状态（Buy/Abandon 成功后报价清空）。
  * automation 经 mock store 按测试改写。
  */
-function loadMysteryFixture() {
+let nextGid = 0;
+function loadMysteryFixture(gid = ++nextGid) {
   const servicePath = require.resolve('../src/services/mystery-shop');
   const gameConfigPath = require.resolve('../src/config/gameConfig');
   const storePath = require.resolve('../src/models/store');
@@ -94,7 +105,7 @@ function loadMysteryFixture() {
 
   const transport = {
     calls: [],
-    server: { offer: activeOffer(), automation: {} },
+    server: { offer: activeOffer(), automation: {}, socket: {} },
     routes: {},
   };
   transport.routes.GetActiveNPC = () => ({ body: transport.server.offer });
@@ -115,6 +126,9 @@ function loadMysteryFixture() {
     getAutomation: () => transport.server.automation,
   });
   require.cache[networkPath] = mockModule(networkPath, {
+    getWs: () => transport.server.socket,
+    isConnected: () => !!transport.server.socket,
+    getUserState: () => ({ gid }),
     sendMsgAsync: async (service, method) => {
       transport.calls.push(method);
       const route = transport.routes[method];
@@ -264,13 +278,9 @@ function buildAdminChain({ service, connected = true } = {}) {
   };
 
   const provider = {
+    ...createDataProvider({ getAccounts: () => ({ accounts: [{ id: 'acct-1' }] }), callWorkerApi: manager.callWorkerApi }),
     getStatus: () => ({ connection: { connected } }),
     getGamePanelReadScope: () => 'acct-1:worker-1',
-    getMysteryShop: accountId => manager.callWorkerApi(accountId, 'getMysteryShop'),
-    buyMysteryShopGoods: (accountId, npcId) =>
-      manager.callWorkerApi(accountId, 'buyMysteryShopGoods', npcId),
-    abandonMysteryShop: accountId =>
-      manager.callWorkerApi(accountId, 'abandonMysteryShop'),
   };
   const routes = new Map();
   const app = {
@@ -297,8 +307,8 @@ function buildAdminChain({ service, connected = true } = {}) {
   }
 
   const readMystery = () => invoke('/api/shop/mystery');
-  const buyMystery = () => invoke('/api/shop/mystery/buy', { npcId: NPC_ID });
-  const abandonMystery = () => invoke('/api/shop/mystery/abandon');
+  const buyMystery = () => invoke('/api/shop/mystery/buy', confirmation());
+  const abandonMystery = () => invoke('/api/shop/mystery/abandon', confirmation());
 
   return { manager, proc, cleanup, invoke, readMystery, buyMystery, abandonMystery };
 }
@@ -306,6 +316,195 @@ function buildAdminChain({ service, connected = true } = {}) {
 const readCount = transport => transport.calls.filter(c => c === 'GetActiveNPC').length;
 const buyCount = transport => transport.calls.filter(c => c === 'Buy').length;
 const abandonCount = transport => transport.calls.filter(c => c === 'Abandon').length;
+
+test('神秘商人拒绝旧版写入和错误账号，缺价或失效报价不派发 Worker', async () => {
+  const fixture = loadMysteryFixture();
+  const chain = buildAdminChain({ service: fixture.service });
+  try {
+    for (const operation of ['buy', 'abandon']) {
+      for (const input of [{}, { npcId: NPC_ID }, { ...confirmation(), accountId: 'acct-2' },
+        { ...confirmation(), price: undefined }, { ...confirmation(), price: '500' },
+        { ...confirmation(), price: Number.MAX_SAFE_INTEGER + 1 }, { ...confirmation(), endTime: 1 }]) {
+        const rejected = await chain.invoke(`/api/shop/mystery/${operation}`, input);
+        assert.equal(rejected.status, 400);
+        assert.match(rejected.payload.error, /刷新页面并重新确认/);
+      }
+    }
+    assert.ok(!chain.proc.sent.some(msg => msg.type === 'api_call'));
+    assert.deepEqual(fixture.transport.calls, []);
+  } finally {
+    chain.cleanup();
+    fixture.restore();
+  }
+});
+
+test('购买和请离都越过旧面板缓存核价，变价、换商人或过期时不发送写入', async () => {
+  const fixture = loadMysteryFixture();
+  const chain = buildAdminChain({ service: fixture.service });
+  try {
+    for (const operation of [chain.buyMystery, chain.abandonMystery]) {
+      for (const change of [{ npc_id: NPC_ID + 1 }, { price: 501 }, { currency_id: 1002 },
+        { item_id: ITEM_ID + 1 }, { item_count: 3 }, { purchased: true }, { end_time: 1 }, { active: false }]) {
+        fixture.transport.server.offer = activeOffer();
+        const warm = await chain.readMystery();
+        assert.equal(warm.payload.data.price, 500);
+        const fresh = activeOffer();
+        Object.assign('end_time' in change || 'active' in change ? fresh : fresh.npc, change);
+        fixture.transport.server.offer = fresh;
+        const before = readCount(fixture.transport);
+        await assert.rejects(operation(), /报价已变化/);
+        assert.equal(readCount(fixture.transport), before + 1);
+      }
+    }
+    assert.equal(buyCount(fixture.transport), 0);
+    assert.equal(abandonCount(fixture.transport), 0);
+  } finally {
+    chain.cleanup();
+    fixture.restore();
+  }
+});
+
+test('核价时重连、并发提交和自动检查均不能额外派发购买', async () => {
+  const fixture = loadMysteryFixture();
+  const chain = buildAdminChain({ service: fixture.service });
+  try {
+    fixture.setAutomation({ mystery_shop_auto_buy: true, mystery_shop_allow_gold: true });
+    let release;
+    const reading = new Promise(resolve => {
+      fixture.transport.routes.GetActiveNPC = () => new Promise(done => {
+        release = () => done({ body: activeOffer() });
+        resolve();
+      });
+    });
+    const pending = chain.buyMystery();
+    await reading;
+    await assert.rejects(chain.abandonMystery(), /处理中/);
+    assert.equal((await fixture.service.checkAndAutoBuyMysteryShop()).reason, 'busy');
+    fixture.transport.server.socket = {};
+    release();
+    await assert.rejects(pending, /账号连接已变化/);
+    assert.deepEqual(fixture.transport.calls, ['GetActiveNPC']);
+  } finally {
+    chain.cleanup();
+    fixture.restore();
+  }
+});
+
+test('核价跨过管理请求预算时不再发送购买或请离', async () => {
+  const fixture = loadMysteryFixture();
+  const chain = buildAdminChain({ service: fixture.service });
+  const clock = fakeClock();
+  try {
+    fixture.transport.routes.GetActiveNPC = () => {
+      clock.advance(10001);
+      return { body: activeOffer() };
+    };
+    await assert.rejects(chain.buyMystery(), /确认已超时/);
+    await assert.rejects(chain.abandonMystery(), /确认已超时/);
+    assert.deepEqual(fixture.transport.calls, ['GetActiveNPC', 'GetActiveNPC']);
+  } finally {
+    clock.restore();
+    chain.cleanup();
+    fixture.restore();
+  }
+});
+
+test('手动与自动购买都核对成交标记和奖励，自动检查只使用本轮读取', async () => {
+  const fixture = loadMysteryFixture();
+  const chain = buildAdminChain({ service: fixture.service });
+  try {
+    fixture.setAutomation({ mystery_shop_auto_buy: true, mystery_shop_allow_gold: true });
+    for (const change of [{ npc: { purchased: false } }, { npc: { purchased: true, price: 501 } },
+      { npc: { purchased: true, item_type: 2 } }, { npc: { purchased: true, discount: 51 } },
+      { npc: { purchased: true, original_price: 1001 } },
+      { reward: { item_id: ITEM_ID, count: 0 } }, { reward: { item_id: ITEM_ID + 1, count: 2 } }]) {
+      fixture.transport.calls.length = 0;
+      const startTime = ++fixture.transport.server.offer.start_time;
+      fixture.transport.routes.Buy = () => ({ body: { ...buyReply(), ...change } });
+      await assert.rejects(chain.invoke('/api/shop/mystery/buy', { ...confirmation(), startTime }), /回执未确认/);
+      const auto = await fixture.service.checkAndAutoBuyMysteryShop();
+      assert.equal(auto.skipped, true);
+      assert.equal(auto.reason, 'pending');
+      assert.deepEqual(fixture.transport.calls, ['GetActiveNPC', 'Buy', 'GetActiveNPC']);
+    }
+    fixture.transport.calls.length = 0;
+    fixture.transport.routes.GetActiveNPC = () => {
+      fixture.setAutomation({ mystery_shop_auto_buy: true, mystery_shop_allow_gold: false });
+      return { body: activeOffer() };
+    };
+    assert.equal((await fixture.service.checkAndAutoBuyMysteryShop()).reason, 'changed');
+    assert.deepEqual(fixture.transport.calls, ['GetActiveNPC']);
+  } finally {
+    chain.cleanup();
+    fixture.restore();
+  }
+});
+
+test('重启后同场的未决或已确认操作仍阻止手动及自动重发，新场次可提交', async () => {
+  const clock = fakeClock();
+  const automation = { mystery_shop_auto_buy: true, mystery_shop_allow_gold: true };
+  try {
+    for (const mode of ['timeout', 'no-receipt', 'confirmed', 'abandon']) {
+      const gid = ++nextGid;
+      const first = loadMysteryFixture(gid);
+      const original = buildAdminChain({ service: first.service });
+      try {
+        first.setAutomation(automation);
+        if (mode === 'timeout') {
+          first.transport.routes.Buy = () => { throw new Error('Request Timeout'); };
+          await assert.rejects(original.buyMystery(), /回执未确认/);
+        } else if (mode === 'no-receipt') {
+          first.transport.routes.Buy = () => ({ body: { npc: { purchased: true } } });
+          assert.match((await first.service.checkAndAutoBuyMysteryShop()).error, /回执未确认/);
+        } else if (mode === 'confirmed') {
+          assert.equal((await first.service.checkAndAutoBuyMysteryShop()).purchased, true);
+        } else {
+          assert.equal((await original.abandonMystery()).payload.data.abandoned, true);
+        }
+        assert.equal(buyCount(first.transport) + abandonCount(first.transport), 1);
+      } finally {
+        original.cleanup();
+        first.restore();
+      }
+      clock.advance(24 * 60 * 60 * 1000);
+      const next = loadMysteryFixture(gid);
+      const restored = buildAdminChain({ service: next.service });
+      try {
+        next.setAutomation(automation);
+        await assert.rejects(restored.buyMystery(), /不会重复发送/);
+        await assert.rejects(restored.abandonMystery(), /不会重复发送/);
+        next.transport.server.offer.npc.price++;
+        assert.equal((await next.service.checkAndAutoBuyMysteryShop()).reason,
+          ['timeout', 'no-receipt'].includes(mode) ? 'pending' : 'processed');
+        assert.equal(buyCount(next.transport) + abandonCount(next.transport), 0);
+        next.transport.server.offer.start_time++;
+        assert.equal((await next.service.checkAndAutoBuyMysteryShop()).purchased, true);
+        assert.equal(buyCount(next.transport), 1);
+      } finally {
+        restored.cleanup();
+        next.restore();
+      }
+    }
+  } finally {
+    clock.restore();
+  }
+});
+
+test('神秘商人交易记录不可读时不派发写入', async () => {
+  const fixture = loadMysteryFixture();
+  const chain = buildAdminChain({ service: fixture.service });
+  try {
+    const owner = require('../src/services/commerce-ledger').ownership();
+    const dir = path.join(DATA_DIR, 'game-actions');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${owner.account}.mystery.json`), '{');
+    await assert.rejects(chain.buyMystery(), /记录不可读/);
+    assert.deepEqual(fixture.transport.calls, ['GetActiveNPC']);
+  } finally {
+    chain.cleanup();
+    fixture.restore();
+  }
+});
 
 test.after(() => {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
@@ -499,17 +698,17 @@ test('购买成功后面板缓存失效，下一次读取重新穿透并拿到�
     assert.equal(buy.payload.data.purchased, true);
     assert.equal(buy.payload.data.reward.itemId, ITEM_ID);
     assert.equal(buyCount(fixture.transport), 1);
-    assert.equal(readCount(fixture.transport), 1);
+    assert.equal(readCount(fixture.transport), 2, '手动确认增加一次独立核价');
 
     // 失效后重新穿透：服务端已清空报价
     const after = await chain.readMystery();
     assert.equal(after.payload.ok, true);
     assert.equal(after.payload.data.active, false);
-    assert.equal(readCount(fixture.transport), 2);
+    assert.equal(readCount(fixture.transport), 3);
 
     // 新状态入缓存：再次读取命中
     await chain.readMystery();
-    assert.equal(readCount(fixture.transport), 2);
+    assert.equal(readCount(fixture.transport), 3);
   } finally {
     chain.cleanup();
     fixture.restore();
@@ -531,10 +730,10 @@ test('请离成功同样失效面板缓存，重新穿透一次后命中新缓�
 
     const after = await chain.readMystery();
     assert.equal(after.payload.data.active, false);
-    assert.equal(readCount(fixture.transport), 2);
+    assert.equal(readCount(fixture.transport), 3);
 
     await chain.readMystery();
-    assert.equal(readCount(fixture.transport), 2);
+    assert.equal(readCount(fixture.transport), 3);
   } finally {
     chain.cleanup();
     fixture.restore();
@@ -584,8 +783,8 @@ test('自动检查保持新鲜读取：禁用零请求，货币不允许只读�
     assert.equal(afterBuy.payload.data.active, false);
     assert.equal(readCount(fixture.transport), 4, '自动买成交后面板缓存已失效');
 
-    // 面板失败冷却不影响自动检查的新鲜读取（先请离失效缓存，使下次读取真正穿透）
-    await chain.abandonMystery();
+    // 已购后的空报价不能执行请离，直接清空测试缓存。
+    fixture.service.invalidatePanelMysteryCache();
     let failNextRead = true;
     const realRoute = fixture.transport.routes.GetActiveNPC;
     fixture.transport.routes.GetActiveNPC = () => {
@@ -613,7 +812,7 @@ test('自动检查保持新鲜读取：禁用零请求，货币不允许只读�
 
 // ==================== 5. 写失败不扰动缓存/冷却；成功写入解除冷却 ====================
 
-test('购买或请离抛错保留原语义，不清除有效缓存或失败冷却；成功写入解除冷却', { timeout: 5000 }, async () => {
+test('预算明确未发送和业务拒绝均释放操作记录，保留缓存或失败冷却；成功写入解除冷却', { timeout: 5000 }, async () => {
   const fixture = loadMysteryFixture();
   const chain = buildAdminChain({ service: fixture.service });
   try {
@@ -621,37 +820,37 @@ test('购买或请离抛错保留原语义，不清除有效缓存或失败冷�
     await chain.readMystery();
     assert.equal(readCount(fixture.transport), 1);
 
-    // 购买传输失败：错误原样透出，仍有效的面板缓存不被清除
-    fixture.transport.routes.Buy = () => { throw new Error('buy transport down'); };
-    await assert.rejects(chain.buyMystery(), /buy transport down/);
+    fixture.transport.routes.Buy = () => { throw Object.assign(new Error('budget'), { isGovernedRejection: true, governedReason: 'budget_total' }); };
+    await assert.rejects(chain.buyMystery(), /尚未发出/);
     const hitAfterFailedBuy = await chain.readMystery();
     assert.equal(hitAfterFailedBuy.payload.ok, true);
     assert.equal(hitAfterFailedBuy.payload.data.active, true);
-    assert.equal(readCount(fixture.transport), 1);
+    assert.equal(readCount(fixture.transport), 2);
 
-    // 面板读取失败进入冷却（先请离成功失效缓存，使失败读取真正穿透）
-    await chain.abandonMystery();
+    fixture.service.invalidatePanelMysteryCache();
     fixture.transport.routes.GetActiveNPC = () => { throw new Error('read upstream down'); };
     await assert.rejects(chain.readMystery(), /read upstream down/);
-    assert.equal(readCount(fixture.transport), 2);
+    assert.equal(readCount(fixture.transport), 3);
 
-    // 请离失败：不清除失败冷却（仍拒绝且零新增上游读取）
-    fixture.transport.routes.Abandon = () => { throw new Error('abandon transport down'); };
-    await assert.rejects(chain.abandonMystery(), /abandon transport down/);
+    // 手动请离独立核价，写失败后面板读仍受冷却保护。
+    fixture.transport.routes.GetActiveNPC = () => ({ body: activeOffer() });
+    fixture.transport.routes.Abandon = () => { throw Object.assign(new Error('rejected'), { isServerBusinessError: true, serverErrorCode: 123 }); };
+    await assert.rejects(chain.abandonMystery(), /游戏拒绝/);
     await assert.rejects(chain.readMystery(), /冷却/);
-    assert.equal(readCount(fixture.transport), 2);
+    assert.equal(readCount(fixture.transport), 4);
 
     // 成功写入同时解除失败冷却：下一次面板读取立即可获取新状态
-    fixture.transport.server.offer = emptyReply();
-    fixture.transport.routes.GetActiveNPC = () => ({ body: fixture.transport.server.offer });
-    fixture.transport.routes.Buy = () => ({ body: buyReply() });
+    fixture.transport.routes.Buy = () => {
+      fixture.transport.routes.GetActiveNPC = () => ({ body: emptyReply() });
+      return { body: buyReply() };
+    };
     const buy = await chain.buyMystery();
     assert.equal(buy.payload.ok, true);
     const immediate = await chain.readMystery();
     assert.equal(immediate.status, 200);
     assert.equal(immediate.payload.ok, true);
     assert.equal(immediate.payload.data.active, false);
-    assert.equal(readCount(fixture.transport), 3);
+    assert.equal(readCount(fixture.transport), 6);
   } finally {
     chain.cleanup();
     fixture.restore();
@@ -726,7 +925,7 @@ test('离线前置拒绝与权限拒绝均零 Worker 读取', { timeout: 5000 },
 
 // ==================== 7. Worker 接线范围自检 ====================
 
-test('Worker 接线仅限 getMysteryShop case 改接面板函数', () => {
+test('Worker 面板读取走缓存，购买和请离走核价', () => {
   const caseStart = workerSrc.indexOf("case 'getMysteryShop':");
   assert.ok(caseStart >= 0, "case 'getMysteryShop' exists");
   const caseEnd = workerSrc.indexOf("case '", caseStart + 10);
@@ -735,13 +934,13 @@ test('Worker 接线仅限 getMysteryShop case 改接面板函数', () => {
   assert.ok(!/await\s+getActiveMysteryShop\(\)/.test(block),
     '面板 case 不得直调原始读取');
 
-  // 购买与请离 case 编码保持原函数
+  // 购买与请离必须经过新鲜读取核价。
   const buyStart = workerSrc.indexOf("case 'buyMysteryShopGoods':");
   const buyEnd = workerSrc.indexOf("case '", buyStart + 10);
-  assert.ok(workerSrc.slice(buyStart, buyEnd).includes('buyMysteryShopGoods'));
+  assert.ok(workerSrc.slice(buyStart, buyEnd).includes("confirmMysteryShop('buy', args[0], args[1])"));
   const abandonStart = workerSrc.indexOf("case 'abandonMysteryShop':");
   const abandonEnd = workerSrc.indexOf("case '", abandonStart + 10);
-  assert.ok(workerSrc.slice(abandonStart, abandonEnd).includes('abandonMysteryShop'));
+  assert.ok(workerSrc.slice(abandonStart, abandonEnd).includes("confirmMysteryShop('abandon', args[0], args[1])"));
 
   // 自动购买链保持原始新鲜读取（调度侧仍直调 checkAndAutoBuyMysteryShop）
   assert.ok(workerSrc.includes("require('../services/mystery-shop')"));
@@ -750,15 +949,15 @@ test('Worker 接线仅限 getMysteryShop case 改接面板函数', () => {
 
 for (const [route, method, args] of [
   ['', 'getMysteryShop', ['acct-1']],
-  ['/buy', 'buyMysteryShopGoods', ['acct-1', NPC_ID]],
-  ['/abandon', 'abandonMysteryShop', ['acct-1']],
+  ['/buy', 'buyMysteryShopGoods', ['acct-1', confirmedQuote()]],
+  ['/abandon', 'abandonMysteryShop', ['acct-1', confirmedQuote()]],
 ]) {
   for (const [change, expected] of [['connection', 409], ['revoked', 403], ['binding', 403]]) {
     for (const failed of [false, true]) {
       test(`神秘商人 ${method} 丢弃 ${change} 后的旧${failed ? '失败' : '成功'}`, async () => {
         let handler; let finish; let dispatches = 0;
         let scope = 'worker-1'; let permitted = true; let account = 'acct-1';
-        const register = (url, callback) => { if (url === '/api/shop/mystery' + route) handler = callback; };
+        const register = (url, callback) => { if (url === `/api/shop/mystery${route}`) handler = callback; };
         registerAdminMysteryShopRoutes({
           app: { get: register, post: register },
           provider: {
@@ -780,7 +979,7 @@ for (const [route, method, args] of [
         const invoke = async () => {
           let status = 200; let payload;
           const res = { status(code) { status = code; return res; }, json(body) { payload = body; } };
-          await handler({ body: { npcId: NPC_ID } }, res);
+          await handler({ body: confirmation() }, res);
           return { status, payload };
         };
         const pending = invoke();
@@ -826,7 +1025,7 @@ test('神秘商人在派发前发现连接代次变化或撤权时不访问 Work
       sendProviderError: (_res, failure) => { throw failure; },
     });
     const res = { status(value) { status = value; return res; }, json() {} };
-    await handler({ body: { npcId: NPC_ID } }, res);
+    await handler({ body: confirmation() }, res);
     assert.equal(status, code);
   }
 });
