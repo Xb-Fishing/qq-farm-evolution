@@ -120,20 +120,47 @@ test('未扣费的低级菜允许补满，未知槽、余额、等级或超量�
   assert.equal((await perform(f.ctx, free)).confirmed, true);
 });
 
-test('补餐回包缺失、错槽、错菜、部分增长、重复回执、币种或扣款不符均待核对', async () => {
+test('补餐回包缺失、错槽、错菜、库存超过预期、重复回执、币种或扣款不符均待核对', async () => {
   const f = setup();
   const [action] = (await read(f.ctx)).actions;
   const good = slot({ remaining: 6 });
   for (const reply of [{}, { slots: [good] }, { costs: cost(44) }, { slots: [good, good], costs: cost(44) },
-    { slots: [slot({ remaining: 5 })], costs: cost(44) },
+    { slots: [slot({ remaining: 7 })], costs: cost(44) }, { slots: [slot({ remaining: -1 })], costs: cost(44) },
     { slots: [{ ...good, slot_id: 1 }], costs: cost(44) },
     { slots: [{ ...good, dish_id: 1901001 }], costs: cost(44) },
-    { slots: [good], costs: [{ id: 1004, count: 44 }] }, { slots: [good], costs: cost(45) }]) {
+    { slots: [{ ...good, capacity: 11 }], costs: cost(44) },
+    { slots: [{ ...good, unlocked: false }], costs: cost(44) },
+    { slots: [good], costs: [{ id: 1004, count: 44 }] }, { slots: [good], costs: cost(45) },
+    { slots: [slot({ remaining: 5, slot_id: 1 })], costs: cost(44) }, { slots: [slot({ remaining: 5 })], costs: cost(45) }]) {
     f.reply = reply;
     const before = f.sent.length;
-    assert.equal((await perform(f.ctx, action)).confirmed, false);
+    const result = await perform(f.ctx, action);
+    assert.equal(result.confirmed, false, JSON.stringify(reply));
+    assert.ok(result.diag, JSON.stringify(reply));
     assert.equal(f.sent.length, before + 1);
   }
+});
+
+test('补餐请求期间顾客继续用餐时，同槽且扣费与报价一致的较低库存仍确认补餐成功', async () => {
+  const f = setup();
+  const [action] = (await read(f.ctx)).actions;
+  // 报价库存 2 + 补餐 4 = 6，请求在途卖出 3 份，回包库存为 3。
+  f.reply = { slots: [slot({ remaining: 3 })], costs: cost(44) };
+  const result = await perform(f.ctx, action);
+  assert.equal(result.confirmed, true);
+  assert.match(result.message, /已补 4 份，花费 44 美食金币/);
+  f.reply = { slots: [slot({ remaining: 0 })], costs: cost(44) };
+  assert.equal((await perform(f.ctx, action)).confirmed, true);
+  // 免费补餐仍要求报价扣费为 0，且库存不能超过预期。
+  f.ctx.policy.dailyCoins = 0;
+  f.ctx.coins = null;
+  f.slots.main_slot = [slot({ dish_id: 1901001, remaining: undefined, capacity: 2 })];
+  f.reply = { slots: [slot({ dish_id: 1901001, remaining: 1, capacity: 2 })], costs: [] };
+  const free = (await read(f.ctx)).actions.find(a => a.kind === 'restock');
+  assert.equal(free.cost, 0);
+  assert.equal((await perform(f.ctx, free)).confirmed, true);
+  f.reply = { slots: [slot({ dish_id: 1901001, remaining: 3, capacity: 2 })], costs: [] };
+  assert.equal((await perform(f.ctx, free)).confirmed, false);
 });
 
 test('换菜按同类最低售价的槽位择优，保留旧菜库存，排除更高未学会、等级不足和占用菜品', async () => {
