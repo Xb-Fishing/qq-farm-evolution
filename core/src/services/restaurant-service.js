@@ -474,8 +474,11 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           ledger.save(record);
           quotes.clear();
           const { confirmed, message, rewards } = outcome;
-          if (currentAccount(who)) report(confirmed, message, automatic,
-            history.event(ticket, confirmed ? 'ok' : rejected ? 'rejected' : 'pending', record.last.at));
+          if (currentAccount(who)) {
+            const detail = history.event(ticket, confirmed ? 'ok' : rejected ? 'rejected' : 'pending', record.last.at);
+            if (outcome.diag) detail.outcomeDiag = outcome.diag;
+            report(confirmed, message, automatic, detail);
+          }
           return { confirmed, message, rewards };
         };
         if (handler !== social) return work();

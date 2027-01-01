@@ -324,16 +324,32 @@ async function perform(ctx, action) {
     const reply = await ctx.send(SERVICE, 'RestockDish', 'MenuRestockRequest', 'MenuRestockReply',
       { slot: { slot_id: slotId, dish_id: dishId, count } });
     const slots = reply?.slots?.filter(s => integer(s?.slot_id) === slotId) || [];
-    if (slots.length === 1 && slotMatches(action, slots[0]) && integer(slots[0].remaining) === action.stock + count
-      && costMatches(reply.costs, cost))
+    const slot = slots.length === 1 ? slots[0] : null;
+    const charged = costMatches(reply?.costs, cost);
+    const remaining = slot ? integer(slot.remaining === undefined ? 0 : slot.remaining) : Number.NaN;
+    // 补餐请求在途时顾客会继续用餐，返回库存可能低于报价库存加补餐数；
+    // 只有同槽、同菜、容量一致、库存不超过预期且扣费与报价精确一致才确认，
+    // 库存超出预期、回包缺失或扣费不符仍进入人工核对。
+    if (slot && slotMatches(action, slot) && charged && natural(remaining) && remaining <= action.stock + count)
       return { confirmed: true, message: `${dish.name}已补 ${count} 份，花费 ${amount(cost)}。` };
-    return uncertainCharge(reply?.costs, cost);
+    return {
+      ...uncertainCharge(reply?.costs, cost),
+      diag: { slots: Array.isArray(reply?.slots) ? reply.slots.length : null, remaining: natural(remaining) ? remaining : null,
+        expectedRemaining: action.stock + count, charged: charged ? cost : null, expectedCost: cost },
+    };
   }
   else if (kind === 'replace') {
     const reply = await ctx.send(SERVICE, 'ReplaceDish', 'MenuReplaceRequest', 'MenuReplaceReply',
       { slot_id: slotId, dish_id: dishId });
-    if (slotMatches(action, reply?.slot) && integer(reply.slot.remaining ?? 0) === 0)
-      return { confirmed: true, message: `第 ${slotId} 槽已上架${dish.name}。` };
+    // 实测服务器换菜回包会直接带上架后的库存（可能是满库存而不是 0），
+    // 只要求同槽、同菜、容量一致且库存不超过容量。
+    const slot = reply?.slot;
+    const remaining = slot ? integer(slot.remaining === undefined ? 0 : slot.remaining) : Number.NaN;
+    if (slot && slotMatches(action, slot) && natural(remaining) && remaining <= action.capacity) {
+      return { confirmed: true, message: remaining > 0
+        ? `第 ${slotId} 槽已上架${dish.name}，当前库存 ${remaining} 份。`
+        : `第 ${slotId} 槽已上架${dish.name}。` };
+    }
   }
   else if (action.phase === 'trial') {
     const reply = await ctx.send(SERVICE, 'TrialRecipe', 'MenuTrialRequest', 'MenuTrialReply',
