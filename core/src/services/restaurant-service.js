@@ -13,7 +13,7 @@ const studyLedger = require('./restaurant-study-ledger');
 const staff = require('./restaurant-staff');
 const dishes = require('../gameConfig/RestaurantDishes.json');
 const { LANES, digest, eligible, reserve, settle, createLedger, policyValid, paymentBlocked, pendingMooch, reconcile,
-  reviewView, needsHireConsent, needsTuitionConsent } = require('./restaurant-ledger');
+  reviewView, needsHireConsent, needsTuitionConsent, witnessStaff } = require('./restaurant-ledger');
 
 const views = { tasks, menu: require('./restaurant-menu'), events: require('./restaurant-events'), friends: social, study: social, staff };
 const names = { 1034: '美食金币', 1035: '时钟', 1036: '厨神券', 1104: '餐厅经验' };
@@ -376,6 +376,10 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           assertCurrent();
           const current = ledger.read(who.owner);
           if (current.revision !== data.revision) throw stale();
+          if (handler === staff) {
+            if (witnessStaff(current, ctx)) ledger.save(current);
+            ctx.firstStaffRoster = ctx.staffRoster;
+          }
           if (automatic && view === 'study' && result.activeHost && current.policy.recall
             && positionFriend(current, view, friends(who), result.activeHost, false)) ledger.save(current);
           const pendingChanged = reconcile(current, ctx, result);

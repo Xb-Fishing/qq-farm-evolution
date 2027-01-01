@@ -18,29 +18,38 @@ async function within(wait, timeout) {
   }
 }
 
-async function open(socket, timeout, shortLink) {
+async function open(socket, timeout, shortLink, checkCurrent) {
   const chunks = [];
   let data = Buffer.alloc(0);
+  let pendingBytes = 0;
   let ended = false;
   let failure;
   let wake;
-  let inspectStatus;
+  let inspectReply;
   let replyError;
+  let statusEnd;
+  let bodyStart;
+  let contentLength;
   const closed = new Promise(resolve => {
     const stop = error => {
       if (failure) return;
       failure = error || interrupted();
+      inspectReply?.();
       wake?.();
       resolve();
     };
-    socket.once('end', () => { if (!failure) ended = true; stop(); });
+    socket.once('end', () => {
+      if (!failure) ended = true;
+      stop();
+    });
     socket.once('close', () => stop());
     socket.on('error', stop);
   });
   socket.on('data', bytes => {
     if (failure) return;
     chunks.push(bytes);
-    inspectStatus?.();
+    pendingBytes += bytes.length;
+    inspectReply?.();
     wake?.();
   });
   const connected = new Promise(resolve => socket.once('connect', resolve));
@@ -55,6 +64,7 @@ async function open(socket, timeout, shortLink) {
     if (chunks.length) {
       data = Buffer.concat([data, ...chunks]);
       chunks.length = 0;
+      pendingBytes = 0;
     }
   }
   async function waitUntil(ready) {
@@ -78,27 +88,65 @@ async function open(socket, timeout, shortLink) {
     return record;
   }
 
-  // Observe only bytes received after submission starts. The peer can send a
-  // complete refusal before the write callback fails, or without a callback.
-  function watchReply(reject) {
-    inspectStatus = () => {
+  function completeReply() {
+    if (replyError) throw replyError;
+    if (statusEnd === undefined) {
       collect();
       const end = data.indexOf('\r\n');
-      if (end < 0) return;
-      inspectStatus = null;
+      if (end < 0) return false;
+      statusEnd = end;
       const match = /^HTTP\/1\.[01] ([1-5]\d{2})(?:[ \t][^\r\n]*)?$/.exec(data.toString('latin1', 0, end));
-      const status = Number(match?.[1]);
-      if (!match) replyError = interrupted();
-      else if (status < 200 || status >= 300) replyError = Object.assign(interrupted(), { [responseStatus]: status });
-      if (replyError) reject(replyError);
+      if (!match) throw interrupted();
+      const status = Number(match[1]);
+      if (status < 200 || status >= 300) throw Object.assign(interrupted(), { [responseStatus]: status });
+    }
+    if (bodyStart === undefined) {
+      collect();
+      const end = data.indexOf('\r\n\r\n', statusEnd);
+      if (end < 0) return false;
+      const headers = data.toString('latin1', statusEnd + 2, end);
+      for (const line of headers ? headers.split('\r\n') : []) {
+        const field = /^([!#$%&'*+.^_`|~0-9a-z-]+):[ \t]*([^\r\n]*?)[ \t]*$/i.exec(line);
+        if (!field) throw interrupted();
+        const name = field[1].toLowerCase();
+        if (name === 'transfer-encoding') throw interrupted();
+        if (name !== 'content-length') continue;
+        if (contentLength !== undefined || !/^\d+$/.test(field[2])) throw interrupted();
+        contentLength = Number(field[2]);
+        if (!Number.isSafeInteger(contentLength)) throw interrupted();
+      }
+      bodyStart = end + 4;
+    }
+    if (contentLength === undefined) return ended;
+    const received = data.length + pendingBytes - bodyStart;
+    if (received > contentLength) throw interrupted();
+    return received === contentLength;
+  }
+
+  // A complete response received after submission can arrive before the
+  // write callback. A partial response cannot make a failed write succeed.
+  function watchReply(resolve, reject) {
+    inspectReply = () => {
+      try {
+        if (completeReply()) {
+          inspectReply = null;
+          resolve();
+        } else if (failure) {
+          throw failure;
+        }
+      } catch (error) {
+        replyError = error;
+        inspectReply = null;
+        reject(error);
+      }
     };
   }
   async function readReply() {
-    await waitUntil(() => {
-      if (replyError) throw replyError;
-      return ended && !inspectStatus;
-    });
+    checkCurrent();
+    await waitUntil(completeReply);
+    checkCurrent();
     collect();
+    if (contentLength !== undefined && data.length - bodyStart !== contentLength) throw interrupted();
     return data;
   }
   return { take, readReply, checkOpen, watchReply };
@@ -127,7 +175,7 @@ async function withTargets(kind, targets, checkCurrent, operation, {
     let submitted = false;
     try {
       socket = connect({ host: ip, port });
-      const link = await open(socket, timeout, kind === 'short');
+      const link = await open(socket, timeout, kind === 'short', checkCurrent);
       checkCurrent();
       const write = (bytes, submit) => {
         checkCurrent();
@@ -136,7 +184,7 @@ async function withTargets(kind, targets, checkCurrent, operation, {
         link.checkOpen(shortRequest);
         if (submit) submitted = true;
         return within(new Promise((resolve, reject) => {
-          if (shortRequest) link.watchReply(reject);
+          if (shortRequest) link.watchReply(resolve, reject);
           socket.write(bytes, error => error ? reject(error) : resolve());
         }), timeout);
       };

@@ -41,6 +41,14 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const validTable = value => value && typeof value === 'object' && !Array.isArray(value);
 const blocked = () => Object.assign(new Error('餐厅记录不可用，已停止操作'), { code: 'RESTAURANT_LEDGER' });
 
+function legacyReplacementFee(receipt) {
+  if (receipt.state !== 'pending' || receipt.cost !== 0) return false;
+  const key = /^replace:([1-9]\d*):(0|[1-9]\d*):([1-9]\d*)$/.exec(receipt.key);
+  if (!key || key[0] !== receipt.key || !key.slice(1).every(id => Number.isSafeInteger(Number(id)))) return false;
+  const dish = dishes[key[3]];
+  return dish?.level !== 1 || dish.cost !== 0;
+}
+
 function createLedger(file, now) {
   function read(owner) {
     let data;
@@ -73,6 +81,10 @@ function createLedger(file, now) {
     if (!study.restore(data, now())) throw blocked();
     history.prune(data);
     for (const [id, receipt] of Object.entries(data.receipts)) {
+      if (legacyReplacementFee(receipt)) {
+        receipt.costUnclear = true;
+        continue;
+      }
       if (receipt.until && receipt.until <= now()) {
         if (receipt.state === 'pending') history.record(data, receipt, 'expired', now());
         delete data.receipts[id];
@@ -116,21 +128,53 @@ function paymentBlocked(data) {
   return data.hold || Object.values(data.receipts).some(r => r.state === 'pending' && (r.cost > 0 || r.costUnclear || r.key.startsWith('hire:') || r.tuitionMax > 0));
 }
 
+const staffAssignments = roster => new Map([...roster.assignments].map(([id, assignment]) => [`hire:${digest(id)}`, assignment]));
+const staffWitness = (id, receipt) => digest(JSON.stringify([id, receipt.id, receipt.job, receipt.until]));
+const matchesAssignment = (receipt, assignment) => assignment?.job === receipt.job
+  && Number.isFinite(assignment.end) && Math.abs(assignment.end - receipt.until) <= 1000;
+
+function witnessStaff(data, ctx) {
+  if (!ctx.staffRoster) return false;
+  let changed = false;
+  for (const [id, assignment] of staffAssignments(ctx.staffRoster)) {
+    const receipt = data.receipts[id];
+    if (receipt?.state !== 'done' || !receipt.id || !ctx.staffRoster.verifiedJobs.has(receipt.job)
+      || assignment.end <= ctx.now() || !matchesAssignment(receipt, assignment)) continue;
+    const witness = staffWitness(id, receipt);
+    if (receipt.staffWitness === witness) continue;
+    receipt.staffWitness = witness;
+    changed = true;
+  }
+  return changed;
+}
+
+function hasVacancy(roster, id, job, active) {
+  return roster.used < roster.capacity && roster.roles.some(role => role.job === job) && !active.has(id);
+}
+
 function eligible(data, ctx, action, shortlist = false) {
   const { kind, cost } = action;
   if (!Number.isSafeInteger(cost) || cost < 0 || (ctx.automatic && (!data.policy.enabled
     || data.policy[kind] !== true || action.manualOnly))) return false;
+  const target = targetKey(action, ctx.friend);
+  let vacantTarget = false;
   if (kind === 'hire') {
-    if (paymentBlocked(data) || !(ctx.staffOccupants instanceof Set)
+    if (paymentBlocked(data) || !ctx.staffRoster
       || (action.source === 2 && (!ctx.canHireFriend(action.staffTarget) || (ctx.automatic && !data.policy.hireFriends)))
       || (ctx.automatic && cost > data.policy.hireMaxCoins)) return false;
     // A stale roster must not refill the same vacancy with a second candidate.
-    const active = new Map([...ctx.staffOccupants].map(id => [`hire:${digest(id)}`, ctx.staffAssignments.get(id)]));
+    const active = staffAssignments(ctx.staffRoster);
+    const first = ctx.firstStaffRoster;
+    const firstActive = first && staffAssignments(first);
     for (const [id, r] of Object.entries(data.receipts)) {
       if (!id.startsWith('hire:')) continue;
-      const assignment = active.get(id);
-      if (r.state === 'pending' || (r.state === 'done' && (!assignment || assignment.job !== r.job
-        || !Number.isFinite(assignment.end) || Math.abs(assignment.end - r.until) > 1000))) return false;
+      if (r.state === 'pending') return false;
+      if (r.state !== 'done') continue;
+      if (matchesAssignment(r, active.get(id)) && (!first || matchesAssignment(r, firstActive.get(id)))) continue;
+      if (!ctx.automatic || r.job !== action.job || !r.id || r.staffWitness !== staffWitness(id, r)
+        || !hasVacancy(ctx.staffRoster, id, r.job, active)
+        || (first && !hasVacancy(first, id, r.job, firstActive))) return false;
+      if (id === target) vacantTarget = true;
     }
   }
   if ((kind === 'study' || kind === 'recall') && !study.allowed(data, ctx, action, digest(ctx.friend))) return false;
@@ -141,9 +185,9 @@ function eligible(data, ctx, action, shortlist = false) {
   if (due && (paymentBlocked(data) || data.spent + reserved + due > data.policy.dailyCoins)) return false;
   if ((due || kind === 'hire') && !shortlist
     && (!Number.isSafeInteger(ctx.coins) || ctx.coins - due - reserved < data.policy.reserveCoins)) return false;
-  const receipt = data.receipts[targetKey(action, ctx.friend)];
+  const receipt = data.receipts[target];
   if (!receipt) return true;
-  return kind !== 'hire' && receipt.state === 'done' && receipt.key !== action.key;
+  return vacantTarget || (kind !== 'hire' && receipt.state === 'done' && receipt.key !== action.key);
 }
 
 function reserve(data, ctx, action) {
@@ -152,7 +196,19 @@ function reserve(data, ctx, action) {
   const label = [action.label, ctx.friendName, action.detail].filter(Boolean).join(' · ').slice(0, 190);
   const entry = { id: crypto.randomUUID(), action: action.phase === 'trial' ? 'trial' : action.kind,
     key: action.key, state: 'pending', at, until: 0, cost: action.cost, label, automatic: ctx.automatic === true };
-  if (action.kind === 'hire') entry.job = action.job;
+  if (action.kind === 'hire') {
+    entry.job = action.job;
+    if (ctx.automatic) {
+      // Eligibility just verified any missing employee across both reads.
+      // Release their expired assignment guard when reserving its replacement.
+      const active = staffAssignments(ctx.staffRoster);
+      for (const [id, previous] of Object.entries(data.receipts)) {
+        if (id.startsWith('hire:') && previous.state === 'done' && previous.job === action.job && !active.has(id)) {
+          delete data.receipts[id];
+        }
+      }
+    }
+  }
   if (action.kind === 'replace') entry.replace = { type: action.type, capacity: action.capacity };
   if (action.phase === 'trial') data.trialCount++;
   if (action.kind === 'mooch' && ctx.automatic) data.moochUsed = true;
@@ -297,5 +353,5 @@ function reconcile(data, ctx, result) {
   return changed;
 }
 
-module.exports = { LANES, defaults, policyValid, digest, createLedger, eligible, reserve, settle, paymentBlocked, pendingMooch, reconcile,
+module.exports = { LANES, defaults, policyValid, digest, createLedger, eligible, reserve, settle, paymentBlocked, pendingMooch, reconcile, witnessStaff,
   reviewView, needsHireConsent, needsTuitionConsent };

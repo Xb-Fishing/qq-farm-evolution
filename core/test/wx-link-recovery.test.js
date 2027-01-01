@@ -56,6 +56,107 @@ async function long(link) {
   return link.take();
 }
 
+async function assertCompleteReply(f, expected, label) {
+  let result;
+  try {
+    result = await f.run('short', short);
+  } catch (error) {
+    if (error.wxStage !== 'code_exchange' || error.wxFailure !== 'timeout' || error.httpStatus !== null) throw error;
+    result = { failure: error.wxFailure };
+  }
+  assert.equal(f.writes.length, 1);
+  f.cleaned(1);
+  assert.deepEqual(result, expected, label);
+}
+
+test('短链按分片中的 Content-Length 接受完整正文，服务端不发 FIN 也完成', async () => {
+  const head = 'HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 7\r\n\r\n';
+  const f = fixture(connected, (socket, callback) => {
+    socket.emit('data', Buffer.from(head.slice(0, -1)));
+    callback();
+    setImmediate(() => socket.emit('data', Buffer.from('\nexa')));
+    setImmediate(() => socket.emit('data', Buffer.from('mple')));
+  });
+  await assertCompleteReply(f, Buffer.from(head + 'example'));
+});
+
+test('无长度的旧短链正文仍等正常关端', async () => {
+  const f = fixture(connected, (socket, callback) => {
+    socket.emit('data', response.subarray(0, -3));
+    callback();
+    setImmediate(() => {
+      socket.emit('data', response.subarray(-3));
+      socket.emit('end');
+    });
+  });
+  assert.deepEqual(await f.run('short', short), response);
+  f.cleaned(1);
+});
+
+test('短链完整回包可以先于写完成回调得到验证', async () => {
+  const framed = Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nexample');
+  for (const callbackMode of ['missing', 'late-error']) {
+    const f = fixture(connected, (socket, callback) => {
+      socket.emit('data', framed.subarray(0, -2));
+      setImmediate(() => {
+        socket.emit('data', framed.subarray(-2));
+        if (callbackMode === 'late-error') callback(transportError('ECONNRESET'));
+      });
+    });
+    await assertCompleteReply(f, framed, callbackMode);
+  }
+});
+
+test('短链提交后的截断与断流立即结束本次操作，即使写回调未返回', async () => {
+  const f = fixture(connected, socket => {
+    socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nexa'));
+    socket.emit('error', transportError('ECONNRESET'));
+  });
+  await assert.rejects(f.run('short', short), { wxStage: 'code_exchange', wxFailure: 'unconfirmed' });
+  assert.equal(f.writes.length, 1);
+  f.cleaned(1);
+});
+
+test('等待短链正文期间取消时，不把随后完整的回包交给调用方', async () => {
+  const f = fixture(connected, (socket, callback) => {
+    callback();
+    setImmediate(() => {
+      f.cancel();
+      socket.emit('data', Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nexample'));
+    });
+  });
+  let received = 0;
+  await assert.rejects(f.run('short', async link => {
+    await short(link);
+    received++;
+  }), { wxFailure: 'aborted' });
+  assert.equal(received, 0);
+  assert.equal(f.writes.length, 1);
+  f.cleaned(1);
+});
+
+test('短链截断、超长以及歧义或非法的正文框定均不进入解析', async () => {
+  for (const [header, body] of [
+    ['Content-Length: 8', 'example'], ['Content-Length: 6', 'example'],
+    ['Content-Length: 7\r\ncontent-length: 7', 'example'],
+    ['Content-Length: 7\r\nContent-Length: 3', 'example'],
+    ['Content-Length: 7, 7', 'example'], ['Content-Length: +7', 'example'],
+    ['Content-Length: 7e0', 'example'], ['Content-Length: 9007199254740992', 'example'],
+    ['Content-Length: 7\r\nTransfer-Encoding: chunked', 'example'],
+    ['Transfer-Encoding: chunked', '7\r\nexample\r\n0\r\n\r\n'],
+    ['Content-Length : 7', 'example'],
+  ]) {
+    const f = fixture(connected, (socket, callback) => {
+      socket.emit('data', Buffer.from(`HTTP/1.1 200 OK\r\n${header}\r\n\r\n${body}`));
+      socket.emit('end');
+      callback();
+    });
+    await assert.rejects(f.run('short', short), { wxStage: 'code_exchange', wxFailure: 'unconfirmed', httpStatus: null }, header);
+    assert.equal(f.writes.length, 1);
+    f.cleaned(1);
+  }
+});
+
 test('超时后销毁未连接的套接字，迟到事件不影响下一地址或抢走早到的响应', async () => {
   const f = fixture((socket, index) => {
     if (index === 0) return;

@@ -206,6 +206,35 @@ function setupMenu(f) {
   f.restaurant.dish_slots = { main_slot: [{ slot_id: 2, unlocked: true, slot_type: 1, dish_id: 1901002, remaining: 2, capacity: 10 }] };
   f.configure({ dailyCoins: 55, reserveCoins: 50 });
 }
+
+test('在途售出后补餐按原报价记一次扣费，重启后另一槽仍可付费', async t => {
+  const f = fixture(t);
+  setupMenu(f);
+  const [first] = f.restaurant.dish_slots.main_slot;
+  f.restaurant.dish_slots.main_slot.push({ ...first, slot_id: 3, remaining: 9, dish_id: 1902002 });
+  f.onWrite = (method, body) => {
+    assert.equal(method, 'RestockDish');
+    const { slot } = decode('MenuRestockRequest', body);
+    const firstOrder = slot.slot_id === '2';
+    assert.deepEqual(slot, firstOrder
+      ? { slot_id: '2', dish_id: '1901002', count: '4' }
+      : { slot_id: '3', dish_id: '1902002', count: '1' });
+    return encode('MenuRestockReply', {
+      slots: [{ slot_id: slot.slot_id, dish_id: slot.dish_id, remaining: firstOrder ? 1 : 10 }],
+      costs: [{ id: 1034, count: firstOrder ? 44 : 11 }],
+    });
+  };
+  assert.equal((await f.bot.operate(await f.quote('menu'))).confirmed, true);
+  first.remaining = 1;
+  f.coins = 96;
+  f.restart();
+  assert.equal(f.bot.automation().spent, 44);
+  const next = (await f.bot.state('menu')).actions.find(a => a.key.startsWith('restock:3:'));
+  assert.equal((await f.bot.operate(next.quoteId)).confirmed, true);
+  assert.equal(f.bot.automation().spent, 55);
+  assert.equal(f.bot.automation().pending, 0);
+  assert.equal(f.writes.length, 2);
+});
 test('美食金币以餐厅背包为准，复核余额保底、当日累计和重启后不重复支付', async t => {
   const f = fixture(t);
   setupMenu(f);
@@ -721,7 +750,7 @@ async function pendingSwap(t) {
   f.restaurant.profile.level = 30;
   f.slot = { slot_id: 3, unlocked: true, slot_type: 1, capacity: 10 };
   f.restaurant.dish_slots = { main_slot: [f.slot], side_slot: [] };
-  f.recipe = { id: 1905015, value: { dish_id: 1905015, recipe_state: 2 } };
+  f.recipe = { id: 1901001, value: { dish_id: 1901001, recipe_state: 2 } };
   f.replies.GetAllRecipeProgress = ['MenuOverview', { recipes: [f.recipe] }];
   f.coins = 1500;
   f.configure({ enabled: true, replace: true, restock: true, dailyCoins: 1400 });
@@ -745,7 +774,7 @@ test('重启后只从同一餐厅确认免费换菜目标已上架，本轮不�
   assert.equal(status.pending, 0);
   assert.equal(status.spent, 0);
   assert.equal(status.policy.enabled, true);
-  assert.match(status.last.message, /第 3 槽.*南煎肝.*未重发/);
+  assert.match(status.last.message, /第 3 槽.*酸辣土豆丝.*未重发/);
   f.restart();
   assert.equal(f.bot.automation().pending, 0);
   assert.equal((await f.bot.state('menu')).actions[0].kind, 'restock');
@@ -808,13 +837,58 @@ test('付费、费用不明、未来时间或目标不一致的记录都不能�
   const data = JSON.parse(fs.readFileSync(file));
   const original = data.receipts['slot:3'];
   for (const value of [{ cost: 1 }, { costUnclear: true }, { at: f.ms + 1 }, { until: f.ms + 1 },
-    { replace: null }, { key: 'replace:3:1905015:1905015' }, { key: 'replace:3:0:1901002' },
-    { key: 'replace:4:0:1905015' }, { key: 'replace:3:99999999:1905015' }, { key: 'restock:3:0:1905015' }]) {
+    { replace: null }, { key: 'replace:3:1901001:1901001' }, { key: 'replace:3:0:1901002' },
+    { key: 'replace:4:0:1901001' }, { key: 'replace:3:99999999:1901001' }, { key: 'restock:3:0:1901001' }]) {
     data.receipts['slot:3'] = { ...original, ...value };
     fs.writeFileSync(file, JSON.stringify(data));
     await f.bot.state('menu');
     assert.equal(f.bot.automation().pending, 1, JSON.stringify(value));
   }
+  assert.equal(f.writes.length, 1);
+});
+
+test('旧账本将完整换菜键上的非零单价菜保留为扣费待核，仍可人工处理', async t => {
+  const f = await pendingSwap(t);
+  const file = f.recordFile();
+  const data = JSON.parse(fs.readFileSync(file));
+  const ticket = data.receipts['slot:3'];
+  delete ticket.replace;
+  ticket.key = 'replace:3:0:1905015';
+  fs.writeFileSync(file, JSON.stringify(data));
+  f.recipe.id = f.recipe.value.dish_id = f.slot.dish_id = 1905015;
+  f.slot.remaining = 4;
+  f.ms += 60000;
+  f.restart();
+  assert.equal((await f.bot.state('menu')).pendingChanged, undefined);
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(data));
+  const status = f.bot.automation();
+  assert.equal(status.pending, 1);
+  assert.equal(status.paymentBlocked, true);
+  assert.equal(status.spent, 0);
+  assert.equal(status.pendingItems[0].canCheck, true);
+  const checked = f.bot.automation({ revision: status.revision, checkedReceiptId: status.pendingItems[0].id });
+  assert.equal(checked.pending, 0);
+  assert.equal(checked.paymentBlocked, true);
+  assert.equal(f.writes.length, 1);
+});
+
+test('旧账本换菜目标从目录移除后仍保留跨天扣费待核', async t => {
+  const f = await pendingSwap(t);
+  const file = f.recordFile();
+  const data = JSON.parse(fs.readFileSync(file));
+  const ticket = data.receipts['slot:3'];
+  delete ticket.replace;
+  ticket.key = 'replace:3:0:1999999';
+  fs.writeFileSync(file, JSON.stringify(data));
+  f.ms += 86400000;
+  f.restart();
+
+  const status = f.bot.automation();
+  assert.equal(status.pending, 1);
+  assert.equal(status.paymentBlocked, true);
+  assert.equal(status.spent, 0);
+  assert.equal(status.pendingItems[0].canCheck, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(data));
   assert.equal(f.writes.length, 1);
 });
 
@@ -1067,6 +1141,80 @@ test('雇佣重新核对报价、名额和余额，按回执记支出，名册�
   await f.step();
   assert.equal(f.writes.length, 2);
   assert.equal(f.bot.automation().history.entries[0].paid, '8');
+});
+
+test('员工票据有在岗见证时，重启后两次确认同岗空位才可提前补岗', async t => {
+  for (const scenario of ['vacant', 'second-read-returned', 'conflicting-quota', 'renewed', 'unseen', 'budget']) {
+    const f = staffFarm(t);
+    f.grant({ hireCook: 2, dailyCoins: scenario === 'budget' ? 7 : 30 });
+    assert.equal((await f.step()).confirmed, true);
+    const employee = { staff_id: 9, cfg_id: 7, job: 1, end_at: Math.floor(f.ms / 1000) + 21600 };
+    if (scenario !== 'unseen') {
+      f.employer.staffs = [employee];
+      f.employer.quotas[0].count = 1;
+      await f.bot.state('staff');
+      const data = JSON.parse(fs.readFileSync(f.recordFile()));
+      const [entry] = Object.values(data.receipts);
+      assert.match(entry.staffWitness, /^[a-f0-9]{64}$/);
+      assert.equal(Object.keys(entry).some(k => k === 'cfg_id' || k === 'staffTarget'), false);
+    }
+    f.restart();
+    f.employer.staffs = [];
+    f.employer.quotas[0].count = Number(scenario === 'conflicting-quota');
+    if (scenario === 'renewed' || scenario === 'second-read-returned') {
+      // Keep the quoted headcount identical to exercise the identity check
+      // independently of the candidate and available-seat checks.
+      f.employer.staffs = [scenario === 'renewed' ? { ...employee, end_at: employee.end_at + 60 }
+        : { ...employee, cfg_id: 10 }];
+      f.employer.quotas[0].count = 1;
+      f.candidate.cfg_id = 8;
+      let reads = 0;
+      f.onRequest = method => {
+        if (method === 'GetEmployOverview' && ++reads === 2) f.employer.staffs = [employee];
+      };
+    }
+    const before = f.calls.length;
+    if (scenario === 'second-read-returned') await assert.rejects(f.step(), /状态或账号已变化/);
+    else await f.step();
+    assert.equal(f.writes.length, scenario === 'vacant' ? 2 : 1, scenario);
+    assert.equal(f.bot.automation().spent, scenario === 'vacant' ? 8 : 4, scenario);
+    if (scenario === 'vacant') assert.deepEqual(f.calls.slice(before), [3, 'GetRestaurant', 'GetEmployOverview',
+      'GetStaffCandidates', 'GetEmployOverview', 'GetStaffCandidates', 'GetBag', 'HireStaff', 1]);
+  }
+});
+
+test('提前使用另一位员工补岗后，原票据不再阻塞其他岗位', async t => {
+  const f = staffFarm(t);
+  f.employer.quotas = [{ job: 1, count: 0, max: 1 }, { job: 2, count: 0, max: 1 }];
+  f.grant({ hireServer: 1 });
+  f.onWrite = () => encode('StaffHireReply', {
+    results: [{ source: 1, staff: { staff_id: f.candidate.cfg_id, cfg_id: f.candidate.cfg_id,
+      job: f.candidate.working_job, end_at: Math.floor(f.ms / 1000) + 21600 } }],
+    total_cost: { id: 1034, count: 4 },
+  });
+  const currentHire = () => ({ staff_id: f.candidate.cfg_id, cfg_id: f.candidate.cfg_id, job: f.candidate.working_job,
+    end_at: Math.floor(f.ms / 1000) + 21600 });
+  assert.equal((await f.step()).confirmed, true);
+  f.employer.staffs = [currentHire()];
+  f.employer.quotas[0].count = 1;
+  await f.bot.state('staff');
+
+  f.employer.staffs = [];
+  f.employer.quotas[0].count = 0;
+  f.candidate.cfg_id = 8;
+  assert.equal((await f.step()).confirmed, true);
+  f.employer.staffs = [currentHire()];
+  f.employer.quotas[0].count = 1;
+  f.candidate.cfg_id = 9;
+  f.candidate.working_job = 2;
+  f.restart();
+
+  assert.equal((await f.step()).confirmed, true);
+  assert.equal(f.writes.length, 3);
+  const status = f.bot.automation();
+  assert.equal(status.pending, 0);
+  assert.equal(status.spent, 12);
+  assert.equal(status.history.entries[0].paid, '12');
 });
 
 test('确认前后工资、目标授权或余额变化均不发送，自动续雇受单笔、每日预算及保留额共同限制', async t => {

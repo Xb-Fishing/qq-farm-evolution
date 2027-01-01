@@ -9,6 +9,7 @@ const SERVICE = 'gamepb.restaurantpb.RestaurantRecipeService';
 const COIN = 1034;
 // A recipe map is a sequence of entries on the wire. Read the entries directly
 // to retain duplicate keys and avoid treating protobufjs int64 hashes as names.
+// Receipt fields retain presence so an explicit zero can be validated.
 const schema = `
 message MenuOverview { repeated MenuEntry recipes = 3; }
 message MenuEntry { int64 id = 1; MenuRecipe value = 2; }
@@ -22,10 +23,14 @@ message MenuRecipe {
 message MenuTimer { int64 end_at_ms = 3; }
 message MenuProgress { int64 fail_count = 1; repeated int64 ingredient_ids = 3; }
 message MenuPortion { int64 slot_id = 1; int64 dish_id = 2; int64 count = 3; }
+message MenuReceiptSlot {
+  int64 slot_id = 1; optional bool unlocked = 2; optional int32 slot_type = 3;
+  int64 dish_id = 4; optional int64 remaining = 5; optional int64 capacity = 6;
+}
 message MenuRestockRequest { MenuPortion slot = 1; }
-message MenuRestockReply { repeated DishSlot slots = 1; repeated Item costs = 2; }
+message MenuRestockReply { repeated MenuReceiptSlot slots = 1; repeated Item costs = 2; }
 message MenuReplaceRequest { int64 slot_id = 1; int64 dish_id = 2; }
-message MenuReplaceReply { DishSlot slot = 1; }
+message MenuReplaceReply { MenuReceiptSlot slot = 1; }
 message MenuTrialRequest { int64 dish_id = 1; repeated int64 ingredient_ids = 2; }
 message MenuMatch { int64 ingredient_id = 1; bool match = 2; }
 message MenuTrialReply {
@@ -44,6 +49,7 @@ const integer = value => {
   return natural(n) ? n : Number.NaN;
 };
 const amount = n => `${n} 美食金币`;
+const freeReplacement = dish => dish?.level === 1 && dish.cost === 0;
 
 function available({ policy, coins }) {
   const { remainingCoins, dailyCoins, reserveCoins } = policy;
@@ -104,8 +110,11 @@ function upgrades(slots, mastered) {
     if (!group.length || !group.every(s => s.valid)) continue;
     const [slot] = group.sort((a, b) => (a.dish?.price ?? 0) - (b.dish?.price ?? 0)
       || (a.dish?.exp ?? 0) - (b.dish?.exp ?? 0) || a.id - b.id);
-    const next = mastered.find(recipe => recipe.dish.type === type && recipe.dish.level > (slot.dish?.level ?? 0));
-    if (next) selected.set(slot.id, next);
+    const candidates = mastered.filter(recipe => recipe.dish.type === type && recipe.dish.level > (slot.dish?.level ?? 0));
+    selected.set(slot.id, {
+      next: candidates.find(recipe => freeReplacement(recipe.dish)),
+      verifyFee: candidates.some(recipe => !freeReplacement(recipe.dish)),
+    });
   }
   return selected;
 }
@@ -132,20 +141,19 @@ function menuRows(ctx, recipes, rows, actions) {
       continue;
     }
     if (dish && known.some(r => r.id === dishId)) installed.push({ id, type, capacity, dishId });
-    const best = targets.get(id);
-    // Do not strand an automatic replacement without enough money to serve it.
-    const next = ctx.automatic && best && best.dish.cost > budget ? null : best;
+    const { next, verifyFee } = targets.get(id) || {};
+    const feeNote = verifyFee ? '更高等级菜品的上架费用需在小游戏核对。' : '';
     const waitForSale = next && ctx.automatic && ctx.policy.replace;
     if (next && stock === 0 && (!ctx.automatic || ctx.policy.replace)) {
-      const detail = `将${label}换为 ${next.dish.level} 级的${next.dish.name}。上架免费，补货每份 ${amount(next.dish.cost)}。`;
-      add(rows, actions, { label, detail, status: '可换菜' }, {
+      const detail = `将${label}换为 ${next.dish.level} 级的${next.dish.name}。上架及补货免费。`;
+      add(rows, actions, { label, detail: detail + feeNote, status: '可换菜' }, {
         kind: 'replace', key: `replace:${id}:${dishId}:${next.id}`, label: '换菜', detail, cost: 0,
         slotId: id, previous: dishId, dishId: next.id, capacity, type,
       });
       if (!dish || waitForSale) continue;
     }
     const row = { label, progress: stock, total: capacity };
-    if (!dish) row.detail = '没有可上架的同类菜品。';
+    if (!dish) row.detail = feeNote ? '' : '没有可上架的同类菜品。';
     else if (waitForSale) row.detail = `售罄后换为${next.dish.name}，暂停补旧菜。`;
     else if (stock === capacity) row.detail = '库存已满。';
     else if (ctx.automatic && ctx.policy.replace && !recipes) row.detail = '菜谱尚未确认，暂停补货。';
@@ -155,7 +163,7 @@ function menuRows(ctx, recipes, rows, actions) {
       const cost = count * dish.cost;
       if (count > 0 && natural(cost)) {
         const detail = `给${label}补 ${count} 份，每份 ${amount(dish.cost)}，合计 ${amount(cost)}。`;
-        add(rows, actions, { ...row, detail }, {
+        add(rows, actions, { ...row, detail: detail + feeNote }, {
           kind: 'restock', key: `restock:${id}:${dishId}:${stock}:${count}:${cost}`, label: '补货', detail, cost,
           slotId: id, dishId, stock, count, capacity, type,
         });
@@ -163,6 +171,7 @@ function menuRows(ctx, recipes, rows, actions) {
       }
       row.detail = `每份 ${amount(dish.cost)}，可用余额或今日额度不足。`;
     }
+    row.detail += feeNote;
     rows.push(row);
   }
   return installed;
@@ -294,7 +303,7 @@ function slotMatches(action, slot) {
 }
 
 function uncertainCharge(costs, cost) {
-  const spent = (costs || []).filter(item => integer(item.id) === COIN)
+  const spent = (Array.isArray(costs) ? costs : []).filter(item => integer(item?.id) === COIN)
     .reduce((n, item) => n + integer(item.count), 0);
   return { confirmed: false, costUnclear: !costMatches(costs, cost), chargedCoins: natural(spent) ? spent : 0,
     message: '菜品或消费明细未确认，请核对当前餐厅状态。' };
@@ -323,8 +332,8 @@ async function perform(ctx, action) {
   if (kind === 'restock') {
     const reply = await ctx.send(SERVICE, 'RestockDish', 'MenuRestockRequest', 'MenuRestockReply',
       { slot: { slot_id: slotId, dish_id: dishId, count } });
-    const slots = reply?.slots?.filter(s => integer(s?.slot_id) === slotId) || [];
-    if (slots.length === 1 && slotMatches(action, slots[0]) && integer(slots[0].remaining) === action.stock + count
+    const slots = Array.isArray(reply?.slots) ? reply.slots.filter(s => integer(s?.slot_id) === slotId) : [];
+    if (slots.length === 1 && slotMatches(action, slots[0]) && integer(slots[0].remaining) <= action.stock + count
       && costMatches(reply.costs, cost))
       return { confirmed: true, message: `${dish.name}已补 ${count} 份，花费 ${amount(cost)}。` };
     return uncertainCharge(reply?.costs, cost);
@@ -332,7 +341,7 @@ async function perform(ctx, action) {
   else if (kind === 'replace') {
     const reply = await ctx.send(SERVICE, 'ReplaceDish', 'MenuReplaceRequest', 'MenuReplaceReply',
       { slot_id: slotId, dish_id: dishId });
-    if (slotMatches(action, reply?.slot) && integer(reply.slot.remaining ?? 0) === 0)
+    if (slotMatches(action, reply?.slot) && integer(reply.slot.remaining === undefined ? 0 : reply.slot.remaining) <= action.capacity)
       return { confirmed: true, message: `第 ${slotId} 槽已上架${dish.name}。` };
   }
   else if (action.phase === 'trial') {

@@ -388,7 +388,7 @@ test('餐厅人工核对显示时间与占用额度，未保存草稿或冷却�
   gate.resolve(ok({ ...pending(), policy: { ...pending().policy, enabled: false },
     revision: 'b2', pending: 1, pendingItems: pending().pendingItems.slice(1) }));
   await h.flush();
-  assert.match(p.text(), /托管已关闭.*已核对「开始研发酸辣土豆丝」.*今天已暂停.*核对 1 项.*今日已用 1500/s);
+  assert.match(p.text(), /托管已关闭.*已核对「开始研发酸辣土豆丝」.*已暂停所有付费操作.*扣费记录会跨天保留.*核对 1 项.*今日已用 1500/s);
   assert.equal(p.button('标记已核对'), undefined);
   assert.equal(p.api.calls.post.length, 1);
 });

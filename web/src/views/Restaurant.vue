@@ -227,7 +227,7 @@ function visit(gid: string, name: string) {
         {{ checked }}
       </div>
       <p v-if="automation?.paymentBlocked" class="auto-note is-cost" role="status">
-        付费结果存疑，今天已暂停所有付费操作，包括手动操作。
+        已暂停所有付费操作，包括手动操作。待核的扣费记录会跨天保留。
       </p>
       <div v-if="automation?.tuitionHeld" class="auto-note auto-row" role="status">
         <div>

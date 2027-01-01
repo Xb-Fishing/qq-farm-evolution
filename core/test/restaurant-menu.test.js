@@ -120,48 +120,72 @@ test('未扣费的低级菜允许补满，未知槽、余额、等级或超量�
   assert.equal((await perform(f.ctx, free)).confirmed, true);
 });
 
-test('补餐回包缺失、错槽、错菜、部分增长、重复回执、币种或扣款不符均待核对', async () => {
+test('补餐在途已有餐份被消耗时，按同槽和准确扣费确认', async () => {
+  const f = setup();
+  const [action] = (await read(f.ctx)).actions;
+  for (const remaining of [5, 0]) {
+    f.reply = { slots: [{ slot_id: 2, dish_id: 1901002, remaining }], costs: cost(44) };
+    assert.equal((await perform(f.ctx, action)).confirmed, true);
+  }
+});
+
+test('补餐回包缺失、错槽、错菜、超量、重复回执、币种或扣款不符均待核对', async () => {
   const f = setup();
   const [action] = (await read(f.ctx)).actions;
   const good = slot({ remaining: 6 });
   for (const reply of [{}, { slots: [good] }, { costs: cost(44) }, { slots: [good, good], costs: cost(44) },
-    { slots: [slot({ remaining: 5 })], costs: cost(44) },
+    ...[{ remaining: 7 }, { remaining: -1 }, { remaining: undefined }, { capacity: 9 },
+      { capacity: 0 }, { slot_type: 0 }, { slot_type: 2 }, { unlocked: false }].map(fields => ({
+      slots: [slot({ remaining: 6, ...fields })], costs: cost(44),
+    })),
     { slots: [{ ...good, slot_id: 1 }], costs: cost(44) },
     { slots: [{ ...good, dish_id: 1901001 }], costs: cost(44) },
     { slots: [good], costs: [{ id: 1004, count: 44 }] }, { slots: [good], costs: cost(45) }]) {
     f.reply = reply;
     const before = f.sent.length;
-    assert.equal((await perform(f.ctx, action)).confirmed, false);
+    assert.equal((await perform(f.ctx, action)).confirmed, false, JSON.stringify(reply));
     assert.equal(f.sent.length, before + 1);
   }
 });
 
-test('换菜按同类最低售价的槽位择优，保留旧菜库存，排除更高未学会、等级不足和占用菜品', async () => {
+test('上架费用不明的主餐仅提示到小游戏核对，已售罄旧菜仍可补货', async () => {
   const f = setup();
   f.ctx.policy.replace = true;
   f.ctx.automatic = true;
   f.slots.main_slot.push(slot({ slot_id: 3, dish_id: 1901005, remaining: 0 }));
   f.menu.recipes.push(recipe(1901003), recipe(1901004), recipe(1901005), recipe(1901006),
     recipe(1900404), recipe(1902005, 3));
-  const { actions } = await read(f.ctx);
-  assert.deepEqual(actions.map(a => a.kind), ['restock']);
-  assert.equal(actions[0].slotId, 3);
   f.slots.main_slot[0].remaining = 0;
+  const { actions, rows } = await read(f.ctx);
+  assert.deepEqual(actions.map(a => [a.kind, a.slotId]), [['restock', 2], ['restock', 3]]);
+  assert.match(rows.find(r => r.label.startsWith('主餐 2')).detail, /上架费用需在小游戏核对/);
+  f.ctx.automatic = false;
+  assert.equal((await read(f.ctx)).actions.some(a => a.kind === 'replace'), false);
+  assert.equal(f.sent.length, 0);
+});
+
+test('只在同类空槽签发已知零价菜，上架库存可以为正且不能超过原容量', async () => {
+  const f = setup();
+  f.ctx.automatic = true;
+  f.ctx.policy.replace = true;
+  f.slots.main_slot = [slot({ dish_id: 0, remaining: 0 }), slot({ slot_id: 3 })];
+  f.menu.recipes.push(recipe(1901001), recipe(1901003));
   const result = await read(f.ctx);
   const action = result.actions.find(a => a.kind === 'replace');
-  assert.equal(action.dishId, 1901004);
-  assert.equal(action.previous, 1901002);
+  assert.equal(action.dishId, 1901001);
+  assert.equal(action.previous, 0);
   assert.equal(action.cost, 0);
   assert.equal(result.actions.some(a => a.kind === 'restock' && a.slotId === 2), false);
-  f.reply = { slot: slot({ dish_id: 1901004, remaining: 0 }) };
+  f.reply = { slot: { slot_id: 2, dish_id: 1901001, remaining: 4 } };
   assert.equal((await perform(f.ctx, action)).confirmed, true);
-  assert.deepEqual(f.sent, [{ method: 'ReplaceDish', body: { slot_id: '2', dish_id: '1901004' } }]);
-  f.slots.main_slot[0].remaining = 1;
+  assert.deepEqual(f.sent, [{ method: 'ReplaceDish', body: { slot_id: '2', dish_id: '1901001' } }]);
+  for (const fields of [{ dish_id: 1902001 }, { slot_id: 3 }, { remaining: 11 }, { remaining: -1 }, { capacity: 0 }, { capacity: 9 }]) {
+    f.reply = { slot: { slot_id: 2, dish_id: 1901001, remaining: 4, ...fields } };
+    assert.equal((await perform(f.ctx, action)).confirmed, false);
+  }
+  f.slots.main_slot[1].dish_id = 1901001;
   await assert.rejects(perform(f.ctx, action), changed);
-  f.slots.main_slot[0].remaining = 0;
-  f.slots.main_slot[1].dish_id = 1901004;
-  await assert.rejects(perform(f.ctx, action), changed);
-  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent.length, 7);
 });
 
 test('菜谱重复或图鉴与槽位不一致时禁止替换，自动补货阈值不限制手动补货', async () => {
@@ -262,7 +286,7 @@ test('配方、币种或费用有冲突时不能进入研发，不买提示或�
   assert.deepEqual((await read(f.ctx)).actions, []);
 });
 
-test('主餐与配餐分别换菜，未解锁、库存仍在和无钱补一份时保留原菜', async () => {
+test('配餐上架费用不明时保留旧菜，仍按实际预算分别补主餐与配餐', async () => {
   const f = setup();
   f.ctx.automatic = true;
   f.ctx.policy.replace = true;
@@ -271,12 +295,10 @@ test('主餐与配餐分别换菜，未解锁、库存仍在和无钱补一份�
   f.slots.main_slot = [slot({ remaining: 0 })];
   f.slots.side_slot = [slot({ slot_id: 5, slot_type: 2, dish_id: 1900001, remaining: 0 })];
   const { actions } = await read(f.ctx);
-  assert.deepEqual(actions.map(a => [a.kind, a.slotId, a.dishId]), [['restock', 2, 1901002], ['replace', 5, 1900403]]);
-  f.reply = { slot: { slot_id: 5, dish_id: 1900402 } };
-  assert.equal((await perform(f.ctx, actions[1])).confirmed, false);
+  assert.deepEqual(actions.map(a => [a.kind, a.slotId, a.dishId]), [['restock', 2, 1901002], ['restock', 5, 1900001]]);
   f.slots.side_slot[0].unlocked = false;
   await assert.rejects(perform(f.ctx, actions[1]), changed);
-  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent.length, 0);
 });
 
 test('研习报价在 30 分钟或菜谱变化后失效，扣费、目标与研发状态要同时吻合', async () => {

@@ -87,18 +87,21 @@ function rosterOf(state, ctx, rows) {
     rows.push({ label: `${ROLES[job - 1]} · ${nameOf(profile, system)}`, detail, status: '在岗' });
   }
   const roles = [];
+  const verifiedJobs = new Set();
   for (const [index, count] of counts.entries()) {
     const job = index + 1;
     const quota = state.quotas.filter(q => q.job === job);
     if (quota.length !== 1 || amount(quota[0].count ?? 0) !== count) continue;
     const max = amount(quota[0].max ?? 0);
     // For cooks and servers a zero job limit leaves the total capacity in force.
-    if (!natural(max) || (max ? count >= max : job === 3)) continue;
+    if (!natural(max) || (max ? count > max : job === 3 && count > 0)) continue;
+    verifiedJobs.add(job);
+    if (max ? count === max : job === 3) continue;
     const target = ctx.policy[TARGETS[index]];
     if (ctx.automatic && (!natural(target) || target > 20 || count >= target)) continue;
     roles.push({ job, count, max });
   }
-  return { capacity, occupied, assignments, roles, used: staff.length };
+  return { capacity, occupied, assignments, roles, verifiedJobs, used: staff.length };
 }
 
 function nameOf(person, system) {
@@ -167,6 +170,7 @@ function offers(ctx, roster, candidates, rows) {
 
 async function read(ctx) {
   delete ctx.staffOccupants;
+  delete ctx.staffRoster;
   const rows = [];
   if (ctx.shopUnconfirmed || (ctx.automatic && (ctx.policy.enabled !== true || ctx.policy.hire !== true)))
     return { rows, actions: [] };
@@ -174,7 +178,7 @@ async function read(ctx) {
   const roster = rosterOf(reply?.employer_state, ctx, rows);
   if (!roster) return { rows, actions: [], note: '未读到完整的员工与岗位名额，请刷新核对。' };
   ctx.staffOccupants = roster.occupied;
-  ctx.staffAssignments = roster.assignments;
+  ctx.staffRoster = roster;
   const { capacity, used, roles } = roster;
   const summary = `在岗 ${used}/${capacity} 人。`;
   if (used === capacity || !roles.length) return { rows, actions: [], note: `${summary}当前无可用岗位。` };
