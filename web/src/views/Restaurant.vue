@@ -320,6 +320,11 @@ function visit(gid: string, name: string) {
             </p>
           </div>
           <div v-if="draft.mooch" class="auto-stack">
+            <BaseSwitch v-model="draft.moochBatch" :disabled="busy || loadingPolicy" label="先按好友名单筛选" />
+            <p class="auto-muted">
+              开启后，微信一次查整表，QQ 每轮最多查 35 人。每轮最多进一家，进店后再确认资格。
+              名单未标明可偷吃时会跳过偷吃。关闭后恢复逐店确认。
+            </p>
             <BaseSwitch v-model="draft.moochRepeat" :disabled="busy || loadingPolicy" label="按资格多次尝试" />
             <p class="auto-muted">
               默认每天最多尝试一次。开启多次后不设每日次数上限，每次仍需游戏许可，同一好友至少间隔 30 分钟。游戏拒绝后当天暂停。

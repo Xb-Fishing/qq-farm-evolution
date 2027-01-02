@@ -13,6 +13,13 @@ const RECIPE = 'gamepb.restaurantpb.RestaurantRecipeService';
 
 // Decode map entries individually to detect duplicate or unrelated trash ids.
 const schema = `
+// Scene 3 has its own friend summary. These hints can only narrow a visit.
+message MealAll { int32 global_scene_id = 1; }
+message MealFriendBatch { repeated int64 gids = 1; int32 global_scene_id = 2; }
+message MealFriends { repeated MealFriend game_friends = 1; }
+message MealFriend { int64 gid = 1; MealRestaurant restaurant = 101; }
+message MealRestaurant { MealSocial social = 3; }
+message MealSocial { optional bool can_mooch = 1; optional bool can_clean_trash = 2; }
 message VisitEnter { int64 host_gid = 1; int32 global_scene_id = 2; int32 reason = 3; }
 message VisitEntered { int32 global_scene_id = 1; }
 message VisitLeave { int64 host_gid = 1; int32 global_scene_id = 2; }
@@ -156,6 +163,30 @@ async function prepareStudy(ctx, session) {
       fail('菜谱编号不一致，请刷新后再试');
     session.recipes.set(id, recipe);
   }
+}
+
+// A summary is valid for this turn only. Keep patrol order even if the
+// server reorders rows. Duplicate rows cannot establish a permission.
+async function selectVisit(rpc, { platform, targets }) {
+  const service = 'gamepb.friendpb.FriendService';
+  const reply = platform === 'qq'
+    ? await rpc(service, 'GetGameFriends', 'MealFriendBatch', 'MealFriends',
+      { global_scene_id: 3, gids: targets.map(t => t.gid) })
+    : await rpc(service, 'GetAll', 'MealAll', 'MealFriends', { global_scene_id: 3 });
+  const hints = new Map();
+  for (const row of reply.game_friends)
+    hints.set(row.gid, hints.has(row.gid) ? null : row.restaurant?.social);
+  let missing = false;
+  for (const { gid, mooch, clean, review } of targets) {
+    const hint = hints.get(gid);
+    if (mooch && hint?.can_mooch === undefined) missing = true;
+    const canMooch = mooch && hint?.can_mooch === true;
+    const canClean = clean && hint?.can_clean_trash === true;
+    // A pending receipt still needs a visitor view, but only for a unique row.
+    if (canMooch || canClean || (review && hints.has(gid) && hint !== null))
+      return { selected: { gid, canMooch, canClean } };
+  }
+  return { reason: missing ? 'summary' : 'empty' };
 }
 
 async function withFriend(ctx, fn) {
@@ -484,4 +515,4 @@ async function perform(ctx, action) {
   return approved.execute();
 }
 
-module.exports = { schema, withFriend, read, perform };
+module.exports = { schema, selectVisit, withFriend, read, perform };

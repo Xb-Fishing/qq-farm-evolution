@@ -64,7 +64,7 @@ export const groups = [
 
 type Switch = (typeof groups)[number]['options'][number][0]
 export const staffRoles = [['hireCook', '厨师'], ['hireServer', '服务员'], ['hireGuard', '安保']] as const
-export type Policy = Record<Switch | 'enabled' | 'hire' | 'hireFriends' | 'moochRepeat' | 'friendCleanStopNoExp', boolean> & {
+export type Policy = Record<Switch | 'enabled' | 'hire' | 'hireFriends' | 'moochRepeat' | 'moochBatch' | 'friendCleanStopNoExp', boolean> & {
   dailyCoins: number
   reserveCoins: number
   hireCook: number
@@ -135,7 +135,7 @@ const quoteLifetime = 90_000
 const switches = groups.flatMap(group => group.options.map(([key]) => key))
 const staffKeys = staffRoles.map(([key]) => key)
 const authorizationFields: (keyof Policy)[] = ['hire', 'hireFriends', ...staffKeys, 'hireHours', 'hireMaxCoins', 'dailyCoins', 'reserveCoins']
-const fields: (keyof Policy)[] = ['enabled', 'moochRepeat', 'friendCleanStopNoExp', ...switches, ...authorizationFields, 'studyTuition', 'studyMaxCoins']
+const fields: (keyof Policy)[] = ['enabled', 'moochRepeat', 'moochBatch', 'friendCleanStopNoExp', ...switches, ...authorizationFields, 'studyTuition', 'studyMaxCoins']
 const samePolicy = (policy: Policy, other?: Policy) => fields.every(key => other?.[key] === policy[key])
 const validCoins = (n: number) => Number.isInteger(n) && n >= 0 && n <= 100_000_000
 const validBudget = (p: Policy) => validCoins(p.dailyCoins) && validCoins(p.reserveCoins)
@@ -150,7 +150,8 @@ function validTuition(p: Policy) {
 }
 function validPolicy(p?: Policy): p is Policy {
   return !!p && validBudget(p) && validStaff(p) && validTuition(p) && typeof p.enabled === 'boolean'
-    && typeof p.moochRepeat === 'boolean' && (!p.moochRepeat || p.mooch) && typeof p.friendCleanStopNoExp === 'boolean'
+    && typeof p.moochRepeat === 'boolean' && typeof p.moochBatch === 'boolean'
+    && (!(p.moochRepeat || p.moochBatch) || p.mooch) && typeof p.friendCleanStopNoExp === 'boolean'
     && switches.every(key => typeof p[key] === 'boolean') && Object.keys(p).length === fields.length
 }
 function validRows(rows: Row[]) {
@@ -222,8 +223,10 @@ export function useRestaurant() {
   const automation = ref<Automation>()
   const draft = ref<Policy>()
   watch(() => draft.value?.mooch, (enabled) => {
-    if (!enabled && draft.value)
+    if (!enabled && draft.value) {
       draft.value.moochRepeat = false
+      draft.value.moochBatch = false
+    }
   }, { flush: 'sync' })
   watch(() => draft.value?.hire, (enabled) => {
     const policy = draft.value

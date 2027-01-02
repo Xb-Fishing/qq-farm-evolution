@@ -80,7 +80,7 @@ function pendingLabel(ticket) {
 
 // One instance per account worker. Quotes never survive a socket change or worker replacement.
 function createRestaurantService({ network, account, file, now, wall = Date.now, admission = () => true,
-  roster = () => [], refreshRoster, report = () => {} }) {
+  roster = () => [], platform = () => '', refreshRoster, report = () => {} }) {
   const ledger = createLedger(file, now);
   const quotes = new Map();
   let busy = false;
@@ -139,6 +139,7 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
         if (ticket.key.startsWith('mooch:')) {
           data.policy.mooch = false;
           data.policy.moochRepeat = false;
+          data.policy.moochBatch = false;
           data.moochPaused = true;
         }
         if (ticket.cost || ticket.costUnclear || ticket.key.startsWith('hire:')) data.hold = true;
@@ -150,7 +151,7 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
         data.policy.enabled = false;
         data.last = { at: now(), confirmed: false, message: '已标记人工核对，餐厅托管已关闭，未重新发送。' };
       } else {
-        const next = upgradeSocialPolicy(change.policy, data.policy.friendCleanStopNoExp);
+        const next = upgradeSocialPolicy(change.policy, data.policy);
         if (!policyValid(next)) throw failure('餐厅托管设置或美食金币限额无效');
         const authorize = next.mooch && (!data.policy.mooch || (next.enabled && !data.policy.enabled));
         if (consent !== authorize) throw failure('请单独确认自动偷吃可能损失物品的风险');
@@ -240,7 +241,30 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     data.friends[`${view}Next`] = digest(`${data.owner}:${list[next].gid}`);
     return true;
   }
-  async function run({ view, friend, quote, automatic = false, ready, reviewOnly = false, staffFriends = false }) {
+  function visitBatch(data, list, start) {
+    if (!data.policy.moochBatch || moochBlock(data)) return;
+    const key = platform();
+    const canClean = data.policy.friendClean && !friendCleanPaused(data);
+    const limit = key === 'qq' ? require('./friend-roster-pages').QQ_FRIEND_LIST_BATCH_SIZE : list.length;
+    const seen = new Set();
+    const targets = [];
+    for (let offset = 0; offset < list.length && targets.length < limit; offset++) {
+      // Keep a short final QQ page short instead of querying the first page
+      // again. Wrap only when the entire tail was already on cooldown.
+      if (start + offset === list.length && list.length > limit && targets.length) break;
+      const { gid } = list[(start + offset) % list.length];
+      if (seen.has(gid)) continue;
+      seen.add(gid);
+      const hash = digest(gid);
+      const mooch = !data.receipts[`mooch:${hash}`];
+      const ticket = data.receipts[`friendClean:${hash}`];
+      const review = ticket?.state === 'pending' && ticket.trash?.length > 0;
+      // A lost cleaning receipt still needs the visitor's trash snapshot.
+      if (mooch || canClean || review) targets.push({ gid, mooch, clean: canClean, review });
+    }
+    return { platform: key, targets };
+  }
+  async function run({ view, friend, batch, quote, automatic = false, ready, reviewOnly = false, staffFriends = false }) {
     const handler = Object.hasOwn(views, view) && views[view];
     if (!handler || (friend && handler !== social)) throw stale();
     const who = identity();
@@ -260,14 +284,14 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
       return { skipped: true };
     }
     function guard() {
-      if (identity() !== who || tasks.day(now()) !== data.day) throw stale();
+      if (identity() !== who || tasks.day(now()) !== data.day || (batch && platform() !== batch.platform)) throw stale();
       if ((ready && !ready()) || !admission({ automatic, view, friend })) throw failure('餐厅操作已暂停，请稍后再试');
       if (friend && !friends(who).some(f => f.gid === friend)) throw failure('请刷新好友名单并确认访问范围');
     }
     // Count the scene login, GetRestaurant and two farm restoration attempts.
-    // A visit adds enter/view/write/leave. Home settlement only adds list/recall.
+    // A visit adds enter/view/write/leave and at most one friend summary.
     async function inScene(callback) {
-      const maxCalls = automatic && view === 'friends' ? 8 : 10;
+      const maxCalls = automatic && view === 'friends' ? (batch ? 9 : 8) : 10;
       const staffFriend = handler === staff && (automatic ? staffFriends : quote?.action.source === 2);
       const options = { maxCalls, backgroundFriend: !!(friend || staffFriend) };
       if (!automatic || (view !== 'study' && !staffFriend)) return network.withRestaurantScene(callback, options);
@@ -337,6 +361,40 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           });
           return { view, readAt: now(), profile: null, coins: null, shopUnconfirmed: true,
             rows, note: result.note || '', actions: [] };
+        }
+        let selected;
+        if (batch) {
+          function checkBatch() {
+            assertCurrent();
+            const current = ledger.read(who.owner);
+            const list = friends(who);
+            const allowed = new Set(list.map(f => f.gid));
+            // guard() checks the account-wide switch and quiet hours. The current
+            // roster already excludes every blocked host for this login.
+            if (current.revision !== data.revision || batch.targets.some(t => !allowed.has(t.gid))) throw stale();
+            return { current, list };
+          }
+          checkBatch();
+          let summary;
+          try { summary = await social.selectVisit(rpc, batch); }
+          catch (error) {
+            // A server refusal for one page must not starve every later page.
+            // Keep the same page on local budget refusals and lost connections.
+            if (batch.platform === 'qq' && error?.isServerBusinessError === true) {
+              const { current, list } = checkBatch();
+              positionFriend(current, view, list, batch.targets.at(-1).gid, true);
+              ledger.save(current);
+            }
+            throw error;
+          }
+          const { current, list } = checkBatch();
+          selected = summary.selected;
+          if (!selected) {
+            positionFriend(current, view, list, batch.targets.at(-1).gid, true);
+            return skip(current, summary.reason);
+          }
+          friend = selected.gid;
+          assertCurrent();
         }
         // With two roster/price reads there is room for one wallet check
         // before HireStaff, reserving both farm restoration attempts.
@@ -422,6 +480,8 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
             return snapshot;
           }
           let choices = result.actions;
+          if (selected) choices = choices.filter(a =>
+            (a.kind === 'mooch' && selected.canMooch) || (a.kind === 'friendClean' && selected.canClean));
           if (automatic && view === 'study')
             choices = [...choices].sort((a, b) => (a.tuitionMax || 0) - (b.tuitionMax || 0));
           if (automatic && view === 'friends' && current.policy.moochRepeat && current.friends.preferClean)
@@ -559,6 +619,7 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
       }
     }
     let friend;
+    let batch;
     let staffFriends = view === 'staff' && data.policy.hireFriends && admission({ automatic: true, view, friend: true });
     if (views[view] === social || staffFriends) {
       if (!admission({ automatic: true, view, friend: true })) {
@@ -595,13 +656,19 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
         const index = view === 'study' && host
           ? list.findIndex(f => digest(f.gid) === host)
           : nextFriend(data, view, list);
-        if (index >= 0) friend = list[index].gid;
+        if (view === 'friends') batch = visitBatch(data, list, index);
+        if (batch && (!batch.targets.length || !['wx', 'wechat', 'qq'].includes(batch.platform))) {
+          history.check(data, view, batch.targets.length ? 'summary' : 'cooldown', now());
+          ledger.save(data);
+          return;
+        }
+        if (index >= 0) friend = batch ? batch.targets[0].gid : list[index].gid;
       }
     }
     if (views[view] === social && !friend) history.check(data, view, 'roster', now());
     ledger.save(data);
     if (views[view] === social && !friend) return;
-    try { return await run({ view, friend, automatic: true, ready, reviewOnly, staffFriends }); }
+    try { return await run({ view, friend, batch, automatic: true, ready, reviewOnly, staffFriends }); }
     catch (error) {
       // A failed check is diagnostic only. Preserve every reservation and any
       // newer settings or transition, including a confirmed write before leave.
@@ -627,6 +694,7 @@ function service() {
   const { getServerTimeMs, log } = require('../utils/utils');
   instance = createRestaurantService({
     network: require('../utils/network'), account, now: getServerTimeMs,
+    platform: () => require('../config/config').CONFIG.platform,
     file: owner => require('../config/runtime-paths').getDataFile(`restaurant-${owner}.json`),
     admission: ({ automatic, friend }) => store.getPauseRemainMs(account) <= 0
       && (!friend || (!friends.inFriendQuietHours() && (!automatic || store.getAutomation(account).friend === true))),

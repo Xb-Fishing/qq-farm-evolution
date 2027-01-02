@@ -23,13 +23,17 @@ function fixture(t) {
     info: { daily_tasks: [task(27, 8)] }, restaurant: { profile: { name: '小饭馆', level: 6, exp: 12 } } };
   const scene = createGameSceneCoordinator({
     identity: () => ({ key: f.connection, connected: true, revision: 1, level: 6, unlockedSceneIds: [1, 3] }),
-    profile: () => ({ totalLimit: 80, perMethodLimit: 30, windowCount: 0 }),
+    profile: () => ({ totalLimit: f.callLimit ?? 80, perMethodLimit: 30, windowCount: 0 }),
     encodeScene: id => Buffer.from([8, id]),
     decodeScene: body => ({ global_scene_id: body[1], restaurant_scene_ext_data: body, farm_scene_ext_data: body }),
     send: async (name, method, body) => {
       f.calls.push(method === SCENE_METHOD ? body[1] : method);
-      if (method === SCENE_METHOD) return { body };
+      if (method === SCENE_METHOD) {
+        if (body[1] === 1 && f.missRestore) { f.missRestore = false; throw new Error('retry restore'); }
+        return { body };
+      }
       if (method === 'GetRestaurant') {
+        f.onRestaurant?.();
         if (f.shopError) throw f.shopError;
         return { body: encode('GetRestaurantReply', { restaurant: f.restaurant }) };
       }
@@ -45,6 +49,11 @@ function fixture(t) {
         return { body: encode('GetBagReply', { global_scene_id: 3, virtual_items: [{ id: 1034, count: coins }] }) };
       }
       f.onRequest?.(method, body);
+      if (method === 'GetAll' || method === 'GetGameFriends') {
+        assert.equal(name, 'gamepb.friendpb.FriendService');
+        assert.ok(isFriendRequest(name, method, body));
+        return { body: f.listReply(method, body) };
+      }
       if (f.replies[method]) {
         const [type, value] = f.replies[method];
         return { body: encode(type, value) };
@@ -59,7 +68,8 @@ function fixture(t) {
   });
   f.restart = () => {
     f.bot = createRestaurantService({ account: 'demo', report: (...args) => f.reports.push(args), now: () => f.ms, wall: () => f.ms,
-      admission: ({ friend }) => f.allowed && (!friend || !f.quiet), roster: () => f.roster,
+      admission: ({ friend }) => f.allowed && (!friend || !f.quiet),
+      roster: () => f.roster.filter(row => row.gid !== f.deniedFriend), platform: () => f.platform,
       refreshRoster: timeout => !f.fresh && f.refresh?.(timeout), file: owner => path.join(dir, `${owner}.json`),
       network: { getWs: () => f.socket, isConnected: () => true, getUserState: () => ({ gid: f.gid, loginScene: { farmConfirmedAt: f.login } }),
         withRestaurantScene: scene.runRestaurant, sendMsgAsync: scene.send } });
@@ -401,6 +411,7 @@ test('好友托管旧设置默认每天一次，扩展需要独立同意，停�
   const old = JSON.parse(fs.readFileSync(file));
   delete old.policy.friendCleanStopNoExp;
   delete old.policy.moochRepeat;
+  delete old.policy.moochBatch;
   delete old.moochPaused;
   delete old.friendCleanNoExp;
   delete old.friendCleanZero;
@@ -2138,4 +2149,320 @@ test('经营汇总不依赖最近记录的条数，超大回执使用整数串�
   assert.equal(snapshot.entries[0].coins, String(9007199254740999n * 85n));
   assert.equal(snapshot.entries[0].xp, '425');
   assert.doesNotMatch(JSON.stringify(snapshot), /fixture-|店名/);
+});
+
+function interactiveRoster(t, platform = 'wx', policy = {}) {
+  const f = fixture(t);
+  visit(f);
+  f.platform = platform;
+  f.visited = [];
+  f.queries = [];
+  f.onRequest = (method, body) => {
+    if (method === 'EnterScene') f.visited.push(decode('VisitEnter', body).host_gid);
+  };
+  f.listReply = (method, body) => {
+    f.queries.push({ method, body });
+    return f.onList?.(method, body) || encode('MealFriends', { game_friends: f.rows });
+  };
+  f.onWrite = () => encode('VisitMeal', { coin: 8 });
+  if (policy.once) socialPolicy(f, { mooch: true, moochBatch: true });
+  else repeated(f, { moochBatch: true, ...policy });
+  return f;
+}
+
+const interaction = (gid, can, clean = false) => ({
+  gid, restaurant: { social: { can_mooch: can, can_clean_trash: clean } },
+});
+
+test('餐厅批量筛选：微信一次读表，只访问可用且在当前范围的好友，保留离场和两次回农场', async t => {
+  const f = interactiveRoster(t, 'wx', { once: true });
+  f.rows = [interaction('101', true), interaction('999', true), interaction('202', false), interaction('203', true)];
+  f.missRestore = true;
+  await turn(f);
+  assert.equal(f.queries.length, 1);
+  assert.equal(f.queries[0].method, 'GetAll');
+  assert.deepEqual([...f.queries[0].body], [8, 3]);
+  assert.deepEqual(f.calls, [3, 'GetRestaurant', 'GetAll', 'EnterScene', 'GetRestaurantVisitorView', 'MoochDish', 'LeaveScene', 1, 1]);
+  assert.deepEqual(f.visited, ['203']);
+  assert.deepEqual(f.writes.map(v => decode('VisitHost', v.body).host_gid), ['203']);
+  await turn(f);
+  assert.equal(f.queries.length, 1, '默认每日一次，已用不再读表');
+});
+
+test('餐厅批量筛选：QQ 一轮一批，剔除未授权和重复对象，空批持久轮转，保留原顺序', async t => {
+  const f = interactiveRoster(t, 'qq');
+  const ids = Array.from({ length: 38 }, (_, i) => String(i + 300));
+  f.roster = ['101', '201', '300', ...ids].map(gid => ({ gid }));
+  f.deniedFriend = '201';
+  f.rows = [interaction('337', true), interaction('201', true), interaction('101', true), interaction('300', false)];
+  await turn(f);
+  assert.deepEqual(f.calls, [3, 'GetRestaurant', 'GetGameFriends', 1]);
+  assert.deepEqual(f.visited, []);
+  const query = n => decode('MealFriendBatch', f.queries[n].body);
+  assert.deepEqual(query(0), { gids: ids.slice(0, 35), global_scene_id: 3 });
+  f.restart();
+  f.rows = [interaction('337', true), interaction('336', true)];
+  await turn(f);
+  assert.equal(f.queries.length, 2);
+  assert.deepEqual(query(1).gids, ['335', '336', '337']);
+  assert.equal(new Set(query(1).gids).size, query(1).gids.length);
+  assert.deepEqual(f.visited, ['336']);
+  assert.deepEqual(f.writes.map(w => decode('VisitHost', w.body).host_gid), ['336']);
+});
+
+test('餐厅批量筛选：摘要不能授权，进店复核拒绝、缺许可、冷却和阻断均不写，不连查下一人', async t => {
+  for (const meal of [{ enabled: false }, { can_mooch: false }, { can_mooch: undefined },
+    { next_mooch_at_ms: '1900000000000' }, { block_reason: 2 }]) {
+    const f = interactiveRoster(t);
+    f.rows = [interaction(202, true), interaction(203, true)];
+    Object.assign(f.replies.GetRestaurantVisitorView[1].restaurant.social.mooch_status, meal);
+    await turn(f);
+    assert.deepEqual(f.visited, ['202']);
+    assert.equal(f.queries.length, 1);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.bot.automation().moochUsed, false);
+    assert.equal(f.calls.at(-1), 1);
+  }
+});
+
+test('餐厅批量筛选：全否、空名单、未列操作、返回其他好友和同一人矛盾的行都不进店', async t => {
+  const f = interactiveRoster(t);
+  for (const rows of [[], [interaction(202, false), interaction(203, false)], [interaction(202, undefined)],
+    [interaction(202, false, true)], [interaction(900, true)], [interaction(202, true), interaction(202, false)]]) {
+    f.rows = rows;
+    await turn(f);
+    assert.deepEqual(f.visited, []);
+    assert.equal(f.writes.length, 0);
+  }
+  assert.equal(f.queries.length, 6);
+  assert.equal(f.bot.automation().moochUsed, false);
+});
+
+test('餐厅批量筛选：本地冷却先扣除，全冷却不查名单也不刷新；到期后复查资格', async t => {
+  const f = interactiveRoster(t, 'qq');
+  f.rows = [interaction(202, true), interaction(203, true)];
+  let refreshed = 0;
+  f.refresh = () => { refreshed++; };
+  await turn(f);
+  f.restart();
+  await turn(f);
+  assert.deepEqual(f.visited, ['202', '203']);
+  assert.deepEqual(decode('MealFriendBatch', f.queries[1].body).gids, ['203']);
+  const count = f.calls.length;
+  await turn(f);
+  assert.equal(f.calls.length, count);
+  assert.equal(refreshed, 0);
+  f.ms += 30 * 60000;
+  await turn(f);
+  assert.deepEqual(f.visited, ['202', '203', '202']);
+});
+
+test('餐厅批量筛选：静默、额度不足和空名单不进入场景，手动指定对象不受摘要拦截', async t => {
+  const f = interactiveRoster(t);
+  f.quiet = true;
+  await turn(f);
+  f.quiet = false;
+  f.callLimit = 16;
+  await assert.rejects(turn(f), { code: 'RANCH_BUDGET_BUSY' });
+  f.callLimit = 80;
+  const roster = f.roster;
+  f.roster = [];
+  await turn(f);
+  assert.deepEqual(f.calls, []);
+  f.roster = roster;
+  assert.ok((await f.bot.state('friends', '203')).actions.find(a => a.kind === 'mooch'));
+  assert.deepEqual(f.visited, ['203']);
+  assert.equal(f.queries.length, 0);
+});
+
+test('餐厅批量筛选：名单在途期间断线换号、移出好友范围、关闭托管或进入静默均停止', async t => {
+  for (const update of [
+    f => { f.socket = {}; }, f => { f.login++; }, f => { f.gid = '111'; },
+    f => { f.quiet = true; }, f => { f.roster.pop(); }, f => { f.deniedFriend = '203'; },
+    f => { f.configure({ enabled: false }); }, f => { f.platform = 'qq'; },
+  ]) {
+    const f = interactiveRoster(t);
+    f.rows = [interaction(203, true)];
+    f.onList = () => { update(f); };
+    await turn(f).catch(() => {});
+    assert.equal(f.queries.length, 1);
+    assert.deepEqual(f.visited, []);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.calls.at(-1), 1);
+  }
+});
+
+test('餐厅批量筛选：名单查询失败或回包损坏只恢复农场，不补发、不盲入店、不消耗每日机会', async t => {
+  const f = interactiveRoster(t, 'qq', { once: true });
+  for (const problem of [() => { throw new Error('timed out'); }, () => Buffer.from([10, 127, 255])]) {
+    f.onList = problem;
+    await assert.rejects(turn(f));
+    assert.deepEqual(f.calls.slice(-4), [3, 'GetRestaurant', 'GetGameFriends', 1]);
+    assert.equal(f.bot.automation().moochUsed, false);
+  }
+  assert.equal(f.queries.length, 2);
+  assert.equal(f.writes.length, 0);
+});
+
+test('餐厅批量筛选：只收到帮扫提示也不能拿到自动偷吃许可，使用同次进店详情', async t => {
+  const f = interactiveRoster(t, 'wx', { friendClean: true });
+  f.rows = [interaction(203, false, true)];
+  const area = f.replies.GetRestaurantVisitorView[1].restaurant.social;
+  Object.assign(area, { can_clean_trash: true, trashes: [{ trash_id: 7 }] });
+  f.onWrite = () => encode('VisitCleaned', { cleaned_count: 1, rewards: [{ id: 1104, count: 1 }] });
+  await turn(f);
+  assert.deepEqual(f.visited, ['203']);
+  assert.deepEqual(f.writes.map(w => w.method), ['CleanTrash']);
+  assert.equal(f.bot.automation().moochUsed, false);
+  assert.equal(f.calls.filter(m => m === 'GetRestaurantVisitorView').length, 1);
+});
+
+test('餐厅批量筛选：餐厅摘要独立字节样例，不把可帮扫、缺失字段和普通好友数据当成可偷吃', async t => {
+  const f = interactiveRoster(t, 'qq');
+  f.roster = [{ gid: '7' }];
+  for (const frame of [
+    [10, 2, 8, 7],
+    [10, 5, 8, 7, 170, 6, 0],
+    [10, 9, 8, 7, 170, 6, 4, 26, 2, 16, 1],
+    [10, 9, 8, 7, 170, 6, 4, 26, 2, 8, 1],
+  ]) {
+    assert.equal(f.visited.length, 0);
+    f.onList = () => Buffer.from(frame);
+    await turn(f);
+    assert.deepEqual([...f.queries.at(-1).body], [10, 1, 7, 16, 3]);
+  }
+  assert.deepEqual(f.visited, ['7']);
+  assert.deepEqual(f.writes.map(w => w.method), ['MoochDish']);
+});
+
+test('餐厅批量筛选：偷吃冷却中仍允许帮扫，丢失的打扫回执只核实原垃圾，不补发写入', async t => {
+  const f = interactiveRoster(t, 'qq', { friendClean: true });
+  f.roster.length = 1;
+  f.rows = [interaction(202, true)];
+  const area = f.replies.GetRestaurantVisitorView[1].restaurant.social;
+  Object.assign(area, { can_clean_trash: true, trashes: [{ trash_id: 7 }] });
+  await turn(f);
+  f.rows = [interaction(202, true, true)];
+  f.onWrite = () => { throw new Error('reply lost'); };
+  await turn(f);
+  assert.equal(f.bot.automation().pending, 1);
+  f.restart();
+  f.configure({ friendClean: false });
+  area.trashes = [];
+  for (const rows of [[], [interaction(900, false)], [interaction(202, true), interaction(202, false)]]) {
+    f.rows = rows;
+    await turn(f);
+    assert.equal(f.bot.automation().pending, 1);
+    assert.equal(f.visited.length, 2);
+  }
+  f.rows = [interaction(202, false)];
+  await turn(f);
+  assert.equal(f.bot.automation().pending, 0);
+  assert.match(f.bot.automation().last.message, /原有垃圾清除/);
+  assert.deepEqual(f.writes.map(w => w.method), ['MoochDish', 'CleanTrash']);
+  assert.deepEqual(f.visited, ['202', '202', '202']);
+  await turn(f);
+  assert.equal(f.queries.length, 6);
+});
+
+test('餐厅批量筛选：跨日保留每位好友的冷却，换日到达的名单失效', async t => {
+  const f = interactiveRoster(t, 'wx', { once: true });
+  f.ms = Date.parse('2026-12-30T23:57:00+08:00');
+  f.rows = [interaction(202, true), interaction(203, true)];
+  await turn(f);
+  f.ms += 180000;
+  await turn(f);
+  assert.deepEqual(f.visited, ['202', '203']);
+  f.ms += 86400000;
+  f.onList = () => { f.ms += 86400000; };
+  await assert.rejects(turn(f));
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.calls.at(-1), 1);
+  assert.equal(f.bot.automation().moochUsed, false);
+});
+
+test('餐厅批量筛选：场景切换时收回第二位候选的权限，名单请求也不能发出', async t => {
+  const f = interactiveRoster(t, 'qq');
+  f.rows = [interaction(203, true)];
+  f.onRestaurant = () => { f.deniedFriend = '203'; };
+  await assert.rejects(turn(f));
+  assert.deepEqual(f.calls, [3, 'GetRestaurant', 1]);
+});
+
+test('餐厅批量筛选：旧账本迁移不改今日额度、暂停和帮扫保护；旧表单也不能撤掉已选筛选', async t => {
+  const f = interactiveRoster(t, 'qq', { friendCleanStopNoExp: true });
+  const file = f.recordFile();
+  const old = JSON.parse(fs.readFileSync(file));
+  delete old.policy.moochBatch;
+  Object.assign(old, { moochUsed: true, moochPaused: true, friendCleanNoExp: 2 });
+  fs.writeFileSync(file, JSON.stringify(old));
+  f.restart();
+  const after = f.bot.automation();
+  assert.equal(after.policy.moochBatch, false);
+  assert.equal(after.moochUsed, true);
+  assert.equal(after.moochPaused, true);
+  assert.equal(after.friendCleanPaused, true);
+  assert.throws(() => f.configure({ moochBatch: 1 }), /无效/);
+  assert.throws(() => f.configure({ moochBatch: true, mooch: false, moochRepeat: false }), /无效/);
+  const next = f.configure({ moochBatch: true });
+  f.restart();
+  assert.throws(() => f.bot.automation({ revision: next.revision, policy: old.policy }), /已变化/);
+  const legacy = f.bot.automation({ revision: f.bot.automation().revision, policy: old.policy });
+  assert.equal(legacy.policy.moochBatch, true);
+  assert.equal(legacy.moochPaused, true);
+  await turn(f);
+  assert.deepEqual(f.calls, []);
+  f.gid = '102';
+  assert.equal(f.bot.automation().policy.moochBatch, false);
+});
+
+test('餐厅批量筛选：未返回资格与明确全否分开提示，关闭筛选后恢复逐店确认，不重置次数', async t => {
+  const f = interactiveRoster(t, 'wechat', { once: true });
+  f.rows = [{ gid: '202' }, { gid: '203' }];
+  await turn(f);
+  assert.match(f.bot.automation().history.checks[0].message, /未明确返回偷吃资格/);
+  f.rows = [interaction(202, false), interaction(203, false)];
+  await turn(f);
+  assert.match(f.bot.automation().history.checks[0].message, /本轮没有符合条件/);
+  assert.equal(f.visited.length, 0);
+  f.configure({ moochBatch: false });
+  await turn(f);
+  assert.deepEqual(f.visited, ['202']);
+  assert.equal(f.queries.length, 2);
+  f.configure({ moochBatch: true });
+  await turn(f);
+  assert.equal(f.queries.length, 2);
+  assert.equal(f.writes.length, 1);
+});
+
+test('餐厅批量筛选：未知平台不猜接口，危险回执停用及人工核对同步复位开关', async t => {
+  const f = interactiveRoster(t, 'unknown');
+  f.rows = [interaction('202', true)];
+  await turn(f);
+  assert.equal(f.calls.length, 0);
+  f.platform = 'wx';
+  f.onWrite = () => Buffer.alloc(0);
+  await turn(f);
+  assert.equal(f.bot.automation().policy.moochBatch, false);
+  f.ms += 61000;
+  const { revision, pendingItems } = f.bot.automation();
+  const current = f.bot.automation({ revision, checkedReceiptId: pendingItems[0].id });
+  assert.equal(current.policy.moochBatch, false);
+  assert.equal(current.policy.moochRepeat, false);
+  assert.equal(current.policy.mooch, false);
+});
+
+test('餐厅批量筛选：QQ 首批被服务拒绝不连查，下次轮到尾批，不回绕重复读取前批', async t => {
+  const f = interactiveRoster(t, 'qq');
+  f.roster = Array.from({ length: 38 }, (_, i) => ({ gid: String(300 + i) }));
+  f.onList = () => { throw Object.assign(new Error('unavailable'), { isServerBusinessError: true }); };
+  await assert.rejects(turn(f));
+  assert.equal(f.queries.length, 1);
+  assert.deepEqual(f.visited, []);
+  f.restart();
+  f.onList = null;
+  f.rows = [interaction(337, true)];
+  await turn(f);
+  assert.deepEqual(decode('MealFriendBatch', f.queries[1].body).gids, ['335', '336', '337']);
+  assert.deepEqual(f.visited, ['337']);
 });

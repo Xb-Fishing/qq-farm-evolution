@@ -8,7 +8,7 @@ const ok = data => ({ data: { ok: true, data } });
 const automation = () => ({
   revision: 'a1', spent: 0, pending: 0, nextAt: 0,
   policy: { enabled: false, tasks: false, active: false, clean: false, opening: false, pass: false,
-    reunion: false, restock: false, research: false, replace: false, friendClean: false, friendCleanStopNoExp: false, mooch: false, moochRepeat: false, study: false,
+    reunion: false, restock: false, research: false, replace: false, friendClean: false, friendCleanStopNoExp: false, mooch: false, moochRepeat: false, moochBatch: false, study: false,
     recall: false, dailyCoins: 0, reserveCoins: 0, hire: false, hireFriends: false, hireMaxCoins: 0,
     hireCook: 0, hireServer: 0, hireGuard: 0, hireHours: 6, studyTuition: false, studyMaxCoins: 0 },
 });
@@ -579,8 +579,10 @@ test('自动偷吃默认单次，多次需要单独确认，取消和撤销不�
   await h.flush();
   h.click(h.buttonsOf(p.root).find(el => h.textOf(el).includes('托管与预算')));
   await h.flush();
-  assert.doesNotMatch(p.text(), /按资格多次尝试/);
+  assert.doesNotMatch(p.text(), /按资格多次尝试|微信一次查整表/);
   await setSwitch(p, '自动偷吃', true);
+  assert.match(p.text(), /微信一次查整表，QQ 每轮最多查 35 人。每轮最多进一家，进店后再确认资格/);
+  await setSwitch(p, '先按好友名单筛选', true);
   await setSwitch(p, '按资格多次尝试', true);
   await p.click('保存设置');
   assert.match(p.text(), /一号.*不设每日次数上限.*游戏许可.*守卫.*损失/s);
@@ -588,7 +590,7 @@ test('自动偷吃默认单次，多次需要单独确认，取消和撤销不�
   assert.equal(p.api.calls.post.length, 0);
   await p.click('保存设置');
   await p.click('接受风险并保存');
-  const next = { ...automation().policy, mooch: true, moochRepeat: true };
+  const next = { ...automation().policy, mooch: true, moochRepeat: true, moochBatch: true };
   assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'a1', policy: next, acceptMoochRisk: true, acceptMoochRepeatRisk: true });
   await setSwitch(p, '开启餐厅托管', true);
   await p.click('保存设置');
@@ -603,7 +605,7 @@ test('自动偷吃默认单次，多次需要单独确认，取消和撤销不�
   await p.click('接受风险并保存');
   assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'next-3', policy: { ...next, enabled: true }, acceptMoochRepeatRisk: true });
   await setSwitch(p, '自动偷吃', false);
-  assert.doesNotMatch(p.text(), /按资格多次尝试/);
+  assert.doesNotMatch(p.text(), /按资格多次尝试|先按好友名单筛选/);
   await p.click('保存设置');
   assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'next-4', policy: { ...automation().policy, enabled: true } });
 });

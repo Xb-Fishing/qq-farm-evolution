@@ -13,7 +13,7 @@ const LANES = {
   tasks: ['tasks', 'active', 'clean'], events: ['opening', 'pass', 'reunion'],
   menu: ['restock', 'replace', 'research'], friends: ['friendClean', 'mooch'], study: ['study', 'recall'], staff: ['hire'],
 };
-const flags = ['enabled', ...Object.values(LANES).flat(), 'hireFriends', 'studyTuition', 'friendCleanStopNoExp', 'moochRepeat'];
+const flags = ['enabled', ...Object.values(LANES).flat(), 'hireFriends', 'studyTuition', 'friendCleanStopNoExp', 'moochRepeat', 'moochBatch'];
 const limits = ['dailyCoins', 'reserveCoins', 'hireMaxCoins', 'studyMaxCoins'];
 const roles = ['hireCook', 'hireServer', 'hireGuard'];
 const tuitionKeys = ['studyTuition', 'studyMaxCoins'];
@@ -28,7 +28,7 @@ const policyValid = policy => policy && typeof policy === 'object' && !Array.isA
   && Object.hasOwn(policy, 'hireHours') && [6, 12, 24].includes(policy.hireHours)
   && (!policy.hire || roles.some(k => policy[k] > 0))
   && (!policy.studyTuition || policy.studyMaxCoins > 0)
-  && (!policy.moochRepeat || policy.mooch)
+  && (!(policy.moochRepeat || policy.moochBatch) || policy.mooch)
   && Object.keys(policy).length === flags.length + limits.length + roles.length + 1;
 
 function needsHireConsent(before, next) {
@@ -44,10 +44,12 @@ const validTable = value => value && typeof value === 'object' && !Array.isArray
 const blocked = () => Object.assign(new Error('餐厅记录不可用，已停止操作'), { code: 'RESTAURANT_LEDGER' });
 
 // Old clients cannot authorize repeat attempts. Keep an existing help safeguard.
-function upgradeSocialPolicy(policy, friendCleanStopNoExp = false) {
-  if (validTable(policy) && !Object.hasOwn(policy, 'friendCleanStopNoExp') && !Object.hasOwn(policy, 'moochRepeat'))
-    return { ...policy, friendCleanStopNoExp, moochRepeat: false };
-  return policy;
+function upgradeSocialPolicy(policy, previous) {
+  if (!validTable(policy) || Object.hasOwn(policy, 'moochBatch')) return policy;
+  const next = { ...policy, moochBatch: policy.mooch === true && previous?.moochBatch === true };
+  if (!Object.hasOwn(policy, 'friendCleanStopNoExp') && !Object.hasOwn(policy, 'moochRepeat'))
+    return { ...next, friendCleanStopNoExp: previous?.friendCleanStopNoExp ?? false, moochRepeat: false };
+  return next;
 }
 
 const dailySocial = () => ({ moochUsed: false, moochPaused: false, friendCleanNoExp: 0, friendCleanZero: false });
@@ -80,9 +82,12 @@ function createLedger(file, now) {
     }
     const policy = upgradeSocialPolicy(data?.policy);
     if (policy !== data?.policy) {
-      // An old daily attempt could have been refused. Keep its protection until tomorrow.
-      const { moochUsed } = data;
-      Object.assign(data, dailySocial(), { policy, moochUsed, moochPaused: moochUsed });
+      if (!Object.hasOwn(data.policy, 'moochRepeat')) {
+        // An old daily attempt could have been refused. Keep its protection until tomorrow.
+        const { moochUsed } = data;
+        Object.assign(data, dailySocial(), { moochUsed, moochPaused: moochUsed });
+      }
+      data.policy = policy;
     }
     if (!data || data.version !== 1 || data.owner !== owner || !policyValid(data.policy) || !data.revision
       || !Number.isSafeInteger(data.trialCount) || data.trialCount < 0 || typeof data.hold !== 'boolean' || typeof data.moochUsed !== 'boolean'
@@ -340,6 +345,7 @@ function settle(data, action, entry, result, rejected, at) {
   if (action.kind === 'mooch' && !rejected && (!result.confirmed || result.stopMooch)) {
     data.policy.mooch = false;
     data.policy.moochRepeat = false;
+    data.policy.moochBatch = false;
     data.moochPaused = true;
     data.revision = crypto.randomUUID();
     data.moochStop = { at, message: `${result.message}。自动偷吃已关闭。` };
