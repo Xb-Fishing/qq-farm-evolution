@@ -1451,7 +1451,7 @@ async function plantFromShop(landIds, userState, overrideStrategy, accountId = g
   if (!bestSeed) return result;
 
   const plantName = getPlantNameBySeedId(bestSeed.seedId);
-  const growTime = getPlantGrowTime(bestSeed.seedId);
+  const growTime = getPlantGrowTime(getPlantBySeedId(bestSeed.seedId)?.id);
   const growTimeStr = growTime > 0 ? ` 生长${formatGrowTime(growTime)}` : '';
   const plantSize = getPlantSizeBySeedId(bestSeed.seedId);
   const footprint = plantSize * plantSize;

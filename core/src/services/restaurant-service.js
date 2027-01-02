@@ -12,8 +12,8 @@ const history = require('./restaurant-history');
 const studyLedger = require('./restaurant-study-ledger');
 const staff = require('./restaurant-staff');
 const dishes = require('../gameConfig/RestaurantDishes.json');
-const { LANES, digest, eligible, reserve, settle, createLedger, policyValid, paymentBlocked, pendingMooch, reconcile,
-  reviewView, needsHireConsent, needsTuitionConsent, witnessStaff } = require('./restaurant-ledger');
+const { LANES, digest, eligible, reserve, settle, createLedger, policyValid, paymentBlocked, paymentPending, pendingMooch, reconcile,
+  reviewView, needsHireConsent, needsTuitionConsent, witnessStaff, upgradeSocialPolicy, moochBlock, friendCleanPaused } = require('./restaurant-ledger');
 
 const views = { tasks, menu: require('./restaurant-menu'), events: require('./restaurant-events'), friends: social, study: social, staff };
 const names = { 1034: '美食金币', 1035: '时钟', 1036: '厨神券', 1104: '餐厅经验' };
@@ -69,6 +69,15 @@ function messageOf(error) {
   return '餐厅读取未完成，请稍后刷新';
 }
 
+// An old quote can claim a free listing even when the receipt contains no fee.
+function pendingLabel(ticket) {
+  if (!ticket.costUnclear || !ticket.key.startsWith('replace:')) return ticket.label;
+  const match = /^replace:([1-9]\d*):(?:0|[1-9]\d*):([1-9]\d*)$/.exec(ticket.key);
+  if (!match || match[0] !== ticket.key || !Number.isSafeInteger(Number(match[1]))) return '换菜';
+  const dish = dishes[match[2]];
+  return `第 ${match[1]} 槽${dish ? `换上${dish.name}` : '换菜'}`;
+}
+
 // One instance per account worker. Quotes never survive a socket change or worker replacement.
 function createRestaurantService({ network, account, file, now, wall = Date.now, admission = () => true,
   roster = () => [], refreshRoster, report = () => {} }) {
@@ -93,7 +102,7 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
   function currentAccount(who) {
     try { return identity() === who; } catch { return false; }
   }
-  function revision(who, data) { return digest(`${who.id}:${data.revision}`); }
+  function revision(who, data) { return digest(`${who.id}:${data.day}:${data.revision}`); }
   function nextAt() {
     const data = ledger.read(identity().owner);
     return wall() + Math.max(0, scheduledAt(data) - now());
@@ -114,19 +123,24 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     if (change !== undefined) {
       if (change?.revision !== revision(who, data)) throw stale();
       const consent = Object.hasOwn(change, 'acceptMoochRisk') && change.acceptMoochRisk === true;
+      const repeatConsent = Object.hasOwn(change, 'acceptMoochRepeatRisk') && change.acceptMoochRepeatRisk === true;
       const hireConsent = Object.hasOwn(change, 'acceptHireCost') && change.acceptHireCost === true;
       const tuitionConsent = Object.hasOwn(change, 'acceptStudyCost') && change.acceptStudyCost === true;
-      if (Object.keys(change).length !== 2 + Number(consent) + Number(hireConsent) + Number(tuitionConsent)) throw stale();
+      if (Object.keys(change).length !== 2 + Number(consent) + Number(repeatConsent) + Number(hireConsent) + Number(tuitionConsent)) throw stale();
       if (Object.hasOwn(change, 'checkedReceiptId')) {
         const plan = reserved();
         const ticket = [...pending(), ...(plan ? [plan] : [])].find(t => receiptId(t) === change.checkedReceiptId);
-        if (consent || hireConsent || tuitionConsent || !ticket || !canCheck(ticket)) throw stale();
+        if (consent || repeatConsent || hireConsent || tuitionConsent || !ticket || !canCheck(ticket)) throw stale();
         if (ticket === plan || ticket.tuitionMax || (ticket.study && (ticket.cost || ticket.costUnclear || data.studyPlan?.limit))) {
           if (ticket.study?.dispatch) studyLedger.recordSettlement(data, ticket, now());
           data.policy.studyTuition = false;
           data.hold = true;
         }
-        if (ticket.key.startsWith('mooch:')) data.policy.mooch = false;
+        if (ticket.key.startsWith('mooch:')) {
+          data.policy.mooch = false;
+          data.policy.moochRepeat = false;
+          data.moochPaused = true;
+        }
         if (ticket.cost || ticket.costUnclear || ticket.key.startsWith('hire:')) data.hold = true;
         if (ticket.key.startsWith('hire:')) data.policy.hire = false;
         ticket.state = 'checked';
@@ -136,16 +150,19 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
         data.policy.enabled = false;
         data.last = { at: now(), confirmed: false, message: '已标记人工核对，餐厅托管已关闭，未重新发送。' };
       } else {
-        if (!policyValid(change.policy)) throw failure('餐厅托管设置或美食金币限额无效');
-        const authorize = change.policy.mooch && (!data.policy.mooch || (change.policy.enabled && !data.policy.enabled));
+        const next = upgradeSocialPolicy(change.policy, data.policy.friendCleanStopNoExp);
+        if (!policyValid(next)) throw failure('餐厅托管设置或美食金币限额无效');
+        const authorize = next.mooch && (!data.policy.mooch || (next.enabled && !data.policy.enabled));
         if (consent !== authorize) throw failure('请单独确认自动偷吃可能损失物品的风险');
-        if (hireConsent !== needsHireConsent(data.policy, change.policy)) throw failure('请单独确认自动雇佣的岗位及预算');
-        if (tuitionConsent !== needsTuitionConsent(data.policy, change.policy)) throw failure('请确认偷师学费上限及结算方式');
+        if (repeatConsent !== (next.moochRepeat && (!data.policy.moochRepeat || authorize)))
+          throw failure('请单独确认多次自动偷吃可能损失物品的风险');
+        if (hireConsent !== needsHireConsent(data.policy, next)) throw failure('请单独确认自动雇佣的岗位及预算');
+        if (tuitionConsent !== needsTuitionConsent(data.policy, next)) throw failure('请确认偷师学费上限及结算方式');
         if (tuitionConsent && data.receipts.study?.state === 'pending') throw failure('请先核对上次偷师结果');
         if (hireConsent && pending().some(t => t.key.startsWith('hire:'))) throw failure('请先核对上次雇佣结果');
-        if (authorize && pendingMooch(data)) throw failure('请先核对上次偷吃结果');
+        if ((authorize || repeatConsent) && pendingMooch(data)) throw failure('请先核对上次偷吃结果');
         if (authorize) delete data.moochStop;
-        data.policy = { ...change.policy };
+        data.policy = { ...next };
       }
       data.revision = crypto.randomUUID();
       data.nextAt = data.policy.enabled && lanes(data).length ? now() + TICK_MS : 0;
@@ -160,9 +177,12 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
       tuitionHeld: studyLedger.held(data),
       tuitionItem: plan && { id: receiptId(plan), at: plan.at, label: plan.label, cost: plan.cost, canCheck: canCheck(plan) },
       pending: pending().length, paymentBlocked: paymentBlocked(data),
-      pendingItems: pending().map(r => ({ id: receiptId(r), view: reviewView(r), label: r.label, cost: r.cost, at: r.at, canCheck: canCheck(r) })),
+      paymentPending: paymentPending(data), paymentHeldToday: data.hold,
+      pendingItems: pending().map(r => ({ id: receiptId(r), view: reviewView(r), label: pendingLabel(r),
+        cost: r.cost, ...(r.costUnclear && { costUnclear: true }), at: r.at, canCheck: canCheck(r) })),
       last: data.last, history: history.snapshot(data), nextAt: Number.isFinite(next) ? next : 0,
-      moochStop: data.moochStop };
+      friendCleanPaused: friendCleanPaused(data), friendCleanNoExp: data.friendCleanNoExp,
+      moochUsed: data.moochUsed, moochPaused: data.moochPaused, moochStop: data.moochStop };
   }
   function enabled(data, view) { return LANES[view].some(key => data.policy[key]); }
   function lanes(data) {
@@ -397,8 +417,11 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
             if (pendingChanged) snapshot.pendingChanged = true;
             return snapshot;
           }
-          const choices = automatic && view === 'study'
-            ? [...result.actions].sort((a, b) => (a.tuitionMax || 0) - (b.tuitionMax || 0)) : result.actions;
+          let choices = result.actions;
+          if (automatic && view === 'study')
+            choices = [...choices].sort((a, b) => (a.tuitionMax || 0) - (b.tuitionMax || 0));
+          if (automatic && view === 'friends' && current.policy.moochRepeat && current.friends.preferClean)
+            choices = [...choices].sort((a, b) => Number(b.kind === 'friendClean') - Number(a.kind === 'friendClean'));
           const action = choices.find(a => (!homeOnly || a.kind === 'recall')
             && (automatic || isDeepStrictEqual(a, quote.action)) && eligible(current, ctx, a, deferBalance || view === 'study'));
           if (!action) {
@@ -472,7 +495,12 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
           if (action.kind === 'study' && outcome.confirmed && record.settledStudies[outcome.dispatch])
             outcome = { confirmed: false, message: '派遣编号与已结算记录冲突，请在小游戏核对。' };
           settle(record, action, ticket, outcome, rejected, now());
-          if (automatic) history.check(record, view, ticket.state, now());
+          if (automatic) {
+            let reason = ticket.state;
+            if (action.kind === 'friendClean' && friendCleanPaused(record)) reason = 'friendCleanPaused';
+            if (action.kind === 'mooch' && record.moochPaused && ticket.state !== 'pending') reason = 'moochPaused';
+            history.check(record, view, reason, now());
+          }
           if (outcome.confirmed && generation === who && view === 'study' && record.policy.recall)
             positionFriend(record, view, friends(who), friend, action.kind === 'recall');
           ledger.save(record);
@@ -518,10 +546,13 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
     data.nextAt = now() + TICK_MS;
     const reviewOnly = !enabled(data, view);
     if (reviewOnly) data.reviewAt = { ...data.reviewAt, [view]: now() + REVIEW_MS };
-    if (view === 'friends' && !data.policy.friendClean && (data.moochUsed || pendingMooch(data))) {
-      history.check(data, view, pendingMooch(data) ? 'pending' : 'mooch', now());
-      ledger.save(data);
-      return;
+    if (view === 'friends' && (!data.policy.friendClean || friendCleanPaused(data))) {
+      const reason = data.policy.mooch ? moochBlock(data) : 'friendCleanPaused';
+      if (reason) {
+        history.check(data, view, reason, now());
+        ledger.save(data);
+        return;
+      }
     }
     let friend;
     let staffFriends = view === 'staff' && data.policy.hireFriends && admission({ automatic: true, view, friend: true });

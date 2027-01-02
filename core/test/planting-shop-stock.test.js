@@ -603,6 +603,21 @@ test('部分 Plant 失败后按新鲜库存核算：第二轮只补真实差额'
   assert.equal(state.bagReads, 2);
 });
 
+test('月桂花一颗占一格，选种日志按植物编号取到 12 小时周期', async () => {
+  resetAll();
+  state.shopGoods[0].item_id = 20154;
+  state.bag.set(20154, 1);
+  logs.length = 0;
+  const service = await loadService();
+  assert.equal(service.getPlantSizeBySeedId(20154), 1);
+  const { result } = await callShop([1], 0);
+  assert.equal(result.plantedCount, 1);
+  assert.deepEqual(state.buyCalls, []);
+  assert.equal(state.plantCalls[0].seedId, 20154);
+  const chosen = logs.find(row => row.meta?.event === '选择种子');
+  assert.match(chosen.message, /月桂花.*生长12小时/);
+});
+
 test('背包库存足够：零购买、零扣款，直接用库存种植', async () => {
   resetAll();
   state.bag.set(SEED_ID, 4);

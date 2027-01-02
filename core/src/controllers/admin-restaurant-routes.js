@@ -39,6 +39,7 @@ function registerAdminRestaurantRoutes(context) {
   route('post', 'automation', ({ body }) => typeof body?.revision === 'string'
     && (body.policy || (typeof body.checkedReceiptId === 'string' && /^[a-f0-9]{64}$/.test(body.checkedReceiptId)))
     && Object.keys(body).length === 2 + (body.policy && body.acceptMoochRisk === true ? 1 : 0)
+      + (body.policy && body.acceptMoochRepeatRisk === true ? 1 : 0)
       + (body.policy && body.acceptHireCost === true ? 1 : 0)
       + (body.policy && body.acceptStudyCost === true ? 1 : 0)
     && ['setRestaurantAutomation', body]);

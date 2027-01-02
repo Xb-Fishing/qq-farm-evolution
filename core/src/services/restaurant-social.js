@@ -28,10 +28,12 @@ message VisitSocial {
 message VisitRestaurant { VisitSocial social = 9; }
 message VisitView { VisitRestaurant restaurant = 1; }
 message VisitClean { int64 host_gid = 1; repeated int64 trash_ids = 2; }
-message VisitTrashReward { repeated Item rewards = 1; }
+// A missing amount is not an explicit zero in a cleaning receipt.
+message VisitCleanItem { int64 id = 1; optional int64 count = 2; }
+message VisitTrashReward { repeated VisitCleanItem rewards = 1; }
 message VisitTrashEntry { int64 id = 1; VisitTrashReward value = 2; }
 message VisitCleaned {
-  repeated VisitTrash trashes = 1; repeated Item rewards = 2;
+  repeated VisitTrash trashes = 1; repeated VisitCleanItem rewards = 2;
   int64 cleaned_count = 3; repeated VisitTrashEntry clean_results = 4;
 }
 message VisitDish { int64 dish_id = 1; int64 count = 2; }
@@ -230,14 +232,14 @@ function offer(session, out, row, kind, label, fields, execute) {
   row.actionKey = key;
 }
 
-function totals(items) {
+function totals(items, allowZeroXp = false) {
   const values = new Map();
   for (const item of items) {
     const id = positive(item?.id);
-    const count = positive(item?.count);
+    const count = allowZeroXp && id === '1104' ? decimalOf(item?.count) : positive(item?.count);
     if (!id || !count) return null;
     const sum = (values.get(id) || 0n) + BigInt(count);
-    if (!positive(sum)) return null;
+    if (!decimalOf(sum)) return null;
     values.set(id, sum);
   }
   return values;
@@ -256,14 +258,16 @@ async function clean(ctx, host, ids) {
     || cleaned.size !== count || entries.some(e => !e.value || !ids.includes(positive(e.id)))))
     || reply.trashes?.some(t => cleaned.has(positive(t?.trash_id)) || (count === ids.length && ids.includes(positive(t?.trash_id)))))
     return uncertain('打扫数量或目标未确认');
-  const aggregate = totals(reply.rewards || []);
-  const details = totals(entries.flatMap(e => e.value.rewards || []));
+  const aggregate = totals(reply.rewards || [], true);
+  const details = totals(entries.flatMap(e => e.value.rewards || []), true);
   if (!aggregate || !details || (aggregate.size && details.size && (aggregate.size !== details.size
     || Array.from(details).some(([id, n]) => aggregate.get(id) !== n)))) return uncertain('打扫奖励明细不一致');
   const items = aggregate.size ? aggregate : details;
   const xp = items.get('1104');
-  const rewards = ctx.items(Array.from(items, ([id, n]) => ({ id, count: String(n) })));
-  return { confirmed: true, message: `已打扫 ${count} 处，${xp ? `餐厅经验 +${xp}` : '回执未列出餐厅经验'}`, rewards };
+  const cleanExp = xp === undefined ? 'missing' : xp === 0n ? 'zero' : 'positive';
+  const detail = xp === undefined ? '回执未列出餐厅经验' : xp === 0n ? '餐厅经验为 0' : `餐厅经验 +${xp}`;
+  const rewards = ctx.items([...items].filter(([, n]) => n > 0n).map(([id, n]) => ({ id, count: String(n) })));
+  return { confirmed: true, cleanExp, message: `已打扫 ${count} 处，${detail}`, rewards };
 }
 
 async function mooch(ctx, host) {
@@ -272,7 +276,9 @@ async function mooch(ctx, host) {
   const served = reply?.dishes || [];
   const experience = amount(reply?.exp ?? 0);
   const coins = amount(reply?.coin ?? 0);
-  const caught = !!positive(reply?.guard_catch?.guard_tier_id) || reply?.guard_catch?.is_moocher_guard === true;
+  const tier = reply?.guard_catch?.guard_tier_id;
+  if (tier !== undefined && !decimalOf(tier)) return uncertain('守卫等级未确认');
+  const caught = !!positive(tier) || reply?.guard_catch?.is_moocher_guard === true;
   if (!totals(losses) || served.some(d => !positive(d?.dish_id) || !positive(d.count))
     || !Number.isFinite(experience) || !Number.isFinite(coins)
     || !(caught || losses.length || served.length || experience || coins)) return uncertain('偷吃回执不完整');

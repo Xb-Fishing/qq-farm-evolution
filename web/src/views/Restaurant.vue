@@ -41,6 +41,7 @@ const {
   needsStudyConsent,
   needsHireConsent,
   needsMoochConsent,
+  needsMoochRepeatConsent,
   reviewCheck,
   dirty,
   expired,
@@ -81,17 +82,20 @@ const emptyMessage = computed(() => {
 })
 const actionCount = computed(() => entries.value.filter(row => row.action).length)
 const selectedAccount = computed(() => account.currentAccount?.name || '当前账号')
-const moochRisk = computed(() => `账号「${selectedAccount.value}」\n遇到守卫可能损失物品，损失种类和数量无法预知。每天最多自动偷吃一次，遇到守卫、损失或未确认结果后自动关闭此项。\n物品损失不受美食金币保底保护。`)
+const confirmMooch = computed(() => needsMoochConsent.value || needsMoochRepeatConsent.value)
+const moochRisk = computed(() => needsMoochRepeatConsent.value
+  ? `账号「${selectedAccount.value}」\n多次自动偷吃不设每日次数上限。每次仍需游戏许可，同一好友至少间隔 30 分钟。遇到守卫可能损失物品，损失种类和数量无法预知。遇到守卫、损失或未确认结果后自动关闭此项。\n物品损失不受美食金币保底保护。`
+  : `账号「${selectedAccount.value}」\n遇到守卫可能损失物品，损失种类和数量无法预知。每天最多自动偷吃一次，遇到守卫、损失或未确认结果后自动关闭此项。\n物品损失不受美食金币保底保护。`)
 const consentTitle = computed(() => {
   if (needsStudyConsent.value)
-    return needsMoochConsent.value || needsHireConsent.value ? '确认托管风险和偷师学费？' : '允许付费偷师？'
+    return confirmMooch.value || needsHireConsent.value ? '确认托管风险和偷师学费？' : '允许付费偷师？'
   if (needsHireConsent.value)
-    return needsMoochConsent.value ? '允许自动偷吃和雇佣？' : '允许自动雇佣？'
-  return '允许自动偷吃？'
+    return confirmMooch.value ? '允许自动偷吃和雇佣？' : '允许自动雇佣？'
+  return needsMoochRepeatConsent.value ? '允许多次自动偷吃？' : '允许自动偷吃？'
 })
 const consentMessage = computed(() => {
   const policy = consent.value
-  const intro = needsMoochConsent.value ? moochRisk.value : `账号「${selectedAccount.value}」`
+  const intro = confirmMooch.value ? moochRisk.value : `账号「${selectedAccount.value}」`
   if (!policy)
     return intro
   const study = needsStudyConsent.value
@@ -114,13 +118,19 @@ const prompt = computed(() => {
     return `${selectedAccount.value}${target}。\n${quote.value.detail}\n当前仅预留额度。若完成时需付费，请手动收回并确认学费。免费任务可按收回开关自动处理。`
   return `${selectedAccount.value}${target}。\n${quote.value.detail}\n本次消耗 ${quote.value.cost} 美食金币。${risk}`
 })
+function pendingCost(item: { cost: number, costUnclear?: boolean }) {
+  const amount = `已占用 ${item.cost} 美食金币额度`
+  if (!item.costUnclear)
+    return amount
+  return item.cost ? `费用未确认，${amount}` : '费用未确认，请在小游戏核对实际扣费'
+}
 const checkPrompt = computed(() => {
   const item = checkItem.value
   if (!item)
     return ''
   if (item === automation.value?.tuitionItem)
     return `${selectedAccount.value} · 北京时间 ${localTime(item.at)}\n确认已在小游戏处理这次偷师？将结束 ${item.cost} 美食金币的预留，关闭餐厅托管和付费偷师，今天暂停付费。不会提交结算或记入支出。`
-  return `${selectedAccount.value} · 北京时间 ${localTime(item.at)}\n${item.label}\n已占用 ${item.cost} 美食金币额度。\n核对后会关闭餐厅总托管，不会重发操作或退还额度。冷却期仍生效，再次操作前请手动核实。\n如付费结果存疑，今天暂停所有付费操作。`
+  return `${selectedAccount.value} · 北京时间 ${localTime(item.at)}\n${item.label}\n${pendingCost(item)}。\n核对后会关闭餐厅总托管，不会重发操作或退还额度。冷却期仍生效，再次操作前请手动核实。\n如付费结果存疑，今天暂停所有付费操作。`
 })
 const statusLine = computed(() => {
   if (policyError.value)
@@ -227,7 +237,11 @@ function visit(gid: string, name: string) {
         {{ checked }}
       </div>
       <p v-if="automation?.paymentBlocked" class="auto-note is-cost" role="status">
-        已暂停所有付费操作，包括手动操作。待核的扣费记录会跨天保留。
+        已暂停所有付费操作，包括手动操作。
+        <span v-if="automation.paymentPending !== false">待核的扣费记录会跨天保留，请先在小游戏核对。</span>
+        <span v-if="automation.paymentHeldToday">
+          当天暂停持续到北京时间次日零点。届时如无待核费用，付费限制解除。总托管若已关闭，需手动开启。
+        </span>
       </p>
       <div v-if="automation?.tuitionHeld" class="auto-note auto-row" role="status">
         <div>
@@ -260,7 +274,7 @@ function visit(gid: string, name: string) {
             <div class="min-w-0 flex-1">
               <strong>{{ item.label }}</strong>
               <p class="auto-caption">
-                北京时间 {{ localTime(item.at) }} · 已占用 {{ item.cost }} 美食金币额度
+                北京时间 {{ localTime(item.at) }} · {{ pendingCost(item) }}
               </p>
             </div>
             <button v-if="item.view" type="button" class="auto-button" :disabled="!canCheck || busy" @click="load(item.view)">
@@ -292,6 +306,30 @@ function visit(gid: string, name: string) {
                 v-model="draft[key]" :label="label" :disabled="busy || loadingPolicy"
               />
             </section>
+          </div>
+          <div v-if="draft.friendClean" class="auto-stack">
+            <BaseSwitch v-model="draft.friendCleanStopNoExp" :disabled="busy || loadingPolicy" label="无经验时暂停帮扫" />
+            <p class="auto-muted">
+              打扫成功后，回执明确给出 0 经验，或连续两次未列出经验时，暂停当天的自动帮扫。次日恢复，仍可手动打扫。
+            </p>
+            <p v-if="automation.friendCleanPaused" class="auto-caption" role="status">
+              今日已暂停自动帮扫。
+            </p>
+            <p v-else-if="automation.policy.friendCleanStopNoExp && automation.friendCleanNoExp === 1" class="auto-caption">
+              上次帮扫成功，回执未列出经验。
+            </p>
+          </div>
+          <div v-if="draft.mooch" class="auto-stack">
+            <BaseSwitch v-model="draft.moochRepeat" :disabled="busy || loadingPolicy" label="按资格多次尝试" />
+            <p class="auto-muted">
+              默认每天最多尝试一次。开启多次后不设每日次数上限，每次仍需游戏许可，同一好友至少间隔 30 分钟。游戏拒绝后当天暂停。
+            </p>
+            <p v-if="automation.moochPaused" class="auto-caption" role="status">
+              今日已暂停自动偷吃，修改次数设置不会重置。
+            </p>
+            <p v-else-if="automation.moochUsed && !automation.policy.moochRepeat" class="auto-caption" role="status">
+              今日已尝试一次。
+            </p>
           </div>
           <p class="auto-muted">
             好友互动遵循好友开关、黑名单和静默设置。默认只偷师免学费的菜品。要自动派遣和收回，请同时开启两项。偷吃可能损失物品，不受美食金币保底保护。手动偷吃需逐次确认。

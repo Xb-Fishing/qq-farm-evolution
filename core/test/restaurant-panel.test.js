@@ -8,7 +8,7 @@ const ok = data => ({ data: { ok: true, data } });
 const automation = () => ({
   revision: 'a1', spent: 0, pending: 0, nextAt: 0,
   policy: { enabled: false, tasks: false, active: false, clean: false, opening: false, pass: false,
-    reunion: false, restock: false, research: false, replace: false, friendClean: false, mooch: false, study: false,
+    reunion: false, restock: false, research: false, replace: false, friendClean: false, friendCleanStopNoExp: false, mooch: false, moochRepeat: false, study: false,
     recall: false, dailyCoins: 0, reserveCoins: 0, hire: false, hireFriends: false, hireMaxCoins: 0,
     hireCook: 0, hireServer: 0, hireGuard: 0, hireHours: 6, studyTuition: false, studyMaxCoins: 0 },
 });
@@ -355,6 +355,25 @@ function pending() {
   };
 }
 
+test('未核价换菜不显示零占用，人工核对后说明付费暂停和托管状态', async t => {
+  const rules = pending();
+  const ticket = { ...rules.pendingItems[0], label: '第 3 槽换上旋子凉粉', costUnclear: true, cost: 0 };
+  const current = { ...rules, pendingItems: [ticket], pending: 1, paymentPending: true, paymentHeldToday: false };
+  const p = mount(t, { rules: () => ok(current) });
+  await h.flush();
+  assert.match(p.text(), /扣费记录会跨天保留.*第 3 槽换上旋子凉粉.*费用未确认/s);
+  assert.doesNotMatch(p.text(), /已占用 0|上架免费/);
+  await p.click('标记已核对');
+  assert.match(p.text(), /确认已在小游戏核对.*费用未确认.*今天暂停所有付费/s);
+  assert.doesNotMatch(p.text(), /已占用 0|上架免费/);
+  p.api.setPost(() => ok({ ...current, revision: 'done', pendingItems: [], pending: 0, paymentPending: false,
+    paymentHeldToday: true, policy: { ...current.policy, enabled: false } }));
+  await p.click('已在小游戏核对');
+  assert.match(p.text(), /已暂停所有付费操作.*北京时间次日零点.*手动开启/s);
+  assert.doesNotMatch(p.text(), /跨天保留|已占用 0|上架免费/);
+  assert.equal(p.api.calls.post.length, 1);
+});
+
 test('餐厅人工核对显示时间与占用额度，未保存草稿或冷却中的回执不可提交，二次确认只发一笔核对', async t => {
   const p = mount(t, { rules: () => ok(pending()) });
   await h.flush();
@@ -467,6 +486,58 @@ async function setSwitch(page, title, enabled) {
   checkbox.props['onUpdate:modelValue'](enabled);
   await h.flush();
 }
+
+test('自动偷吃默认单次，多次需要单独确认，取消和撤销不会留下授权', async t => {
+  const p = mount(t);
+  p.api.setPost((_url, body) => ok({ ...automation(), revision: `next-${p.api.calls.post.length}`, policy: body.policy }));
+  await h.flush();
+  h.click(h.buttonsOf(p.root).find(el => h.textOf(el).includes('托管与预算')));
+  await h.flush();
+  assert.doesNotMatch(p.text(), /按资格多次尝试/);
+  await setSwitch(p, '自动偷吃', true);
+  await setSwitch(p, '按资格多次尝试', true);
+  await p.click('保存设置');
+  assert.match(p.text(), /一号.*不设每日次数上限.*游戏许可.*守卫.*损失/s);
+  await p.click('取消');
+  assert.equal(p.api.calls.post.length, 0);
+  await p.click('保存设置');
+  await p.click('接受风险并保存');
+  const next = { ...automation().policy, mooch: true, moochRepeat: true };
+  assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'a1', policy: next, acceptMoochRisk: true, acceptMoochRepeatRisk: true });
+  await setSwitch(p, '开启餐厅托管', true);
+  await p.click('保存设置');
+  await p.click('接受风险并保存');
+  assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'next-1', policy: { ...next, enabled: true },
+    acceptMoochRisk: true, acceptMoochRepeatRisk: true });
+  await setSwitch(p, '按资格多次尝试', false);
+  await p.click('保存设置');
+  assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'next-2', policy: { ...next, enabled: true, moochRepeat: false } });
+  await setSwitch(p, '按资格多次尝试', true);
+  await p.click('保存设置');
+  await p.click('接受风险并保存');
+  assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'next-3', policy: { ...next, enabled: true }, acceptMoochRepeatRisk: true });
+  await setSwitch(p, '自动偷吃', false);
+  assert.doesNotMatch(p.text(), /按资格多次尝试/);
+  await p.click('保存设置');
+  assert.deepEqual(p.api.calls.post.at(-1).body, { revision: 'next-4', policy: { ...automation().policy, enabled: true } });
+});
+
+test('帮扫停用以本账号当天回执为准，未列经验不写成满经验', async t => {
+  const current = automation();
+  Object.assign(current.policy, { enabled: true, mooch: true, friendClean: true });
+  const p = mount(t, { rules: () => ok({ ...current, friendCleanNoExp: 1, moochUsed: true }) });
+  await h.flush();
+  h.click(h.buttonsOf(p.root).find(el => h.textOf(el).includes('托管与预算')));
+  await h.flush();
+  assert.match(p.text(), /今日已尝试一次/);
+  p.api.setPost((_url, body) => ok({ ...current, revision: 'new', policy: body.policy, friendCleanNoExp: 2, friendCleanPaused: true, moochPaused: true }));
+  await setSwitch(p, '无经验时暂停帮扫', true);
+  await p.click('保存设置');
+  assert.deepEqual(p.api.calls.post[0].body, { revision: 'a1', policy: { ...current.policy, friendCleanStopNoExp: true } });
+  assert.match(p.text(), /今日已暂停自动帮扫/);
+  assert.match(p.text(), /今日已暂停自动偷吃/);
+  assert.doesNotMatch(p.text(), /已达经验上限|经验已满/);
+});
 
 test('自动偷吃独立授权。首次勾选和恢复总开关分别确认，改预算、关闭或取消都不附带授权', async t => {
   const p = mount(t);

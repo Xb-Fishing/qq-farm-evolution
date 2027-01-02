@@ -1298,7 +1298,9 @@ function recordPrecheckFailure(operationId, err, inconclusive = false) {
 /** Check whether we can perform a remote operation on a friend's farm. */
 async function checkCanOperateRemote(gid, operationId, { requireConfirmation = false } = {}) {
   // 除草、除虫、浇水和采摘仅兼容已确认的查询无结果码 1000020。
-  const needsReply = [10005, 10006, 10007, 10008].includes(toNum(operationId));
+  const operation = toNum(operationId);
+  const help = [10005, 10006, 10007].includes(operation);
+  const needsReply = help || operation === 10008;
   if (!types.CheckCanOperateRequest || !types.CheckCanOperateReply) {
     if (requireConfirmation || needsReply) return { canOperate: false, canStealNum: 0, deferred: true };
     return { canOperate: true, canStealNum: 0 };
@@ -1318,7 +1320,12 @@ async function checkCanOperateRemote(gid, operationId, { requireConfirmation = f
     );
     const reply = types.CheckCanOperateReply.decode(body);
     const canStealNum = toNum(reply.can_steal_num);
-    if (reply.can_operate && toNum(operationId) === 10008 && (!Number.isSafeInteger(canStealNum) || canStealNum < 0)) {
+    // Proto3 reads an omitted bool as false. Retain its presence for diagnostics
+    // only. Neither omission nor a zero steal count grants permission to help.
+    if (help && (!Object.hasOwn(reply, 'can_operate') || typeof reply.can_operate !== 'boolean')) {
+      return { canOperate: false, canStealNum, missingPermission: true };
+    }
+    if (reply.can_operate && operation === 10008 && (!Number.isSafeInteger(canStealNum) || canStealNum < 0)) {
       return { canOperate: false, canStealNum: 0, deferred: true };
     }
     return { canOperate: !!reply.can_operate, canStealNum };

@@ -2,7 +2,7 @@
 import type { TravelContact, TravelOffer, TravelPartyState } from '@/components/activity/TravelParty.vue'
 import type { Book, CardReview } from '@/components/activity/TravelPostcards.vue'
 import type { TravelProgress } from '@/components/activity/TravelRewards.vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import TravelAtlas from '@/components/activity/TravelAtlas.vue'
 import TravelLandscape from '@/components/activity/TravelLandscape.vue'
 import TravelParty from '@/components/activity/TravelParty.vue'
@@ -88,7 +88,7 @@ const controls = [
   { key: 'autoDecline', label: '谢绝没有多余卡的请求' },
   { key: 'autoMark', label: '新卡自动标为已读' },
 ] as const
-const extras = { quietTravel: false, joinWaitMinutes: 0, autoInvite: false, autoJoin: false, buyJoinFood: false, buyForBetterRoute: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
+const extras = { quietTravel: false, quietGuard: false, quietBuy: false, joinWaitMinutes: 0, autoInvite: false, autoJoin: false, buyJoinFood: false, buyForBetterRoute: false, autoReceive: false, autoGive: false, autoAsk: false, autoDecline: false, autoMark: false, dailyFragments: 0 }
 type ExtraPolicy = typeof extras
 interface Policy extends ExtraPolicy {
   inviteList?: string[] | null
@@ -114,6 +114,7 @@ interface Policy extends ExtraPolicy {
 interface Panel {
   policyRecovered?: boolean
   goldLocked?: boolean
+  goldConflict?: boolean
   goldRecovered?: boolean
   fragmentsSpent?: number
   spent: number
@@ -278,7 +279,7 @@ function goldText(selected: Policy) {
     ? foodNames(goldFoods.value.map(row => row.id)) || '按行囊的有效金币报价'
     : foodNames(selected.buyFoodIds) || '空名单'
   const stockOnly = selected.dailyGold === 0 || selected.buyFoodIds?.length === 0
-  const route = selected.buyForBetterRoute ? '没有可用的优先库存时，即使有其他现货，也允许按现价为评分更高的路线补足本趟缺少的份数。' : '没有可用现货时才补购。'
+  const route = selected.buyForBetterRoute ? '非静默时段没有可用的优先库存时，即使有其他现货，也允许按现价为评分更高的路线补足本趟缺少的份数。' : '没有可用现货时才补购。'
   return `每天最多花费 ${amount(selected.dailyGold)} 金币。允许补购：${names}。${stockOnly ? '仅用现有库存，不补购。' : route}`
 }
 
@@ -401,12 +402,41 @@ function setSocialControl(key: typeof controls[number]['key'], enabled = false) 
       draft.joinWaitMinutes = 5
   }
 }
+const allowQuietGuard = computed(() => policy.value.quietTravel && (policy.value.smart || policy.value.autoDepart) && !!policy.value.rotateGuard)
+const allowQuietBuy = computed(() => policy.value.quietTravel && policy.value.smart && policy.value.dailyGold > 0 && policy.value.buyFoodIds?.length !== 0)
+watch([allowQuietGuard, allowQuietBuy], ([guard, buy]) => {
+  if (!guard)
+    policy.value.quietGuard = false
+  if (!buy)
+    policy.value.quietBuy = false
+})
+function changeQuiet(key: 'quietTravel' | 'quietGuard' | 'quietBuy', enabled = false) {
+  const saved = data.value
+  if (!saved || stale.value || busy.value || requestReview.value)
+    return
+  if (!enabled && saved.policy[key]) {
+    const off = key === 'quietTravel' ? { quietTravel: false, quietGuard: false, quietBuy: false } : { [key]: false }
+    void submit('/policy', {
+      policy: { ...saved.policy, ...off },
+      revision: saved.revision,
+    }, { ...policy.value, ...off })
+    return
+  }
+  policy.value[key] = enabled
+}
+function quietText(value: Policy, locked = false) {
+  if (!value.quietTravel || !(value.smart || value.autoDepart || value.autoClaim))
+    return ''
+  if (!value.quietGuard && !value.quietBuy)
+    return '每日静默时段只处理已开启的个人行程，不互动、不换岗、不补购。'
+  const guard = value.quietGuard ? '有宠物接班时允许换岗，不撤岗' : '不换岗'
+  const buy = value.quietBuy && !locked ? `库存不足时允许金币补购本趟缺量，与日间共用每日 ${amount(value.dailyGold)} 金币上限` : '不补购'
+  return `每日静默时段只处理已开启的个人行程，不互动。${guard}。${buy}。`
+}
 function timingText(value: Policy) {
   const wait = value.autoJoin && (value.smart || value.autoDepart) && value.joinList?.length !== 0 && value.joinWaitMinutes
     ? '出发前最多等 ' + value.joinWaitMinutes + ' 分钟，未等到合适邀请就单独出发。' : ''
-  const quiet = value.quietTravel && (value.smart || value.autoDepart || value.autoClaim)
-    ? '每日静默时段只处理已开启的个人行程，不互动、不换岗、不补购。' : ''
-  return wait + quiet
+  return wait + quietText(value)
 }
 function socialText(value: Policy) {
   const enabled = controls.filter(row => value[row.key]).map(row => row.label)
@@ -643,6 +673,8 @@ function setSmart(enabled: boolean, cap = data.value?.policy.dailyGold ?? 60000,
     revision: data.value.revision,
     acceptGold: enabled && (cap > 0 || needsGoldConfirmation(selected, data.value.policy)),
     ...(acceptBetterRouteGold && { acceptBetterRouteGold: true }),
+    ...(selected.quietGuard && { acceptQuietGuard: true }),
+    ...(selected.quietBuy && { acceptQuietGold: true }),
   }
   if (enabled && (!Number.isInteger(cap) || cap < 0 || cap > 1000000)) {
     error.value = '请填写 0 至 100 万之间的整数'
@@ -714,6 +746,7 @@ function reviewPolicy() {
   const body = {
     policy: { ...policy.value },
     ...(policy.value.travelFirst && { acceptGuardGap: true }),
+    ...(policy.value.quietGuard && { acceptQuietGuard: true }),
     revision: data.value.revision,
     acceptSocial: !!social,
     acceptFragments: policy.value.dailyFragments > 0,
@@ -906,7 +939,15 @@ defineExpose({ refresh, busy })
     <div class="px-4 py-4 sm:px-6 sm:py-5">
       <aside v-if="data?.goldLocked && !stale" role="status" class="mb-4 flex items-start gap-3 rounded-2xl bg-amber-50 p-4 text-amber-950 dark:bg-amber-900/25 dark:text-amber-100">
         <span aria-hidden="true" class="i-carbon-document-protected shrink-0 text-xl" />
-        <div>
+        <div v-if="data.goldConflict">
+          <h3 class="text-sm font-semibold">
+            补购回执与订单不符，今天暂停游历补购
+          </h3>
+          <p class="mt-1 text-sm leading-relaxed">
+            请在小游戏核对扣款和行囊。已有食物可照常使用。北京时间次日零点按原设置恢复，未结订单仍需等待行囊到账。
+          </p>
+        </div>
+        <div v-else>
           <h3 class="text-sm font-semibold">旧金币记录已备份，今天只用库存</h3>
           <p class="mt-1 text-sm leading-relaxed">补购总额与记录无法对上，今天暂停游历补购。收信、结算和使用现有食物出发照常。北京时间次日零点按原设置恢复，未结订单仍受保护。</p>
         </div>
@@ -964,7 +1005,7 @@ defineExpose({ refresh, busy })
           </h3>
           <p class="mt-1 text-sm leading-relaxed">
             <template v-if="state?.dailyQuiet">
-              {{ data.policy.quietTravel && (data.policy.smart || data.policy.autoDepart || data.policy.autoClaim) ? '静默时段 · 只处理个人行程，不互动、不补购' : '静默时段 · 个人行程与好友互动均已暂停' }}
+              {{ quietText(data.policy, data.goldLocked) || '静默时段 · 个人行程与好友互动均已暂停' }}
             </template>
             <template v-else-if="invitationWait">
               {{ invitationLeft ? '正在等候同游邀请' : '等待结束，正在核对出发条件' }}
@@ -1348,10 +1389,23 @@ defineExpose({ refresh, busy })
                 单独开启图册与纪行领奖不会派遣宠物或花费金币。自动出发仅使用现有行囊。{{ guardPlan(policy) }}出游时会跳过休息中的宠物。指定物品不足时暂停出发，不会自动购买。
               </p>
               <section v-if="policy.smart || policy.autoDepart || policy.autoClaim" aria-label="静默时段的个人行程" class="auto-note">
-                <BaseSwitch v-model="policy.quietTravel" label="静默时段继续个人游历" />
+                <BaseSwitch :model-value="policy.quietTravel" label="静默时段继续个人游历" @update:model-value="changeQuiet('quietTravel', $event)" />
                 <p class="travel-hint">
-                  只执行已开启的收信、结算和出发，按需领取免费初始行囊。不会邀请、接受同游、收发明信片、换岗或花金币补购。手动暂停和重点防护仍然生效。
+                  按设置收信、结算、出发和领取免费初始行囊，暂停同游邀请和明信片互动。手动暂停和重点防护仍然生效。
                 </p>
+                <div v-if="policy.quietTravel && (policy.smart || policy.autoDepart)" class="auto-list">
+                  <BaseSwitch :model-value="policy.quietGuard" :disabled="!allowQuietGuard" label="静默时段允许换岗" @update:model-value="changeQuiet('quietGuard', $event)" />
+                  <p class="travel-hint">
+                    {{ allowQuietGuard ? '只在有可用宠物接班时换岗，不撤岗。' : '请先在「看家」中开启自动换岗。' }}
+                  </p>
+                  <BaseSwitch :model-value="policy.quietBuy" :disabled="!allowQuietBuy" label="静默时段允许金币补购" @update:model-value="changeQuiet('quietBuy', $event)" />
+                  <p class="travel-hint">
+                    {{ allowQuietBuy ? `仅按补购名单补足本趟缺量，与日间共用每日 ${amount(policy.dailyGold)} 金币上限。有可用库存时不买。` : '需要智能托管、正数金币上限和可补购的食物。' }}
+                  </p>
+                  <p class="travel-hint">
+                    两项均默认关闭。开启后保存并确认才生效，关闭立即保存。
+                  </p>
+                </div>
               </section>
             </section>
             <section v-if="state?.dogs.length || priority.length" aria-label="出游优先级" class="auto-block space-y-3">
@@ -1597,7 +1651,7 @@ defineExpose({ refresh, busy })
                 @update:model-value="changeBetterRoute"
               />
               <p class="travel-hint">
-                开启并确认后，个人智能托管可从下方名单按现价补足本趟缺少的份数，计入每日金币上限。指定的可用现货优先，静默时段只用库存。关闭立即保存。
+                开启并确认后，个人智能托管可从下方名单按现价补足本趟缺少的份数，计入每日金币上限。指定的可用现货优先，静默时段不为更优路线额外购买。关闭立即保存。
               </p>
             </div>
           </section>

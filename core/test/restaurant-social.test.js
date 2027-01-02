@@ -91,6 +91,27 @@ test('好友打扫仅发送已核对的垃圾编号，精确保留 64 位目标�
   assert.deepEqual(none.rewards, []);
 });
 
+test('帮扫只有成功且回执明确写出经验为零才算直接零经验', async () => {
+  const zero = { ...xp, count: 0 };
+  const details = { clean_results: [{ id: 12, value: { rewards: [zero] } }] };
+  const clean = receipt => fixture('friends', { CleanTrash: { cleaned_count: 1, ...receipt } }).run('friendClean');
+  for (const receipt of [{ rewards: [zero] }, details, { ...details, rewards: [zero] }]) {
+    const result = await clean(receipt);
+    assert.equal(result.confirmed, true);
+    assert.equal(result.cleanExp, 'zero');
+    assert.match(result.message, /餐厅经验为 0/);
+    assert.deepEqual(result.rewards, []);
+  }
+  assert.equal((await clean({})).cleanExp, 'missing');
+  assert.equal((await clean({ rewards: [xp] })).cleanExp, 'positive');
+  for (const receipt of [{ rewards: [{ id: '1104' }] }, { rewards: [free] },
+    { ...details, rewards: [xp] }, { rewards: [zero], cleaned_count: 0 }]) {
+    const result = await clean(receipt);
+    assert.equal(result.confirmed, false);
+    assert.equal(result.cleanExp, undefined);
+  }
+});
+
 test('打扫资格和奖励缺失、冲突、越界时不报完成', async () => {
   for (const social of [{ ...yard, can_clean_trash: false }, { can_clean_trash: true },
     { ...yard, trashes: [{ trash_id: 11 }, { trash_id: 11 }] }, { ...yard, trashes: [{}] }]) {

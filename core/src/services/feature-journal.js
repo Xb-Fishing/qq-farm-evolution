@@ -71,9 +71,10 @@ function createFeatureJournal(kind, deps = {}) {
   const ownership = deps.ownership || commerce.ownership;
   const now = deps.now || (() => require('../utils/utils').getServerTimeMs());
   const send = deps.rpc || ((...args) => require('./shop-travel-rpc').rpc(...args));
-  const open = (owner, { initial, validate, migrate, normalizeHeader, diagnose }) => {
+  const open = (owner, { initial, validate, migrate, normalizeHeader, diagnose, verifyOnSave }) => {
     const io = files(kind, owner.account, deps.dir || getDataDir());
     const stored = io.read();
+    let checkpoint = verifyOnSave && fingerprint(stored ?? null);
     const record = stored === undefined ? {
       version: 1, owner: owner.account, revision: 0, ...initial(),
     } : stored;
@@ -85,6 +86,10 @@ function createFeatureJournal(kind, deps = {}) {
       if (!isInt(value.revision)) fail('REVISION');
     };
     const save = value => {
+      // The commerce mutex covers one process. A different worker may have
+      // withdrawn permission or reserved gold while game reads were pending.
+      if (verifyOnSave && checkpoint !== fingerprint(io.read() ?? null))
+        throw Object.assign(new Error('账号操作记录已变化，请刷新'), { code: 'COMMERCE_OWNER' });
       // Validate what the next worker will actually read, including JSON's
       // handling of omitted properties. Never replace a valid in-flight hold
       // with an unreadable result, or send an order without a durable hold.
@@ -94,6 +99,7 @@ function createFeatureJournal(kind, deps = {}) {
         if (!validate(snapshot)) fail(diagnose(snapshot));
         io.write(snapshot);
       } else io.write(value);
+      if (verifyOnSave) checkpoint = fingerprint(value);
     };
     const header = normalizeHeader ? normalizeHeader(record) : record;
     verifyHeader(header);

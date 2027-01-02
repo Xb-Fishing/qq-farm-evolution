@@ -12,6 +12,7 @@ function validLedgerDay(value) {
 function valid(r) {
   const pause = r.goldRecovery;
   return isInt(r.spent) && (validLedgerDay(r.day) || (r.day === '' && !r.spent))
+    && (r.goldConflictDay === undefined || validLedgerDay(r.goldConflictDay))
     && (r.confirmedGold === undefined || isInt(r.confirmedGold, 0, r.spent))
     && (r.legacyGold === undefined || isInt(r.legacyGold, 0, r.spent - (r.confirmedGold ?? 0)))
     && (pause === undefined || (validLedgerDay(pause?.detected) && validLedgerDay(pause.through)
@@ -43,8 +44,12 @@ function recover(r, now) {
   r.goldRecovery = { detected: today, through: prior?.through > through ? prior.through : through };
 }
 
-function locked(r) {
-  return !!r.goldRecovery && r.goldRecovery.through >= r.day;
+function conflict(r) {
+  return !!r.goldConflictDay && r.goldConflictDay >= r.day;
 }
 
-module.exports = { validLedgerDay, valid, recover, locked };
+function locked(r) {
+  return conflict(r) || (!!r.goldRecovery && r.goldRecovery.through >= r.day);
+}
+
+module.exports = { validLedgerDay, valid, recover, conflict, locked };

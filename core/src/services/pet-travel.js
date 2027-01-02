@@ -20,7 +20,8 @@ const { quantity } = require('./pet-travel-season');
 const goldLedger = require('./pet-travel-gold');
 
 const defaultPolicy = { ...access.defaults, smart: false, dailyGold: 60000, buyForBetterRoute: false, autoClaim: false, autoRewards: false, autoDepart: false,
-  rotateGuard: false, quietTravel: false, joinWaitMinutes: 0, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1, smartCount: 1, smartToyId: 'auto' };
+  rotateGuard: false, quietTravel: false, quietGuard: false, quietBuy: false, joinWaitMinutes: 0, dogId: 0, dogPriority: Object.freeze([]), foodId: 0, toyId: 0, count: 1, smartCount: 1, smartToyId: 'auto' };
+const purchaseConflict = '补购回执与订单不符，请在小游戏核对扣款和行囊，今天暂停游历补购';
 const foodCatalog = model.foods.map(([id, name, , goods]) => ({ id, name, goldSupply: !!goods }));
 const foodLists = ['foodPriority', 'buyFoodIds'];
 const validFoodList = (list, goldOnly) => list === undefined || (Array.isArray(list)
@@ -34,6 +35,8 @@ const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 
   && (p.smartCount === undefined || isInt(p.smartCount, 1, 9))
   && (p.buyForBetterRoute === undefined || typeof p.buyForBetterRoute === 'boolean')
   && (p.quietTravel === undefined || typeof p.quietTravel === 'boolean')
+  && (p.quietGuard === undefined || typeof p.quietGuard === 'boolean')
+  && (p.quietBuy === undefined || typeof p.quietBuy === 'boolean')
   && (p.joinWaitMinutes === undefined || isInt(p.joinWaitMinutes, 0, 30))
   && validPriority(p.dogPriority) && validPriority(p.guardPriority) && (p.rotateGuard === undefined || typeof p.rotateGuard === 'boolean')
   && (p.travelFirst === undefined || typeof p.travelFirst === 'boolean')
@@ -43,6 +46,9 @@ const validPolicy = p => typeof p?.smart === 'boolean' && isInt(p.dailyGold, 0, 
   && validFoodList(p.foodPriority, false) && validFoodList(p.buyFoodIds, true)
   && (p.foodId === 0 || model.foods.some(([id]) => id === p.foodId))
   && (p.toyId === 0 || model.toys.some(([id]) => id === p.toyId)) && isInt(p.count, 1, 9);
+const quietGuardAllowed = p => p.quietGuard === true && p.quietTravel === true && p.autoDepart && p.rotateGuard === true;
+const quietBuyAllowed = p => p.quietBuy === true && p.quietTravel === true && p.autoDepart && p.smart
+  && p.dailyGold > 0 && p.buyFoodIds?.length !== 0;
 const hasAutomation = p => p.rotateGuard || access.active(p) || p.smart || p.autoClaim || p.autoDepart || p.autoRewards === true;
 const needsTravel = r => hasAutomation(r.policy) || r.guardChange || r.sentInvite?.pending || cardLedger.hasPending(r)
   || Object.keys(r.holds).some(key => !progress.isReward(key));
@@ -87,6 +93,7 @@ const schema = {
   validate: r => !journalProblem(r),
   active: r => needsTravel(r) || r.pendingEvents?.length,
 };
+const quietSchema = { ...schema, verifyOnSave: true };
 
 function view(ctx, state, gold) {
   const { record } = ctx;
@@ -148,7 +155,7 @@ function view(ctx, state, gold) {
     ? { ...record, policy: { ...record.policy, dogPriority: [record.guardReleased, ...(record.policy.dogPriority || [])] } } : record;
   result.dailyQuiet = ctx.quietTrip || ctx.permission().quiet === true;
   const roster = guards.forTravel(record, result);
-  const next = smartPlan(preferred, { ...roster, canInitial: result.canInitial && ready('initial'),
+  const next = smartPlan(preferred, { ...roster, allowQuietBuy: quietBuyAllowed(record.policy), canInitial: result.canInitial && ready('initial'),
     canClaim: result.canClaim && ready('letter'), canSettle: result.canSettle && ready('settle') }, gold);
   const immediate = ['initial', 'letter', 'settle'].includes(next.action);
   result.plan = immediate || state.starter || ctx.quietTrip ? next : progress.propose(record, state.now) || next;
@@ -159,7 +166,7 @@ function view(ctx, state, gold) {
     if (record.policy.autoDepart && start?.action === 'start'
       && !waiting && record.stoppedStart?.key !== tripTarget(state)) result.departFirst = start.dogId;
   }
-  if (!ctx.quietTrip && !immediate && !['pass', 'album'].includes(result.plan.action))
+  if ((!result.dailyQuiet || quietGuardAllowed(record.policy)) && !immediate && !['pass', 'album'].includes(result.plan.action))
     result.plan = guards.next(record, result) || result.plan;
   if (record.policy.smart && record.policy.autoJoin && record.replenishment && result.plan.action === 'start')
     result.plan = { reason: '正在核对补给到账数量，确认后重新匹配同游邀请' };
@@ -277,6 +284,13 @@ function configure(ctx, request) {
   policy.rotateGuard = input.rotateGuard ?? record.policy.rotateGuard ?? false;
   if (!policy.rotateGuard || policy.guardPriority?.length) delete record.guardReleased;
   if (policy.smart) Object.assign(policy, { autoClaim: true, autoDepart: true });
+  // Removing a prerequisite also withdraws its quiet-hours exception.
+  policy.quietGuard = quietGuardAllowed(policy);
+  policy.quietBuy = quietBuyAllowed(policy);
+  if (policy.quietGuard && !quietGuardAllowed(previous) && request.acceptQuietGuard !== true)
+    throw new Error('静默时段换岗需要单独确认');
+  if (policy.quietBuy && (!quietBuyAllowed(previous) || expanded || newBudget) && request.acceptQuietGold !== true)
+    throw new Error('静默时段金币补购需要单独确认名单和每日上限');
   delete record.inviteAfter;
   delete record.inviteRetry;
   timing.clearWindow(record);
@@ -291,6 +305,7 @@ function createPetTravel(deps = {}) {
   const settings = ctx => ({ revision: ctx.revision(), policy: { ...defaultPolicy, ...ctx.record.policy, buyJoinFood: false }, spent: ctx.record.spent,
     confirmedGold: ctx.record.confirmedGold ?? null, legacyGold: ctx.record.legacyGold ?? 0,
     policyRecovered: ctx.record.policyRecovered === true,
+    goldConflict: goldLedger.conflict(ctx.record),
     goldLocked: goldLedger.locked(ctx.record), goldRecovered: ctx.record.goldRecovery?.detected === ctx.record.day,
     goldDay: ctx.record.day, fragmentsSpent: ctx.record.cards.spent });
 
@@ -418,14 +433,16 @@ function createPetTravel(deps = {}) {
     let panel = view(ctx, state, gold);
     const automatic = current => {
       if (!quietTrip) return chooseAuto(record, current);
-      const policy = { ...record.policy, autoRewards: false, rotateGuard: false };
+      const policy = { ...record.policy, autoRewards: false, rotateGuard: quietGuardAllowed(record.policy) };
       const next = chooseAuto({ ...record, policy }, current);
-      if (next?.action === 'start' && (current.awaitingSupply || current.invitationWait)) return null;
+      if (['start', 'guard', 'buy'].includes(next?.action) && (current.awaitingSupply || current.invitationWait)) return null;
+      if (next?.action === 'guard' && policy.rotateGuard) return next;
+      if (next?.action === 'buy' && quietBuyAllowed(policy) && !next.betterRoute) return next;
       return ['initial', 'letter', 'settle', 'start'].includes(next?.action) ? next : null;
     };
     let input = auto ? automatic(panel) : request;
     if (input?.action === 'buy' && goldLedger.locked(record))
-      throw new Error('旧金币记录已备份，今日仅用库存，明日按原设置恢复补购');
+      throw new Error(goldLedger.conflict(record) ? purchaseConflict : '旧金币记录已备份，今日仅用库存，明日按原设置恢复补购');
     const joining = !auto && input?.action === 'start' && input.partner !== undefined;
     if (!auto && input?.action === 'buy' && input.partner !== undefined)
       throw new Error('接受同游邀请无需补给，请刷新后直接选择宠物');
@@ -435,7 +452,12 @@ function createPetTravel(deps = {}) {
     if (auto && ctx.guardOrder && input?.action !== 'start' && !record.policy.autoJoin)
       return { ...payload(), changed: true };
     if (input?.action === 'guard' && !ctx.guardOrder) {
-      const { state: after, ...result } = await guards.deploy(ctx, state, input.dogId, auto, () => fetchState(ctx, true));
+      const stillAllowed = fresh => {
+        if (!quietTrip) return access.allowed(ctx);
+        const next = automatic(view(ctx, fresh, gold));
+        return next?.action === 'guard' && next.dogId === input.dogId && ctx.permission().quiet === true;
+      };
+      const { state: after, ...result } = await guards.deploy(ctx, state, input.dogId, auto, () => fetchState(ctx, true), stillAllowed);
       state = after;
       return { ...payload(), ...result };
     }
@@ -553,7 +575,8 @@ function createPetTravel(deps = {}) {
     if (key === 'buy') {
       if (goldLedger.locked(record)) return payload();
       if (auto && ((record.policy.buyFoodIds && !record.policy.buyFoodIds.includes(input.foodId))
-        || !access.allowed(ctx) || (input.betterRoute && record.policy.buyForBetterRoute !== true)
+        || (quietTrip ? !quietBuyAllowed(record.policy) || ctx.permission().quiet !== true || input.betterRoute : !access.allowed(ctx))
+        || (input.betterRoute && record.policy.buyForBetterRoute !== true)
         || !record.policy.smart || plan.hold.before + input.count !== (record.policy.smartCount ?? defaultPolicy.smartCount)
         || input.cost > record.policy.dailyGold - record.spent
         || dayOf(ctx.now() + 30000) !== day)) return payload();
@@ -608,12 +631,17 @@ function createPetTravel(deps = {}) {
     try {
       state = await fetchState(ctx, guard && key !== 'start');
       if (key === 'start' && state.stage === 'home') state = await fetchState(ctx, true);
-      reconcile(ctx, state, { key, reply });
+      // Supply receipts were evaluated above. This read only checks delivery.
+      reconcile(ctx, state, { key, reply: key === 'buy' ? undefined : reply });
     } catch {
       ctx.assertCurrent();
+      if (key === 'buy' && goldLedger.conflict(record))
+        return { ...settings(ctx), attempted: true, failed: true, message: purchaseConflict };
       if (!record.holds[key]) return { ...settings(ctx), attempted: true, message: record.recent.message };
       return { ...settings(ctx), attempted: true, message: `${labels[key]}已提交，正在重新读取行程` };
     }
+    if (key === 'buy' && goldLedger.conflict(record))
+      return { ...payload(), attempted: true, failed: true, message: purchaseConflict };
     const message = record.holds[key] ? `正在核对${labels[key]}，不会重复提交` : record.recent.message;
     return { ...payload(), attempted: true, message };
   }
@@ -624,7 +652,7 @@ function createPetTravel(deps = {}) {
     cards: request => run(schema, ctx => operate(ctx, 'cards', request)),
     configure: request => run(schema, ctx => operate(ctx, 'configure', request)),
     action: request => run(schema, ctx => operate(ctx, 'action', request)),
-    tick: (current, options) => run(schema, ctx => {
+    tick: (current, options) => run(options?.quietTrip === true ? quietSchema : schema, ctx => {
       ctx.quietTrip = options?.quietTrip === true;
       return operate(ctx, 'tick');
     }, current),

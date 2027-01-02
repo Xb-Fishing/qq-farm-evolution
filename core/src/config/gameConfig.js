@@ -505,21 +505,8 @@ function getSeedHarvestInfo(seedId) {
     const seasons = plant.seasons || 1;
     const fruitCount = (plant.fruit && plant.fruit.count) || 0;
 
-    // 通过种子ID的末位匹配果实价格
-    const seedIdStr = String(seedId);
-    const suffix = seedIdStr.slice(-4);
-    let fruitUnitPrice = 0;
-
-    for (const [itemId, itemInfo] of itemInfoMap) {
-        // type === 4 表示果实类型物品
-        if (Number(itemInfo.type) === 4) {
-            const itemIdStr = String(itemId);
-            if (itemIdStr.endsWith(suffix)) {
-                fruitUnitPrice = Number(itemInfo.price) || 0;
-                break;
-            }
-        }
-    }
+    // 与种植分析使用同一果实的直接出售价格，条件兑换不换算为金币。
+    const fruitUnitPrice = getFruitPrice(plant.fruit?.id);
 
     const incomePerSeason = fruitUnitPrice * fruitCount;
     return { expPerSeason, seasons, incomePerSeason };

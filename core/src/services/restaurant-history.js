@@ -17,6 +17,8 @@ const reasons = {
   roster: '未找到当前可访问的好友', quiet: '请核对好友互动开关和静默时段',
   budget: '请求额度暂时不足，稍后再查', wallet: '余额不足或未确认，请检查保留额',
   empty: '本轮没有符合条件的操作', paused: '未能确认当前状态，等待下轮检查',
+  friendCleanPaused: '回执未显示获得经验，今天已暂停自动帮扫',
+  moochPaused: '今天已暂停自动偷吃，请核对回执或风险提示',
   mooch: '今日已尝试自动偷吃', cooldown: '条件未满足，请核对托管项目、额度和最近回执',
   preview: '已查余额，下一轮会重新核对偷师报价', waiting: '正在学习，等待结算条件',
   manual: '手动派遣或外部任务，需手动确认学费', recall: '未开启自动收回',
@@ -37,7 +39,10 @@ function skipped(data, ctx, result) {
     if (result.studyWaiting) return 'waiting';
     if (result.tuitionRequired && !result.actions.length) return 'tuition';
   }
-  if (ctx.view === 'friends' && data.policy.mooch && data.moochUsed) return 'mooch';
+  if (ctx.view === 'friends' && data.policy.mooch) {
+    if (data.moochPaused) return 'moochPaused';
+    if (data.moochUsed && !data.policy.moochRepeat) return 'mooch';
+  }
   if (ctx.view === 'staff' && !result.actions.length) return 'staff';
   return result.actions.length ? 'cooldown' : 'empty';
 }
@@ -52,10 +57,12 @@ function valid(row, first, last) {
 function prune(data) {
   const first = day(Date.parse(`${data.day}T00:00:00+08:00`) - 6 * 86400000);
   const { entries = [], recent = [], checks = {} } = data.history || {};
+  const today = Date.parse(`${data.day}T00:00:00+08:00`);
   const keep = row => valid(row, first, data.day);
   data.history = {
     checks: Object.fromEntries(Object.keys(laneNames).filter(view => Number.isSafeInteger(checks?.[view]?.at)
-      && checks[view].at >= Date.parse(`${first}T00:00:00+08:00`) && Object.hasOwn(reasons, checks[view].code))
+      && checks[view].at >= Date.parse(`${first}T00:00:00+08:00`) && Object.hasOwn(reasons, checks[view].code)
+      && (checks[view].at >= today || !['mooch', 'moochPaused', 'friendCleanPaused'].includes(checks[view].code)))
       .map(view => [view, checks[view]])),
     entries: Array.isArray(entries) ? entries.filter(row => keep(row)
       && outcomes.every(k => Number.isSafeInteger(row[k]) && row[k] >= 0)) : [],

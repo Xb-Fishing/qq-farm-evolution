@@ -58,12 +58,12 @@ export const groups = [
   { title: '经营任务', options: [['tasks', '领取达标任务奖励'], ['active', '领取活跃奖励'], ['clean', '打扫自家餐厅']] },
   { title: '限时活动', options: [['opening', '开业大吉'], ['pass', '爆单计划免费奖励'], ['reunion', '餐厅相聚']] },
   { title: '菜品管理', options: [['restock', '库存不超过两成时补餐'], ['research', '试配和研发新菜'], ['replace', '换上已掌握的高等级菜']] },
-  { title: '好友互动', options: [['friendClean', '帮好友打扫'], ['mooch', '自动偷吃（每天最多一次）'], ['study', '偷师未学菜品'], ['recall', '收回偷师']] },
+  { title: '好友互动', options: [['friendClean', '帮好友打扫'], ['mooch', '自动偷吃'], ['study', '偷师未学菜品'], ['recall', '收回偷师']] },
 ] as const
 
 type Switch = (typeof groups)[number]['options'][number][0]
 export const staffRoles = [['hireCook', '厨师'], ['hireServer', '服务员'], ['hireGuard', '安保']] as const
-export type Policy = Record<Switch | 'enabled' | 'hire' | 'hireFriends', boolean> & {
+export type Policy = Record<Switch | 'enabled' | 'hire' | 'hireFriends' | 'moochRepeat' | 'friendCleanStopNoExp', boolean> & {
   dailyCoins: number
   reserveCoins: number
   hireCook: number
@@ -106,6 +106,7 @@ interface PendingItem {
   at: number
   label: string
   cost: number
+  costUnclear?: boolean
   canCheck: boolean
 }
 interface Automation {
@@ -118,6 +119,12 @@ interface Automation {
   tuitionHeld?: number
   tuitionItem?: PendingItem
   paymentBlocked?: boolean
+  paymentPending?: boolean
+  paymentHeldToday?: boolean
+  moochUsed?: boolean
+  moochPaused?: boolean
+  friendCleanNoExp?: number
+  friendCleanPaused?: boolean
   moochStop?: { at: number, message: string }
   last?: { message: string, at: number, confirmed: boolean }
   nextAt: number
@@ -127,7 +134,7 @@ const quoteLifetime = 90_000
 const switches = groups.flatMap(group => group.options.map(([key]) => key))
 const staffKeys = staffRoles.map(([key]) => key)
 const authorizationFields: (keyof Policy)[] = ['hire', 'hireFriends', ...staffKeys, 'hireHours', 'hireMaxCoins', 'dailyCoins', 'reserveCoins']
-const fields: (keyof Policy)[] = ['enabled', ...switches, ...authorizationFields, 'studyTuition', 'studyMaxCoins']
+const fields: (keyof Policy)[] = ['enabled', 'moochRepeat', 'friendCleanStopNoExp', ...switches, ...authorizationFields, 'studyTuition', 'studyMaxCoins']
 const samePolicy = (policy: Policy, other?: Policy) => fields.every(key => other?.[key] === policy[key])
 const validCoins = (n: number) => Number.isInteger(n) && n >= 0 && n <= 100_000_000
 const validBudget = (p: Policy) => validCoins(p.dailyCoins) && validCoins(p.reserveCoins)
@@ -142,6 +149,7 @@ function validTuition(p: Policy) {
 }
 function validPolicy(p?: Policy): p is Policy {
   return !!p && validBudget(p) && validStaff(p) && validTuition(p) && typeof p.enabled === 'boolean'
+    && typeof p.moochRepeat === 'boolean' && (!p.moochRepeat || p.mooch) && typeof p.friendCleanStopNoExp === 'boolean'
     && switches.every(key => typeof p[key] === 'boolean') && Object.keys(p).length === fields.length
 }
 function validRows(rows: Row[]) {
@@ -164,7 +172,8 @@ function validPending(items?: PendingItem[]) {
     return true
   return Array.isArray(items) && items.every(item => typeof item?.id === 'string' && item.id.length > 0
     && typeof item.label === 'string' && item.label.trim() && Number.isSafeInteger(item.cost) && item.cost >= 0 && Number.isSafeInteger(item.at)
-    && (item.view === undefined || (!item.cost && ['menu', 'tasks', 'events'].includes(item.view)))
+    && (item.costUnclear === undefined || typeof item.costUnclear === 'boolean')
+    && (item.view === undefined || (!item.costUnclear && !item.cost && ['menu', 'tasks', 'events'].includes(item.view)))
     && typeof item.canCheck === 'boolean') && new Set(items.map(item => item.id)).size === items.length
 }
 
@@ -211,6 +220,10 @@ export function useRestaurant() {
   const state = ref<Snapshot>()
   const automation = ref<Automation>()
   const draft = ref<Policy>()
+  watch(() => draft.value?.mooch, (enabled) => {
+    if (!enabled && draft.value)
+      draft.value.moochRepeat = false
+  }, { flush: 'sync' })
   watch(() => draft.value?.hire, (enabled) => {
     const policy = draft.value
     if (enabled || !policy)
@@ -255,6 +268,8 @@ export function useRestaurant() {
     const previous = automation.value?.policy
     return !!draft.value?.mooch && (!previous?.mooch || (draft.value.enabled && !previous.enabled))
   })
+  const needsMoochRepeatConsent = computed(() =>
+    !!draft.value?.moochRepeat && (!automation.value?.policy.moochRepeat || needsMoochConsent.value))
   const needsHireConsent = computed(() => {
     const previous = automation.value?.policy
     const next = draft.value
@@ -268,7 +283,7 @@ export function useRestaurant() {
       || (next.study && !previous.study) || (next.recall && !previous.recall) || next.dailyCoins !== previous.dailyCoins
       || next.reserveCoins !== previous.reserveCoins || next.studyMaxCoins !== previous.studyMaxCoins)
   })
-  const needsConsent = computed(() => needsMoochConsent.value || needsHireConsent.value || needsStudyConsent.value)
+  const needsConsent = computed(() => needsMoochConsent.value || needsMoochRepeatConsent.value || needsHireConsent.value || needsStudyConsent.value)
   const actions = computed(() => {
     const available = new Map<string, Action>()
     if (!state.value || expired.value || state.value.sceneRecoveryRequired || (visitors.value && !friend.value))
@@ -414,6 +429,7 @@ export function useRestaurant() {
         : {
             policy: { ...draft.value },
             ...(mode === 'accept' && needsMoochConsent.value && { acceptMoochRisk: true }),
+            ...(mode === 'accept' && needsMoochRepeatConsent.value && { acceptMoochRepeatRisk: true }),
             ...(mode === 'accept' && needsHireConsent.value && { acceptHireCost: true }),
             ...(mode === 'accept' && needsStudyConsent.value && { acceptStudyCost: true }),
           }
@@ -586,6 +602,7 @@ export function useRestaurant() {
     needsStudyConsent,
     needsHireConsent,
     needsMoochConsent,
+    needsMoochRepeatConsent,
     reviewCheck,
     dirty,
     expired,

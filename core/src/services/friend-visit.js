@@ -72,6 +72,28 @@ const { HARVEST_CAPACITY_RETRY_MS, isHarvestCapacityRejection } = require('./har
 const FRIEND_HARVEST_OPERATION_ID = 10008;
 const visitDiagnosticSalt = crypto.randomBytes(32);
 const visitDiagnosticWindows = new Map();
+const helpPrecheckWindows = new Map();
+
+function helpStop(check, action) {
+  if (check.deferred) return { reason: 'deferred', message: `${action}资格查询暂缓，未取得有效答复，本次未执行` };
+  if (check.missingPermission) return { reason: 'missing', message: `${action}资格查询未返回许可标志，本次未执行` };
+  return { reason: 'denied', message: `${action}资格查询未通过，服务端未允许本次操作` };
+}
+
+function noteHelpStop(opt, check) {
+  try {
+    // Both automatic routes use the same three actions and three outcomes.
+    // Keep one notice per combination in ten minutes, independent of GID.
+    const { reason, message } = helpStop(check, opt.action);
+    const key = `${opt.id}:${reason}`;
+    const now = Date.now();
+    const previous = helpPrecheckWindows.get(key);
+    if (previous !== undefined && now >= previous && now - previous < 600_000) return;
+    helpPrecheckWindows.set(key, now);
+    log('好友', message, { module: 'friend', event: 'friend_help_precheck', operationId: opt.id, reason });
+  } catch { /* A diagnostic failure cannot interrupt a visit. */ }
+}
+
 // The optional query and the subsequent write have separate server replies.
 const reportedPrecheckOutcomes = new Set();
 function reportPrecheckOutcome(check, action, targets, confirmed) {
@@ -374,9 +396,10 @@ async function doFriendOperation(gid, opType) {
     return { ok: false, message: '无效好友ID', opType };
   }
 
-  function stoppedByPrecheck(check) {
-    return { ok: false, opType, count: 0,
-      message: check.deferred ? '资格查询暂缓，本次未执行' : '资格查询未通过，本次未执行' };
+  function stoppedByPrecheck(check, helpAction) {
+    const message = helpAction ? helpStop(check, helpAction).message
+      : check.deferred ? '资格查询暂缓，本次未执行' : '资格查询未通过，本次未执行';
+    return { ok: false, opType, count: 0, message };
   }
   function missingReceipt(action, check) {
     const detail = check?.inconclusiveOperationId ? '（资格查询返回 1000020）' : '，请核对好友土地';
@@ -503,7 +526,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkPermission(0x2717); // 10007
-      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp, '浇水');
 
       okCount = await manualHelp(analysis.needWater, helpWater);
 
@@ -520,7 +543,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkPermission(0x2715); // 10005
-      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp, '除草');
 
       okCount = await manualHelp(analysis.needWeed, helpWeed);
 
@@ -537,7 +560,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkPermission(0x2716); // 10006
-      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp, '除虫');
 
       okCount = await manualHelp(analysis.needBug, helpInsecticide);
 
@@ -801,7 +824,8 @@ async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, 
         if (opt.list.length > 0 && helpAllowed(session, opt, expLimitEnabled)) {
           const canOp = await checkCanOperateRemote(gid, opt.id);
           if (!session.current()) return { acted: false, entered: true };
-          if (canOp.deferred === true) { stopVisit = true; noteVisitFailure(diagnosticTrace, 'precheck', opt.list.length, null); break; }
+          if (!canOp.canOperate) noteHelpStop(opt, canOp);
+          if (canOp.deferred === true) { stopVisit = true; break; }
           if (canOp.canOperate) {
             const okCount = await helpAutomatically(session, gid, entered, opt, expLimitEnabled, () => { stopVisit = true; });
             if (!session.current()) return { acted: false, entered: true };
@@ -1356,6 +1380,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
     if (opt.list.length > 0 && helpAllowed(session, opt, useExpCheck)) {
       const canOp = await checkCanOperateRemote(gid, opt.id);
       if (!session.current()) return { acted: false, entered: true };
+      if (!canOp.canOperate) noteHelpStop(opt, canOp);
       if (canOp.deferred === true) { stopVisit = true; break; }
       if (canOp.canOperate) {
         const okCount = await helpAutomatically(session, gid, entered, opt, useExpCheck, () => { stopVisit = true; });

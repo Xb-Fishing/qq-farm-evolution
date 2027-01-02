@@ -127,7 +127,8 @@ function smartPlan(record, panel, gold) {
   // The secret destination is chosen by the toy, regardless of the food.
   const betterRoute = stock && !preferred && applyPolicy && buyForBetterRoute === true && toy?.id !== 70110000;
   function supply() {
-    if (panel.dailyQuiet) return wait('静默时段仅使用现有库存');
+    // The quiet-hours exception covers a shortage, never a route upgrade.
+    if (panel.dailyQuiet && (stock || !panel.allowQuietBuy)) return wait('静默时段仅使用现有库存');
     if (buyFoodIds?.length === 0) return wait('补购名单为空，仅使用已有库存');
     const cost = food => (count - food.count) * food.order.price;
     const quoted = panel.foods.filter(row => row.order && row.unlocked && row.count < count && row.order.remaining >= count - row.count

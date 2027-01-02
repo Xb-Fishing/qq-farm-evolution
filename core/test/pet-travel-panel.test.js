@@ -1070,3 +1070,109 @@ test('洛克护主犬和比熊可一起排序，加成选择不带入未拥有�
   assert.match(textOf(root), /首选.*护主犬.*备选 1.*比熊犬/s);
   assert.equal(api.calls.post.length, 0);
 });
+
+test('静默换岗和补购分开确认，取消不提交，关闭只撤回当前项', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data.policy, { smart: true, autoDepart: true, autoClaim: true, rotateGuard: true,
+    dailyGold: 12000, buyFoodIds: [8010011] });
+  data.travel.dailyQuiet = true;
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = JSON.parse(JSON.stringify(body.policy));
+    data.revision += 'x';
+    return response(structuredClone(data));
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  const toggle = async (name, checked) => {
+    const [label] = findAll(root, node => node.tag === 'label' && textOf(node).includes(name));
+    const [input] = findAll(label, node => node.tag === 'input');
+    assert(!input.props.disabled, name);
+    input.props['onUpdate:modelValue'](checked);
+    await flush();
+  };
+  await toggle('静默时段继续个人游历', true);
+  await toggle('静默时段允许换岗', true);
+  await toggle('静默时段允许金币补购', true);
+  await press('保存游历设置');
+  assert.match(textOf(root), /有宠物接班时允许换岗，不撤岗.*允许金币补购本趟缺量，与日间共用每日 12,000 金币上限/s);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  await press('确定');
+  assert.equal(api.calls.post.length, 1);
+  assert.equal(api.calls.post[0].body.acceptQuietGuard, true);
+  assert.equal(api.calls.post[0].body.acceptQuietGold, true);
+  assert.equal(data.policy.quietBuy, true);
+  assert.equal(data.policy.quietGuard, true);
+  await toggle('静默时段允许金币补购', false);
+  assert.equal(api.calls.post.length, 2);
+  assert.equal(api.calls.post[1].body.acceptQuietGold, undefined);
+  assert.equal(data.policy.quietBuy, false);
+  assert.equal(data.policy.quietGuard, true);
+  await toggle('静默时段允许换岗', false);
+  assert.equal(api.calls.post.length, 3);
+  assert.equal(data.policy.quietGuard, false);
+  assert.equal(data.policy.quietTravel, true);
+  assert.equal(data.policy.rotateGuard, true);
+  assert.equal(data.policy.dailyGold, 12000);
+});
+
+test('固定自动出发只能确认静默换岗，关闭静默个人游历立即撤销附加授权', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data.policy, { autoDepart: true, rotateGuard: true, quietTravel: true, dailyGold: 12000 });
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = JSON.parse(JSON.stringify(body.policy));
+    data.revision += 'x';
+    return response(structuredClone(data));
+  });
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  const control = name => {
+    const [label] = findAll(root, node => node.tag === 'label' && textOf(node).includes(name));
+    return findAll(label, node => node.tag === 'input')[0];
+  };
+  assert.equal(control('静默时段允许金币补购').props.disabled, true);
+  control('静默时段允许换岗').props['onUpdate:modelValue'](true);
+  await flush();
+  await press('保存游历设置');
+  assert.match(textOf(root), /有宠物接班时允许换岗，不撤岗。.*不补购/s);
+  assert.equal(api.calls.post.length, 0);
+  await press('确定');
+  assert.equal(api.calls.post[0].body.acceptQuietGuard, true);
+  assert.equal(api.calls.post[0].body.acceptQuietGold, undefined);
+  assert.equal(data.policy.quietGuard, true);
+  control('静默时段继续个人游历').props['onUpdate:modelValue'](false);
+  await flush();
+  assert.equal(api.calls.post.length, 2);
+  assert.equal(data.policy.quietTravel, false);
+  assert.equal(data.policy.quietGuard, false);
+  assert.equal(data.policy.rotateGuard, true);
+  assert.equal(data.policy.autoDepart, true);
+});
+
+test('补购回执与订单不符时提示暂停到次日，区分库存未到与旧账修复', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data, { goldDay: '2026-12-12', spent: 10000, confirmedGold: 0, goldLocked: true, goldConflict: true });
+  Object.assign(data.policy, { smart: true, quietTravel: true, quietBuy: true, dailyGold: 20000 });
+  Object.assign(data.travel, { dailyQuiet: true, canBuy: false, awaitingSupply: true });
+  api.setGet(() => response(structuredClone(data)));
+  const { root, press } = mount(t, api);
+  await flush();
+  assert.match(textOf(root), /补购回执与订单不符/);
+  assert.match(textOf(root), /请在小游戏核对扣款和行囊/);
+  assert.match(textOf(root), /北京时间次日零点按原设置恢复，未结订单仍需等待行囊到账/);
+  assert.doesNotMatch(textOf(root), /旧金币记录已备份|今日自动补给剩余|库存不足时允许金币补购/);
+  data.goldConflict = data.goldLocked = false;
+  data.spent = 0;
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /回执.*不符/);
+  assert.match(textOf(root), /暂不重复下单/);
+  assert.deepEqual(api.calls.post, []);
+});

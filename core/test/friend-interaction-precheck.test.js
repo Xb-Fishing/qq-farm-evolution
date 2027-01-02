@@ -23,6 +23,11 @@ test.mock.method(require('../src/utils/utils'), 'randomDelay', async () => {});
 test.mock.method(require('../src/utils/utils'), 'sleep', async ms => state?.onWait?.(ms));
 const actor = 87001;
 let state;
+test.mock.method(require('../src/utils/utils'), 'log', (...args) => {
+  if (args[2]?.event !== 'friend_help_precheck') return;
+  state.notices.push(args);
+  if (state.failNotice) throw new Error('synthetic diagnostic failure');
+});
 
 function reply(type, fields) {
   return { body: types[type].encode(types[type].fromObject(fields)).finish() };
@@ -47,6 +52,7 @@ test.mock.method(network, 'sendMsgAsync', async (_service, method, payload) => {
     const id = Number(request.operation_id);
     state.queries.push(id);
     if (state.err) throw state.err;
+    if (state.prechecks?.[id]) return reply('CheckCanOperateReply', state.prechecks[id]);
     if (state.empty) return reply('CheckCanOperateReply', {});
     return reply('CheckCanOperateReply', { can_operate: state.allowed.has(id), can_steal_num: state.max });
   }
@@ -85,7 +91,7 @@ function setup(host, allowed = [], max = 0) {
     id: index + 1, unlocked: true, plant: { id: 1, stealable: true,
       phases: [{ phase: PlantPhase.MATURE, begin_time: Math.floor(Date.now() / 1000) - 60 }] },
   }));
-  state = { host, lands, allowed: new Set(allowed), max, calls: [], queries: [], harvests: [], help: [], stats: [], sales: 0 };
+  state = { host, lands, allowed: new Set(allowed), max, notices: [], calls: [], queries: [], harvests: [], help: [], stats: [], sales: 0 };
 }
 test.before(async () => {
   await loadProto();
@@ -194,6 +200,95 @@ function growing(id, condition) {
   return { id, unlocked: true, plant: { id: 1, ...condition,
     phases: [{ phase: PlantPhase.SEED, begin_time: Math.floor(Date.now() / 1000) - 30 }] } };
 }
+
+const assistance = [
+  ['weed', 10005, '除草', { weed_owners: [8] }],
+  ['bug', 10006, '除虫', { insect_owners: [8] }],
+  ['water', 10007, '浇水', { dry_num: 1 }],
+];
+
+test('帮助资格未发出写入时，分清许可缺席、明确拒绝和传输暂缓', async () => {
+  enable(false, true);
+  for (const [action, id, label, need] of assistance) {
+    for (const [body, expected] of [
+      [{}, '未返回许可标志'],
+      [{ can_steal_num: 0 }, '未返回许可标志'],
+      [{ can_operate: false, can_steal_num: 2 }, '资格查询未通过'],
+      [null, '资格查询暂缓'],
+    ]) {
+      setup(82003);
+      state.lands = [growing(4, need)];
+      if (body) state.prechecks = { [id]: body };
+      else state.err = new Error('synthetic disconnect');
+      const result = await visit.doFriendOperation(state.host, action);
+      assert.deepEqual([result.ok, result.count], [false, 0]);
+      assert.ok(result.message.includes(label) && result.message.includes(expected), result.message);
+      assert.deepEqual(state.calls, ['Enter', 'CheckCanOperate', 'Leave']);
+      assert.deepEqual(state.queries, [id]);
+      assert.deepEqual(state.stats, []);
+    }
+  }
+});
+
+test('两种巡查按帮助动作和结果限频，未取得许可不计数、不误停其他允许项', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  enable(false, true);
+  for (const route of ['visitFriend', 'visitFriendForHelp']) {
+    now += 600_001;
+    for (const [action, id, label, need] of assistance) {
+      for (const [body, reason] of [[{}, 'missing'], [{ can_operate: false }, 'denied'], [null, 'deferred']]) {
+        for (const host of [82003, 82004]) {
+          setup(host);
+          state.lands = [growing(4, need)];
+          if (body) state.prechecks = { [id]: body };
+          else state.err = new Error('synthetic disconnect');
+          const result = await steal(route);
+          assert.equal(result.acted, false);
+          assert.equal(!!result.retryNeeded, body === null);
+          assert.deepEqual(state.calls, ['Enter', 'CheckCanOperate', 'Leave']);
+          assert.deepEqual(state.queries, [id]);
+          assert.deepEqual(state.stats, []);
+          assert.equal(state.notices.length, host === 82003 ? 1 : 0, action);
+          if (host === 82003) {
+            const [, message, meta] = state.notices[0];
+            assert.ok(message.includes(label));
+            assert.deepEqual([meta.operationId, meta.reason], [id, reason]);
+            assert.doesNotMatch(JSON.stringify(state.notices), /82003|87001|synthetic|gid|accountId/i);
+          }
+        }
+      }
+    }
+    setup(82003, [10007], 0);
+    state.prechecks = { 10005: {} };
+    state.lands = assistance.map(([, , , need], index) => growing(index + 1, need));
+    const result = await steal(route);
+    assert.equal(result.acted, true);
+    assert.deepEqual(state.queries, [10005, 10006, 10007]);
+    assert.deepEqual(state.help, [['WaterLand', [3]]]);
+    assert.deepEqual(state.stats, [['helpWater', 1]]);
+  }
+});
+
+test('帮助资格结果晚于换号时丢弃，诊断输出异常不会阻止离场', async t => {
+  let now = Date.now() + 3_000_000;
+  t.mock.method(Date, 'now', () => now);
+  enable(false, true);
+  for (const route of ['visitFriend', 'visitFriendForHelp']) {
+    for (const stale of [true, false]) {
+      now += 600_001;
+      setup(82003);
+      state.lands = [growing(2, { dry_num: 1 })];
+      state.failNotice = !stale;
+      if (stale) state.onCall = method => { if (method === 'CheckCanOperate') state.actor = actor + 1; };
+      assert.equal((await steal(route)).acted, false);
+      assert.equal(state.notices.length, stale ? 0 : 1);
+      if (!stale) assert.equal(state.calls.at(-1), 'Leave');
+      assert.deepEqual(state.help, []);
+      assert.deepEqual(state.stats, []);
+    }
+  }
+});
 
 for (const route of ['manual', 'visitFriend', 'visitFriendForHelp']) {
   test(`${route}: empty help receipts and unknown business errors never count`, async () => {

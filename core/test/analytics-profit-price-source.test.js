@@ -10,6 +10,41 @@ const { loadProto, types } = require('../src/utils/proto');
 const LETTUCE = 20069;
 const RADISH = 20002;
 
+test('月桂花及黄金变体均为单季 12 小时，变体保留独立果实且不能单独选种', () => {
+  const { getPlantById, getPlantGrowPhases, getPlantGrowTime } = require('../src/config/gameConfig');
+  const flower = getPlantBySeedId(20154);
+  assert.equal(flower.id, 1020154);
+  assert.equal(flower.mutant_effect_plant, '5:1120154:1');
+  const golden = getPlantById(1120154);
+  assert.equal(golden.seed_id, null);
+  for (const plant of [flower, golden]) {
+    assert.equal(plant.seasons, 1);
+    assert.equal(plant.exp, 1680);
+    assert.equal(plant.land_level_need, 1);
+    assert.equal(plant.special_fruit, '2026090100:1028:35');
+    assert.deepEqual(getPlantGrowPhases(plant.id).map(p => p.duration), [8640, 8640, 8640, 8640, 8640, 0]);
+    assert.equal(getPlantGrowTime(plant.id), 43200);
+  }
+  assert.deepEqual(flower.fruit, { id: 40154, count: 48 });
+  assert.equal(flower.harvestAniName, 'anim_harvest_zhenpin');
+  assert.deepEqual(golden.fruit, { id: 1040154, count: 10 });
+  assert.equal(golden.harvestAniName, 'anim_harvest_gold');
+  const rankings = getPlantRankings('exp');
+  assert.ok(!rankings.some(r => r.id === golden.id));
+  const row = rankings.find(r => r.seedId === 20154);
+  assert.equal(row.growTime, 12 * 3600);
+  assert.equal(row.expPerHour, 140);
+  assert.equal(row.normalFertilizerExpPerHour, 175);
+  assert.equal(row.income, 11520);
+});
+
+test('种子商店按确切果实的金币直售价计算每季收入，与种植分析一致', () => {
+  const { getSeedHarvestInfo } = require('../src/config/gameConfig');
+  assert.deepEqual(getSeedHarvestInfo(20154), { expPerSeason: 1680, seasons: 1, incomePerSeason: 11520 });
+  assert.equal(getSeedHarvestInfo(LETTUCE).incomePerSeason, 36000);
+  assert.equal(getSeedHarvestInfo(0).incomePerSeason, 0);
+});
+
 test('目录标价 263 的莴笋直接出售每个只得 180 金币', () => {
   assert.equal(getFruitPrice(40069), 180);
   assert.equal(getFruitPrice(40242), 702);

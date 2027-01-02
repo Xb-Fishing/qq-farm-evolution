@@ -75,6 +75,7 @@ function reconcile(ctx, state) {
   } else {
     record.guardMessage = '守卫或保护时长与计划不符，已暂停自动换岗';
     record.policy.rotateGuard = false;
+    record.policy.quietGuard = false;
     delete record.policy.travelFirst;
     delete record.guardTrip;
     record.revision++;
@@ -169,7 +170,7 @@ function next(record, panel) {
     reason: '安排宠物接班，原守卫准备出游' };
 }
 
-async function deploy(ctx, current, dogId, automatic, read) {
+async function deploy(ctx, current, dogId, automatic, read, stillAllowed) {
   const { record } = ctx;
   if (!isInt(dogId, 1) || !current.guard?.available.includes(dogId)
     || record.guardChange || record.holds.start || record.holds.settle)
@@ -180,7 +181,8 @@ async function deploy(ctx, current, dogId, automatic, read) {
   if (!fresh.guard?.known || fresh.guard.current !== current.guard.current || !fresh.guard.available.includes(dogId)
     || fresh.stage !== current.stage || fresh.travelingId !== current.travelingId
     || (ranked && firstGuard(record.policy.guardPriority, fresh.guard) !== dogId)
-    || (release && !fresh.dogs.find(d => d.id === current.guard.current)?.canLeave))
+    || (release && !fresh.dogs.find(d => d.id === current.guard.current)?.canLeave)
+    || (automatic && !stillAllowed(fresh)))
     return { state: fresh, changed: true, message: '宠物状态已变化，本次未换岗' };
   return assign(ctx, fresh, dogId, read, { release });
 }

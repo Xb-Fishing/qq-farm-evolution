@@ -86,6 +86,14 @@ function receiptItems(rows) {
   return parsed.length === rows.length ? parsed : [];
 }
 
+// An omitted list is inconclusive. A supplied line that disagrees with
+// the order cannot be resolved by seeing the expected inventory later.
+function receiptLine(rows, id, count) {
+  if (rows == null || (Array.isArray(rows) && !rows.length)) return null;
+  const parsed = receiptItems(rows);
+  return parsed.length === 1 && parsed[0].id === id && Number(parsed[0].count) === count ? parsed : false;
+}
+
 function settlementItems(groups) {
   if (!Array.isArray(groups)) return [];
   const result = [];
@@ -149,10 +157,10 @@ function checkedReceipt(record, state, key, hold, reply) {
       return { message: '行程已经变化，未重复派出' };
   }
   if (key === 'buy') {
-    const received = receiptItems(reply?.received);
-    const paid = receiptItems(reply?.paid);
-    if (received.length === 1 && paid.length === 1 && received[0].id === hold.food
-      && Number(received[0].count) === hold.count && paid[0].id === 1001 && Number(paid[0].count) === hold.cost)
+    const received = receiptLine(reply?.received, hold.food, hold.count);
+    const paid = receiptLine(reply?.paid, 1001, hold.cost);
+    if (hold.source === 'auto' && (received === false || paid === false)) return { conflict: true };
+    if (received && paid)
       return { rewards: received, message: `已购入游历食物，消耗 ${hold.cost} 金币`, action: 'travel_buy' };
     const purchase = record.replenishment;
     if (matchesPurchase(purchase, hold) && purchase.count === hold.count && purchaseArrived(state, purchase))
@@ -197,6 +205,13 @@ function reconcile(ctx, state, direct) {
     const age = state.now - hold.at;
     const reply = direct?.key === key ? direct.reply : null;
     let result = checkedReceipt(record, state, key, hold, reply);
+    if (key === 'buy' && result?.conflict) {
+      // The reply can arrive after midnight. Keep this day's spending
+      // paused independently of the original order's inventory check.
+      record.goldConflictDay = day(Math.max(state.now * 1000, ctx.now?.() ?? 0));
+      changed = true;
+      result = null;
+    }
     if (!result && age >= 30 && state.now - (hold.checked || 0) >= 30) {
       hold.checks++;
       hold.checked = state.now;
