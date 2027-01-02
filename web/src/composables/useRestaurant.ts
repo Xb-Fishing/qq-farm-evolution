@@ -46,6 +46,7 @@ interface Snapshot {
   note: string
   friends?: { gid: string, name: string }[]
   friend?: string
+  studyHost?: { gid: string, name: string }
 }
 interface Receipt {
   confirmed: boolean
@@ -348,7 +349,10 @@ export function useRestaurant() {
         return
       const payload: Snapshot = data?.data
       const roster = visitors.value && !gid
+      const host = payload?.studyHost
       if (!data?.ok || payload?.view !== next || (payload.friend || '') !== gid
+        || (host !== undefined && (next !== 'study' || !gid || !host || !validFriend(host.gid)
+          || host.gid === gid || typeof host.name !== 'string' || !host.name.trim()))
         || (roster
           ? !Array.isArray(payload.friends) || payload.friends.some(person => !validFriend(person?.gid) || typeof person.name !== 'string')
           : !validShopSnapshot(payload))) {
@@ -364,7 +368,7 @@ export function useRestaurant() {
       const reviewed = automation.value?.pendingItems?.some(item => item.view === next)
       if (payload.pendingChanged === true || reviewed || (menu && (automation.value?.pending || loadingPolicy.value || swapReceipt.value)))
         void settings()
-      if (payload.actions?.length && !payload.sceneRecoveryRequired) {
+      if ((payload.actions?.length || host) && !payload.sceneRecoveryRequired) {
         // Start at dispatch so slow responses cannot extend the server quote.
         expiresAt = started + quoteLifetime
         timer = setTimeout(expire, Math.max(0, expiresAt - performance.now()))

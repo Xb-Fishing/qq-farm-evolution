@@ -377,11 +377,12 @@ async function pay(ctx, record) {
 }
 
 function activeRows(ctx, session, out) {
-  // Internal scheduling hints. The next turn must still verify its roster.
+  // Internal hints. Scheduling and manual snapshots verify their own roster.
   out.readyToRecall = session.active.some(row => row.state === 2);
   out.studyWaiting = session.active.some(row => row.state === 1);
   out.tuitionRequired = session.active.some(row => row.state === 2 && tuition(row.tuition) > 0);
-  if (ctx.automatic && ctx.policy?.recall && session.active.length === 1 && !session.active[0].host_type)
+  if ((ctx.automatic ? ctx.policy?.recall : ctx.includeStudyHost)
+    && session.active.length === 1 && !session.active[0].host_type)
     out.activeHost = String(session.active[0].host_gid);
   for (const record of session.active) {
     const complete = record.state === 2;

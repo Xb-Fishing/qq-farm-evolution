@@ -246,6 +246,92 @@ test('好友和偷师只在明确选择后访问，好友不一致的回包不�
   assert.deepEqual(p.api.calls.post, []);
 });
 
+test('手动偷师显示派遣店主，主动切换仅发一次读取，收回仍需确认', async t => {
+  const host = { gid: '203', name: '好友乙' };
+  const p = mount(t, { read: ({ view, friend }) => {
+    if (view !== 'study') return ok(panel(view));
+    if (!friend) return ok({ view, friends: [{ gid: '202', name: '好友甲' }, host] });
+    const data = { ...panel(view), friend, rows: [{ label: '派遣菜品', status: '待结算' }], actions: [] };
+    if (friend === '202') return ok({ ...data, studyHost: host });
+    return ok({ ...data, rows: [{ ...data.rows[0], actionKey: 'recall:7' }],
+      actions: [{ key: 'recall:7', quoteId, label: '收回', kind: 'recall', detail: '待收回熟练度 2，学费为零。', cost: 0 }] });
+  } });
+  await h.flush();
+  await p.click('偷师');
+  await p.click('好友甲');
+  assert.match(p.text(), /好友甲的餐厅.*派遣店主：好友乙/s);
+  assert.deepEqual(p.reads, [{ view: 'tasks' }, { view: 'study' }, { view: 'study', friend: '202' }]);
+  assert.equal(p.button('收回'), undefined);
+  assert.deepEqual(p.api.calls.post, []);
+  await p.click('前往好友乙的餐厅');
+  assert.deepEqual(p.reads.slice(3), [{ view: 'study', friend: '203' }]);
+  assert.equal(p.button('前往好友乙的餐厅'), undefined);
+  assert.deepEqual(p.api.calls.post, []);
+  await p.click('收回');
+  assert.match(p.text(), /好友「好友乙」.*待收回熟练度 2/s);
+  assert.deepEqual(p.api.calls.post, []);
+  p.api.setPost(() => ok({ confirmed: true, message: '已收回' }));
+  await p.click('确认执行');
+  assert.deepEqual(p.api.calls.post, [{ url: '/api/restaurant/operate', accountId: 'a', body: { quoteId } }]);
+  assert.equal(p.button('收回'), undefined);
+  assert.deepEqual(p.reads.slice(4), [{ view: 'study' }]);
+});
+
+test('偷师入口校验可选字段并在过期、切页和切号后清除', async t => {
+  const host = { gid: '203', name: '好友乙' };
+  const person = { gid: '202', name: '好友甲' };
+  const snapshot = studyHost => ok({ ...panel('study'), friend: '202', studyHost, rows: [], actions: [] });
+  let reply = snapshot(host);
+  const p = mount(t, { read: ({ view, friend }, accountId) => {
+    if (view !== 'study') return ok(panel(view, accountId === 'b' ? '新账号餐厅' : '测试餐厅'));
+    if (!friend) return ok({ view, friends: [person, host] });
+    return reply;
+  } });
+  await h.flush();
+  await p.click('偷师');
+  await p.click('好友甲');
+  for (const invalid of [null, { gid: 203, name: '好友乙' }, { ...host, name: undefined }, { ...host, gid: '202' }]) {
+    reply = snapshot(invalid);
+    await p.click(p.button('刷新') ? '刷新' : '重新读取');
+    assert.match(p.text(), /餐厅数据不完整/);
+    assert.equal(p.button('前往好友乙的餐厅'), undefined);
+  }
+  reply = snapshot(host);
+  await p.click('重新读取');
+  assert.ok(p.button('前往好友乙的餐厅'));
+  const lateExpiry = h.deferred();
+  reply = lateExpiry.promise;
+  await p.click('刷新');
+  const now = performance.now();
+  t.mock.method(performance, 'now', () => now + 90_001);
+  lateExpiry.resolve(snapshot(host));
+  await h.flush();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.match(p.text(), /已过期/);
+  assert.equal(p.button('前往好友乙的餐厅'), undefined);
+
+  const lateView = h.deferred();
+  reply = lateView.promise;
+  await p.click('刷新状态');
+  await p.click('任务');
+  lateView.resolve(snapshot(host));
+  await h.flush();
+  assert.doesNotMatch(p.text(), /派遣店主|好友乙/);
+
+  const lateAccount = h.deferred();
+  reply = lateAccount.promise;
+  await p.click('偷师');
+  await p.click('好友甲');
+  p.account.currentAccountId = 'b';
+  p.account.currentAccount = { id: 'b', name: '二号', gid: '300', running: true };
+  await h.flush();
+  lateAccount.resolve(snapshot(host));
+  await h.flush();
+  assert.match(p.text(), /二号.*新账号餐厅/s);
+  assert.doesNotMatch(p.text(), /派遣店主|好友甲|好友乙/);
+  assert.deepEqual(p.api.calls.post, []);
+});
+
 test('餐厅预算校验、保留未保存的草稿，版本冲突必须重读，不带旧设置切号', async t => {
   const p = mount(t);
   await h.flush();

@@ -1012,6 +1012,67 @@ test('偷吃回执不明时拒绝重开，跨登录回执不可用于解锁', as
   assert.equal(f.writes.length, 1);
 });
 
+test('手动偷师选错好友仅提示实时名单内的派遣店主，切换后仍需确认且只收回一次', async t => {
+  const f = fixture(t);
+  visit(f);
+  const task = { dispatch_id: 7, state: 2, host_gid: 203, dish_id: 1902001,
+    tuition: { id: 1034, count: 0 }, pending_proficiency: 2 };
+  f.replies.GetStudyDispatches = ['VisitRecords', { records: [task] }];
+  const before = f.calls.length;
+  const wrong = await f.bot.state('study', '202');
+  assert.deepEqual(f.calls.slice(before), [3, 'GetRestaurant', 'GetStudyDispatches', 1]);
+  assert.deepEqual(wrong.actions, []);
+  assert.equal(f.writes.length, 0);
+  assert.deepEqual(wrong.studyHost, { gid: '203', name: '好友乙' });
+  assert.equal(Object.hasOwn(wrong, 'activeHost'), false);
+
+  const right = await f.bot.state('study', wrong.studyHost.gid);
+  assert.equal(right.studyHost, undefined);
+  assert.deepEqual(right.actions.map(({ kind, label, cost }) => ({ kind, label, cost })), [
+    { kind: 'recall', label: '收回', cost: 0 },
+  ]);
+  assert.equal(f.writes.length, 0);
+  f.onWrite = () => encode('VisitRecalled', { gain_result: { gained_proficiency: 2, total_proficiency: 4 } });
+  const { quoteId } = right.actions[0];
+  assert.equal((await f.bot.operate(quoteId)).confirmed, true);
+  assert.throws(() => f.bot.operate(quoteId));
+  assert.deepEqual((await f.bot.state('study', '203')).actions, []);
+  assert.deepEqual(f.writes.map(w => w.method), ['RecallStudy']);
+});
+
+test('手动偷师仅提示唯一有效普通派遣，并在异步读取结束后核对名单和账号', async t => {
+  const f = fixture(t);
+  visit(f);
+  const task = { dispatch_id: 7, state: 1, host_gid: 203, dish_id: 1902001 };
+  f.replies.GetStudyCandidates = ['VisitChoices', { candidates: [] }];
+  const respond = records => { f.replies.GetStudyDispatches = ['VisitRecords', { records }]; };
+  respond([task]);
+  assert.deepEqual((await f.bot.state('study', '202')).studyHost, { gid: '203', name: '好友乙' });
+  for (const records of [[{ ...task, host_type: 1 }], [task, { ...task, dispatch_id: 8 }],
+    [{ ...task, dispatch_id: 0 }], undefined]) {
+    respond(records);
+    const state = await f.bot.state('study', '202');
+    assert.equal(state.studyHost, undefined);
+    assert.deepEqual(state.actions, []);
+  }
+  respond([task]);
+  f.onRequest = method => {
+    if (method === 'GetStudyDispatches') f.roster = f.roster.filter(f => f.gid !== '203');
+  };
+  const removed = await f.bot.state('study', '202');
+  assert.equal(removed.studyHost, undefined);
+  assert.deepEqual(removed.actions, []);
+  assert.doesNotMatch(JSON.stringify(removed), /好友乙|"203"/);
+  visit(f);
+  f.onRequest = method => {
+    if (method === 'GetStudyDispatches') f.gid = '102';
+  };
+  const before = f.calls.length;
+  await assert.rejects(f.bot.state('study', '202'));
+  assert.equal(f.calls.slice(before).includes('EnterScene'), false);
+  assert.deepEqual(f.writes, []);
+});
+
 test('免费偷师回执超时，读到同好友同菜且时间吻合的派遣后才能继续收回', async t => {
   const f = fixture(t);
   visit(f);

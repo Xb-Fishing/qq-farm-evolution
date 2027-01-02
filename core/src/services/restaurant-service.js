@@ -212,8 +212,11 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
       const { key, label, detail, kind, cost, manualOnly } = action;
       actions.push({ quoteId, key, label, detail, kind, cost, manualOnly, tuitionMax: action.tuitionMax });
     }
+    const host = ctx.view === 'study' && result.activeHost && result.activeHost !== ctx.friend
+      && friends(who).find(f => f.gid === result.activeHost);
     return { view: ctx.view, readAt: now(), friend: ctx.friend, profile: ctx.profile,
-      coins: ctx.coins, rows: result.rows, note: result.note || '', actions };
+      coins: ctx.coins, rows: result.rows, note: result.note || '', actions,
+      ...(host && { studyHost: { gid: host.gid, name: host.name } }) };
   }
   function friends(who) {
     return roster().filter(f => decimal(f.gid) && f.gid !== who.gid);
@@ -355,6 +358,7 @@ function createRestaurantService({ network, account, file, now, wall = Date.now,
         let staffScope;
         const ctx = { rpc, assertCurrent, view, friend, now, gid: who.gid, automatic, coins, profile, items,
           deferBalance, allowTuition,
+          includeStudyHost: view === 'study' && !automatic && !quote,
           refreshStaffScope: () => {
             staffScope = (!automatic || staffFriends) && new Set(friends(who).map(f => f.gid));
           },

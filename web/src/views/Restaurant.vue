@@ -485,6 +485,12 @@ function visit(gid: string, name: string) {
           <p v-if="state.note" class="auto-note mt-3">
             {{ state.note }}
           </p>
+          <div v-if="state.studyHost && !expired && !state.sceneRecoveryRequired" class="auto-note auto-row mt-3">
+            <span>派遣店主：{{ state.studyHost.name }}</span>
+            <BaseButton variant="secondary" :disabled="busy" @click="visit(state.studyHost.gid, state.studyHost.name)">
+              前往{{ state.studyHost.name }}的餐厅
+            </BaseButton>
+          </div>
           <p v-if="roster" class="auto-caption mt-3">
             选择一位好友后才会进入对方餐厅。
           </p>
